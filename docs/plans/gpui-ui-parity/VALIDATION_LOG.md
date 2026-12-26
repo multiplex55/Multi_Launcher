@@ -1,5 +1,13 @@
 # Validation log
 
+## Diagram source Tab/Shift+Tab and Gesture Date Studio Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(source_indent) | test(diagram::document) | test(gesture_query) | test(date_search) | test(date_time_studio) | test(utility_host)'`
+
+Initial harness build encountered E0061. After correction and the blocked-source consume guard, elevated run `e63336d8-a44a-4449-991a-790e495deade` passed 395/395, with 12067 skipped, exit 0. Build took 4m51s and tests took 30.585s. Elevated process inspection confirmed PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Duplicate Recent Diagram and Gesture Markdown Studio Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::persistence) | test(diagram::recents) | test(gesture_query) | test(markdown_studio) | test(utility_host)'`

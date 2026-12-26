@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Diagram source Tab/Shift+Tab and Gesture Date Studio Open
+
+G17 source Tab and Shift+Tab follow the stock pinned-tab selection replacement and Shift+Tab removal behavior. G21 exact Date Studio Open is implemented. Focused verification passed 395/395. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-source-tabshifttab-and-gesture-date-studio-open)
+
 ## Duplicate Recent Diagram and Gesture Markdown Studio Open
 
 Duplicate Recent Diagram and Gesture Markdown Studio Open are implemented. Focused verification passed 395/395. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#duplicate-recent-diagram-and-gesture-markdown-studio-open)

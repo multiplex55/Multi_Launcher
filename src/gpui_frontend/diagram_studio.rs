@@ -20,6 +20,7 @@ mod preview_recovery;
 mod recents;
 mod source_assistance;
 mod source_colors;
+mod source_indentation;
 mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
@@ -1177,7 +1178,8 @@ impl Render for DiagramStudio {
                     .child(Label::new("Source"))
                     .child(self.source_suggestions(locked, cx))
                     .child(self.mermaid_colors_panel(locked, cx))
-                    .child(div().flex_1().min_h_0().child(Textarea::new(&self.source).disabled(locked).h_full())),
+                    .child(source_indentation::source_scope(div().flex_1().min_h_0(), cx, Self::source_indentation_action)
+                        .child(Textarea::new(&self.source).disabled(locked).h_full())),
             );
         }
         if is_mermaid && self.mode != ViewMode::Source {

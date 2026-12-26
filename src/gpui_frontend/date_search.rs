@@ -1,5 +1,5 @@
 //! Provenance-bound Date Arithmetic Search result admission.
-use super::{LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
+use super::{LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
 use multi_launcher::actions::Action;
 use multi_launcher::commands::{
     ActivationSource, ClipboardCommand, Command, DialogCommand, parse_action,
@@ -53,6 +53,22 @@ pub(super) fn current_studio(
         .any(|(provider, row)| provider == name && row == *action)
 }
 
+/// Studio is an exact constant opener. Check the effective query before calling
+/// the provider so no date expression is evaluated during admission.
+fn gesture_published_studio(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, capabilities: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>) -> bool {
+    if pending.is_some_and(|target| target.id() == "date_arithmetic") { return false; }
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    if !effective.trim().eq_ignore_ascii_case("date studio") { return false; }
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "date_arithmetic")
+        && row.action.action == "date:studio" && row.action.args.is_none()
+        && current_studio("date_arithmetic", &effective, &row.action, enabled, capabilities)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DateRoute {
     Copy(String),
@@ -99,6 +115,12 @@ fn gesture_published_copy(
 }
 
 impl super::RootWindow {
+    pub(super) fn date_gesture_studio_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &super::App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_published_studio(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.plugin_membership_pending)
+    }
     pub(super) fn date_gesture_copy_current(
         &self, query: &str, action: &Action, generation: u64, cx: &super::Context<Self>,
     ) -> Option<String> {
@@ -111,9 +133,50 @@ impl super::RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{DateRoute, classify, gesture_published_copy};
+    use super::{DateRoute, classify, gesture_published_copy, gesture_published_studio};
     use multi_launcher::{plugin::Plugin, plugins::date_arithmetic::DateArithmeticPlugin};
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn gesture_studio_requires_exact_first_stock_row_and_effective_query() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::settings::{PluginMembershipTarget, StatelessPlugin};
+        for query in ["date studio", "  Date Studio\t", "kind:date date studio"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult {
+                action: DateArithmeticPlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("date_arithmetic".into()),
+                display_label: None, hide_description: false,
+            };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_published_studio(&results, query, &row, 3, None, None, None));
+            assert!(!gesture_published_studio(&results, query, &row, 2, None, None, None));
+            assert!(!gesture_published_studio(&results, "date studio + 1 day", &row, 3, None, None, None));
+            assert!(!gesture_published_studio(&results, query, &row, 3, Some(&HashSet::new()), None, None));
+            let caps = HashMap::from([("date_arithmetic".into(), Vec::new())]);
+            assert!(!gesture_published_studio(&results, query, &row, 3, None, Some(&caps), None));
+            assert!(!gesture_published_studio(&results, query, &row, 3, None, None,
+                Some(PluginMembershipTarget::Stateless(StatelessPlugin::DateArithmetic))));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_published_studio(&results, query, &forged, 3, None, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_published_studio(&results, query, &forged, 3, None, None, None));
+            forged = row.clone();
+            forged.action.args = Some("extra".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_published_studio(&results, query, &forged, 3, None, None, None));
+            forged = row.clone();
+            forged.action.label = "Forged".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_published_studio(&results, query, &forged, 3, None, None, None));
+        }
+    }
 
     #[test]
     fn gesture_copy_uses_the_published_reference_and_exact_first_row() {

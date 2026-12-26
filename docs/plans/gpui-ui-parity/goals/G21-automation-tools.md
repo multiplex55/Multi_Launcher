@@ -250,3 +250,7 @@ Gesture XML Toolkit Open uses checked admission without file, schema or clipboar
 ## Gesture Markdown Studio Open
 
 Gesture Markdown Studio Open retains the draft and selection. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#duplicate-recent-diagram-and-gesture-markdown-studio-open)
+
+## Gesture Date Studio Open
+
+Exact Gesture Date Studio Open uses checked admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-source-tabshifttab-and-gesture-date-studio-open)

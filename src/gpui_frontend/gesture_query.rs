@@ -143,6 +143,7 @@ enum FirstRoute {
     RegexOpen(ProviderSettingsWitness),
     XmlOpen(ProviderSettingsWitness),
     MarkdownOpen(ProviderSettingsWitness),
+    DateStudio(ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     SnippetEdit(super::snippets::NamedEditWitness, ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
@@ -721,6 +722,42 @@ impl GestureMarkdownOpenReceipt {
         { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
             && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
             && root.gesture_markdown_open_current(&self.query, &self.row, self.generation, cx) }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+    // The caller holds the visibility queue while claiming.
+    pub(super) fn claim_admitted(&self) -> bool {
+        self.identity_current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureDateStudioReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    claim: Arc<AtomicBool>,
+}
+
+impl GestureDateStudioReceipt {
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+            && root.date_gesture_studio_current(&self.query, &self.row, self.generation, cx) }
         #[cfg(not(windows))]
         { let _ = (root, cx); false }
     }
@@ -1710,6 +1747,12 @@ impl RootWindow {
                 return Some((row, FirstRoute::TextCase(text, settings)));
             }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "date_arithmetic") {
+                if row.action.action == "date:studio" {
+                    if !self.date_gesture_studio_current(&execution.query, &row, self.launcher_results.generation, cx) { return None; }
+                    let signal = self.favorite_effect_settings_epoch.clone();
+                    let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                    return Some((row, FirstRoute::DateStudio(settings)));
+                }
                 let text = self.date_gesture_copy_current(&execution.query, &row.action, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
@@ -2166,6 +2209,16 @@ impl RootWindow {
                     claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_gesture_date_copy(row.action, text, query, receipt, accepted_revision, window, cx);
             }
+            FirstRoute::DateStudio(settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || !self.date_gesture_studio_current(&query, &row, generation, cx) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureDateStudioReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row,
+                    revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_date_studio(receipt, window, cx);
+            }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -2426,7 +2479,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::ClipboardHistoryOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::ClipboardHistoryOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::DateStudio(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::TaskManager(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

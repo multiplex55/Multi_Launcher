@@ -23,6 +23,38 @@ const DAYS_WEEKS_ID: &str = "date-time-studio-between-days-weeks";
 const CALENDAR_SPAN_ID: &str = "date-time-studio-between-calendar-span";
 const VALIDATION_ID: &str = "date-time-studio-between-validation";
 
+struct GestureDateStudioOpen {
+    receipt: gesture_query::GestureDateStudioReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalDateStudioOpen {
+    owner: EntityId,
+    created_session: bool,
+    mount: utility_mount::MountReceipt,
+}
+
+fn date_gesture_popup_current(view: &BetweenPresenter, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<BetweenPresenter>) -> bool {
+    let contexts = window.context_stack();
+    date_gesture_popup_allowed(
+        mount.is_current() && mount.matches(&view.mount) && view.mounted(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native),
+        !view.rehosting && !view.composing(cx),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
+}
+
+fn date_gesture_popup_allowed(mounted: bool, native: bool, idle: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && idle && !modal && !prompt && !menu
+}
+
+fn date_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
 fn refresh_current(receipt: &utility_mount::MountReceipt, mounted: &utility_mount::MountReceipt, authorized: bool) -> bool {
     authorized && receipt.is_current() && receipt.matches(mounted)
 }
@@ -209,6 +241,7 @@ impl utility_host::HostedUtility for BetweenPresenter {
     fn rehosting(&self) -> bool { self.rehosting }
     fn transfer_requires_activation(&self) -> bool { true }
     fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        if self.gesture_open.is_some() { return self.gesture_source_current(root, window, cx, modal); }
         self.transfer_source.is_some_and(|(host, gesture, popout)| !modal && !self.composing(cx)
             && !window.has_active_prompt() && host == window.window_handle().window_id()
             && checked_native_window(window).ok().flatten() == Some(gesture.source)
@@ -216,8 +249,9 @@ impl utility_host::HostedUtility for BetweenPresenter {
             && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
             && !root.restart_admission.is_fenced())
     }
-    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.popout && self.rehosting && self.mount.is_current()
+            && self.gesture_open_current(root, cx)
             && root.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == self.native)
             && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
     }
@@ -235,9 +269,15 @@ impl utility_host::HostedUtility for BetweenPresenter {
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         if !value { self.transfer_source = None; }
+        if !value && self.provisional_open.is_some() {
+            if self.popout { self.gesture_open = None; self.provisional_open = None; }
+            else { self.rollback_gesture_open(cx); }
+        }
         cx.notify();
     }
-    fn set_error(&mut self, value: Option<String>) { if let Ok(mut session) = self.session.lock() { session.extra.error = value; } }
+    fn set_error(&mut self, value: Option<String>) {
+        if self.mount.is_current() && let Ok(mut session) = self.session.lock() { session.extra.error = value; }
+    }
     fn set_geometry_error(&mut self, value: Option<String>) {
         if let Ok(mut session) = self.session.lock() { session.extra.error = value; }
     }
@@ -249,6 +289,124 @@ impl utility_host::HostedUtility for BetweenPresenter {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn open_gesture_date_studio(&mut self, receipt: gesture_query::GestureDateStudioReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        if !receipt.current(self, cx) || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility, source.revision, Some(native), false) { return; }
+
+        let existing = self.date_time_studio.view.clone();
+        if let Some(popup) = &self.date_time_studio.popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || state.composing(cx) || !state.mounted(popup.window.window_id(), true) { return; }
+            let mount = state.mount.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx|
+                date_gesture_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx)
+                || !self.date_time_studio.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.date_time_studio.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.date_studio_source_retained(&source, cx)
+                    && root.date_time_studio.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.date_time_studio.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if date_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { view.focus_start(window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let state = view.read(cx);
+            state.rehosting || state.gesture_open.is_some() || state.composing(cx)
+                || !state.mounted(window.window_handle().window_id(), false)
+                || !state.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        if let Some(view) = existing {
+            self.floating_workspace.raise(KEY);
+            view.update(cx, |view, cx| view.focus_start(window, cx));
+            cx.notify();
+            return;
+        }
+        let popout = UtilityToolKey::parse("date-time-studio").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        let created_session = self.date_time_studio.session.is_none();
+        let (session, mount) = self.date_time_studio.begin_mount();
+        let root = cx.weak_entity();
+        let owner = self.date_time_studio.owner.clone();
+        let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, mount, window, cx));
+        self.date_time_studio.view = Some(view.clone());
+        if !popout {
+            self.sync_date_studio_mount(cx);
+            self.floating_workspace.raise(KEY);
+            view.update(cx, |view, cx| view.focus_start(window, cx));
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |view, cx| {
+            view.rehosting = true;
+            view.provisional_open = Some(ProvisionalDateStudioOpen { owner: cx.entity().entity_id(), created_session, mount: view.mount.clone() });
+            view.gesture_open = Some(GestureDateStudioOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            view.mount.clone()
+        });
+        // The Gesture caller still holds the root Window lease. The cold host
+        // rechecks that window through its handle, so start after this lease ends.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && {
+                    let view = view.read(cx);
+                    view.rehosting && !view.popout && mount.matches(&view.mount) && view.gesture_open_current(root, cx)
+                };
+                if current {
+                    root.start_hosted_rehost::<BetweenPresenter>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) && ((!view.rehosting && !view.popout) || !current) {
+                        view.rehosting = false;
+                        view.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn sync_date_studio_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
         let view = self.date_time_studio.view.as_ref()?.read(cx);
         if view.popout { return None; }
@@ -426,6 +584,8 @@ pub(super) struct BetweenPresenter {
     pub(super) popout: bool,
     pub(super) rehosting: bool,
     transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
+    gesture_open: Option<GestureDateStudioOpen>,
+    provisional_open: Option<ProvisionalDateStudioOpen>,
     start_date: Entity<InputState>,
     end_date: Entity<InputState>,
     start_time: Entity<InputState>,
@@ -436,6 +596,67 @@ pub(super) struct BetweenPresenter {
 }
 
 impl BetweenPresenter {
+    fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount)
+                && root.date_time_studio.view.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_some_and(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && !self.composing(cx) && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) { return; }
+        let host = self.host;
+        let native = self.native;
+        let session = self.session.clone();
+        self.owner.retire();
+        self.gesture_open = None;
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.date_time_studio.view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !retired.is_current() && retired.matches(&view.mount)
+                });
+                if !date_gesture_restore_current(open.owner, root.date_time_studio.view.as_ref().map(|view| view.entity_id()), owns) { return; }
+                root.date_time_studio.view = None;
+                if open.created_session && root.date_time_studio.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                    root.date_time_studio.session = None;
+                }
+                root.floating_workspace.unmount(KEY);
+                if root.date_time_studio.popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.date_time_studio.popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.date_time_studio.retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.date_time_studio.retiring.retain(|item| item.window.window_id() != host));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.mount.is_current() && self.host == id && self.popout == popout
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         [&self.start_date, &self.end_date, &self.start_time, &self.end_time]
             .iter().any(|input| input.read(cx).has_active_composition()) || self.extra.has_composition(cx)
@@ -470,11 +691,16 @@ impl BetweenPresenter {
 
     fn replace_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (rehosting, transfer, popout) = (self.rehosting, self.transfer_source, self.popout);
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         let mount = self.owner.attach();
         let mut next = Self::new(self.root.clone(), self.session.clone(), self.owner.clone(), mount, window, cx);
         next.rehosting = rehosting;
         next.transfer_source = transfer;
         next.popout = popout;
+        next.gesture_open = self.gesture_open.take();
+        next.provisional_open = self.provisional_open.take();
+        if owns_provisional && let Some(open) = next.provisional_open.as_mut() { open.mount = next.mount.clone(); }
         *self = next;
         cx.notify();
     }
@@ -542,6 +768,8 @@ impl BetweenPresenter {
             popout: false,
             rehosting: false,
             transfer_source: None,
+            gesture_open: None,
+            provisional_open: None,
             start_date,
             end_date,
             start_time,
@@ -1100,6 +1328,42 @@ mod tests {
     };
     use chrono::{NaiveDate, NaiveTime};
     use std::sync::{Arc, Mutex};
+
+    #[::core::prelude::v1::test]
+    fn gesture_popup_and_rollback_require_the_exact_idle_owner() {
+        use super::{date_gesture_popup_allowed, date_gesture_restore_current};
+        assert!(date_gesture_popup_allowed(true, true, true, false, false, false));
+        for flags in [(false, true, true, false, false, false), (true, false, true, false, false, false),
+            (true, true, false, false, false, false), (true, true, true, true, false, false),
+            (true, true, true, false, true, false), (true, true, true, false, false, true)] {
+            assert!(!date_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4, flags.5));
+        }
+        assert!(date_gesture_restore_current(1, Some(1), true));
+        assert!(!date_gesture_restore_current(1, Some(2), true));
+        assert!(!date_gesture_restore_current(1, Some(1), false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_reopen_and_rollback_preserve_the_retained_studio_session() {
+        let reference = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap().and_hms_opt(12, 34, 56).unwrap();
+        let mut host = super::Host::default();
+        let (session, old_mount) = host.begin_mount();
+        {
+            let mut retained = session.lock().unwrap();
+            retained.refresh_reference(reference);
+            retained.draft.start_date = "unfinished".into();
+            retained.extra.fields[1] = "custom".into();
+        }
+        let before = session.lock().unwrap().clone();
+        let (candidate, candidate_mount) = host.begin_mount();
+        assert!(!old_mount.is_current());
+        assert!(Arc::ptr_eq(&session, &candidate));
+        host.owner.retire();
+        assert!(!candidate_mount.is_current());
+        let (reopened, _) = host.begin_mount();
+        assert!(Arc::ptr_eq(&session, &reopened));
+        assert_eq!(*reopened.lock().unwrap(), before);
+    }
 
     #[::core::prelude::v1::test]
     fn stale_editors_and_blocked_close_are_rejected() {
