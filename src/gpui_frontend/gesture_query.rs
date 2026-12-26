@@ -146,6 +146,7 @@ enum FirstRoute {
     Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     UnitConvert(String, ProviderSettingsWitness),
     BaseConvert(String, ProviderSettingsWitness),
+    TextCase(String, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -1354,6 +1355,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::BaseConvert(text, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "text_case") {
+                let text = self.text_case_gesture_copy_current(&execution.query, &row.action, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::TextCase(text, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") {
                 let receipt = self.gesture_file_search_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1644,6 +1651,17 @@ impl RootWindow {
                     claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_gesture_base_copy(row.action, text, query, receipt, accepted_revision, window, cx);
             }
+            FirstRoute::TextCase(text, settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || self.text_case_gesture_copy_current(&query, &row.action, generation, cx).as_ref() != Some(&text)
+                { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
+                self.start_gesture_text_case_copy(row.action, text, query, receipt, accepted_revision, window, cx);
+            }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1821,7 +1839,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

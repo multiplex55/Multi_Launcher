@@ -193,3 +193,7 @@ Mermaid Suggestions use focus handoff and one undo transaction. Native, visual a
 ## Mermaid global Colors
 
 Mermaid global Colors use the source editing owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)
+
+## Visual move snapping
+
+Visual move snapping is implemented. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-move-snapping-and-gesture-text-case-copy)

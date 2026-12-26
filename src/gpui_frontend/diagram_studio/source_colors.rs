@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::base::Selectable as _;
 use multi_launcher::diagram::{
     DiagramFamily, MermaidColorField, MermaidStyle, MermaidTheme, apply_mermaid_color_field,
     edit_mermaid_style, extract_style, generic_preview_family, mermaid_color_fields,

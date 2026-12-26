@@ -2,6 +2,7 @@
 use super::*;
 use multi_launcher::diagram::{
     CanvasConnectorEnd, CanvasHandleKind, CanvasHit, CanvasMapping, ScenePoint, SceneRect, VisualObject, VisualObjectDraft,
+    CanvasGuide, CanvasGuideAxis,
     VisualLayerId, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
     VisualStyle, VisualSwimlaneOrientation, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test, visual_canvas_selection_handles,
@@ -11,7 +12,7 @@ use multi_launcher::diagram::{
     VisualPresetDraft, VisualPresetId, MAX_VISUAL_PRESET_COMPONENTS,
     VisualAlign, VisualDistribution, MAX_VISUAL_TRANSACTION_OPERATIONS,
     visual_canvas_align_selection, visual_canvas_distribute_selection, visual_canvas_resolve_membership,
-    visual_canvas_marquee_selection,
+    visual_canvas_marquee_selection, visual_canvas_snap_translation_delta,
     visual_frame_can_parent, visual_frame_draft,
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
@@ -823,6 +824,12 @@ struct TransformDrag {
     mode: VisualTransformMode,
     mapping: CanvasMapping,
     selection: BTreeSet<VisualObjectId>,
+    translation: Option<TranslationSnap>,
+}
+
+struct TranslationSnap {
+    base: Arc<VisualSceneProjection>,
+    guides: Vec<CanvasGuide>,
 }
 
 impl CanvasState {
@@ -843,6 +850,7 @@ impl CanvasState {
         let minimap = self.minimap.take().is_some();
         self.marquee.take().is_some() || minimap
     }
+    pub(super) fn cancel_canvas_drag(&mut self) -> bool { self.drag.take().is_some() }
     pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() || self.marquee.is_some() }
     pub(super) fn connector_tool_active(&self) -> bool { self.connector_tool.is_some() }
     pub(super) fn cancel_connector_tool(&mut self) -> bool { self.connector_tool.take().is_some() }
@@ -974,8 +982,45 @@ fn update_drag_pointer(drag: &mut Drag, scene: Option<&VisualScene>, fallback: C
         .or_else(|| drag.connector.as_ref().map(|point| point.mapping))
         .or_else(|| drag.transform.as_ref().map(|transform| transform.mapping)).unwrap_or(fallback);
     drag.current = map.screen_to_world(screen);
+    if let Some(transform) = &mut drag.transform && let Some(translation) = &mut transform.translation {
+        let delta = ScenePoint { x: drag.current.x - drag.start.x, y: drag.current.y - drag.start.y };
+        translation.guides.clear();
+        if let Some(snapped) = scene.and_then(|scene| visual_canvas_snap_translation_delta(
+            scene, &translation.base, &transform.selection, translation.base.items.len(), delta, map.zoom,
+        )) {
+            drag.current = ScenePoint { x: drag.start.x + snapped.delta.x, y: drag.start.y + snapped.delta.y };
+            translation.guides = snapped.guides;
+        }
+    }
     if let Some(endpoint) = &mut drag.endpoint {
         endpoint.target = scene.and_then(|scene| connector_target(scene, &endpoint.projection, map, screen));
+    }
+}
+
+fn drag_mapping_current(drag: &Drag, map: CanvasMapping) -> bool {
+    drag.transform.as_ref().is_none_or(|transform| transform.translation.is_none() || transform.mapping == map)
+}
+
+fn paint_translation_guides(guides: &[CanvasGuide], map: CanvasMapping, window: &mut Window) {
+    let clip = map.clip;
+    for guide in guides {
+        let (min, max) = match guide.axis {
+            CanvasGuideAxis::Vertical => {
+                let x = map.world_to_screen(ScenePoint { x: guide.coordinate, y: 0. }).x;
+                if x < clip.min.x || x > clip.max.x { continue; }
+                (ScenePoint { x: (x - 0.5).max(clip.min.x), y: clip.min.y },
+                    ScenePoint { x: (x + 0.5).min(clip.max.x), y: clip.max.y })
+            }
+            CanvasGuideAxis::Horizontal => {
+                let y = map.world_to_screen(ScenePoint { x: 0., y: guide.coordinate }).y;
+                if y < clip.min.y || y > clip.max.y { continue; }
+                (ScenePoint { x: clip.min.x, y: (y - 0.5).max(clip.min.y) },
+                    ScenePoint { x: clip.max.x, y: (y + 0.5).min(clip.max.y) })
+            }
+        };
+        let rect = gpui::Bounds::from_corners(gpui::point(px(min.x as f32), px(min.y as f32)),
+            gpui::point(px(max.x as f32), px(max.y as f32)));
+        window.paint_quad(gpui::fill(rect, gpui::rgb(0xe04c39)));
     }
 }
 
@@ -1116,6 +1161,9 @@ fn paint_projection(projection: &VisualSceneProjection, selected: &BTreeSet<Visu
 impl DiagramStudio {
     fn begin_visual_drag(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         if self.visual.drag.is_some() || self.visual.minimap_active() || drag.capture.replace(true) { return; }
+        if drag.transform.as_ref().is_some_and(|transform| transform.translation.is_some()) {
+            self.focus.focus(window, cx);
+        }
         let watch = drag.token.clone();
         drag._activation = Some(cx.observe_window_activation(window, move |studio, window, cx| {
             if !window.is_window_active() && same_drag(studio.visual.drag.as_ref(), Some(&watch)) {
@@ -1137,7 +1185,10 @@ impl DiagramStudio {
 
     fn move_visual_drag(&mut self, token: &Rc<()>, event: &gpui::MouseMoveEvent, map: CanvasMapping, window: &mut Window, cx: &mut Context<Self>) {
         if !same_drag(self.visual.drag.as_ref(), Some(token)) { return; }
-        if event.pressed_button != Some(MouseButton::Left) || !self.visual_drag_valid(token, window, cx) {
+        let live_map = CanvasMapping { center: self.visual.center, zoom: self.visual.zoom, ..map };
+        if event.pressed_button != Some(MouseButton::Left) || !self.visual_drag_valid(token, window, cx)
+            || self.visual.drag.as_ref().is_some_and(|drag| !drag_mapping_current(drag, live_map))
+        {
             self.visual.cancel_drag();
         } else if let Some(drag) = self.visual.drag.as_mut() {
             let scene = self.document.as_ref().and_then(DiagramDocumentController::visual_scene);
@@ -1150,7 +1201,8 @@ impl DiagramStudio {
         if event.button != MouseButton::Left || !same_drag(self.visual.drag.as_ref(), Some(token)) { return; }
         let valid = self.visual_drag_valid(token, window, cx);
         let Some(mut drag) = self.visual.drag.take() else { return; };
-        if valid {
+        let live_map = CanvasMapping { center: self.visual.center, zoom: self.visual.zoom, ..map };
+        if valid && drag_mapping_current(&drag, live_map) {
             let scene = self.document.as_ref().and_then(DiagramDocumentController::visual_scene);
             update_drag_pointer(&mut drag, scene, map, point(event.position));
             let valid_preview = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
@@ -1848,10 +1900,16 @@ impl DiagramStudio {
             self.visual.cancel_drag();
         }
         let mut scene = self.document.as_ref().and_then(DiagramDocumentController::visual_scene).cloned();
+        let mut translation_paint = None;
         if let (Some(base), Some(drag)) = (&scene, &self.visual.drag) {
             if drag_current(drag, &mount, &identity, revision)
                 && drag_source_current(drag, base, &self.visual.selected) {
-                if let Some(preview) = drag_preview(base, drag) { scene = Some(preview); }
+                if let Some(preview) = drag_preview(base, drag) {
+                    if let Some(transform) = &drag.transform && let Some(snap) = &transform.translation {
+                        translation_paint = scene.take().map(|base| (transform.mapping, snap.guides.clone(), base));
+                    }
+                    scene = Some(preview);
+                }
             }
         }
         let selected = self.visual.selected.clone();
@@ -1877,10 +1935,18 @@ impl DiagramStudio {
         let images = self.visual.assets.images.clone();
         let drag_view = cx.weak_entity();
         let inline_token = self.visual.inline.as_ref().map(|draft| draft.token.clone());
+        let translation_token = self.visual.drag.as_ref().filter(|drag| {
+            drag.transform.as_ref().is_some_and(|transform| transform.translation.is_some())
+        }).map(|drag| drag.token.clone());
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
             let visible = bounds.intersect(&window.content_mask().bounds);
             let tool_mapping = minimap_mapping(bounds, visible, center, zoom);
-            let projection = painted.as_ref().as_ref().and_then(|scene| project_visual_scene(scene).ok()).map(Arc::new);
+            let (paint_scene_source, translation_guides) = match translation_paint.as_ref() {
+                Some((map, _, base)) if *map != tool_mapping => (Some(base), &[][..]),
+                Some((_, guides, _)) => (painted.as_ref().as_ref(), guides.as_slice()),
+                None => (painted.as_ref().as_ref(), &[][..]),
+            };
+            let projection = paint_scene_source.and_then(|scene| project_visual_scene(scene).ok()).map(Arc::new);
             let minimap = projection.as_deref().and_then(|projection| minimap_layout(projection, tool_mapping));
             let minimap_frame = minimap.as_ref().map(|layout| layout.frame);
             paint_bounds.set(Some(bounds));
@@ -1891,6 +1957,13 @@ impl DiagramStudio {
                 let _ = resize_view.update(app, |studio, cx| {
                     if studio.visual.connector_tool.as_ref().is_some_and(|tool| tool.mapping != tool_mapping) {
                         studio.visual.cancel_connector_tool();
+                        cx.notify();
+                    }
+                    if studio.visual.drag.as_ref().is_some_and(|drag| {
+                        translation_token.as_ref().is_some_and(|token| Rc::ptr_eq(&drag.token, token))
+                            && !drag_mapping_current(drag, tool_mapping)
+                    }) {
+                        studio.visual.cancel_canvas_drag();
                         cx.notify();
                     }
                     if studio.visual.minimap.as_ref().is_some_and(|d| Rc::ptr_eq(&d.drag.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
@@ -1932,7 +2005,7 @@ impl DiagramStudio {
                         }
                         if studio.update_connector_tool(tool_mapping, &mount, &identity, revision, move_projection.as_deref(), minimap_frame, point(event.position), false, window, cx) { return; }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
-                            studio.move_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
+                            studio.move_visual_drag(&token, event, tool_mapping, window, cx);
                         }
                     });
                 }
@@ -1965,7 +2038,7 @@ impl DiagramStudio {
                         }
                         if studio.update_connector_tool(tool_mapping, &mount, &identity, revision, release_projection.as_deref(), minimap_frame, point(event.position), true, window, cx) { return; }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
-                            studio.finish_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
+                            studio.finish_visual_drag(&token, event, tool_mapping, window, cx);
                         }
                     });
                 }
@@ -1998,9 +2071,10 @@ impl DiagramStudio {
                     });
                 }
             });
-            if let Some(scene) = painted.as_ref() {
+            if let Some(scene) = paint_scene_source {
                 let map = mapping(bounds, center, zoom);
                 paint_scene(scene, &selected, target, &images, bounds, map, window, app);
+                paint_translation_guides(translation_guides, tool_mapping, window);
                 if let Some((start, end)) = marquee_paint { paint_marquee(start, end, window); }
                 if let Some(layout) = minimap { paint_minimap(&layout, window); }
             }
@@ -2119,7 +2193,7 @@ impl DiagramStudio {
                                 token: Rc::new(()), capture: capture.clone(), _activation: None, mount: down_mount.clone(),
                                 identity: down_identity.clone(), revision: revision.unwrap(), start, current: start, objects,
                                 connector: None, endpoint: None,
-                                transform: Some(TransformDrag { mode, mapping: map, selection: down_selected.clone() }),
+                                transform: Some(TransformDrag { mode, mapping: map, selection: down_selected.clone(), translation: None }),
                             }, window, cx);
                             return;
                         }
@@ -2163,13 +2237,17 @@ impl DiagramStudio {
                     let objects: Vec<_> = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)
                         && !matches!(object.kind, VisualObjectKind::Connector { .. })).cloned().collect();
                     if objects.is_empty() { cx.notify(); return; }
+                    let map = minimap_mapping(bounds, visible, center, zoom);
                     let start = map.screen_to_world(screen);
                     let selection = studio.visual.selected.clone();
                     studio.begin_visual_drag(Drag {
                         token: Rc::new(()), capture: capture.clone(), _activation: None,
                         mount: down_mount.clone(), identity: down_identity.clone(), revision: revision.unwrap(),
                         start, current: start, objects, connector: None, endpoint: None,
-                        transform: Some(TransformDrag { mode: VisualTransformMode::Translate, mapping: map, selection }),
+                        transform: Some(TransformDrag {
+                            mode: VisualTransformMode::Translate, mapping: map, selection,
+                            translation: Some(TranslationSnap { base: Arc::new(projection), guides: Vec::new() }),
+                        }),
                     }, window, cx);
                 } else if !event.modifiers.shift {
                     studio.visual.set_primary(None);
@@ -3288,7 +3366,7 @@ mod tests {
             connector: None, endpoint: None,
             transform: Some(TransformDrag { mode, mapping: CanvasMapping {
                 viewport: bounds, clip: bounds, center: pivot, zoom: 1.0,
-            }, selection: selection.clone() }),
+            }, selection: selection.clone(), translation: None }),
         };
         assert!(drag_objects(&drag).is_none());
         assert!(drag_source_current(&drag, scene, &selection));
@@ -3304,6 +3382,63 @@ mod tests {
         assert!(!drag_source_current(&drag, document.visual_scene().unwrap(), &selection));
         assert!(document.undo().unwrap());
         assert!(drag_source_current(&drag, document.visual_scene().unwrap(), &selection));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_translation_snap_freezes_preview_and_fast_release_geometry() {
+        let (mut document, _) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let mut primitives = scene.objects.iter().filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. }));
+        let original = primitives.next().unwrap().clone();
+        let target = primitives.next().unwrap().clone();
+        let base = Arc::new(project_visual_scene(scene).unwrap());
+        let selection = BTreeSet::from([original.id]);
+        let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 1000., y: 700. } };
+        let map = CanvasMapping { viewport, clip: viewport, center: ScenePoint::default(), zoom: 1. };
+        let mount_owner = utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
+        let identity = RenderDocumentIdentity::fresh();
+        let revision = document.visual_revision().unwrap();
+        let start = ScenePoint { x: original.transform.x, y: original.transform.y };
+        let release = map.world_to_screen(ScenePoint { x: target.transform.x - 3., y: target.transform.y });
+        let build = || Drag {
+            token: Rc::new(()), capture: Rc::new(Cell::new(true)), _activation: None,
+            mount: mount.clone(), identity: identity.clone(), revision, start, current: start,
+            objects: vec![original.clone()], connector: None, endpoint: None,
+            transform: Some(TransformDrag {
+                mode: VisualTransformMode::Translate, mapping: map, selection: selection.clone(),
+                translation: Some(TranslationSnap { base: base.clone(), guides: Vec::new() }),
+            }),
+        };
+        let mut moved = build();
+        update_drag_pointer(&mut moved, Some(scene), map, release);
+        let preview = drag_preview(scene, &moved).unwrap();
+        let snapped = preview.objects.iter().find(|object| object.id == original.id).unwrap().clone();
+        assert_eq!(snapped.transform.x, target.transform.x);
+        assert!(moved.transform.as_ref().unwrap().translation.as_ref().unwrap().guides
+            .iter().any(|guide| guide.target_object == target.id));
+        update_drag_pointer(&mut moved, Some(scene), map, map.world_to_screen(start));
+        assert!(moved.transform.as_ref().unwrap().translation.as_ref().unwrap().guides.is_empty());
+        assert!(drag_objects(&moved).is_none());
+
+        let mut immediate_release = build();
+        update_drag_pointer(&mut immediate_release, Some(scene), map, release);
+        assert_eq!(drag_objects(&immediate_release).unwrap(), vec![snapped.clone()]);
+        assert!(drag_mapping_current(&immediate_release, map));
+        let narrower = SceneRect { max: ScenePoint { x: 500., y: 700. }, ..viewport };
+        assert!(!drag_mapping_current(&immediate_release, CanvasMapping { clip: narrower, ..map }));
+        assert!(!drag_mapping_current(&immediate_release, CanvasMapping { zoom: 2., ..map }));
+        let mut canvas = CanvasState::default();
+        canvas.drag = Some(immediate_release);
+        assert!(canvas.cancel_canvas_drag());
+        assert_eq!(document.visual_revision(), Some(revision));
+        assert!(canvas.drag.is_none());
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(snapped.clone())]).unwrap();
+        assert_eq!(document.visual_revision(), Some(revision + 1));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == original.id), Some(&original));
+        assert!(document.redo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == snapped.id), Some(&snapped));
     }
 
     #[::core::prelude::v1::test]

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual move snapping and Gesture Text Case Copy
+
+Visual move snapping and Gesture Text Case Copy are implemented. Focused verification passed 645/645. Text Case uses literal GPUI matching. Stock reserved-looking behavior needs native comparison. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-move-snapping-and-gesture-text-case-copy)
+
 ## Mermaid global Colors and Gesture Base Convert Copy
 
 Mermaid global Colors and Gesture Base Convert Copy are implemented. Focused verification passed 641/641. Native, visual, injected clipboard and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)

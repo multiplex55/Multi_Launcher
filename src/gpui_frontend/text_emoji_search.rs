@@ -74,9 +74,31 @@ pub(super) fn explicit_copy(
     classify(provider, action).map(str::to_owned)
 }
 
+fn gesture_text_case_copy(
+    results: &super::LauncherSearchResults, query: &str, action: &Action, generation: u64,
+    enabled: Option<&HashSet<String>>, capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<String> {
+    let row = results.resolve_result(generation, 0, query)?;
+    if !matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "text_case")
+        || row.action != *action || !is_current("text_case", query, action, enabled, capabilities) { return None; }
+    let text = classify("text_case", action)?;
+    (!text.contains('\0')).then(|| text.to_owned())
+}
+
+impl super::RootWindow {
+    pub(super) fn text_case_gesture_copy_current(
+        &self, query: &str, action: &Action, generation: u64, cx: &super::Context<Self>,
+    ) -> Option<String> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        gesture_text_case_copy(&self.launcher_results, query, action, generation, effective.as_deref(), self.enabled_capabilities.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{classify, explicit_copy, is_current};
+    use super::{classify, explicit_copy, gesture_text_case_copy, is_current};
     use multi_launcher::{
         actions::Action,
         commands::ActivationSource,
@@ -161,6 +183,48 @@ mod tests {
                 "command-like text remains the literal stock row payload"
             );
         }
+    }
+
+    #[test]
+    fn gesture_text_case_copies_only_the_exact_enabled_first_literal() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResults};
+        let plugin = TextCasePlugin;
+        let enabled = HashSet::from(["text_case".to_owned()]);
+        let disabled = HashMap::from([("text_case".to_owned(), Vec::new())]);
+        for (query, expected) in [("case lower clear", "clear"), ("case lower dialog", "dialog"),
+            ("case lower copy:0", "copy:0"), ("case upper straße café", "STRASSE CAFÉ"),
+            ("case lower \"α\nβ\"", "\"α\nβ\"")] {
+            let row = plugin.search(query).remove(0);
+            let mut results = LauncherSearchResults::default();
+            results.replace_test_actions(query.into(), vec![row.clone()], Default::default(), 10);
+            results.actions[0].origin = LauncherResultOrigin::Provider("text_case".into());
+            let generation = results.generation;
+            assert_eq!(gesture_text_case_copy(&results, query, &row, generation, Some(&enabled), None).as_deref(), Some(expected));
+            assert!(gesture_text_case_copy(&results, query, &row, generation, Some(&enabled), Some(&disabled)).is_none());
+            assert!(gesture_text_case_copy(&results, query, &row, generation, Some(&HashSet::new()), None).is_none());
+            assert!(gesture_text_case_copy(&results, "other", &row, generation, None, None).is_none());
+            assert!(gesture_text_case_copy(&results, query, &row, generation.wrapping_add(1), None, None).is_none());
+            results.actions[0].origin = LauncherResultOrigin::Provider("emoji".into());
+            assert!(gesture_text_case_copy(&results, query, &row, generation, None, None).is_none());
+            let mut forged = row.clone();
+            forged.desc = "Text Case-Forged".into();
+            results.actions[0].origin = LauncherResultOrigin::Provider("text_case".into());
+            results.actions[0].action = forged.clone();
+            assert!(gesture_text_case_copy(&results, query, &forged, generation, None, None).is_none());
+        }
+        let query = "case hello world";
+        let rows = plugin.search(query);
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions(query.into(), rows.clone(), Default::default(), 10);
+        for row in &mut results.actions { row.origin = LauncherResultOrigin::Provider("text_case".into()); }
+        assert!(gesture_text_case_copy(&results, query, &rows[0], results.generation, None, None).is_some());
+        assert!(gesture_text_case_copy(&results, query, &rows[1], results.generation, None, None).is_none());
+
+        let query = "case lower a\0b";
+        let row = plugin.search(query).remove(0);
+        results.replace_test_actions(query.into(), vec![row.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Provider("text_case".into());
+        assert!(gesture_text_case_copy(&results, query, &row, results.generation, None, None).is_none());
     }
 
     #[test]

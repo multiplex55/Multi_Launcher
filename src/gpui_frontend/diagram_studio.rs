@@ -667,7 +667,7 @@ impl DiagramStudio {
         {
             self.visual_clipboard_shortcut(visual_canvas::VisualClipboardAction::Delete, window, cx);
         } else if key == "escape" {
-            if self.visual.cancel_connector_tool() || self.visual.cancel_minimap() {
+            if self.visual.cancel_connector_tool() || self.visual.cancel_minimap() || self.visual.cancel_canvas_drag() {
                 window.prevent_default();
                 cx.stop_propagation();
                 cx.notify();

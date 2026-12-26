@@ -1,5 +1,15 @@
 # Validation log
 
+## Visual move snapping and Gesture Text Case Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(gesture_query) | test(text_emoji_search) | test(external_launch) | test(clipboard_modify)'`
+
+Elevated run `2f3bea9e-1760-48bf-8f06-61a0561b9aad` passed 645/645, with 11720 skipped, exit 0. Build took 4m48s and tests took 50.317s. Log `gpui-visual-snap-gesture-text-case-verification.log`.
+
+Text Case uses literal GPUI matching and fake clipboard effects. Stock reserved-looking behavior remains pending native comparison. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid global Colors and Gesture Base Convert Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::style) | test(source_colors) | test(gesture_query) | test(base_convert_search) | test(external_launch) | test(clipboard_modify) | test(utility_host)'`

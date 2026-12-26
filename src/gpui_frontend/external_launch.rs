@@ -58,7 +58,7 @@ fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
 }
 
 fn gesture_copy_rejects_hide_prompt(provider: &str) -> bool {
-    matches!(provider, "calculator" | "unit_convert" | "base_convert")
+    matches!(provider, "calculator" | "unit_convert" | "base_convert" | "text_case")
 }
 
 fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
@@ -122,6 +122,20 @@ fn checked_base_gesture_copy_with(
     checked_copy_payload_with(action, text, current, copy)
 }
 
+fn checked_text_case_gesture_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    // Text Case generates literal text. Clipboard command parsing can reinterpret
+    // values such as "clear" or "copy:0" and must not determine this effect.
+    anyhow::ensure!(source == ActivationSource::Gesture && !text.contains('\0')
+        && super::text_emoji_search::classify("text_case", action) == Some(text),
+        "Invalid Text Case gesture copy.");
+    anyhow::ensure!(current(), "The Search result was superseded.");
+    copy(text, &current).map_err(anyhow::Error::msg)
+}
+
 fn checked_calculator_gesture_copy_with(
     action: &Action, query: &str, source: ActivationSource, text: &str,
     current: impl Fn() -> bool, claim_history: impl FnOnce() -> bool,
@@ -175,10 +189,12 @@ mod provider_copy_surface_tests {
     }
 
     #[test]
-    fn conversion_and_calculator_gesture_copy_use_strict_hide_prompt_policy() {
+    fn literal_and_conversion_gesture_copy_use_strict_hide_prompt_policy() {
         assert!(gesture_copy_rejects_hide_prompt("calculator"));
         assert!(gesture_copy_rejects_hide_prompt("unit_convert"));
         assert!(gesture_copy_rejects_hide_prompt("base_convert"));
+        assert!(gesture_copy_rejects_hide_prompt("text_case"));
+        assert!(!gesture_copy_rejects_hide_prompt("emoji"));
         assert!(!gesture_copy_rejects_hide_prompt("timestamp"));
         assert!(!gesture_copy_rejects_hide_prompt("ip"));
     }
@@ -2497,7 +2513,7 @@ fn execute_request(
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
-                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator" | "unit_convert" | "base_convert")
+                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator" | "unit_convert" | "base_convert" | "text_case")
                     && receipt.matches(&request.query, &request.action))
                 && authority();
             let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
@@ -2535,6 +2551,7 @@ fn execute_request(
                     "ip" => checked_ip_gesture_copy_with(&request.action, source, text, current, copy),
                     "unit_convert" => checked_unit_gesture_copy_with(&request.action, source, text, current, copy),
                     "base_convert" => checked_base_gesture_copy_with(&request.action, source, text, current, copy),
+                    "text_case" => checked_text_case_gesture_copy_with(&request.action, source, text, current, copy),
                     "calculator" => checked_calculator_gesture_copy_with(&request.action, &request.query, source, text, current, || {
                         let claimed = claim_gesture_copy_without_visibility_request(&guard.visibility, || guard.effect_gate.claim(live));
                         if claimed { history_entered.store(true, Ordering::Release); }
@@ -3608,6 +3625,7 @@ impl RootWindow {
                             .is_some_and(|row| row.action == request.action),
                     "unit_convert" => self.unit_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     "base_convert" => self.base_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
+                    "text_case" => self.text_case_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     _ => false,
                 },
             None => request.source != ActivationSource::Gesture,
@@ -3642,6 +3660,34 @@ impl RootWindow {
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_text_case_copy(
+        &mut self, action: Action, text: String, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action)
+            || self.text_case_gesture_copy_current(&query, &action, self.launcher_results.generation, cx).as_ref() != Some(&text)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        // Preserve the published literal throughout the effect. The receipt
+        // fences query, settings, release, focus and visibility changes.
+        let authority_receipt = gesture.clone();
+        let authority = Arc::new(move || authority_receipt.current());
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "text_case", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     #[cfg(windows)]
@@ -7136,6 +7182,49 @@ mod tests {
             assert!(checked_base_gesture_copy_with(&action, ActivationSource::Gesture, text, || true,
                 |_, _| panic!("Reserved or NUL text must not acquire a writer")).is_err());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn text_case_gesture_copies_literal_reserved_text_with_stamped_one_shot() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use multi_launcher::{plugin::Plugin, plugins::text_case::TextCasePlugin};
+        use std::sync::Mutex;
+        struct Backend { changed: bool, writes: Mutex<Vec<String>>, claims: AtomicU64 }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if self.changed { return Ok(false); }
+                self.claims.fetch_add(1, Ordering::AcqRel);
+                if !current() { return Ok(false); }
+                self.writes.lock().unwrap().push(text.to_owned());
+                Ok(true)
+            }
+        }
+        for (query, text) in [("case lower clear", "clear"), ("case lower dialog", "dialog"),
+            ("case lower copy:0", "copy:0"), ("case upper straße café", "STRASSE CAFÉ"),
+            ("case lower \"α\nβ\"", "\"α\nβ\"")] {
+            let action = TextCasePlugin.search(query).remove(0);
+            for changed in [false, true] {
+                let backend = Backend { changed, writes: Mutex::new(Vec::new()), claims: AtomicU64::new(0) };
+                let gate = EffectGate::default();
+                let invoke = || checked_text_case_gesture_copy_with(&action, ActivationSource::Gesture, text, || true,
+                    |text, current| copy_at_stamped_write_boundary(&backend, text, &|| gate.claim(current)));
+                assert_eq!(invoke().is_ok(), !changed);
+                if changed { assert_eq!(backend.claims.load(Ordering::Acquire), 0); }
+                assert_eq!(gate.is_entered(), !changed);
+                assert!(invoke().is_err());
+                assert_eq!(*backend.writes.lock().unwrap(), if changed { vec![] } else { vec![text.to_owned()] });
+            }
+            for (source, value, current) in [(ActivationSource::Click, text, true),
+                (ActivationSource::Gesture, "forged", true), (ActivationSource::Gesture, text, false)] {
+                assert!(checked_text_case_gesture_copy_with(&action, source, value, || current,
+                    |_, _| panic!("Rejected Text Case copy must not acquire a writer")).is_err());
+            }
+        }
+        let nul = TextCasePlugin.search("case lower a\0b").remove(0);
+        assert!(checked_text_case_gesture_copy_with(&nul, ActivationSource::Gesture, "a\0b", || true,
+            |_, _| panic!("NUL must not acquire a writer")).is_err());
     }
 
     #[cfg(windows)]

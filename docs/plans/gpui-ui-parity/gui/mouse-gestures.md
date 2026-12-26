@@ -114,3 +114,7 @@ Gesture Unit Convert Copy uses checked stamped writes with a strict prompt guard
 ## Gesture Base Convert Copy
 
 Gesture Base Convert Copy uses checked clipboard authority. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)
+
+## Gesture Text Case Copy
+
+Gesture Text Case Copy uses literal GPUI matching and checked clipboard authority. Stock reserved-looking behavior needs native comparison. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-move-snapping-and-gesture-text-case-copy)
