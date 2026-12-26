@@ -1,5 +1,15 @@
 # Validation log
 
+## Generic Mermaid editor preview camera
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::rendering)'`
+
+Initial build encountered E0277 Debug. After correction, elevated run `1a2a760f-e3db-4f9a-bcf2-6cb31838b869` passed 343/343, with 12161 skipped, exit 0. Build took 3m57s and tests took 27.520s. Log `gpui-mermaid-generic-preview-camera-reverification.log`.
+
+Fit, 100%, Reset, zoom, wheel and pan retain the natural raster and shared pose. Native clips/wheel/middle delivery, visual and formal acceptance remain pending.
+
+
+
 ## Bare Tmp Gesture Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(tempfile_view) | test(tempfile_search) | test(gesture_query) | test(search_providers)'`

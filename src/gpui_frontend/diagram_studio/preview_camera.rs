@@ -2,6 +2,8 @@ use super::*;
 use multi_launcher::diagram::{CanvasMapping, DiagramScene, MAX_EXPORT_SIDE, MERMAID_MOVE_GRID_SPACING, ScenePoint, SceneRect, render_structural_mermaid_view};
 use super::mermaid_graph::{DragFrame, GraphDrag, GraphPress, GraphShortcut, project_graph_drag};
 
+mod generic;
+
 const MIN_ZOOM: f64 = 0.025;
 const MAX_ZOOM: f64 = 8.;
 const ZOOM_STEP: f64 = 1.2;
@@ -80,7 +82,7 @@ impl NodeDragAnchor {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CameraPose {
     center: ScenePoint,
     zoom: f64,
@@ -225,6 +227,7 @@ fn pan_from_press(initial: CameraPose, press: gpui::Point<Pixels>, now: gpui::Po
 #[derive(Default)]
 pub(super) struct EditorCamera {
     pose: CameraPose,
+    generic: generic::GenericCamera,
     fit_revision: Option<u64>,
     measure_nonce: Rc<Cell<u64>>,
     viewport: Option<gpui::Bounds<Pixels>>,
@@ -244,10 +247,23 @@ impl EditorCamera {
     }
 
     pub(super) fn structural_capture_active(&self) -> bool {
-        self.graph_capture().active()
+        self.graph_capture().active() || self.generic.captured()
     }
 
     pub(super) fn retire_viewport(&mut self) {
+        self.retire_structural_viewport();
+        self.generic.retire();
+    }
+
+    pub(super) fn retire_generic_viewport(&mut self) { self.generic.retire(); }
+
+    pub(super) fn fit_new_generic(&mut self) {
+        self.generic.retire();
+        self.pose.change(CameraAction::Fit);
+        self.fit_revision = None;
+    }
+
+    fn retire_structural_viewport(&mut self) {
         self.measure_nonce.set(self.measure_nonce.get().wrapping_add(1));
         self.viewport = None;
         self.wanted = None;
@@ -265,6 +281,7 @@ impl EditorCamera {
     }
 
     pub(super) fn request_fit_for_revision(&mut self, revision: u64) {
+        self.generic.cancel_pan();
         self.pan = None;
         self.selection_press = None;
         self.drag = None;
@@ -338,10 +355,17 @@ impl DiagramStudio {
             self.editor_camera.retire_viewport();
             return;
         }
+        if self.showing_generic_canvas() {
+            self.editor_camera.retire_structural_viewport();
+            if self.editor_camera.generic.pan_is_stale(self, cx) { self.editor_camera.generic.cancel_pan(); }
+            return;
+        }
         let Some((key, _, scene, _)) = self.preview.structural_view() else {
-            self.editor_camera.retire_viewport();
+            self.editor_camera.retire_structural_viewport();
+            if self.editor_camera.generic.pan_is_stale(self, cx) { self.editor_camera.generic.cancel_pan(); }
             return;
         };
+        self.editor_camera.generic.retire();
         self.editor_camera.request(key, self.preview.lifecycle(), scene.clone(), self.mount.generation());
         let Some(request) = self.editor_camera.start() else { return; };
         let mount = self.mount.clone();
@@ -368,6 +392,7 @@ impl DiagramStudio {
     }
 
     fn change_editor_camera(&mut self, action: CameraAction, cx: &mut Context<Self>) {
+        self.editor_camera.generic.cancel_pan();
         self.editor_camera.pan = None;
         self.editor_camera.selection_press = None;
         self.editor_camera.drag = None;
@@ -378,7 +403,13 @@ impl DiagramStudio {
     }
 
     pub(super) fn editor_camera_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.preview_focus.is_focused(window) || self.mode.is_source() { return false; }
+        if event.keystroke.key == "escape" && self.editor_camera.generic.cancel_pan() {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if !self.preview_focus.is_focused(window) || self.mode.is_source() || self.showing_generic_canvas() { return false; }
         if event.keystroke.key == "escape" && self.editor_camera.drag.take().is_some() {
             self.refresh_editor_camera(cx);
             cx.notify();
@@ -436,6 +467,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn structural_editor_preview(&self, locked: bool, stacked: bool, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.showing_generic_canvas() { return None; }
         let (source, fallback, scene, base_mapping) = self.preview.structural_view()?;
         let receipt = self.structural_navigation_receipt(source);
         let display = fallback.image.clone();

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Generic Mermaid editor preview camera
+
+Fit, 100%, Reset, zoom, wheel and pan retain the natural raster and shared pose. Focused verification passed 343/343. Native clips/wheel/middle delivery, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#generic-mermaid-editor-preview-camera)
+
 ## Bare Tmp Gesture Open
 
 Exact bare Tmp Gesture Open retains the distinct form and draft. No file write is requested. Focused verification passed 73/73. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#bare-tmp-gesture-open)

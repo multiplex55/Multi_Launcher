@@ -228,3 +228,7 @@ Visual Properties retains the right sidebar and ratio. Native sidebar focus/drag
 ## Visual Canvas height
 
 Visual Canvas height retains range, layout and scroll. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)
+
+## Generic Mermaid editor preview camera
+
+Fit, 100%, Reset, zoom, wheel and pan use the retained natural raster and shared pose. Native clips/wheel/middle delivery, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#generic-mermaid-editor-preview-camera)

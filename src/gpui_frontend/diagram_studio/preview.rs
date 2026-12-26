@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use multi_launcher::diagram::{
     CanvasMapping, DiagramDocument, DiagramFamily, DiagramRenderOutput, DiagramScene, DiagramSession, PreviewState, RasterImage,
-    RasterSize, RenderKey, ScenePoint, generic_preview_family, render_mermaid_preview_with_options,
+    RasterSize, RenderKey, ScenePoint, SceneRect, generic_preview_family, render_mermaid_preview_with_options,
     render_structural_mermaid_preview,
 };
 
@@ -35,8 +35,37 @@ pub(super) struct RenderedFrame {
     rendered: Option<Arc<DiagramRenderOutput>>,
     stale: Option<String>,
     structural: Option<(Arc<DiagramScene>, CanvasMapping)>,
+    generic: Option<GenericRaster>,
     // The list must describe the same graph that produced the displayed frame.
     structural_graph: Option<DiagramDocument>,
+}
+
+/// Natural diagram dimensions and the nontransparent part of the retained raster.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GenericRaster {
+    pub width: f64,
+    pub height: f64,
+    pub content: SceneRect,
+}
+
+fn raster_content(raster: &RasterImage) -> SceneRect {
+    let full = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 1., y: 1. } };
+    if raster.width == 0 || raster.height == 0 { return full; }
+    let (mut left, mut top, mut right, mut bottom) = (raster.width, raster.height, 0, 0);
+    for (index, pixel) in raster.rgba.chunks_exact(4).enumerate() {
+        if pixel[3] == 0 { continue; }
+        let x = (index % raster.width as usize) as u32;
+        let y = (index / raster.width as usize) as u32;
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x.saturating_add(1));
+        bottom = bottom.max(y.saturating_add(1));
+    }
+    if left >= right || top >= bottom { return full; }
+    SceneRect {
+        min: ScenePoint { x: f64::from(left) / f64::from(raster.width), y: f64::from(top) / f64::from(raster.height) },
+        max: ScenePoint { x: f64::from(right) / f64::from(raster.width), y: f64::from(bottom) / f64::from(raster.height) },
+    }
 }
 
 impl Request {
@@ -68,6 +97,7 @@ impl Request {
                 Ok(RenderedFrame {
                     display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone(),
                     structural: Some((frame.scene, frame.mapping)),
+                    generic: None,
                     structural_graph: Some(graph.clone()),
                 })
             }
@@ -75,8 +105,10 @@ impl Request {
                 let output = render_mermaid_preview_with_options(source, self.key.size, self.key.render.options)
                     .map_err(|error| error.to_string())?;
                 let display = display_raster(&output.raster)?;
+                let generic = GenericRaster { width: f64::from(output.natural_width), height: f64::from(output.natural_height),
+                    content: raster_content(&output.raster) };
                 let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
-                Ok(RenderedFrame { display, rendered, stale: None, structural: None, structural_graph: None })
+                Ok(RenderedFrame { display, rendered, stale: None, structural: None, generic: Some(generic), structural_graph: None })
             }
         }
     }
@@ -176,6 +208,12 @@ impl Preview {
         Some((key, &frame.display, scene, *mapping))
     }
 
+    /// The exact retained raster shown by the generic canvas, including last-good output.
+    pub(super) fn generic_view(&self) -> Option<(&PreviewKey, &Frame, GenericRaster)> {
+        let (key, frame) = self.shown.as_ref()?;
+        Some((key, &frame.display, frame.generic?))
+    }
+
     pub(super) fn structural_graph(&self) -> Option<&DiagramDocument> {
         self.shown.as_ref()?.1.structural_graph.as_ref()
     }
@@ -200,6 +238,23 @@ mod tests {
     };
 
     use super::{Preview, PreviewInput, PreviewKey, Request};
+
+    #[::core::prelude::v1::test]
+    fn generic_raster_content_excludes_transparent_padding() {
+        use multi_launcher::diagram::{RasterImage, ScenePoint, SceneRect};
+
+        let mut pixels = vec![0; 4 * 4 * 4];
+        pixels[(1 * 4 + 1) * 4 + 3] = 255;
+        pixels[(2 * 4 + 2) * 4 + 3] = 128;
+        let raster = RasterImage { width: 4, height: 4, rgba: pixels.into() };
+        assert_eq!(super::raster_content(&raster), SceneRect {
+            min: ScenePoint { x: 0.25, y: 0.25 }, max: ScenePoint { x: 0.75, y: 0.75 },
+        });
+        let transparent = RasterImage { width: 4, height: 4, rgba: vec![0; 64].into() };
+        assert_eq!(super::raster_content(&transparent), SceneRect {
+            min: ScenePoint::default(), max: ScenePoint { x: 1., y: 1. },
+        });
+    }
 
     fn request(document: &RenderDocumentIdentity, revision: u64) -> Request {
         Request {

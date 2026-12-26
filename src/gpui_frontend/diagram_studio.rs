@@ -419,7 +419,11 @@ impl DiagramStudio {
         cx.spawn(async move |owner, cx| {
             let (key, result) = job.await;
             let _ = owner.update(cx, |studio, cx| {
+                let had_generic = studio.preview.generic_view().is_some();
                 studio.preview.complete(key, result);
+                if !had_generic && studio.preview.generic_view().is_some() {
+                    studio.editor_camera.fit_new_generic();
+                }
                 if studio.open {
                     studio.start_preview(cx);
                     studio.refresh_editor_camera(cx);
@@ -589,7 +593,10 @@ impl DiagramStudio {
             || self.document.as_ref().and_then(DiagramDocumentController::session).is_none()
         { return; }
         let mode = self.mode.apply(action);
-        if self.mode != mode { self.reset_source_split(window, cx); }
+        if self.mode != mode {
+            self.reset_source_split(window, cx);
+            self.editor_camera.retire_generic_viewport();
+        }
         self.mode = mode;
         self.focus_host(window, cx);
         cx.notify();
@@ -744,6 +751,7 @@ impl DiagramStudio {
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.retire_source_split(cx);
+        self.editor_camera.retire_viewport();
         self.gesture_open = None;
         self.provisional_open = None;
         self.help = document_templates::HelpState::default();
@@ -1394,7 +1402,8 @@ impl Render for DiagramStudio {
             source_split::Layout::Stacked => None,
         };
         let split_frame = source_split_view::Frame::default();
-        let inspector_enabled = is_mermaid && !self.mode.is_source() && self.preview.structural_view().is_some();
+        let inspector_enabled = is_mermaid && !self.mode.is_source() && !self.showing_generic_canvas()
+            && self.preview.structural_view().is_some();
         let inspector_layout = self.split_layout(source_split::SplitSpec::InspectorCanvas, inspector_enabled, window, cx);
         let inspector_frame = source_split_view::Frame::default();
         self.bind_visual_height(window, cx);
@@ -1461,33 +1470,16 @@ impl Render for DiagramStudio {
                     .when_some(self.preview.error().map(str::to_owned), |pane, error| {
                         pane.child(Label::new(error))
                     })
-                    .when(
-                        frame.is_none()
-                            && !self.preview.pending()
-                            && self.preview.error().is_none(),
-                        |pane| {
-                            pane.child(Label::new("Enter Mermaid source to preview the diagram."))
-                        },
-                    )
-                    .when_some(frame, |pane, (frame, stale)| {
-                        pane.when(stale, |pane| {
+                    .when_some(frame, |pane, (_, stale)| {
+                        pane.when(stale && (!self.showing_generic_canvas() || self.preview.generic_view().is_some()), |pane| {
                             pane.child(Label::new("Showing last good preview"))
                         })
-                        .when_some(self.structural_editor_preview(locked, matches!(inspector_layout, source_split::Layout::Stacked), cx), |pane, editor| {
-                            pane.child(self.structural_workspace(editor, inspector_layout, inspector_frame.clone(), locked, cx))
-                        })
-                        .when(self.preview.structural_view().is_none(), |pane| pane.child(
-                            div()
-                                .id("diagram-studio-preview-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_scroll()
-                                .child(
-                                    gpui::img(frame.image.clone())
-                                        .w(px(frame.width as f32))
-                                        .h(px(frame.height as f32)),
-                                ),
-                        ))
+                    })
+                    .when_some(self.structural_editor_preview(locked, matches!(inspector_layout, source_split::Layout::Stacked), cx), |pane, editor| {
+                        pane.child(self.structural_workspace(editor, inspector_layout, inspector_frame.clone(), locked, cx))
+                    })
+                    .when_some(self.generic_editor_preview(locked, cx), |pane, editor| {
+                        pane.child(editor)
                     }),
             );
         }
