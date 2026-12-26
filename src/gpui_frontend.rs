@@ -1143,6 +1143,7 @@ struct NoteReloadReceipt {
     host: WindowId,
     focus: Option<FocusHandle>,
     settings: ExternalLaunchPreferences,
+    gesture: Option<gesture_query::GestureNoteReloadAuthority>,
 }
 
 struct NoteReloadBookkeeping {
@@ -14936,6 +14937,26 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_note_reload_with_gesture(generation, index, query, result, source, None, window, cx);
+    }
+
+    fn start_note_reload_with_gesture(
+        &mut self,
+        generation: u64,
+        index: usize,
+        query: String,
+        result: LauncherSearchResult,
+        source: ActivationSource,
+        gesture: Option<gesture_query::GestureNoteReloadAuthority>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gesture) = gesture.as_ref() {
+            let modal = window.has_active_dialog(cx);
+            if source != ActivationSource::Gesture || index != 0 || !gesture.presentation_current(self, window, cx, modal) {
+                return;
+            }
+        }
         let Some(focus) = window.focused(cx) else {
             return;
         };
@@ -15003,6 +15024,7 @@ impl RootWindow {
             host: window.window_handle().window_id(),
             focus: Some(focus),
             settings: self.external_launch_preferences.clone(),
+            gesture,
         };
         let action = receipt.action.clone();
         let effect_gate = effect_gate.clone();
@@ -15011,6 +15033,8 @@ impl RootWindow {
         let visibility_revision_signal = self.root_visibility.request_revision.clone();
         let visibility_signal = self.root_visibility.visible.clone();
         let active_signal = self.root_visibility.active.clone();
+        let visibility = self.root_visibility.clone();
+        let gesture = receipt.gesture.clone();
         let admission = self.restart_admission.clone();
         let history_query = receipt.query.clone();
         let history_source = receipt.source;
@@ -15025,6 +15049,7 @@ impl RootWindow {
                         && visibility_signal.load(Ordering::Acquire)
                         && active_signal.load(Ordering::Acquire)
                         && !admission.is_fenced()
+                        && gesture.as_ref().is_none_or(|gesture| gesture.worker_current(&visibility))
                 }),
                 |action| {
                     multi_launcher::launcher::launch_action(action)
@@ -15061,9 +15086,13 @@ impl RootWindow {
     fn note_reload_completion_is_current(
         &self,
         receipt: &NoteReloadReceipt,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let gesture_current = if let Some(gesture) = receipt.gesture.as_ref() {
+            let modal = window.has_active_dialog(cx);
+            gesture.presentation_current(self, window, cx, modal)
+        } else { true };
         let query = self.query.read(cx).value().to_string();
         let Some(result) = self.launcher_results.resolve_result(
             receipt.generation,
@@ -15083,6 +15112,7 @@ impl RootWindow {
                 .load(Ordering::Acquire)
                 == receipt.visibility_revision
             && !self.restart_admission.is_fenced()
+            && gesture_current
             && window.is_window_active()
             && query == receipt.query
             && self.launcher_results.query == receipt.query

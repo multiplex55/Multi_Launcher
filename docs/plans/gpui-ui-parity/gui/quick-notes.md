@@ -44,3 +44,7 @@ An open or rehosting Quick Notes surface blocks a Notes membership change. Pendi
 ## Quick Notes Gesture Open
 
 Exact bare note and notes Gesture Open retains filter and draft. Cold and warm admission are checked without write or clipboard effects. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)
+
+## Gesture reload
+
+The note reload and notes reload routes use the existing worker and a single epoch. Audit records successful reloads. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)

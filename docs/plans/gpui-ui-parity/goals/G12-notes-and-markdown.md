@@ -80,3 +80,7 @@ P0.09/P0.14 fences Notes Search and radial activation during checked membership 
 ## Quick Notes exact Gesture Open
 
 Exact bare note and notes Gesture Open retains the filter and draft through checked cold and warm admission. No write or clipboard effect is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)
+
+## Explicit Quick Notes reload Gesture
+
+The note reload and notes reload routes use the existing worker and a single epoch. Audit records successful reloads. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)

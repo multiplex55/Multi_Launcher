@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Explicit Quick Notes reload Gesture
+
+The note reload and notes reload routes use the existing worker, a single epoch and audit on success. Focused verification passed 66/66. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)
+
 ## Passive Paste Sequences Gesture Open
 
 Exact rank-zero Paste Sequences Gesture Open supports paste, paste open, paste :open and paste:open. Retained warm and cold admission avoids playback and clipboard actions. Focused verification passed 242/242. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#passive-paste-sequences-gesture-open)

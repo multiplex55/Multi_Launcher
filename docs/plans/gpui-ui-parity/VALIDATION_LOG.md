@@ -1,5 +1,15 @@
 # Validation log
 
+## Explicit Quick Notes reload Gesture
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(note_reload) | test(gesture_query) | test(search_providers)'`
+
+Elevated run `7b0e18cb-7f2b-47f6-ad94-7e8747636f81` passed 66/66, with 12433 skipped, exit 0. Build took 3m35s and tests took 4.199s. Log `gpui-gesture-note-reload-verification.log`.
+
+Windows-only visibility configuration was checked in static review. The non-Windows build was not run. The existing worker uses a single epoch and audits successful reloads. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Passive Paste Sequences Gesture Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(paste_sequence) | test(gesture_query) | test(search_providers) | test(utility_host)'`

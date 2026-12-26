@@ -151,6 +151,7 @@ enum FirstRoute {
     ConvertPanel(ProviderSettingsWitness),
     CalculationPad(ProviderSettingsWitness),
     QuickNotes(ProviderSettingsWitness),
+    NoteReload(ProviderSettingsWitness),
     DateStudio(ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     SnippetEdit(super::snippets::NamedEditWitness, ProviderSettingsWitness),
@@ -700,6 +701,49 @@ impl GestureXmlOpenReceipt {
     // The caller holds the visibility queue while claiming.
     pub(super) fn claim_admitted(&self) -> bool {
         self.identity_current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureNoteReloadAuthority {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    generation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+}
+
+impl GestureNoteReloadAuthority {
+    pub(super) fn worker_current(&self, visibility: &RootVisibility) -> bool {
+        #[cfg(windows)]
+        {
+        self.generation_signal.load(Ordering::Acquire) == self.generation
+            && self.request.owner.is_current(&self.request.release) && !self.turn.pending() && !self.turn.help_pending()
+            && self.settings.current() && visibility.is_current(self.revision, true)
+            && !visibility.has_current_visibility_request()
+            && native_window_is_valid(self.request.root)
+            && current_foreground_identity() == Some(self.request.root.identity)
+        }
+        #[cfg(not(windows))]
+        { let _ = visibility; false }
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.worker_current(&root.root_visibility) && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root)
+            && root.gesture_note_reload_current(&self.query, &self.row, self.generation, cx)
+    }
+
+    pub(super) fn presentation_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.current(root, cx) && !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+            && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+            && checked_native_window(window).ok().flatten() == Some(self.request.root)
+            && current_foreground_identity() == Some(self.request.root.identity) && window.is_window_active()
+            && root.query.focus_handle(cx).is_focused(window)
+            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
     }
 }
 
@@ -1489,6 +1533,21 @@ fn first_result_still_current(results: &LauncherSearchResults, generation: u64, 
     results.resolve_result(generation, 0, query).as_ref() == Some(expected)
 }
 
+fn gesture_note_reload_row_current(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters, split_action_filters};
+    let (effective, filters) = split_action_filters(query);
+    let mut words = effective.split_whitespace();
+    let exact_query = words.next().is_some_and(|word| word.eq_ignore_ascii_case("note") || word.eq_ignore_ascii_case("notes"))
+        && words.next().is_some_and(|word| word.eq_ignore_ascii_case("reload")) && words.next().is_none();
+    exact_query && enabled.is_none_or(|plugins| plugins.contains("notes"))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, "notes")
+        && results.resolve_result(generation, 0, query).is_some_and(|first| first == *row
+            && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "notes")
+            && search_providers::note_reload_action_is_stock(&first.action)
+            && action_matches_filters(&ActionFilterMetadata::from_action(&first.action), &filters))
+}
+
 #[cfg(windows)]
 pub(super) struct PendingExecution {
     request: Request,
@@ -1562,6 +1621,62 @@ mod tests {
     use crate::gpui_frontend::LauncherResultOrigin;
     use super::super::ForegroundIdentity;
     use super::super::query_set_outcome_text;
+
+    #[::core::prelude::v1::test]
+    fn gesture_note_reload_requires_complete_exact_provider_first_row() {
+        use super::{gesture_note_reload_row_current, LauncherSearchResult, LauncherSearchResults};
+        use super::super::search_providers::note_reload_action;
+        use std::collections::{HashMap, HashSet};
+        for query in ["note reload", "  NoTeS ReLoAd ", "kind:note note reload"] {
+            let row = LauncherSearchResult { action: note_reload_action().unwrap(),
+                origin: LauncherResultOrigin::Provider("notes".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.into(), vec![row.clone(), row.clone()], Default::default(), 2);
+            let generation = results.generation;
+            assert!(gesture_note_reload_row_current(&results, query, &row, generation, None, None));
+            assert!(!gesture_note_reload_row_current(&results, query, &row, generation + 1, None, None));
+            assert!(!gesture_note_reload_row_current(&results, query, &row, generation, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("notes".into(), Vec::new())]);
+            assert!(!gesture_note_reload_row_current(&results, query, &row, generation, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.action.args = Some("extra".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_note_reload_row_current(&results, query, &forged, generation, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::CachedCommand;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_note_reload_row_current(&results, query, &forged, generation, None, None));
+            results.actions = vec![forged, row.clone()];
+            assert!(!gesture_note_reload_row_current(&results, query, &row, generation, None, None));
+            for other in ["note", "note re", "note reload extra", "note reload:all", "note list"] {
+                results.query = other.into();
+                results.actions = vec![row.clone()];
+                assert!(!gesture_note_reload_row_current(&results, other, &row, generation, None, None));
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_note_reload_fake_effect_claim_is_revocable_and_one_shot() {
+        use super::super::{execute_checked_note_reload, NoteReloadWork, external_launch::EffectGate, search_providers::note_reload_action};
+        use std::cell::Cell;
+        let action = note_reload_action().unwrap();
+        let effects = Cell::new(0);
+        let history = Cell::new(0);
+        let gate = EffectGate::default();
+        let execute = || execute_checked_note_reload(&action, || gate.claim(|| true),
+            |_| { effects.set(effects.get() + 1); Ok(()) },
+            || { history.set(history.get() + 1); });
+        assert!(matches!(execute(), NoteReloadWork::Succeeded(())));
+        assert!(matches!(execute(), NoteReloadWork::Superseded));
+        let revoked = EffectGate::default();
+        assert!(revoked.revoke_pending());
+        let result = execute_checked_note_reload(&action, || revoked.claim(|| true),
+            |_| { effects.set(effects.get() + 1); Ok(()) },
+            || { history.set(history.get() + 1); });
+        assert!(matches!(result, NoteReloadWork::Superseded));
+        assert_eq!((effects.get(), history.get()), (1, 1));
+    }
 
     #[test]
     fn calendar_open_claim_is_one_shot_and_clear_accepts_only_owned_generation() {
@@ -1900,6 +2015,16 @@ mod tests {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_note_reload_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_note_reload_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            && note_reload_result_is_current(&self.search_catalog.providers, &self.search_catalog.commands,
+                query, row, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
     pub(super) fn clipboard_undo_current(&self, query: &str, row: &LauncherSearchResult, generation: u64)
         -> Option<Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>> {
         if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify")
@@ -2164,6 +2289,12 @@ impl RootWindow {
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::ClipboardUndo(witness, catalog, settings)));
+            }
+            if row.action.action == "note:reload" {
+                if !self.gesture_note_reload_current(&execution.query, &row, self.launcher_results.generation, cx) { return None; }
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::NoteReload(settings)));
             }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "notes") && row.action.action == "note:dialog" {
                 if !self.gesture_quick_notes_current(&execution.query, &row, self.launcher_results.generation, cx) { return None; }
@@ -2526,6 +2657,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query, row,
                     revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
                 self.open_gesture_calculation_pad(receipt, window, cx);
+            }
+            FirstRoute::NoteReload(settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || !self.gesture_note_reload_current(&query, &row, generation, cx) { return; }
+                let authority = GestureNoteReloadAuthority { request, turn, generation,
+                    generation_signal: self.launcher_results.generation_signal.clone(), settings,
+                    query: query.clone(), row: row.clone(), revision: accepted_revision };
+                // The checked reload owner claims the command epoch once.
+                self.start_note_reload_with_gesture(generation, 0, query, row, source, Some(authority), window, cx);
             }
             FirstRoute::QuickNotes(settings) => {
                 if !settings.current() || self.external_launch.operation_pending()
@@ -2916,6 +3056,7 @@ impl RootWindow {
                     FirstRoute::ConvertPanel(..) => return,
                     FirstRoute::CalculationPad(..) => return,
                     FirstRoute::QuickNotes(..) => return,
+                    FirstRoute::NoteReload(..) => return,
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),

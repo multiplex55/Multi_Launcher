@@ -226,3 +226,7 @@ Exact bare note and notes Gesture Open retains filter and draft through checked 
 ## Paste Sequences Gesture Open
 
 The four aliases paste, paste open, paste :open and paste:open use exact rank-zero admission to the retained editor in warm and cold states. No playback or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#passive-paste-sequences-gesture-open)
+
+## Quick Notes Gesture reload
+
+Explicit note reload and notes reload use the existing worker and a single epoch. Audit records successful reloads. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)
