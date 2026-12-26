@@ -66,3 +66,7 @@ Named Gesture results can open the shared field prompt or use protected window-t
 ## Gesture Window Search Switch
 
 Direct Window Search Switch is in progress. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)
+
+## Gesture Timestamp Copy
+
+Gesture Timestamp Copy uses the shared stamped acquired writer with checked authority and fake clipboard verification. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)

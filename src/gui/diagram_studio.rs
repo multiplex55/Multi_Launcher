@@ -6612,7 +6612,7 @@ impl DiagramStudioDialog {
             .completed_visual_asset_import
             .take()
             .expect("completed image was checked above");
-        let mut transform = next_visual_object_transform(self.documents.visual_scene());
+        let mut transform = crate::diagram::next_visual_object_transform(self.documents.visual_scene());
         let (width, height) = import.prepared.asset.dimensions();
         let scale = (180.0 / f64::from(width.max(1)))
             .min(120.0 / f64::from(height.max(1)))
@@ -10779,7 +10779,7 @@ impl DiagramStudioDialog {
                         staged_operations = Some((
                             vec![VisualOperation::AddObject(VisualObjectDraft {
                                 layer_id: DEFAULT_LAYER_ID,
-                                transform: next_visual_object_transform(scene_snapshot.as_deref()),
+                                transform: crate::diagram::next_visual_object_transform(scene_snapshot.as_deref()),
                                 style: VisualStyle::default(),
                                 kind: VisualObjectKind::Primitive {
                                     shape: self.visual_create_shape,
@@ -10796,7 +10796,7 @@ impl DiagramStudioDialog {
                         staged_operations = Some((
                             vec![VisualOperation::AddObject(VisualObjectDraft {
                                 layer_id: DEFAULT_LAYER_ID,
-                                transform: next_visual_object_transform(scene_snapshot.as_deref()),
+                                transform: crate::diagram::next_visual_object_transform(scene_snapshot.as_deref()),
                                 style: VisualStyle::default(),
                                 kind: VisualObjectKind::Text {
                                     text: "New text".into(),
@@ -10818,16 +10818,7 @@ impl DiagramStudioDialog {
                     visual_target!(ui, add_container, "visual/add-container", "Add container", Button);
                     if add_container.clicked() && document_intent.is_none() {
                         staged_operations = Some((
-                            vec![VisualOperation::AddObject(VisualObjectDraft {
-                                layer_id: DEFAULT_LAYER_ID,
-                                transform: next_visual_frame_transform(
-                                    scene_snapshot.as_deref(),
-                                ),
-                                style: visual_frame_style(),
-                                kind: VisualObjectKind::Container {
-                                    label: "Container".into(),
-                                },
-                            })],
+                            vec![VisualOperation::AddObject(crate::diagram::visual_frame_draft(scene_snapshot.as_deref(), None))],
                             None,
                         ));
                     }
@@ -10866,7 +10857,7 @@ impl DiagramStudioDialog {
                                             height: (bounds.max.y - bounds.min.y + 64.0).max(64.0),
                                             rotation_degrees: 0.0,
                                         },
-                                        style: visual_frame_style(),
+                                        style: crate::diagram::visual_frame_style(),
                                         kind: VisualObjectKind::Container {
                                             label: "Group".into(),
                                         },
@@ -10901,17 +10892,7 @@ impl DiagramStudioDialog {
                     visual_target!(ui, add_horizontal_swimlane, "visual/add-horizontal-lane", "Add horizontal lane", Button);
                     if add_horizontal_swimlane.clicked() && document_intent.is_none() {
                         staged_operations = Some((
-                            vec![VisualOperation::AddObject(VisualObjectDraft {
-                                layer_id: DEFAULT_LAYER_ID,
-                                transform: next_visual_frame_transform(
-                                    scene_snapshot.as_deref(),
-                                ),
-                                style: visual_frame_style(),
-                                kind: VisualObjectKind::Swimlane {
-                                    orientation: VisualSwimlaneOrientation::Horizontal,
-                                    label: "Horizontal lane".into(),
-                                },
-                            })],
+                            vec![VisualOperation::AddObject(crate::diagram::visual_frame_draft(scene_snapshot.as_deref(), Some(VisualSwimlaneOrientation::Horizontal)))],
                             None,
                         ));
                     }
@@ -10928,17 +10909,7 @@ impl DiagramStudioDialog {
                     visual_target!(ui, add_vertical_swimlane, "visual/add-vertical-lane", "Add vertical lane", Button);
                     if add_vertical_swimlane.clicked() && document_intent.is_none() {
                         staged_operations = Some((
-                            vec![VisualOperation::AddObject(VisualObjectDraft {
-                                layer_id: DEFAULT_LAYER_ID,
-                                transform: next_visual_frame_transform(
-                                    scene_snapshot.as_deref(),
-                                ),
-                                style: visual_frame_style(),
-                                kind: VisualObjectKind::Swimlane {
-                                    orientation: VisualSwimlaneOrientation::Vertical,
-                                    label: "Vertical lane".into(),
-                                },
-                            })],
+                            vec![VisualOperation::AddObject(crate::diagram::visual_frame_draft(scene_snapshot.as_deref(), Some(VisualSwimlaneOrientation::Vertical)))],
                             None,
                         ));
                     }
@@ -13463,37 +13434,8 @@ fn visual_line_style_label(style: VisualLineStyle) -> &'static str {
     }
 }
 
-fn next_visual_object_transform(scene: Option<&VisualScene>) -> VisualTransform {
-    let index = scene
-        .map_or(1, |scene| scene.objects.len())
-        .saturating_sub(1);
-    let column = index % 4;
-    let row = index / 4;
-    VisualTransform {
-        x: (column as f64 - 1.5) * 190.0,
-        y: row as f64 * 130.0,
-        width: 150.0,
-        height: 82.0,
-        rotation_degrees: 0.0,
-    }
-}
-
-fn next_visual_frame_transform(scene: Option<&VisualScene>) -> VisualTransform {
-    let mut transform = next_visual_object_transform(scene);
-    transform.width = 320.0;
-    transform.height = 220.0;
-    transform
-}
-
-fn visual_frame_style() -> VisualStyle {
-    VisualStyle {
-        fill: VisualColor::rgba(84, 130, 176, 48),
-        ..VisualStyle::default()
-    }
-}
-
 fn next_visual_preset_instance_transform(scene: Option<&VisualScene>) -> VisualTransform {
-    let mut transform = next_visual_object_transform(scene);
+    let mut transform = crate::diagram::next_visual_object_transform(scene);
     let side = transform.width.max(transform.height);
     transform.width = side;
     transform.height = side;

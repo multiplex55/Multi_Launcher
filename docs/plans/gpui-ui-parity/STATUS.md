@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual containers and Gesture Timestamp Copy
+
+G17 adds standalone containers and horizontal and vertical swimlanes. G21 Timestamp Copy uses checked stamped acquired writes with fake clipboard effects. Focused verification passed 639/639. Native, visual and formal acceptance remain pending, including compact-height reachability. [Verification](VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)
+
 ## Visual frame membership and Gesture Window Search Switch
 
 G17 frame assignment, reparenting and detachment use staged selection and the existing SetParent and undo owners. G21 direct Gesture Window Search Switch checks rank zero, native target identity and visibility through asynchronous settlement. Frame staging clears on primary changes and preserves same-primary selection. Focused verification passed 427/427. [Verification](VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch) Native, visual and formal acceptance remain pending. Elevated inspection still confirms PID28184 holds the stable executable.

@@ -138,3 +138,7 @@ The planned extension reuses the snippet field prompt and protected system conte
 ## Gesture Window Search Switch
 
 Direct Gesture Window Search Switch binds rank-zero results and checks native target identity, visibility and asynchronous cleanup. Source review, focused verification and native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)
+
+## Gesture Timestamp Copy
+
+Gesture Timestamp Copy uses the shared stamped acquired writer with checked authority and fake clipboard verification. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)

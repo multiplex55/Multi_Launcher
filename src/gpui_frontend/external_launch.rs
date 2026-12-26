@@ -38,6 +38,32 @@ fn copy_at_write_boundary(backend: &dyn multi_launcher::clipboard_modify::clipbo
         Err(error) => Err(format!("Could not copy: {error}")) }
 }
 
+fn copy_at_stamped_write_boundary(backend: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+    payload: &str, current: &dyn Fn() -> bool) -> Result<(), String> {
+    if payload.contains('\0') { return Err("Cannot copy text containing a NUL character.".into()); }
+    // The backend checks the clipboard sequence after acquiring the writer and
+    // before invoking the claim. Unsupported stamped access fails closed.
+    match backend.write_text_stamped_acquired_if(payload, current) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("Action was superseded.".into()),
+        Err(error) => Err(format!("Could not copy: {error}")),
+    }
+}
+
+fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
+    #[cfg(windows)]
+    { !visibility.has_current_visibility_request() }
+    #[cfg(not(windows))]
+    { let _ = visibility; false }
+}
+
+fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
+    #[cfg(windows)]
+    { visibility.claim_without_visibility_request(claim) == Some(true) }
+    #[cfg(not(windows))]
+    { let _ = (visibility, claim); false }
+}
+
 fn checked_provider_copy_with(
     action: &Action, source: ActivationSource, text: &str,
     current: impl Fn() -> bool,
@@ -45,6 +71,24 @@ fn checked_provider_copy_with(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(matches!(source, ActivationSource::Click | ActivationSource::Enter),
         "Invalid provider copy activation.");
+    checked_copy_payload_with(action, text, current, copy)
+}
+
+fn checked_timestamp_gesture_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(source == ActivationSource::Gesture
+        && super::timestamp_search::classify("timestamp", action).as_deref() == Some(text),
+        "Invalid timestamp gesture copy.");
+    checked_copy_payload_with(action, text, current, copy)
+}
+
+fn checked_copy_payload_with(
+    action: &Action, text: &str, current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(action.args.is_none()
         && action.action.strip_prefix("clipboard:") == Some(text)
         && matches!(multi_launcher::commands::parse_action(action),
@@ -848,6 +892,7 @@ pub(super) enum RunCommand {
         generation_signal: Arc<AtomicU64>,
         input_epoch: u64,
         input_epoch_signal: Arc<AtomicU64>,
+        gesture: Option<super::gesture_query::GestureClipboardReceipt>,
     },
     KeysSearch {
         target: super::keys_search::Target,
@@ -2375,26 +2420,43 @@ fn execute_request(
                 }, effect,
             )
         }
-        RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
-            let current = || guard.current()
+        RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
+            let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                && gesture.as_ref().is_none_or(|receipt| *provider == "timestamp"
+                    && receipt.matches(&request.query, &request.action))
                 && authority();
+            let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
             let source = if *provider == "dashboard_favorite" && request.source == ActivationSource::Dashboard {
                 ActivationSource::Click
             } else { request.source };
-            let effect = checked_provider_copy_with(&request.action, source, text, current, |text, current| {
+            let copy = |text: &str, current: &dyn Fn() -> bool| {
                 let entered = AtomicBool::new(false);
                 let claim = || {
                     if !current() { return false; }
                     if !entered.load(Ordering::Acquire) {
-                        if !guard.effect_gate.claim(current) { return false; }
+                        // The queue lock serializes the gesture claim with visibility
+                        // publication. `live` deliberately does not acquire that lock.
+                        let claim = || guard.effect_gate.claim(live)
+                            && gesture.as_ref().is_none_or(|receipt| receipt.claim());
+                        let claimed = if gesture.is_some() {
+                            claim_gesture_copy_without_visibility_request(&guard.visibility, claim)
+                        } else { claim() };
+                        if !claimed { return false; }
                         entered.store(true, Ordering::Release);
                     }
                     current()
                 };
-                copy_at_write_boundary(&multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend, text, &claim)
-            });
+                let backend = &multi_launcher::clipboard_modify::clipboard::ArboardClipboardBackend;
+                if gesture.is_some() { copy_at_stamped_write_boundary(backend, text, &claim) }
+                else { copy_at_write_boundary(backend, text, &claim) }
+            };
+            let effect = if gesture.is_some() {
+                checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy)
+            } else {
+                checked_provider_copy_with(&request.action, source, text, current, copy)
+            };
             CommandBus.complete_checked_clipboard_text(text.clone(), &request.action, request.source, effect,
                 multi_launcher::commands::LauncherRunPreferences {
                     clear_query_after_run: request.settings.clear_query_after_run,
@@ -3412,6 +3474,19 @@ impl RootWindow {
                     && &row.action == action)
     }
 
+    fn provider_gesture_copy_current(
+        &self, provider: &str, text: &str, gesture: Option<&super::gesture_query::GestureClipboardReceipt>,
+        request: &Request, generation: u64, cx: &Context<Self>,
+    ) -> bool {
+        match gesture {
+            Some(gesture) => provider == "timestamp" && request.source == ActivationSource::Gesture
+                && gesture_copy_visibility_current(&self.root_visibility)
+                && gesture.matches(&request.query, &request.action)
+                && self.timestamp_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
+            None => request.source != ActivationSource::Gesture,
+        }
+    }
+
     pub(super) fn start_checked_provider_copy(
         &mut self, action: Action, text: String, query: String, source: ActivationSource,
         provider: &'static str, authority: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -3436,10 +3511,37 @@ impl RootWindow {
             native, admission: self.restart_admission.clone(),
         };
         self.start_run(action, RunCommand::CheckedProviderCopy {
-            provider, text, authority, guard, generation: self.launcher_results.generation,
+            provider, text, authority, guard, gesture: None, generation: self.launcher_results.generation,
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_timestamp_copy(
+        &mut self, action: Action, text: String, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action)
+            || self.timestamp_gesture_copy_current(&query, &action, self.launcher_results.generation, cx).as_ref() != Some(&text)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let source_query = query.clone();
+        let source_action = action.clone();
+        let authority = Arc::new(move || super::timestamp_search::is_current(&source_query, &source_action, None, None));
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "timestamp", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     pub(super) fn start_dashboard_favorite_copy(
@@ -3465,7 +3567,7 @@ impl RootWindow {
         let lease = guard.lease.clone();
         let gate = guard.effect_gate.clone();
         self.start_run(action, RunCommand::CheckedProviderCopy {
-            provider: "dashboard_favorite", text, authority, guard, generation: epoch,
+            provider: "dashboard_favorite", text, authority, guard, gesture: None, generation: epoch,
             generation_signal: signal.clone(), input_epoch: epoch, input_epoch_signal: signal,
         }, query, ActivationSource::Dashboard, None, window, cx);
         if let Some(focus) = window.focused(cx) {
@@ -5231,13 +5333,14 @@ impl RootWindow {
                                 RunCommand::DashboardClipboardCopy { origin, guard } => guard.current()
                                     && !window.has_active_dialog(cx) && origin.current()
                                     && root.dashboard_clipboard_history_origin_current(origin, window, cx),
-                                RunCommand::CheckedProviderCopy { provider, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => {
+                                RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
                                     guard.current() && root.native_window == Some(guard.native)
                                         && generation_signal.load(Ordering::Acquire) == *generation
                                         && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                         && provider_copy_surface_current(provider, root.dashboard_body_owned(cx), ||
                                             root.checked_provider_copy_current(provider, &request.query, &request.action, *generation, cx))
+                                        && root.provider_gesture_copy_current(provider, text, gesture.as_ref(), &request, *generation, cx)
                                         && authority()
                                 }
                                 RunCommand::DashboardMedia { origin, guard } => guard.current()
@@ -5717,13 +5820,14 @@ impl RootWindow {
             RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, .. } => guard.current()
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
                 && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session)),
-            RunCommand::CheckedProviderCopy { provider, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, .. } => guard.current()
+            RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => guard.current()
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                 && !window.has_active_dialog(cx) && !window.has_active_prompt()
                 && provider_copy_surface_current(provider, self.dashboard_body_owned(cx), ||
                     self.checked_provider_copy_current(provider, &receipt.request.query, &receipt.request.action, *generation, cx))
+                && self.provider_gesture_copy_current(provider, text, gesture.as_ref(), &receipt.request, *generation, cx)
                 && authority(),
             RunCommand::KeysSearch { target, guard, generation, generation_signal, input_epoch, input_epoch_signal } =>
                 (guard.current() || (guard.effect_gate.is_entered() && guard.receipt_current() && target.is_foreground()))
@@ -5911,8 +6015,9 @@ impl RootWindow {
                 && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. } | RunCommand::CheckedProviderCopy { provider: "dashboard_favorite", .. }) => None,
             _ => receipt.request.dashboard_query_override(),
         };
-        let snippet_gesture_settlement = match (&receipt.request.command, query_to_apply) {
-            (RunCommand::SnippetRun { gesture: Some(gesture), .. }, Some(query)) => {
+        let clipboard_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::SnippetRun { gesture: Some(gesture), .. }
+                | RunCommand::CheckedProviderCopy { gesture: Some(gesture), .. }, Some(query)) => {
                 gesture.acknowledge_query_change(&receipt.request.query, query)
             }
             _ => None,
@@ -5971,7 +6076,8 @@ impl RootWindow {
                                 revision, root, target, changed_query.as_deref().unwrap_or(&receipt.request.query),
                             );
                         }
-                    } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } = &receipt.request.command {
+                    } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. }
+                        | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
                                 RunCommand::ClipboardUndo(_, _, Some((_, gesture, catalog))) => {
@@ -5988,12 +6094,24 @@ impl RootWindow {
                                     Some(Arc::new(move || shared.read().ok().is_some_and(|live| Arc::ptr_eq(&live, &catalog))
                                         && gesture.as_ref().is_none_or(|receipt| receipt.current())))
                                 }
+                                RunCommand::CheckedProviderCopy { gesture: Some(gesture), .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = clipboard_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
+                                    let visibility = self.root_visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility)
+                                        && if query_changed {
+                                            settlement.as_ref().is_some_and(|settlement| settlement.current())
+                                        } else {
+                                            gesture.current()
+                                        }))
+                                }
                                 RunCommand::SnippetRun { owner, snapshot, dashboard, gesture, .. } => {
                                     let owner = owner.clone();
                                     let snapshot = snapshot.clone();
                                     let dashboard = dashboard.clone();
                                     let gesture = gesture.clone();
-                                    let settlement = snippet_gesture_settlement.clone();
+                                    let settlement = clipboard_gesture_settlement.clone();
                                     let query_changed = changed_query.is_some();
                                     Some(Arc::new(move || super::snippets::search_snapshot_current(&owner, &snapshot)
                                         && dashboard.as_ref().is_none_or(|origin| origin.layout_current())
@@ -6005,7 +6123,8 @@ impl RootWindow {
                                 }
                                 _ => None,
                             };
-                            if matches!(&receipt.request.command, RunCommand::SnippetRun { .. }) && changed_query.is_some() {
+                            if matches!(&receipt.request.command, RunCommand::SnippetRun { .. }
+                                | RunCommand::CheckedProviderCopy { gesture: Some(_), .. }) && changed_query.is_some() {
                                 let expected_query = changed_query.clone().unwrap_or_default();
                                 let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
                                 let expected_focus = window.focused(cx);
@@ -6465,6 +6584,120 @@ mod tests {
             }
         }
         assert!(copy_if_current(&NoAccess, "123", &|| false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn timestamp_gesture_copy_claims_only_at_the_acquired_writer() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        struct Backend {
+            live: AtomicBool,
+            revoke_on_acquire: bool,
+            clipboard_stamp: AtomicU64,
+            change_stamp_on_acquire: bool,
+            writes: AtomicU64,
+        }
+        impl Backend {
+            fn acquire(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if self.revoke_on_acquire { self.live.store(false, Ordering::Release); }
+                if !current() { return Ok(false); }
+                assert_eq!(text, "3723456");
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Ok(true)
+            }
+        }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected write") }
+            fn write_text_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                panic!("Gesture Copy must use a stamped writer")
+            }
+            fn write_text_acquired_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                panic!("Gesture Copy must use a stamped writer")
+            }
+            fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                let stamp = self.clipboard_stamp.load(Ordering::Acquire);
+                if self.change_stamp_on_acquire { self.clipboard_stamp.fetch_add(1, Ordering::AcqRel); }
+                if self.clipboard_stamp.load(Ordering::Acquire) != stamp { return Ok(false); }
+                self.acquire(text, current)
+            }
+        }
+        let action = Action { label: "3723456".into(), desc: "Midnight TS".into(),
+            action: "clipboard:3723456".into(), args: None };
+        for (revoke_on_acquire, change_stamp_on_acquire) in [(false, false), (true, false), (false, true)] {
+            let backend = Backend { live: AtomicBool::new(true), revoke_on_acquire, clipboard_stamp: AtomicU64::new(1),
+                change_stamp_on_acquire, writes: AtomicU64::new(0) };
+            let gate = EffectGate::default();
+            let claim_attempts = AtomicU64::new(0);
+            let copy = || checked_timestamp_gesture_copy_with(&action, ActivationSource::Gesture, "3723456",
+                || backend.live.load(Ordering::Acquire), |text, current| {
+                    copy_at_stamped_write_boundary(&backend, text, &|| {
+                        claim_attempts.fetch_add(1, Ordering::AcqRel);
+                        gate.claim(current)
+                    })
+                });
+            let succeeds = !revoke_on_acquire && !change_stamp_on_acquire;
+            assert_eq!(copy().is_ok(), succeeds);
+            assert_eq!(gate.is_entered(), succeeds);
+            if change_stamp_on_acquire { assert_eq!(claim_attempts.load(Ordering::Acquire), 0); }
+            let expected_writes = if succeeds { 1 } else { 0 };
+            assert_eq!(backend.writes.load(Ordering::Acquire), expected_writes);
+            assert!(copy().is_err());
+            assert_eq!(backend.writes.load(Ordering::Acquire), expected_writes);
+        }
+        assert!(checked_provider_copy_with(&action, ActivationSource::Gesture, "3723456", || true,
+            |_, _| panic!("Generic provider Copy must reject Gesture")).is_err());
+        for (source, text, current) in [
+            (ActivationSource::Click, "3723456", true),
+            (ActivationSource::Gesture, "123", true),
+            (ActivationSource::Gesture, "3723456", false),
+        ] {
+            assert!(checked_timestamp_gesture_copy_with(&action, source, text, || current,
+                |_, _| panic!("Rejected Gesture Copy must not acquire a writer")).is_err());
+        }
+        let forged = Action { desc: "IP".into(), ..action };
+        assert!(checked_timestamp_gesture_copy_with(&forged, ActivationSource::Gesture, "3723456", || true,
+            |_, _| panic!("Other providers must not acquire a writer")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn ordinary_copy_keeps_the_unstamped_writer() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        struct Backend(AtomicBool);
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                assert_eq!(text, "123");
+                let allowed = current();
+                self.0.store(allowed, Ordering::Release);
+                Ok(allowed)
+            }
+            fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                self.write_text_if(text, current)
+            }
+            fn write_text_stamped_acquired_if(&self, _: &str, _: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                panic!("Ordinary Copy must retain its existing writer")
+            }
+        }
+        let backend = Backend(AtomicBool::new(false));
+        assert!(copy_at_write_boundary(&backend, "123", &|| true).is_ok());
+        assert!(backend.0.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn gesture_copy_claim_yields_to_queued_visibility() {
+        let visibility = super::super::RootVisibility::new();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        visibility.bind_request_sender(sender);
+        assert!(visibility.activate());
+        assert!(gesture_copy_visibility_current(&visibility));
+        assert!(claim_gesture_copy_without_visibility_request(&visibility, || true));
+        assert!(visibility.request_external_hide(0));
+        assert!(!gesture_copy_visibility_current(&visibility));
+        assert!(!claim_gesture_copy_without_visibility_request(&visibility, || panic!("Queued visibility owns the edge")));
+        assert!(visibility.take_requested_visible().is_some());
+        assert!(gesture_copy_visibility_current(&visibility));
     }
 
     #[::core::prelude::v1::test]

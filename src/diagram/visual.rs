@@ -2800,6 +2800,54 @@ where
     deserialize_bounded_vec::<D, _, MAX_VISUAL_PRESET_COMPONENTS>(deserializer)
 }
 
+pub fn next_visual_object_transform(scene: Option<&VisualScene>) -> VisualTransform {
+    let index = scene
+        .map_or(1, |scene| scene.objects.len())
+        .saturating_sub(1);
+    let column = index % 4;
+    let row = index / 4;
+    VisualTransform {
+        x: (column as f64 - 1.5) * 190.0,
+        y: row as f64 * 130.0,
+        width: 150.0,
+        height: 82.0,
+        rotation_degrees: 0.0,
+    }
+}
+
+fn next_visual_frame_transform(scene: Option<&VisualScene>) -> VisualTransform {
+    let mut transform = next_visual_object_transform(scene);
+    transform.width = 320.0;
+    transform.height = 220.0;
+    transform
+}
+
+pub fn visual_frame_style() -> VisualStyle {
+    VisualStyle {
+        fill: VisualColor::rgba(84, 130, 176, 48),
+        ..VisualStyle::default()
+    }
+}
+
+pub fn visual_frame_draft(scene: Option<&VisualScene>, orientation: Option<VisualSwimlaneOrientation>) -> VisualObjectDraft {
+    let kind = match orientation {
+        None => VisualObjectKind::Container { label: "Container".into() },
+        Some(orientation) => VisualObjectKind::Swimlane {
+            orientation,
+            label: match orientation {
+                VisualSwimlaneOrientation::Horizontal => "Horizontal lane",
+                VisualSwimlaneOrientation::Vertical => "Vertical lane",
+            }.into(),
+        },
+    };
+    VisualObjectDraft {
+        layer_id: DEFAULT_LAYER_ID,
+        transform: next_visual_frame_transform(scene),
+        style: visual_frame_style(),
+        kind,
+    }
+}
+
 /// Returns whether the proposed frame is a viable parent candidate.
 pub fn visual_frame_can_parent(
     scene: &VisualScene,

@@ -80,3 +80,7 @@ Choose an object by its stable identity to select it when artwork overlaps or li
 ## Visual frame membership
 
 Assign selected objects to a frame, reparent them or detach them through the existing document transaction. Undo restores the previous parent relationships. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)
+
+## Visual containers and swimlanes
+
+Standalone containers and horizontal and vertical swimlanes can be authored in the canvas. Native, visual and formal acceptance remain pending. Compact-height native reachability remains open. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)

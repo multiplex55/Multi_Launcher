@@ -1,5 +1,15 @@
 # Validation log
 
+## Standalone frames and Gesture Timestamp Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(timestamp_search) | test(external_launch) | test(clipboard_modify)'`
+
+Elevated run `f4d9bda1-e2eb-43f2-9a0d-f4b4af66f465` passed 639/639, with 11672 skipped, exit 0. Build took 9m39s and tests took 50.351s. Log `gpui-standalone-frames-gesture-timestamp-verification.log`.
+
+Standalone containers and horizontal and vertical swimlanes use the shared document owner. Timestamp Copy uses the stamped acquired writer with checked authority. Clipboard effects were fake. Native, visual and formal acceptance remain pending, including compact-height reachability.
+
+
+
 ## Visual frame membership and Gesture Window Search Switch
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(window_search) | test(window_activation) | test(window_catalog) | test(external_launch)'`

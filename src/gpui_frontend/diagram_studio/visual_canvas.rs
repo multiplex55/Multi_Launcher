@@ -12,7 +12,7 @@ use multi_launcher::diagram::{
     VisualAlign, VisualDistribution, MAX_VISUAL_TRANSACTION_OPERATIONS,
     visual_canvas_align_selection, visual_canvas_distribute_selection, visual_canvas_resolve_membership,
     visual_canvas_marquee_selection,
-    visual_frame_can_parent,
+    visual_frame_can_parent, visual_frame_draft,
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
@@ -2144,6 +2144,26 @@ impl DiagramStudio {
             if !studio.settle_visual_properties(cx) { return; }
             studio.add_visual_object(VisualObjectKind::Text { text: "New text".into() }, &text_mount, &text_identity, revision, window, cx);
         })));
+        for (id, label, orientation) in [
+            ("diagram-visual-add-container", "Add container", None),
+            ("diagram-visual-add-horizontal-lane", "Add horizontal lane", Some(VisualSwimlaneOrientation::Horizontal)),
+            ("diagram-visual-add-vertical-lane", "Add vertical lane", Some(VisualSwimlaneOrientation::Vertical)),
+        ] {
+            let mount = mount.clone();
+            let identity = identity.clone();
+            tools = tools.child(Button::new(id).label(label).disabled(locked || self.visual.template_interaction_blocked())
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    if window.has_active_prompt() || studio.visual.template_interaction_blocked()
+                        || !studio.visual_current(&mount, &identity, revision, window, cx)
+                    {
+                        return;
+                    }
+                    let Some(scene) = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
+                    let draft = visual_frame_draft(Some(scene), orientation);
+                    studio.visual_apply(&[VisualOperation::AddObject(draft)], cx);
+                    cx.notify();
+                })));
+        }
         div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools)
             .when_some(self.visual_properties_view(locked, cx), |view, properties| {
                 view.child(div().id("diagram-visual-properties").max_h(px(240.)).overflow_y_scroll().child(properties))
@@ -2155,6 +2175,40 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn standalone_frame_drafts_use_stock_defaults_and_individual_history() {
+        let (mut document, _) = route_test_document();
+        for (orientation, label) in [
+            (None, "Container"),
+            (Some(VisualSwimlaneOrientation::Horizontal), "Horizontal lane"),
+            (Some(VisualSwimlaneOrientation::Vertical), "Vertical lane"),
+        ] {
+            let scene = document.visual_scene().unwrap();
+            let child = scene.objects.iter().find(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).unwrap().id;
+            let position = multi_launcher::diagram::next_visual_object_transform(Some(scene));
+            let draft = visual_frame_draft(Some(scene), orientation);
+            assert_eq!(draft.layer_id, DEFAULT_LAYER_ID);
+            assert_eq!(draft.transform, VisualTransform { width: 320.0, height: 220.0, ..position });
+            assert_eq!(draft.style.fill, VisualColor::rgba(84, 130, 176, 48));
+            let id = document.apply_visual_transaction(&[VisualOperation::AddObject(draft)]).unwrap().created_objects[0];
+            let scene = document.visual_scene().unwrap();
+            let object = scene.objects.iter().find(|object| object.id == id).unwrap();
+            match (&object.kind, orientation) {
+                (VisualObjectKind::Container { label: text }, None) => assert_eq!(text, label),
+                (VisualObjectKind::Swimlane { orientation: actual, label: text }, Some(expected)) => {
+                    assert_eq!(*actual, expected);
+                    assert_eq!(text, label);
+                }
+                _ => panic!("Unexpected standalone frame kind"),
+            }
+            assert!(frame_membership_operation(scene, child, None, Some(id)).is_some());
+            assert!(document.undo().unwrap());
+            assert!(!document.visual_scene().unwrap().objects.iter().any(|object| object.id == id));
+            assert!(document.redo().unwrap());
+            assert!(document.visual_scene().unwrap().objects.iter().any(|object| object.id == id));
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn staged_frame_target_clears_on_primary_change_and_edit_cancel() {

@@ -46,6 +46,32 @@ pub(super) fn is_current(
         ).iter().any(|(name, row)| name == "timestamp" && row == action)
 }
 
+/// Gesture Copy accepts only the actual first published Timestamp result.
+pub(super) fn gesture_copy(
+    query: &str, result: &super::LauncherSearchResult, rank: usize,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<PluginMembershipTarget>,
+) -> Option<String> {
+    if rank != 0 || !matches!(&result.origin, super::LauncherResultOrigin::Provider(name) if name == "timestamp")
+        || !membership_enabled(enabled, pending) || !is_current(query, &result.action, enabled, caps)
+    { return None; }
+    classify("timestamp", &result.action)
+}
+
+impl super::RootWindow {
+    pub(super) fn timestamp_gesture_copy_current(
+        &self, query: &str, action: &Action, generation: u64, cx: &super::Context<Self>,
+    ) -> Option<String> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) {
+            return None;
+        }
+        let result = self.launcher_results.resolve_result(generation, 0, query)?;
+        if result.action != *action { return None; }
+        gesture_copy(query, &result, 0, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            self.plugin_membership_pending)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify, is_current, membership_enabled, PluginMembershipTarget};
@@ -53,6 +79,29 @@ mod tests {
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::timestamp::TimestampPlugin;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn gesture_copy_requires_the_exact_first_timestamp_row_and_enabled_membership() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult};
+        let query = "tsm 01:02:03.456";
+        let mut result = LauncherSearchResult {
+            action: TimestampPlugin.search(query).remove(0),
+            origin: LauncherResultOrigin::Provider("timestamp".into()),
+            display_label: None, hide_description: false,
+        };
+        assert_eq!(super::gesture_copy(query, &result, 0, None, None, None).as_deref(), Some("3723456"));
+        assert!(super::gesture_copy(query, &result, 1, None, None, None).is_none());
+        assert!(super::gesture_copy("tsm 01:02:04", &result, 0, None, None, None).is_none());
+        assert!(super::gesture_copy(query, &result, 0, Some(&HashSet::new()), None, None).is_none());
+        assert!(super::gesture_copy(query, &result, 0, None, None, Some(PluginMembershipTarget::Timestamp)).is_none());
+        let caps = HashMap::from([("timestamp".to_owned(), Vec::new())]);
+        assert!(super::gesture_copy(query, &result, 0, None, Some(&caps), None).is_none());
+        result.origin = LauncherResultOrigin::Provider("other".into());
+        assert!(super::gesture_copy(query, &result, 0, None, None, None).is_none());
+        result.origin = LauncherResultOrigin::Provider("timestamp".into());
+        result.action.args = Some("forged".into());
+        assert!(super::gesture_copy(query, &result, 0, None, None, None).is_none());
+    }
 
     #[test]
     fn pending_timestamp_membership_fences_only_its_stock_rows() {

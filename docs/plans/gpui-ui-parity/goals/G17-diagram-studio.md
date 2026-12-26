@@ -145,3 +145,7 @@ The picker exposes stable object selection for overlapping and off-screen artwor
 ## Visual frame membership
 
 Frame assignment, reparenting and detachment stage the selected objects and use the existing SetParent and undo owners. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)
+
+## Visual containers and swimlanes
+
+Standalone containers and horizontal and vertical swimlanes use the shared visual document owner. Native, visual and formal acceptance remain pending. Compact-height native reachability remains open. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)

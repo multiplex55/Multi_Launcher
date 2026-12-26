@@ -22967,7 +22967,7 @@ impl RootVisibility {
         pending.as_ref().is_some_and(|request| request.is_current(self.request_revision.load(Ordering::Acquire), self.visible.load(Ordering::Acquire), false))
     }
     #[cfg(windows)]
-    fn claim_without_visibility_request(&self, claim: impl FnOnce() -> u64) -> Option<u64> {
+    fn claim_without_visibility_request<T>(&self, claim: impl FnOnce() -> T) -> Option<T> {
         let sender = self.request_sender.lock().ok()?;
         if !self.active.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) || sender.is_none() { return None; }
         let pending = self.requested_visible.lock().ok()?;
