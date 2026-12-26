@@ -1,5 +1,5 @@
 name = "bulk_implementer"
-description = "Economical Luna Max implementation worker for bounded, independent UI migrations, mechanical refactors, focused tests, or documentation using established patterns."
+description = "Implementation worker for bounded, independent UI migrations, mechanical refactors, focused tests, or documentation using established patterns."
 
 
 model = "gpt-6.3-astra"

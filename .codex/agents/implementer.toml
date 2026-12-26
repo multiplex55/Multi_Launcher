@@ -1,5 +1,5 @@
 name = "implementer"
-description = "Luna Max implementation worker for nontrivial, well-defined milestones with bounded ownership."
+description = "Implementation worker for nontrivial, well-defined milestones with bounded ownership."
 
 # Low
 # model = "gpt-6-luna"

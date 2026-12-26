@@ -112,10 +112,13 @@ independent work when safe; never claim unfinished acceptance is complete.
 ## Agent orchestration and escalation
 
 Maximize accepted, verified work per weekly allowance; speed is secondary.
-For Codex, `.codex/config.toml` and `.codex/agents/` own model assignments,
-reasoning effort, service tier and concurrency settings. Verify runtime support
-and preserve permissions. Current configuration supersedes older routing defaults
-in linked execution documents, not engineering or acceptance requirements.
+For Codex, the active profile in `.codex/config.toml` and
+`.codex/agents/*.toml` governs model assignments, reasoning effort, service
+tier and concurrency. Select roles by responsibility and risk. Use their
+configured settings even when multiple roles share a model or effort level.
+Never derive overrides from role descriptions, historical tables or receipts.
+Verify runtime support and preserve permissions, engineering and acceptance
+requirements.
 
 - Coordinator owns scheduling, dependencies, integration, acceptance, Git and
   shared verification slots. Delegate substantial work; handle trivial operations
@@ -135,7 +138,7 @@ in linked execution documents, not engineering or acceptance requirements.
   Route genuinely complex work to `complex_implementer`; use `escalation_implementer`
   for an alternative specialist and `advanced_implementer` for evidence-backed
   difficult blockers. Use `final_escalation_implementer` only for a distinct,
-  justified independent approach at the same capability tier, not a routine retry.
+  justified independent approach. Escalation does not authorize a settings override.
 - Escalation requests are advisory; the coordinator selects the lowest capable role.
   Carry forward diffs, diagnostics, failed approaches and a concrete new hypothesis.
   Task length, elapsed time, file count and implementation volume alone do not

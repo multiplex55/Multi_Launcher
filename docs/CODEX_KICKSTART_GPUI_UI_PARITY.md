@@ -47,8 +47,8 @@ Use the Codex configuration and effective runtime for Codex work; do not copy
 OpenCode model settings or assume a file reread changes the active session.
 Verify supported roles, models, reasoning, trusted configuration and overrides
 at cold start or after a relevant configuration change. See the
-[current Codex defaults](../AGENTS.md#codex-model-and-speed-defaults) and
-[balanced role routing](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation).
+[Codex routing policy](../AGENTS.md#agent-orchestration-and-escalation) and
+[configured role routing](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation).
 Historical model tables and resume snapshots are reference only.
 
 For the active checkpoint, toolchain, exact next action, pending native replay,

@@ -14,8 +14,10 @@ Follow AGENTS.md for engineering, GitLab push, ownership, verification, context,
 acceptance and escalation policies. Preserve the approved goal and permissions.
 Prefer bulk_implementer and implementer for bounded work, including cross-component
 changes with clear ownership. Use the lowest capable specialist under AGENTS.md.
-The final escalation role is an independent pass at the advanced tier, not a
-higher reasoning tier. Worker escalation recommendations are advisory.
+Select roles by responsibility. Use the active TOML model and reasoning settings
+for each role. Escalation never authorizes an override. Reserve
+final_escalation_implementer for a distinct, justified independent approach.
+Worker escalation recommendations are advisory.
 Do not exceed configured model/effort ceilings without explicit user authorization.
 Keep at most four concurrent subagents; one heavy Cargo process and one native
 controller. Avoid redundant polling, investigation and reviews. Preserve all

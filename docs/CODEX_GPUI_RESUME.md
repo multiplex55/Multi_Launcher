@@ -54,9 +54,9 @@ never infer acceptance from implementation or tests alone.
 
 ## 4. Roles, verification and native evidence
 
-Follow [balanced role allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation)
-and the current Codex defaults in
-[AGENTS.md](../AGENTS.md#codex-model-and-speed-defaults). Reuse approved
+Follow [configured role allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation)
+and the Codex routing policy in
+[AGENTS.md](../AGENTS.md#agent-orchestration-and-escalation). Reuse approved
 handoffs and evidence. Keep one owner through related corrections; delegate
 bounded work, review substantive/risky batches, and let the coordinator own
 shared resources, integration and acceptance.

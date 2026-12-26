@@ -1,5 +1,5 @@
 name = "advanced_implementer"
-description = "Astra 6.3 Medium escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
+description = "Advanced specialist for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
 
 
 model = "gpt-6.3-astra"
@@ -75,5 +75,5 @@ Return results and finish when the assigned milestone is complete.
 Use the supplied blocker evidence and prior attempts to avoid repeating failed
 work. Resolve only the assigned complex milestone or diagnostic issue, preserve
 all acceptance criteria, and return control to the orchestrator when finished.
-If unresolved, report the exact blocker. Recommend final_escalation_implementer only for a distinct, evidence-backed independent approach at the same capability tier. Do not retry indefinitely.
+If unresolved, report the exact blocker. Recommend final_escalation_implementer only for a distinct, evidence-backed independent approach. Do not retry indefinitely.
 """

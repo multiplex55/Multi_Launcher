@@ -60,7 +60,7 @@ The coordinator selects priorities, routes work, settles dependencies and owners
 
 Assign one bounded milestone per owner, typically grouping three to six related corrections with shared context when safe. Include exact files, source references, invariants, exclusions, done criteria and checks. Retain the owner through fixes and scoped verification. Reuse approved plans and previous discovery. Use the configured planner for material architectural decisions or unresolved dependencies and independent review at coherent checkpoints, earlier for risk or required gates. A minor correction can reuse the same handoff and reviewer. Preserve every required review. See [role routing](EXECUTION_STRATEGY.md#balanced-agent-allocation).
 
-Run only useful, independent packages in parallel, with disjoint files and component ownership. Serialize overlapping work and establish shared contracts first. Keep at most six subagents, one heavy Cargo process and one native desktop controller. Keep build inputs stable. Do not start agents just to confirm availability or fill compile time.
+Run only useful, independent packages in parallel, with disjoint files and component ownership. Serialize overlapping work and establish shared contracts first. Respect the active environment’s concurrency limit (four concurrent subagent threads for Codex). Keep one heavy Cargo process and one native desktop controller. Keep build inputs stable. Do not start agents just to confirm availability or fill compile time.
 
 ## Verification and checkpoints
 

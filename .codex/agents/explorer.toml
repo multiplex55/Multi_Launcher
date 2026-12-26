@@ -1,5 +1,5 @@
 name = "explorer"
-description = "Luna High explorer for bounded, routine read-only repository discovery."
+description = "Explorer for bounded, routine read-only repository discovery."
 
 model = "gpt-6.2-sol"
 model_reasoning_effort = "low"

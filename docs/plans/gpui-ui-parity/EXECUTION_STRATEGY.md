@@ -22,37 +22,39 @@ egui fallback. Do not infer progress or acceptance from old snapshots.
 
 Use the configured roles for approved work and retain the named owner through
 corrections and verification handoff. Do not reassign completed discovery or
-duplicate work without new evidence. The table is the Codex default allocation;
-OpenCode model references and permissions remain in `.opencode/agents/`. These
-files do not prove effective session settings. Check the active runtime and
-supported model/effort values before making a configuration claim. Preserve
-separate Codex and OpenCode configurations.
+duplicate work without new evidence. For Codex, follow [AGENTS.md](../../../AGENTS.md#agent-orchestration-and-escalation)
+and the active project and role TOML files. Verify effective runtime support
+before claiming a profile is active. OpenCode uses its own roles, model
+settings and permissions in `.opencode/agents/`.
 
-| Role | Codex default | Assignment |
-| --- | --- | --- |
-| Orchestrator and unnamed defaults | `gpt-6.2-sol`, Low | Coordinate priority, ownership, resources, native verification, acceptance and Git |
-| `planner` | `gpt-6.2-sol`, Low | Resolve material architectural decisions, dependencies and ambiguous handoffs |
-| `implementer` | `gpt-6-luna`, Max | Implement bounded, specified nontrivial work |
-| `complex_implementer` | `gpt-6.3-astra`, Medium | Own bounded cross-component, architectural, shared-infrastructure or high-risk work |
-| `explorer` | `gpt-6-luna`, High | Read-only discovery, bounded diagnostics and evidence analysis |
-| `bulk_implementer` | `gpt-6-luna`, High | Established patterns, focused regressions, documentation drafts and verification preparation |
-| `escalation_implementer` | `gpt-6.3-astra`, High | Diagnose difficult blockers using prior evidence |
-| `reviewer` | `gpt-6.2-sol`, Low | Independently review bounded, stable changes and acceptance evidence |
+| Codex role | Assignment |
+| --- | --- |
+| Coordinator | Own priority, scheduling, integration, shared resources, native verification, acceptance and Git |
+| `explorer` | Perform bounded read-only discovery |
+| `planner` | Resolve architectural decisions, dependencies and ambiguous handoffs |
+| `bulk_implementer` | Apply established patterns, focused regressions and mechanical changes |
+| `implementer` | Implement well-defined nontrivial work with bounded ownership |
+| `complex_implementer` | Own genuinely complex architecture, shared infrastructure or high-risk changes |
+| `verification_worker` | Run assigned diagnostics and authorized checks within shared slots |
+| `documentation_worker` | Maintain assigned records and draft checkpoints |
+| `routine_reviewer` | Independently review ordinary low-risk batches |
+| `reviewer` | Review architecture, shared state, Windows lifecycle, input authority and elevated risks |
+| `escalation_implementer` | Apply an alternative specialist approach justified by blocker evidence |
+| `advanced_implementer` | Investigate difficult blockers that warrant deeper analysis |
+| `final_escalation_implementer` | Take a distinct, evidence-backed independent final approach |
 
-Use Luna for eligible established-pattern work. Route shared lifecycle,
-structural GPUI, focus/input authority, MkMacro control flow, command bus and
-cross-component ownership directly to Astra Medium when those risks are
-already evident. Escalate a difficult unresolved issue with prior diagnostics
-and failed approaches. Repeating an attempt requires new evidence or a
-justified increase in supported reasoning. The seven named roles already cover
-documentation and verification preparation; add roles only for a demonstrated
-capability gap.
+Route evident high-risk lifecycle, structural GPUI, focus/input authority,
+MkMacro control flow or command bus changes directly to `complex_implementer`.
+Cross-component scope alone does not justify escalation. Prefer a bounded
+correction by the current owner when new evidence supports it. Carry forward
+the diff, diagnostics, failed approaches and a concrete new hypothesis.
+Never assume a role change increases reasoning effort or changes the model.
 
 Use one owner for overlapping domains, shared files and uncommitted
 dependencies. Parallelize only independent packages with disjoint component
-and file ownership, stable inputs and deterministic integration. Keep the
-coordinator's six-child maximum, one heavy Cargo process and one native desktop
-controller; these are coordination limits, not extra runtime locks.
+and file ownership, stable inputs and deterministic integration. Follow the
+[execution limits](EXECUTION.md) for concurrency and the shared Cargo and
+native desktop slots.
 
 ## Prioritize infrastructure and broader coverage
 
