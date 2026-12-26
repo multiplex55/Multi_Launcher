@@ -3494,7 +3494,8 @@ impl RootWindow {
         route!(
             DiagramStudio, super::diagram_studio::Viewer, Studio,
             JsonWorkspace, super::regex_tester::RegexWorkspace,
-            super::clipboard_history::ClipboardHistory, super::snippets::SnippetsView,
+            super::clipboard_history::ClipboardHistory,
+            super::clipboard_modify_view::ClipboardModifyView, super::snippets::SnippetsView,
             DirectoryView, super::paste_sequences::PasteSequencesView,
             super::mkmacro::Manager, super::mkmacro::recording_review::Pane,
             super::file_search::FileSearchView, super::batch_rename::BatchRenameView,
@@ -3510,6 +3511,9 @@ impl RootWindow {
         );
         #[cfg(windows)]
         route!(super::zip_extractor::ZipExtractorView, file_operations_center::FileOperationsCenterView);
+        if matches!(key.as_str(), "calendar-event-editor" | "calendar-event-details") {
+            self.schedule_hosted_utility_reset::<super::calendar_view::child::CalendarChild>(key, revision, cx);
+        }
     }
 
     fn hosted_reset_owner<T: HostedUtility>(&self, key: UtilityToolKey, cx: &App) -> Option<HostedResetOwner> {

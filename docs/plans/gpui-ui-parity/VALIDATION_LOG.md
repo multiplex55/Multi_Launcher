@@ -1,5 +1,15 @@
 # Validation log
 
+## Clipboard Modify and Calendar native reset routing
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(utility_host) | test(calendar_child)'`
+
+Two E0433 route-path errors were corrected before elevated run `52cdf653-f632-4099-8f97-93f35ba44952` passed 12/12, with 2808 skipped, exit 0. Build took 1m14s and tests took 0.691s. Log `gpui-clipboard-calendar-native-size-reset-final-verification.log`.
+
+Clipboard Modify and Calendar Event Editor/Details use shared reset routing with current dynamic child mount and key. Factory sizes are 900 × 640 and 560 × 540 respectively. Real native and other dedicated native owners remain unverified. Visual and formal acceptance remain pending.
+
+
+
 ## Utility Window Sizes Settings
 
 Initial elevated run `eb7d9bf9-f46c-4d0f-9b48-6ed07be10b63` passed 244/245, with 12277 skipped, exit 100. Build took 25m49s and tests took 16.950s. The Notes scroll index assertion was stale after adding the Settings section. The assertion was corrected. The exact assertion rerun passed 1/1, with 2819 skipped, exit 0. UUID `22bb14bb-2a97-45ae-8ee0-c02c485b823e`, build 3m00s, tests 0.234s. Log `gpui-utility-window-sizes-reset-reverification.log`. The full selection was not rerun.
