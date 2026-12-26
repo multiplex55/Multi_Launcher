@@ -189,3 +189,7 @@ Mermaid .mmd import and Convert Visual Copy use the shared visual document owner
 ## Mermaid Suggestions
 
 Mermaid Suggestions use focus handoff and one undo transaction. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)
+
+## Mermaid global Colors
+
+Mermaid global Colors use the source editing owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)

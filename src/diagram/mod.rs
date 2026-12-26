@@ -97,7 +97,11 @@ pub use visual_scene::{
     color_with_opacity, project_visual_document, project_visual_scene, seed_manual_route,
 };
 
-pub use style::{edit_mermaid_style, mermaid_source_style, EffectiveMermaidColors, MermaidColor, MermaidNodeStyle, MermaidStyle, MermaidTheme, MermaidThemeVariables};
+pub use style::{
+    edit_mermaid_style, extract_style, mermaid_source_style, apply_mermaid_color_field, mermaid_color_fields,
+    mermaid_color_values, EffectiveMermaidColors, MermaidColor, MermaidColorField, MermaidNodeStyle, MermaidStyle,
+    MermaidTheme, MermaidThemeVariables,
+};
 
 pub use layout::{DiagramLayoutError, layout_positions};
 pub use mermaid::{

@@ -1,6 +1,7 @@
 //! Bounded, source-authoritative Mermaid colors.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
+use super::rendering::DiagramFamily;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MermaidColor(pub [u8; 3]);
@@ -202,9 +203,99 @@ pub fn mermaid_source_style(source: &str) -> Result<MermaidStyle, String> {
     extract_style(source).map(|(style, _)| style).map_err(|(_, error)| error)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MermaidColorField {
+    Fill, Border, Text, Line, Background, Secondary, RootFill, RootText,
+    BranchFills, BranchText, BranchLines, GlobalEdge, TimelineCards, PieSlices,
+    GitBranches, GitHighlights, GitBranchText,
+}
+impl MermaidColorField {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Fill => "fill", Self::Border => "border", Self::Text => "text", Self::Line => "line",
+            Self::Background => "background", Self::Secondary => "secondary", Self::RootFill => "root_fill", Self::RootText => "root_text",
+            Self::BranchFills => "branch_fills", Self::BranchText => "branch_text", Self::BranchLines => "branch_lines", Self::GlobalEdge => "global_edge",
+            Self::TimelineCards => "timeline_cards", Self::PieSlices => "pie_slices", Self::GitBranches => "git_branches", Self::GitHighlights => "git_highlights", Self::GitBranchText => "git_branch_text",
+        }
+    }
+}
+
+pub fn mermaid_color_values(style: &MermaidStyle) -> BTreeMap<MermaidColorField, String> {
+    use MermaidColorField as Field;
+    let v = &style.theme_variables;
+    let color = |c: Option<MermaidColor>| c.map_or_else(String::new, |c| c.hex());
+    let list = |items: &[MermaidColor]| items.iter().map(|c| c.hex()).collect::<Vec<_>>().join(", ");
+    BTreeMap::from([
+        (Field::Fill, color(v.primary_color)), (Field::Border, color(v.primary_border_color)),
+        (Field::Text, color(v.primary_text_color)), (Field::Line, color(v.line_color)),
+        (Field::Background, color(v.background)), (Field::Secondary, color(v.secondary_color)),
+        (Field::RootFill, color(v.mindmap_root_fill)), (Field::RootText, color(v.mindmap_root_text)),
+        (Field::BranchFills, list(&v.mindmap_section_colors)), (Field::BranchText, list(&v.mindmap_section_label_colors)),
+        (Field::BranchLines, list(&v.mindmap_section_line_colors)), (Field::GlobalEdge, color(v.mindmap_edge_color)),
+        (Field::TimelineCards, list(&v.timeline_event_colors)), (Field::PieSlices, list(&v.pie_colors)),
+        (Field::GitBranches, list(&v.git_colors)), (Field::GitHighlights, list(&v.git_inv_colors)),
+        (Field::GitBranchText, list(&v.git_branch_label_colors)),
+    ])
+}
+
+pub fn apply_mermaid_color_field(style: &mut MermaidStyle, field: MermaidColorField, value: &str) -> Result<(), String> {
+    use MermaidColorField as Field;
+    let parse_color = || -> Result<Option<MermaidColor>, String> {
+        if value.trim().is_empty() { Ok(None) } else { MermaidColor::parse(value.trim()).map(Some).map_err(str::to_owned) }
+    };
+    let parse_list = || -> Result<Vec<MermaidColor>, String> {
+        if value.trim().is_empty() { return Ok(Vec::new()); }
+        let colors = value.split(',').map(|s| MermaidColor::parse(s.trim()).map_err(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+        if colors.len() > 8 { return Err("A palette can contain at most eight colors.".into()); }
+        Ok(colors)
+    };
+    let v = &mut style.theme_variables;
+    match field {
+        Field::Fill => v.primary_color = parse_color()?, Field::Border => v.primary_border_color = parse_color()?,
+        Field::Text => v.primary_text_color = parse_color()?, Field::Line => v.line_color = parse_color()?,
+        Field::Background => v.background = parse_color()?, Field::Secondary => v.secondary_color = parse_color()?,
+        Field::RootFill => v.mindmap_root_fill = parse_color()?, Field::RootText => v.mindmap_root_text = parse_color()?,
+        Field::BranchFills => v.mindmap_section_colors = parse_list()?, Field::BranchText => v.mindmap_section_label_colors = parse_list()?,
+        Field::BranchLines => v.mindmap_section_line_colors = parse_list()?, Field::GlobalEdge => v.mindmap_edge_color = parse_color()?,
+        Field::TimelineCards => v.timeline_event_colors = parse_list()?, Field::PieSlices => v.pie_colors = parse_list()?,
+        Field::GitBranches => v.git_colors = parse_list()?, Field::GitHighlights => v.git_inv_colors = parse_list()?,
+        Field::GitBranchText => v.git_branch_label_colors = parse_list()?,
+    }
+    Ok(())
+}
+
+pub fn mermaid_color_fields(family: Option<DiagramFamily>) -> &'static [(MermaidColorField, &'static str)] {
+    use MermaidColorField as Field;
+    match family {
+        Some(DiagramFamily::Mindmap) => &[(Field::RootFill,"Root fill"),(Field::RootText,"Root text"),(Field::BranchFills,"Branch fills"),(Field::BranchText,"Branch text"),(Field::BranchLines,"Branch edges"),(Field::GlobalEdge,"Global edge (overrides branch edges)")],
+        Some(DiagramFamily::EntityRelationship) => &[(Field::Secondary,"Entity header"),(Field::Background,"Body/background"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Relationship line")],
+        Some(DiagramFamily::Gantt) => &[(Field::Border,"Task and section color"),(Field::Text,"Text and axis"),(Field::Line,"Axis line"),(Field::Background,"Background")],
+        Some(DiagramFamily::Pie) => &[(Field::PieSlices,"Slice palette"),(Field::Text,"Title and legend text"),(Field::Line,"Outer stroke"),(Field::Background,"Background")],
+        Some(DiagramFamily::GitGraph) => &[(Field::GitBranches,"Branch palette"),(Field::GitHighlights,"Commit highlight palette"),(Field::GitBranchText,"Branch label text palette"),(Field::Text,"Commit and tag text"),(Field::Line,"Branch line"),(Field::Background,"Background")],
+        Some(DiagramFamily::Timeline) => &[(Field::TimelineCards,"Event card palette"),(Field::Fill,"Timeline marker"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Background,"Background")],
+        Some(DiagramFamily::UserJourney) => &[(Field::Fill,"Task cards"),(Field::GitBranches,"Section and actor palette"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Line"),(Field::Background,"Background")],
+        _ => &[(Field::Fill,"Fill"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Line"),(Field::Background,"Background")],
+    }
+}
+
 #[cfg(test)]
 mod editing_tests {
     use super::*;
+    #[test]
+    fn mermaid_color_fields_keep_stock_family_palettes_and_bound_input() {
+        assert!(mermaid_color_fields(Some(DiagramFamily::Mindmap)).iter().any(|(field, _)| *field == MermaidColorField::GlobalEdge));
+        assert!(mermaid_color_fields(Some(DiagramFamily::GitGraph)).iter().any(|(field, _)| *field == MermaidColorField::GitBranchText));
+        let mut style = MermaidStyle::default();
+        apply_mermaid_color_field(&mut style, MermaidColorField::PieSlices, "#abc, #DEF").unwrap();
+        let values = mermaid_color_values(&style);
+        assert_eq!(values[&MermaidColorField::PieSlices], "#aabbcc, #ddeeff");
+        let too_many = ["#abc"; 9].join(",");
+        assert!(apply_mermaid_color_field(&mut style, MermaidColorField::PieSlices, &too_many).is_err());
+        assert_eq!(style.theme_variables.pie_colors.len(), 2);
+        apply_mermaid_color_field(&mut style, MermaidColorField::PieSlices, " ").unwrap();
+        assert!(style.theme_variables.pie_colors.is_empty());
+    }
+
     #[test]
     fn style_edit_preserves_body_and_refuses_unknown_configuration() {
         let source = "\r\n%%{init: {\"theme\":\"dark\"}}%%\r\nflowchart TD\r\nA[\"東京\"]\r\n";

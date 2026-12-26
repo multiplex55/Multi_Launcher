@@ -14,6 +14,7 @@ mod drawio;
 mod markdown_link;
 mod preview;
 mod source_assistance;
+mod source_colors;
 mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
@@ -70,6 +71,7 @@ pub(super) struct DiagramStudio {
     drawio_export: drawio::ExportWorkflow,
     mermaid_import: Option<Rc<()>>,
     suggestion_dispatch: Rc<RefCell<source_assistance::SuggestionDispatch>>,
+    mermaid_colors: source_colors::ColorPanel,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -199,6 +201,7 @@ impl DiagramStudio {
             drawio_export: drawio::ExportWorkflow::default(),
             mermaid_import: None,
             suggestion_dispatch: Rc::default(),
+            mermaid_colors: source_colors::ColorPanel::default(),
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -330,6 +333,7 @@ impl DiagramStudio {
         self.visual.cancel_drag();
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
+        self.rebind_mermaid_colors(window, cx);
         self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
@@ -396,6 +400,11 @@ impl DiagramStudio {
         }
         if self.visual_properties_dirty(cx) {
             self.message = Some("Apply or cancel object properties before moving Diagram Studio.".into());
+            cx.notify();
+            return;
+        }
+        if !self.mermaid_colors_rehost_ready(cx) {
+            self.message = Some("Finish editing the color before moving Diagram Studio.".into());
             cx.notify();
             return;
         }
@@ -539,6 +548,7 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
+            self.mermaid_colors.clear_document();
             self.drawio_export.retire();
             self.retire_visual_assets(cx);
             self.visual.reset_for_document();
@@ -627,7 +637,9 @@ impl DiagramStudio {
         cx: &mut Context<Self>,
     ) {
         if self.inline_label_key(event, window, cx) { return; }
-        if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx) {
+        if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
+            || self.mermaid_color_focused(window, cx)
+        {
             return;
         }
         let source = self.source.read(cx);
@@ -929,6 +941,7 @@ fn accept_prepared_mermaid_import(
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_drawio_export(cx);
+        self.refresh_mermaid_colors(window, cx);
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -1099,7 +1112,8 @@ impl Render for DiagramStudio {
                     .min_h_0()
                     .child(Label::new("Source"))
                     .child(self.source_suggestions(locked, cx))
-                    .child(Textarea::new(&self.source).disabled(locked).h_full()),
+                    .child(self.mermaid_colors_panel(locked, cx))
+                    .child(div().flex_1().min_h_0().child(Textarea::new(&self.source).disabled(locked).h_full())),
             );
         }
         if is_mermaid && self.mode != ViewMode::Source {
@@ -1113,6 +1127,7 @@ impl Render for DiagramStudio {
                     .min_h_0()
                     .track_focus(&self.preview_focus)
                     .child(Label::new("Visual"))
+                    .when(self.mode == ViewMode::Visual, |pane| pane.child(self.mermaid_colors_panel(locked, cx)))
                     .when(self.preview.pending(), |pane| {
                         pane.child(Label::new("Rendering preview…"))
                     })

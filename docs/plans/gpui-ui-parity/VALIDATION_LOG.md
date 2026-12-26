@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid global Colors and Gesture Base Convert Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::style) | test(source_colors) | test(gesture_query) | test(base_convert_search) | test(external_launch) | test(clipboard_modify) | test(utility_host)'`
+
+Two builds exited 101. Test AppContext alias and utility-host method visibility were corrected. Final elevated run `c03971ba-e86d-479f-938e-2fa1dd83b4b0` passed 641/641, with 11721 skipped, exit 0. Build took 19m32s and tests took 54.061s. Log `gpui-mermaid-colors-gesture-base-convert-final-verification.log`.
+
+Native, visual, injected clipboard and formal acceptance remain pending.
+
+
+
 ## Mermaid Suggestions and Gesture Unit Convert Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_assistance) | test(gesture_query) | test(unit_convert_search) | test(external_launch) | test(clipboard_modify)'`

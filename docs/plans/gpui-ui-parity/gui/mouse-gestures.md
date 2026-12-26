@@ -110,3 +110,7 @@ Gesture Calculator scalar Copy guards the stamped writer and preserves stock his
 ## Gesture Unit Convert Copy
 
 Gesture Unit Convert Copy uses checked stamped writes with a strict prompt guard. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)
+
+## Gesture Base Convert Copy
+
+Gesture Base Convert Copy uses checked clipboard authority. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid global Colors and Gesture Base Convert Copy
+
+Mermaid global Colors and Gesture Base Convert Copy are implemented. Focused verification passed 641/641. Native, visual, injected clipboard and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-global-colors-and-gesture-base-convert-copy)
+
 ## Mermaid Suggestions and Gesture Unit Convert Copy
 
 Mermaid Suggestions and Gesture Unit Convert Copy are implemented. Focused verification passed 627/627. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)

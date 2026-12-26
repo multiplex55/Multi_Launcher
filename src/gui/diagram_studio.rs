@@ -39,6 +39,7 @@ use crate::diagram::{
     ResolvedExportDestination, StagedDiagramExport, resolve_export_destination,
     same_export_destination, visual_export_warning_summary, stage_resolved_visual_image,
 };
+use crate::diagram::MermaidColorField;
 use eframe::egui;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -429,23 +430,6 @@ struct PropertyDraft {
     target: DiagramElement,
     basis_revision: u64,
     fields: PropertyFields,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum MermaidColorField {
-    Fill, Border, Text, Line, Background, Secondary, RootFill, RootText,
-    BranchFills, BranchText, BranchLines, GlobalEdge, TimelineCards, PieSlices,
-    GitBranches, GitHighlights, GitBranchText,
-}
-impl MermaidColorField {
-    fn slug(self) -> &'static str {
-        match self {
-            Self::Fill => "fill", Self::Border => "border", Self::Text => "text", Self::Line => "line",
-            Self::Background => "background", Self::Secondary => "secondary", Self::RootFill => "root_fill", Self::RootText => "root_text",
-            Self::BranchFills => "branch_fills", Self::BranchText => "branch_text", Self::BranchLines => "branch_lines", Self::GlobalEdge => "global_edge",
-            Self::TimelineCards => "timeline_cards", Self::PieSlices => "pie_slices", Self::GitBranches => "git_branches", Self::GitHighlights => "git_highlights", Self::GitBranchText => "git_branch_text",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -13525,50 +13509,10 @@ fn char_index_to_byte(source: &str, character_index: usize) -> usize {
 }
 
 fn color_draft_for(source: &str, document: &RenderDocumentIdentity, revision: u64, family: Option<DiagramFamily>) -> Result<MermaidColorDraft, String> {
-    use MermaidColorField as Field;
     let style = crate::diagram::mermaid_source_style(source)?;
     crate::diagram::edit_mermaid_style(source, &style)?;
-    let v = &style.theme_variables;
-    let color = |c: Option<crate::diagram::MermaidColor>| c.map_or_else(String::new, |c| c.hex());
-    let list = |items: &[crate::diagram::MermaidColor]| items.iter().map(|c| c.hex()).collect::<Vec<_>>().join(", ");
-    let values = BTreeMap::from([
-        (Field::Fill, color(v.primary_color)), (Field::Border, color(v.primary_border_color)),
-        (Field::Text, color(v.primary_text_color)), (Field::Line, color(v.line_color)),
-        (Field::Background, color(v.background)), (Field::Secondary, color(v.secondary_color)),
-        (Field::RootFill, color(v.mindmap_root_fill)), (Field::RootText, color(v.mindmap_root_text)),
-        (Field::BranchFills, list(&v.mindmap_section_colors)), (Field::BranchText, list(&v.mindmap_section_label_colors)),
-        (Field::BranchLines, list(&v.mindmap_section_line_colors)), (Field::GlobalEdge, color(v.mindmap_edge_color)),
-        (Field::TimelineCards, list(&v.timeline_event_colors)), (Field::PieSlices, list(&v.pie_colors)),
-        (Field::GitBranches, list(&v.git_colors)), (Field::GitHighlights, list(&v.git_inv_colors)),
-        (Field::GitBranchText, list(&v.git_branch_label_colors)),
-    ]);
+    let values = crate::diagram::mermaid_color_values(&style);
     Ok(MermaidColorDraft { document: document.clone(), revision, family, style, values })
-}
-
-fn apply_color_field(style: &mut crate::diagram::MermaidStyle, field: MermaidColorField, value: &str) -> Result<(), String> {
-    use MermaidColorField as Field;
-    let parse_color = || -> Result<Option<crate::diagram::MermaidColor>, String> {
-        if value.trim().is_empty() { Ok(None) } else { crate::diagram::MermaidColor::parse(value.trim()).map(Some).map_err(str::to_owned) }
-    };
-    let parse_list = || -> Result<Vec<crate::diagram::MermaidColor>, String> {
-        if value.trim().is_empty() { return Ok(Vec::new()); }
-        let colors = value.split(',').map(|s| crate::diagram::MermaidColor::parse(s.trim()).map_err(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-        if colors.len() > 8 { return Err("A palette can contain at most eight colors.".into()); }
-        Ok(colors)
-    };
-    let v = &mut style.theme_variables;
-    match field {
-        Field::Fill => v.primary_color = parse_color()?, Field::Border => v.primary_border_color = parse_color()?,
-        Field::Text => v.primary_text_color = parse_color()?, Field::Line => v.line_color = parse_color()?,
-        Field::Background => v.background = parse_color()?, Field::Secondary => v.secondary_color = parse_color()?,
-        Field::RootFill => v.mindmap_root_fill = parse_color()?, Field::RootText => v.mindmap_root_text = parse_color()?,
-        Field::BranchFills => v.mindmap_section_colors = parse_list()?, Field::BranchText => v.mindmap_section_label_colors = parse_list()?,
-        Field::BranchLines => v.mindmap_section_line_colors = parse_list()?, Field::GlobalEdge => v.mindmap_edge_color = parse_color()?,
-        Field::TimelineCards => v.timeline_event_colors = parse_list()?, Field::PieSlices => v.pie_colors = parse_list()?,
-        Field::GitBranches => v.git_colors = parse_list()?, Field::GitHighlights => v.git_inv_colors = parse_list()?,
-        Field::GitBranchText => v.git_branch_label_colors = parse_list()?,
-    }
-    Ok(())
 }
 
 fn draw_mermaid_colors(
@@ -13585,7 +13529,6 @@ fn draw_mermaid_colors(
     #[cfg(test)] test_action_rects: &mut Vec<(String, egui::Rect, egui::Rect)>,
     #[cfg(test)] test_action_focus_ids: &mut Vec<(String, egui::Id)>,
 ) -> Option<MermaidColorDraft> {
-    use MermaidColorField as Field;
     let mut draft = match prior
         .as_ref()
         .filter(|d| d.document == *document && d.family == family)
@@ -13631,16 +13574,7 @@ fn draw_mermaid_colors(
                 });
             diagram_panel_target(jump_scope, ui, &preset.response, "colors/preset", "Color preset", super::jump_mode::TargetKind::ComboBox, jump_order);
             ui.weak("Hex colors: #RGB or #RRGGBB. Blank inherits. Explicit colors override the preset. Palettes: comma-separated, up to eight.");
-            let fields: &[(Field, &str)] = match family {
-                Some(DiagramFamily::Mindmap) => &[(Field::RootFill,"Root fill"),(Field::RootText,"Root text"),(Field::BranchFills,"Branch fills"),(Field::BranchText,"Branch text"),(Field::BranchLines,"Branch edges"),(Field::GlobalEdge,"Global edge (overrides branch edges)")],
-                Some(DiagramFamily::EntityRelationship) => &[(Field::Secondary,"Entity header"),(Field::Background,"Body/background"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Relationship line")],
-                Some(DiagramFamily::Gantt) => &[(Field::Border,"Task and section color"),(Field::Text,"Text and axis"),(Field::Line,"Axis line"),(Field::Background,"Background")],
-                Some(DiagramFamily::Pie) => &[(Field::PieSlices,"Slice palette"),(Field::Text,"Title and legend text"),(Field::Line,"Outer stroke"),(Field::Background,"Background")],
-                Some(DiagramFamily::GitGraph) => &[(Field::GitBranches,"Branch palette"),(Field::GitHighlights,"Commit highlight palette"),(Field::GitBranchText,"Branch label text palette"),(Field::Text,"Commit and tag text"),(Field::Line,"Branch line"),(Field::Background,"Background")],
-                Some(DiagramFamily::Timeline) => &[(Field::TimelineCards,"Event card palette"),(Field::Fill,"Timeline marker"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Background,"Background")],
-                Some(DiagramFamily::UserJourney) => &[(Field::Fill,"Task cards"),(Field::GitBranches,"Section and actor palette"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Line"),(Field::Background,"Background")],
-                _ => &[(Field::Fill,"Fill"),(Field::Border,"Border"),(Field::Text,"Text"),(Field::Line,"Line"),(Field::Background,"Background")],
-            };
+            let fields = crate::diagram::mermaid_color_fields(family);
             for &(field, label) in fields {
                 if let Some(value) = draft.values.get_mut(&field) {
                     ui.horizontal_wrapped(|ui| {
@@ -13652,7 +13586,7 @@ fn draw_mermaid_colors(
                 }
             }
             let mut style = draft.style.clone();
-            let error = fields.iter().find_map(|(field, _)| draft.values.get(field).and_then(|value| apply_color_field(&mut style, *field, value).err()));
+            let error = fields.iter().find_map(|(field, _)| draft.values.get(field).and_then(|value| crate::diagram::apply_mermaid_color_field(&mut style, *field, value).err()));
             if let Some(error) = &error { ui.colored_label(egui::Color32::from_rgb(190, 65, 45), error); }
             ui.horizontal(|ui| {
                 let apply = ui.add_enabled(error.is_none(), egui::Button::new("Apply colors"));

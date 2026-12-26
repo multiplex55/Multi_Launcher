@@ -239,6 +239,7 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     }
     fn transfer_source_current(&self, _: &RootWindow, _: &Window, _: &App, _: bool) -> bool { true }
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
+    fn editor_rehost_ready(&self, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
     fn popout_error(&self) -> Option<String> { None }
     fn accept_dock_visibility_revision(&mut self, _: u64) {}
@@ -1730,6 +1731,7 @@ impl HostedUtility for DiagramStudio {
         })
     }
     fn transfer_requires_activation(&self) -> bool { self.opening_origin.is_some() }
+    fn editor_rehost_ready(&self, cx: &App) -> bool { self.mermaid_colors_rehost_ready(cx) }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.opening_origin.as_ref().is_none_or(|origin| {
             origin.current(cx) && self.popout && self.native.is_some_and(|native| {
@@ -4717,6 +4719,9 @@ impl RootWindow {
                         {
                             return Err("utility mount changed".to_owned());
                         }
+                        if !view.editor_rehost_ready(cx) {
+                            return Err("Finish editing before moving this utility.".into());
+                        }
                         let native = checked_native_window(window_ref)?;
                         if cfg!(windows) && native.is_none() {
                             return Err("utility window has no checked native handle".to_owned());
@@ -5011,7 +5016,10 @@ impl RootWindow {
                     displayed = hosted_source_current(&root, &workspace, activation_source, cx);
                 }
                 if displayed {
-                    displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
+                    displayed = root.update(cx, |root, cx| {
+                        let view = workspace.read(cx);
+                        view.editor_rehost_ready(cx) && view.transfer_commit_current(root, cx)
+                    }).unwrap_or(false);
                     if !displayed && requires_checked_native_host(T::KIND) {
                         native_popup_error = Some(format!("The launcher or destination changed before {} could complete Pop Out.", T::TITLE));
                     }
@@ -5171,6 +5179,10 @@ impl RootWindow {
                         {
                             return None;
                         }
+                        if !view.editor_rehost_ready(cx) {
+                            view.set_error(Some("Finish editing before moving this utility.".into()));
+                            return None;
+                        }
                         view.replace(root_window, root_native, window, cx);
                         view.set_popout(false);
                         let destination = view.receipt();
@@ -5265,6 +5277,7 @@ impl RootWindow {
                     let revision = accepted.load(Ordering::Acquire);
                     let accepted = revision != 0
                         && mount.is_current()
+                        && cx.update(|app| workspace.read(app).editor_rehost_ready(app))
                         && root_native.is_some_and(|native| {
                             super::json_utility::native_host_current(
                                 &visibility,
