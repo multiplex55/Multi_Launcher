@@ -1,4 +1,5 @@
 use super::*;
+use utility_host::{MacroChildKind, MacroGeometry};
 use multi_launcher::mkmacro::{
     MkWindowMatcher, validation::validate_window_matcher, windows::WindowCandidate,
 };
@@ -7,14 +8,17 @@ mod launcher;
 mod screen;
 pub(super) use screen::{pointed_identity, selected_candidate};
 
-const WIDTH: f32 = 720.;
-const HEIGHT: f32 = 600.;
 const TITLE_HEIGHT: f32 = 43.;
 const KEY: FloatingWindowKey = FloatingWindowKey::MkMacroWindowPicker;
-const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: WIDTH,
-    height: HEIGHT,
-};
+fn picker_default(kind: MacroChildKind, viewport: Option<AppliedWindowSize>) -> PreferredWindowSize {
+    let (width, mut height) = kind.sizes().0;
+    // Stock Launcher Picker specifies only width and fills the remaining
+    // vertical space with its non-shrinking results scroll area.
+    if kind == MacroChildKind::LauncherPicker && let Some(viewport) = viewport {
+        height = viewport.height.clamp(MIN_SIZE.height, MAX_SIZE.height);
+    }
+    PreferredWindowSize { width, height }
+}
 const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 320.,
     height: 240.,
@@ -157,6 +161,17 @@ mod window_slot_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mkmacro_launcher_picker_attached_width_uses_available_height_without_changing_native_defaults() {
+        use super::{AppliedWindowSize, MacroChildKind, picker_default};
+        let viewport = Some(AppliedWindowSize { width: 1516., height: 870. });
+        let launcher = picker_default(MacroChildKind::LauncherPicker, viewport);
+        let window = picker_default(MacroChildKind::WindowPicker, viewport);
+        assert_eq!((launcher.width, launcher.height), (680., 870.));
+        assert_eq!((window.width, window.height), (720., 600.));
+        assert_eq!(MacroChildKind::LauncherPicker.sizes().0, (680., 600.));
+    }
+
+    #[::core::prelude::v1::test]
     fn picker_rejects_retired_and_rehosted_native_mounts() {
         use super::{picker_mount_current, utility_mount::MountOwner};
         let owner = MountOwner::default();
@@ -251,6 +266,7 @@ pub(super) struct Picker {
     resize_focus: FocusHandle,
     window_owner: utility_mount::MountOwner,
     window_mount: utility_mount::MountReceipt,
+    geometry: Option<MacroGeometry>,
     collapsed: bool,
     focus_pending: bool,
     focus_index: Option<usize>,
@@ -460,6 +476,7 @@ impl Pane {
             title_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             window_mount: window_owner.attach(),
+            geometry: None,
             window_owner,
             collapsed: false,
             focus_pending: true,
@@ -499,6 +516,13 @@ impl Pane {
 }
 
 impl Picker {
+    fn geometry_kind(&self) -> MacroChildKind {
+        match self.destination.slot {
+            Slot::Launcher(_) => MacroChildKind::LauncherPicker,
+            _ => MacroChildKind::WindowPicker,
+        }
+    }
+
     fn title(&self) -> &'static str {
         match self.destination.slot {
             Slot::Launcher(_) => "Choose Launcher Action",
@@ -544,6 +568,7 @@ impl Picker {
             return;
         }
         self.transition = true;
+        MacroGeometry::retire(&mut self.geometry, self.root.clone(), cx);
         let host = self.host;
         let popout = self.popout;
         let root = self.root.clone();
@@ -731,6 +756,7 @@ impl Picker {
             {
                 return;
             }
+            let _ = picker.update(app, |view, cx| MacroGeometry::retire(&mut view.geometry, view.root.clone(), cx));
             let apply = |window: &mut Window, app: &mut App| {
                 parent.update(app, |pane, cx| {
                     let Some(view) = pane
@@ -885,6 +911,7 @@ impl Picker {
                 })
                 .map_err(|_| format!("Could not transfer the {} input.", self.title()))?;
         }
+        MacroGeometry::retire(&mut self.geometry, self.root.clone(), cx);
         self.input = targets;
         self.observe_inputs(cx);
         self.host = window.window_handle();
@@ -939,8 +966,10 @@ impl Picker {
                     });
                 }
             } else {
+                let kind = picker.read(app).geometry_kind();
+                let (width, height) = kind.sizes().0;
                 let options = WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(size(px(WIDTH), px(HEIGHT)), app)),
+                    window_bounds: Some(WindowBounds::centered(size(px(width), px(height)), app)),
                     window_min_size: Some(size(px(320.), px(240.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some(format!("{caption} — 1").into()),
@@ -962,9 +991,22 @@ impl Picker {
                             })
                             .unwrap_or(true)
                     });
-                    body.update(app, |picker, cx| match picker.transfer_inputs(window, cx) {
-                        Ok(()) => picker.popout = true,
-                        Err(error) => picker.error = Some(error),
+                    body.update(app, |picker, cx| {
+                        let result = (|| -> Result<(), String> {
+                            let native = checked_native_window(window)?.ok_or("Missing Macro picker window.")?;
+                            let root = picker.root.upgrade().ok_or("The launcher has closed.")?;
+                            if !picker.parent_current(cx.entity_id(), cx) || picker.geometry_kind() != kind {
+                                return Err("The Macro picker owner changed.".into());
+                            }
+                            picker.transfer_inputs(window, cx)?;
+                            picker.popout = true;
+                            match MacroGeometry::attach(root.read(cx), kind, native, picker.window_mount.clone(), picker.destination.mount.clone()) {
+                                Ok(geometry) => picker.geometry = Some(geometry),
+                                Err(error) => tracing::warn!(%error, "could not observe Macro picker geometry"),
+                            }
+                            Ok(())
+                        })();
+                        if let Err(error) = result { picker.error = Some(error); }
                     });
                     body
                 });
@@ -1419,6 +1461,27 @@ impl Picker {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn mkmacro_picker_geometry<'a>(
+        &self, kind: MacroChildKind, app: &'a App,
+    ) -> Option<(&'a MacroGeometry, AnyWindowHandle)> {
+        let pane = self.mkmacro_child(EDITOR_KEY, app)?;
+        let picker = pane.read(app).window_picker.as_ref()?;
+        let view = picker.read(app);
+        let geometry = view.geometry.as_ref()?;
+        (view.popout && !view.transition && view.geometry_kind() == kind
+            && view.parent_current(picker.entity_id(), app)
+            && geometry.current(kind, &view.destination.mount, &view.window_mount))
+            .then_some((geometry, view.host))
+    }
+
+    pub(in crate::gpui_frontend) fn with_mkmacro_picker_geometry<R>(
+        &self, kind: MacroChildKind, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        let picker = self.mkmacro_child(EDITOR_KEY, cx)?.read(cx).window_picker.clone()?;
+        if picker.read(cx).geometry_kind() != kind { return None; }
+        Some(picker.update(cx, |view, _| f(&mut view.geometry)))
+    }
+
     fn attached_mkmacro_picker(&self, app: &App) -> Option<(Entity<Picker>, MountIdentity)> {
         let pane = self.mkmacro_child(EDITOR_KEY, app)?;
         let picker = pane.read(app).window_picker.clone()?;
@@ -1469,7 +1532,10 @@ impl RootWindow {
         (
             MIN_SIZE,
             MAX_SIZE,
-            self.floating_workspace.preferred_size(KEY, DEFAULT_SIZE),
+            self.floating_workspace.preferred_size(KEY, picker_default(
+                self.mkmacro_picker_size_kind.unwrap_or(MacroChildKind::WindowPicker),
+                self.floating_workspace.client_viewport_for(KEY),
+            )),
         )
     }
 
@@ -1484,13 +1550,20 @@ impl RootWindow {
             return None;
         };
         let workspace_origin = self.root_scroll.bounds().origin;
-        let workspace = &mut self.floating_workspace;
-        if !workspace.is_mounted(KEY, mount) {
-            workspace.mount(KEY, mount);
+        let kind = picker.read(cx).geometry_kind();
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+            // The two stock pickers share a presentation slot, never a size.
+            if self.mkmacro_picker_size_kind != Some(kind) {
+                self.floating_workspace.reset_preferred_size(KEY);
+                self.mkmacro_picker_size_kind = Some(kind);
+            }
+            self.seed_macro_child_size(KEY, kind);
         }
+        let workspace = &mut self.floating_workspace;
         let collapsed = picker.read(cx).collapsed;
         let caption = picker.read(cx).title();
-        let preferred = workspace.preferred_size(KEY, DEFAULT_SIZE);
+        let preferred = workspace.preferred_size(KEY, picker_default(kind, workspace.client_viewport_for(KEY)));
         let fitted = workspace.fit_client_window_with_compact_title(
             KEY,
             preferred,

@@ -5,6 +5,8 @@ use super::*;
 mod controls;
 #[path = "note_editor_print_host.rs"]
 mod host;
+#[path = "note_editor_print_geometry.rs"]
+mod geometry;
 #[path = "note_editor_print_parent.rs"]
 mod parent;
 #[path = "note_editor_print_pdf.rs"]
@@ -57,6 +59,7 @@ impl Presentation {
 }
 
 pub(in crate::gpui_frontend) struct PreviewHost {
+    geometry: Option<geometry::PrintGeometry>,
     presentation: Presentation,
     generation: u64,
     pub(in crate::gpui_frontend) view: Entity<PrintPreview>,

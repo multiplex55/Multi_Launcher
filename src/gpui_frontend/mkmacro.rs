@@ -1109,12 +1109,13 @@ impl Manager {
         &mut self,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.marker_menu.dismiss();
         self.host = host;
         self.native = native;
-        self.mount = self.owner.attach();
+        let previous = std::mem::replace(&mut self.mount, self.owner.attach());
+        self.find.rebind_geometry_parent(&previous, &self.mount, cx);
     }
 
     pub(super) fn retire(&mut self) {

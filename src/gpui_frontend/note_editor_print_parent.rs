@@ -51,6 +51,17 @@ macro_rules! update_parent {
 }
 
 impl PrintParent {
+    pub(super) fn with_host_mut<R>(&self, app: &mut App, f: impl FnOnce(&mut PreviewHost) -> R) -> Option<R> {
+        update_parent!(self, app, |parent, _cx| parent.print_slot().as_mut().map(f)).ok().flatten()
+    }
+
+    pub(super) fn id(&self) -> Option<gpui::EntityId> {
+        match self {
+            Self::Note(view) => Some(view.upgrade()?.entity_id()),
+            Self::Studio(view) => Some(view.upgrade()?.entity_id()),
+        }
+    }
+
     pub(super) fn read<R>(
         &self,
         app: &App,

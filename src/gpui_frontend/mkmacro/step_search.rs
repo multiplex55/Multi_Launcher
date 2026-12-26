@@ -1,5 +1,6 @@
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use utility_host::{MacroChildKind, MacroGeometry};
 
 mod floating;
 mod replacement;
@@ -73,6 +74,21 @@ fn next_match(indices: &[usize], primary: Option<usize>, forward: bool) -> Optio
 }
 
 impl Find {
+    pub(super) fn rebind_geometry_parent(
+        &self, previous: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
+        cx: &mut Context<Manager>,
+    ) {
+        let Some(pane) = self.pane.as_ref() else { return; };
+        let manager = cx.entity_id();
+        pane.update(cx, |pane, _| {
+            if pane.native && pane.manager.upgrade().is_some_and(|owner| owner.entity_id() == manager)
+                && let Some(geometry) = &mut pane.geometry
+            {
+                geometry.rebind_step_search_parent(previous, current, &pane.window_mount);
+            }
+        });
+    }
+
     fn matches(
         &self,
         draft: &diagnostics::Draft,
@@ -216,6 +232,7 @@ pub(super) struct Pane {
     host: AnyWindowHandle,
     window_owner: utility_mount::MountOwner,
     window_mount: utility_mount::MountReceipt,
+    geometry: Option<MacroGeometry>,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
     collapsed: bool,
@@ -259,6 +276,7 @@ impl Pane {
             attached_host,
             host: window.window_handle(),
             window_mount: window_owner.attach(),
+            geometry: None,
             window_owner,
             title_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -328,6 +346,7 @@ impl Pane {
             self.host = window.window_handle();
             self.observe(cx);
         }
+        MacroGeometry::retire(&mut self.geometry, self.root.clone(), cx);
         self.native = native;
         self.window_mount = self.window_owner.attach();
         self.transitioning = false;
@@ -487,6 +506,9 @@ impl Pane {
             let parent = manager.update(app, |view, cx| {
                 if !view.find.has_pane(id) {
                     return None;
+                }
+                if let Some(child) = view.find.pane.as_ref() {
+                    child.update(cx, |child, cx| MacroGeometry::retire(&mut child.geometry, child.root.clone(), cx));
                 }
                 view.find.retained_query = query;
                 view.find.retained_replacement = replacement;
@@ -738,7 +760,7 @@ fn reveal_find(
             if let Some((current, mount)) = root.attached_mkmacro_find(cx)
                 && current.entity_id() == pane.entity_id()
             {
-                root.floating_workspace.mount(KEY, mount);
+                root.mount_mkmacro_find(mount);
                 root.floating_workspace.raise(KEY);
                 cx.notify();
             }
@@ -781,6 +803,33 @@ fn find_foreground_current(foreground: Option<NativeWindow>) -> bool {
 }
 
 
+impl RootWindow {
+    fn mount_mkmacro_find(&mut self, mount: MountIdentity) {
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+            self.seed_macro_child_size(KEY, MacroChildKind::StepSearch);
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_find_geometry<'a>(&self, app: &'a App) -> Option<(&'a MacroGeometry, AnyWindowHandle)> {
+        let manager = self.mkmacro.as_ref()?;
+        let parent = manager.read(app);
+        let pane = parent.find.pane.as_ref()?.read(app);
+        let geometry = pane.geometry.as_ref()?;
+        (parent.open && !parent.rehosting && pane.native && !pane.transitioning
+            && pane.manager.upgrade()?.entity_id() == manager.entity_id()
+            && geometry.current(MacroChildKind::StepSearch, &parent.mount, &pane.window_mount))
+            .then_some((geometry, pane.host))
+    }
+
+    pub(in crate::gpui_frontend) fn with_mkmacro_find_geometry<R>(
+        &self, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        let pane = self.mkmacro.as_ref()?.read(cx).find.pane.clone()?;
+        Some(pane.update(cx, |pane, _| f(&mut pane.geometry)))
+    }
+}
+
 fn open_native(pane: &Entity<Pane>, app: &mut App) -> Result<(), String> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(WIDTH), px(HEIGHT)), app)),
@@ -796,7 +845,22 @@ fn open_native(pane: &Entity<Pane>, app: &mut App) -> Result<(), String> {
     let opening_failure = failure.clone();
     let opened = gpui_kit::open_window(options, app, move |window, app| {
         view.update(app, |pane, cx| {
-            *opening_failure.borrow_mut() = pane.adopt(true, window, cx).err();
+            let result = (|| -> Result<(), String> {
+                let native = checked_native_window(window)?.ok_or("Missing Step Search window.")?;
+                let root = pane.root.upgrade().ok_or("The launcher has closed.")?;
+                let manager = pane.manager.upgrade().ok_or("The macro manager has closed.")?;
+                let parent = manager.read(cx).mount.clone();
+                if !parent.is_current() || !manager.read(cx).find.has_pane(cx.entity_id()) {
+                    return Err("The Step Search owner changed.".into());
+                }
+                pane.adopt(true, window, cx)?;
+                match MacroGeometry::attach(root.read(cx), MacroChildKind::StepSearch, native, pane.window_mount.clone(), parent) {
+                    Ok(geometry) => pane.geometry = Some(geometry),
+                    Err(error) => tracing::warn!(%error, "could not observe Step Search geometry"),
+                }
+                Ok(())
+            })();
+            *opening_failure.borrow_mut() = result.err();
         });
         if opening_failure.borrow().is_none() {
             window.set_window_title("Step Search");
@@ -1337,7 +1401,7 @@ impl Manager {
             if matches!(opened, Some(Ok(()))) {
                 let _ = root.update(app, |root, cx| {
                     if let Some((_, mount)) = root.attached_mkmacro_find(cx) {
-                        root.floating_workspace.mount(KEY, mount);
+                        root.mount_mkmacro_find(mount);
                         root.floating_workspace.raise(KEY);
                     }
                     cx.notify();
@@ -1358,6 +1422,7 @@ impl Manager {
     pub(super) fn retire_find(&mut self, cx: &mut Context<Self>) {
         self.find.reveal = None;
         if let Some(pane) = self.find.pane.take() {
+            pane.update(cx, |pane, cx| MacroGeometry::retire(&mut pane.geometry, pane.root.clone(), cx));
             let state = pane.read(cx);
             self.find.retained_query = state.query.read(cx).value().to_string();
             self.find.retained_replacement = state.replacement.input.read(cx).value().to_string();

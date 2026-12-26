@@ -139,6 +139,10 @@ pub(super) struct ShellGeometry {
     pending_reset: Option<UtilitySizeRevision>,
 }
 impl ShellGeometry {
+    pub(super) fn pending_reset_revision(&self) -> Option<UtilitySizeRevision> {
+        self.pending_reset
+    }
+
     pub(super) fn take_ready_reset(&mut self) -> Option<UtilitySizeRevision> {
         take_ready_hosted_reset(&mut self.pending_reset, self._binding.gesture_active())
     }
@@ -247,6 +251,7 @@ pub(super) enum DedicatedResetHost {
     Xml,
     CalculationPad,
     CalculationPadChild(PadChildKind),
+    MacroChild(MacroChildKind),
     FilePreview,
     GestureBinding,
     GesturePicker,
@@ -259,6 +264,7 @@ impl DedicatedResetHost {
             Self::Xml => "xml-toolkit",
             Self::CalculationPad => "calculation-pad",
             Self::CalculationPadChild(child) => child.key(),
+            Self::MacroChild(child) => child.key(),
             Self::FilePreview => "file-preview",
             Self::GestureBinding => "gesture-binding-editor",
             Self::GesturePicker => "gesture-settings-window-picker",
@@ -288,6 +294,101 @@ impl PadChildKind {
                 PreferredWindowSize { width: 320.0, height: 240.0 },
             ),
             Self::Reference => (super::calculation_pad::reference::DEFAULT_SIZE, super::calculation_pad::reference::MIN_SIZE),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MacroChildKind { StepSearch, WindowPicker, LauncherPicker }
+
+impl MacroChildKind {
+    const ALL: [Self; 3] = [Self::StepSearch, Self::WindowPicker, Self::LauncherPicker];
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::StepSearch => "mkmacro-step-search",
+            Self::WindowPicker => "mkmacro-window-picker",
+            Self::LauncherPicker => "mkmacro-launcher-picker",
+        }
+    }
+
+    pub(super) fn sizes(self) -> ((f32, f32), (f32, f32)) {
+        match self {
+            Self::StepSearch => ((820., 540.), (320., 220.)),
+            Self::WindowPicker => ((720., 600.), (320., 240.)),
+            Self::LauncherPicker => ((680., 600.), (320., 240.)),
+        }
+    }
+}
+
+pub(super) struct MacroGeometry {
+    shell: ShellGeometry,
+    kind: MacroChildKind,
+    parent: utility_mount::MountReceipt,
+    store: Arc<Mutex<UtilitySizeStore>>,
+}
+
+fn rebind_step_search_mount(
+    bound: &mut utility_mount::MountReceipt, previous: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt, pending: &mut Option<UtilitySizeRevision>,
+) {
+    if bound.matches(previous) && previous.owner_identity() == current.owner_identity()
+        && current.is_current() && !previous.matches(current)
+    {
+        // Preserve the child's observer and any completed user resize. Only
+        // the deferred reset belonged to the former Manager mount.
+        *pending = None;
+        *bound = current.clone();
+    }
+}
+
+impl MacroGeometry {
+    pub(super) fn rebind_step_search_parent(
+        &mut self, previous: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
+        child: &utility_mount::MountReceipt,
+    ) {
+        if self.kind == MacroChildKind::StepSearch && child.is_current() && self.shell.receipt.matches(child) {
+            rebind_step_search_mount(&mut self.parent, previous, current, &mut self.shell.pending_reset);
+        }
+    }
+
+    pub(super) fn attach(
+        root: &RootWindow, kind: MacroChildKind, native: NativeWindow,
+        mount: utility_mount::MountReceipt, parent: utility_mount::MountReceipt,
+    ) -> Result<Self, String> {
+        let key = UtilityToolKey::parse(kind.key()).map_err(|_| "Unregistered Macro window size.")?;
+        let target = checked_geometry_target(native).ok_or("Invalid Macro window target.")?;
+        let saved = {
+            let mut store = root.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.effective_native_geometry(key)
+        };
+        let minimum = kind.sizes().1;
+        if let Some(saved) = saved
+            && let Err(error) = restore_native_window_geometry(target, Some(saved), (minimum.0 as i32, minimum.1 as i32), 1.)
+        {
+            tracing::warn!(%error, utility = kind.key(), "could not restore Macro child geometry");
+        }
+        let shell = ShellGeometry::attach(native, key, mount, root.hash_geometry_sequence.clone(), root.hash_wake_signal.clone())?;
+        Ok(Self { shell, kind, parent, store: root.utility_size_store.clone() })
+    }
+
+    pub(super) fn current(&self, kind: MacroChildKind, parent: &utility_mount::MountReceipt, mount: &utility_mount::MountReceipt) -> bool {
+        self.kind == kind && self.parent.is_current() && self.parent.matches(parent)
+            && self.shell.receipt.is_current() && self.shell.receipt.matches(mount)
+    }
+
+    fn save(&self) -> bool {
+        self.shell.take().is_some_and(|sample| save_child_geometry(
+            &self.store, self.kind.key(), self.kind.sizes().0, self.shell.native, sample,
+        ))
+    }
+
+    pub(super) fn retire<T: 'static>(slot: &mut Option<Self>, root: WeakEntity<RootWindow>, cx: &mut Context<T>) {
+        if let Some(geometry) = slot.take() && geometry.save() {
+            cx.defer(move |app| {
+                let _ = root.update(app, |root, cx| root.start_utility_size_ack_poll(cx));
+            });
         }
     }
 }
@@ -352,12 +453,19 @@ fn save_pad_child_geometry(
     store: &Mutex<UtilitySizeStore>, kind: PadChildKind, native: NativeWindow,
     (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>),
 ) -> bool {
-    let Ok(key) = UtilityToolKey::parse(kind.key()) else { return false; };
+    let client = kind.native_sizes().0;
+    save_child_geometry(store, kind.key(), (client.width, client.height), native, (sample, factory))
+}
+
+fn save_child_geometry(
+    store: &Mutex<UtilitySizeStore>, tool: &'static str, client: (f32, f32), native: NativeWindow,
+    (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>),
+) -> bool {
+    let Ok(key) = UtilityToolKey::parse(tool) else { return false; };
     let result = {
         let mut store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let client = kind.native_sizes().0;
         let factory = if store.native_reset_size_is_current(key) {
-            reset_factory_outer_size(native, (client.width, client.height))
+            reset_factory_outer_size(native, client)
         } else {
             store.effective_native_geometry(key).is_none().then_some(factory).flatten()
         };
@@ -366,7 +474,7 @@ fn save_pad_child_geometry(
     match result {
         Ok(Some(_)) => true,
         Err(error) => {
-            tracing::warn!(%error, utility = kind.key(), "could not save Calculation Pad child geometry");
+            tracing::warn!(%error, utility = tool, "could not save child window geometry");
             false
         }
         Ok(None) => false,
@@ -468,6 +576,7 @@ struct DedicatedResetOwner {
     calculation_pad: Option<calculation_pad_host::HostReceipt>,
     preview: Option<super::file_search::PreviewResetReceipt>,
     gesture_child: Option<GestureChildResetReceipt>,
+    macro_parent: Option<utility_mount::MountReceipt>,
 }
 
 fn reset_shell_is_current(
@@ -484,6 +593,11 @@ impl DedicatedResetOwner {
             self.geometry.window.window_id(), current.geometry.window.window_id(),
             self.geometry.native, current.geometry.native,
         ) { return false; }
+        match (&self.macro_parent, &current.macro_parent) {
+            (Some(issued), Some(current)) if issued.is_current() && issued.matches(current) => {}
+            (None, None) => {}
+            _ => return false,
+        }
         match (&self.preview, &current.preview) {
             (Some(issued), Some(current)) if issued.matches_current(current) => {}
             (None, None) => {}
@@ -3785,12 +3899,20 @@ impl RootWindow {
             self.schedule_note_editor_native_reset(key, revision, cx);
             return;
         }
+        if key.as_str() == "markdown-print" {
+            self.schedule_note_print_native_reset(key, revision, cx);
+            return;
+        }
         if key.as_str() == "image-viewer" {
             self.schedule_note_image_native_reset(key, revision, cx);
             return;
         }
         if super::note_editor::child_form::ChildKind::ALL.into_iter().any(|kind| kind.geometry_key() == Some(key)) {
             self.schedule_note_form_native_reset(key, revision, cx);
+            return;
+        }
+        if let Some(kind) = MacroChildKind::ALL.into_iter().find(|kind| kind.key() == key.as_str()) {
+            self.schedule_dedicated_native_reset(DedicatedResetHost::MacroChild(kind), revision, cx);
             return;
         }
         if let Some(kind) = PadChildKind::ALL.into_iter().find(|kind| kind.key() == key.as_str()) {
@@ -3912,6 +4034,29 @@ impl RootWindow {
         }
     }
 
+    fn with_macro_geometry<R>(
+        &self, kind: MacroChildKind, cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        match kind {
+            MacroChildKind::StepSearch => self.with_mkmacro_find_geometry(cx, f),
+            _ => self.with_mkmacro_picker_geometry(kind, cx, f),
+        }
+    }
+
+    fn drain_macro_geometry(&mut self, kind: MacroChildKind, cx: &mut Context<Self>, detach: bool) {
+        let Some((saved, reset)) = self.with_macro_geometry(kind, cx, |slot| {
+            let geometry = slot.as_mut()?;
+            let saved = geometry.save();
+            let reset = if detach { slot.take(); None } else { geometry.shell.take_ready_reset() };
+            Some((saved, reset))
+        }).flatten() else { return; };
+        if saved { self.start_utility_size_ack_poll(cx); }
+        if let Some(revision) = reset {
+            self.schedule_dedicated_native_reset(DedicatedResetHost::MacroChild(kind), revision, cx);
+        }
+    }
+
     fn dedicated_reset_owner(&self, kind: DedicatedResetHost, cx: &App) -> Option<DedicatedResetOwner> {
         if self.restart_admission.is_fenced() { return None; }
         match kind {
@@ -3928,6 +4073,7 @@ impl RootWindow {
                     calculation_pad: None,
                     preview: None,
                     gesture_child: None,
+                    macro_parent: None,
                 })
             }
             DedicatedResetHost::Xml => {
@@ -3942,6 +4088,7 @@ impl RootWindow {
                     calculation_pad: None,
                     preview: None,
                     gesture_child: None,
+                    macro_parent: None,
                 })
             }
             DedicatedResetHost::CalculationPad => {
@@ -3959,10 +4106,25 @@ impl RootWindow {
                     calculation_pad: Some(receipt),
                     preview: None,
                     gesture_child: None,
+                    macro_parent: None,
+                })
+            }
+            DedicatedResetHost::MacroChild(kind) => {
+                let (geometry, window) = match kind {
+                    MacroChildKind::StepSearch => self.mkmacro_find_geometry(cx)?,
+                    _ => self.mkmacro_picker_geometry(kind, cx)?,
+                };
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner {
+                        mount: geometry.shell.receipt.clone(), native: geometry.shell.native, window,
+                    },
+                    macro_parent: Some(geometry.parent.clone()),
+                    calculation_pad: None, preview: None, gesture_child: None,
                 })
             }
             DedicatedResetHost::CalculationPadChild(kind) => Some(DedicatedResetOwner {
                 geometry: self.pad_child_reset_owner(kind, cx)?,
+                macro_parent: None,
                 calculation_pad: None, preview: None, gesture_child: None,
             }),
             DedicatedResetHost::FilePreview => {
@@ -3972,6 +4134,7 @@ impl RootWindow {
                     calculation_pad: None,
                     preview: Some(receipt),
                     gesture_child: None,
+                    macro_parent: None,
                 })
             }
             DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
@@ -3982,6 +4145,7 @@ impl RootWindow {
                 };
                 Some(DedicatedResetOwner {
                     geometry: HostedResetOwner { mount: receipt.mount.clone(), window: receipt.window, native: receipt.native },
+                    macro_parent: None,
                     calculation_pad: None, preview: None, gesture_child: Some(receipt),
                 })
             }
@@ -3993,7 +4157,7 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
             DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
             DedicatedResetHost::CalculationPad => self.calculation_pad_native_host.get_mut()?.geometry.as_mut(),
-            DedicatedResetHost::CalculationPadChild(_) | DedicatedResetHost::FilePreview | DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => None,
+            DedicatedResetHost::MacroChild(_) | DedicatedResetHost::CalculationPadChild(_) | DedicatedResetHost::FilePreview | DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => None,
         }
     }
 
@@ -4001,6 +4165,7 @@ impl RootWindow {
         &mut self, kind: DedicatedResetHost, cx: &mut Context<Self>, f: impl FnOnce(&mut ShellGeometry) -> R,
     ) -> Option<R> {
         match kind {
+            DedicatedResetHost::MacroChild(kind) => self.with_macro_geometry(kind, cx, |slot| slot.as_mut().map(|child| f(&mut child.shell))).flatten(),
             DedicatedResetHost::CalculationPadChild(kind) => self.with_pad_child_geometry(kind, cx, |geometry| geometry.as_mut().map(|child| f(&mut child.shell))).flatten(),
             DedicatedResetHost::FilePreview => {
                 self.file_search.clone()?.update(cx, |view, _| view.with_preview_geometry(f))
@@ -4033,6 +4198,7 @@ impl RootWindow {
             DedicatedResetHost::CalculationPad => (
                 calculation_pad_host::NATIVE_DEFAULT_SIZE, calculation_pad_host::NATIVE_MINIMUM_SIZE,
             ),
+            DedicatedResetHost::MacroChild(kind) => kind.sizes(),
             DedicatedResetHost::CalculationPadChild(kind) => {
                 let (client, minimum) = kind.native_sizes();
                 ((client.width, client.height), (minimum.width, minimum.height))
@@ -4063,6 +4229,7 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.drain_settings_native_geometry(cx, false),
             DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
             DedicatedResetHost::CalculationPad => self.drain_calculation_pad_native_geometry(cx, false),
+            DedicatedResetHost::MacroChild(kind) => self.drain_macro_geometry(kind, cx, false),
             DedicatedResetHost::CalculationPadChild(kind) => self.drain_pad_child_geometry(kind, cx, false),
             DedicatedResetHost::FilePreview => self.drain_file_preview_geometry(cx, false),
             DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
@@ -4110,6 +4277,9 @@ impl RootWindow {
                                     format!("Could not reset Calculation Pad window size: {error}"), cx,
                                 ));
                             }
+                        }
+                        DedicatedResetHost::MacroChild(kind) => {
+                            tracing::warn!(%error, utility = kind.key(), "could not reset Macro child window size");
                         }
                         DedicatedResetHost::CalculationPadChild(kind) => {
                             tracing::warn!(%error, utility = kind.key(), "could not reset Calculation Pad child window size");
@@ -4756,6 +4926,9 @@ impl RootWindow {
     }
     pub(super) fn drain_mkmacro_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::mkmacro::Manager>(cx, detach); }
     pub(super) fn drain_mkmacro_child_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        for kind in MacroChildKind::ALL {
+            self.drain_macro_geometry(kind, cx, detach);
+        }
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<false>>(cx, detach);
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<true>>(cx, detach);
     }
@@ -6364,6 +6537,80 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn mkmacro_native_child_step_search_rebind_rejects_old_manager_and_deferred_reset() {
+        use super::{rebind_step_search_mount, utility_mount::MountOwner, UtilitySizeRevision};
+        let manager = MountOwner::default();
+        let original = manager.attach();
+        let mut bound = original.clone();
+        let mut pending = Some(UtilitySizeRevision(12));
+        let replacement = manager.attach();
+        let unrelated = MountOwner::default().attach();
+        rebind_step_search_mount(&mut bound, &original, &unrelated, &mut pending);
+        assert!(bound.matches(&original) && pending.is_some());
+        rebind_step_search_mount(&mut bound, &original, &replacement, &mut pending);
+        assert!(bound.matches(&replacement) && bound.is_current());
+        assert!(!original.is_current() && pending.is_none());
+        pending = Some(UtilitySizeRevision(13));
+        let docked = manager.attach();
+        rebind_step_search_mount(&mut bound, &original, &docked, &mut pending);
+        assert!(bound.matches(&replacement) && pending.is_some());
+        rebind_step_search_mount(&mut bound, &replacement, &docked, &mut pending);
+        assert!(bound.matches(&docked) && bound.is_current() && pending.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_native_child_retirement_respects_reset_and_isolates_picker_sizes() {
+        use multi_launcher::settings::{Settings, UtilityDialogSizes};
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json").to_string_lossy().into_owned();
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        settings.save(&path).unwrap();
+        let workers = SettingsSaveWorkerRegistry::default();
+        let store = Mutex::new(UtilitySizeStore::new(path, workers.clone(), UtilityDialogSizes::default()));
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 0, process_id: 0, thread_id: 0 } };
+        let save = |kind: MacroChildKind, sequence, width| {
+            let bounds = PhysicalWindowRect { left: 50, top: 60, right: 50 + width, bottom: 560 };
+            save_child_geometry(&store, kind.key(), kind.sizes().0, native, (UtilityNativeGeometrySample {
+                position: bounds, position_scale: 1., position_sequence: sequence,
+                size: Some(bounds), size_sequence: Some(sequence),
+            }, None))
+        };
+        for (index, kind) in MacroChildKind::ALL.into_iter().enumerate() {
+            let key = UtilityToolKey::parse(kind.key()).unwrap();
+            let width = 700 + index as i32 * 20;
+            assert!(save(kind, 4, 650));
+            store.lock().unwrap().reset(key, 6).unwrap();
+            assert!(!save(kind, 5, 670));
+            assert!(save(kind, 8, width));
+            assert!(!save(kind, 7, 680));
+        }
+        for (index, kind) in MacroChildKind::ALL.into_iter().enumerate() {
+            let key = UtilityToolKey::parse(kind.key()).unwrap();
+            let saved = store.lock().unwrap().effective_native_geometry(key).unwrap();
+            assert_eq!(saved.size.width, 700. + index as f32 * 20.);
+        }
+        workers.join_all();
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_native_child_routes_keep_stock_sizes_and_distinct_registered_keys() {
+        use super::{DedicatedResetHost, MacroChildKind, UtilityToolKey};
+        let stock = [
+            ("mkmacro-step-search", (820., 540.), (320., 220.)),
+            ("mkmacro-window-picker", (720., 600.), (320., 240.)),
+            ("mkmacro-launcher-picker", (680., 600.), (320., 240.)),
+        ];
+        for (kind, (name, factory, minimum)) in MacroChildKind::ALL.into_iter().zip(stock) {
+            let key = UtilityToolKey::parse(name).unwrap();
+            assert_eq!(DedicatedResetHost::MacroChild(kind).key(), key.as_str());
+            assert_eq!(kind.sizes(), (factory, minimum));
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn calculation_pad_native_geometry_routes_use_distinct_catalog_keys_and_factory_sizes() {
         use super::{DedicatedResetHost, PadChildKind, UtilityToolKey};

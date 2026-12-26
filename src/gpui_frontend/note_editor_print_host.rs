@@ -66,6 +66,7 @@ pub(in crate::gpui_frontend) trait PreviewParent:
         if !self.print_context().popout {
             let view = cx.new(|cx| PrintPreview::new(owner, draft, window, cx));
             let host = PreviewHost {
+                geometry: None,
                 presentation: Presentation::Attached(window.window_handle()),
                 generation: 1,
                 dock: None,
@@ -85,7 +86,9 @@ pub(in crate::gpui_frontend) trait PreviewParent:
                 })
             }) {
                 Ok((window, view)) => {
+                    let geometry = geometry::PrintGeometry::attach(self.print_context().root, window, cx);
                     *self.print_slot() = Some(PreviewHost {
+                        geometry,
                         presentation: Presentation::Native(window),
                         generation: 1,
                         dock: None,
@@ -117,7 +120,15 @@ pub(in crate::gpui_frontend) trait PreviewParent:
                     .and_then(PreviewHost::attached_mount)
                     == Some(mount)
                 {
+                    let fresh = !root.floating_workspace.window_keys().any(|entry| entry == key);
                     root.floating_workspace.mount(key, mount);
+                    if fresh && let Some(tool) = docked_utility_sizes::utility_key(key) {
+                        let preference = root.utility_size_store.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner).preference(tool);
+                        if let Some(size) = geometry::attached_size(preference) {
+                            root.floating_workspace.seed_preferred_size(key, size);
+                        }
+                    }
                     root.floating_workspace.raise(key);
                     cx.notify();
                 }
@@ -152,21 +163,7 @@ pub(in crate::gpui_frontend) trait PreviewParent:
         let next = generation.wrapping_add(1).max(1);
         let view = host.view.clone();
         let key = host.key();
-        let preferred = self
-            .print_context()
-            .root
-            .upgrade()
-            .map(|root| {
-                root.read(cx)
-                    .floating_workspace
-                    .preferred_size(key, DEFAULT_SIZE)
-            })
-            .unwrap_or(DEFAULT_SIZE);
-        let mut options = window_options(cx);
-        options.window_bounds = Some(WindowBounds::centered(
-            size(px(preferred.width), px(preferred.height)),
-            cx,
-        ));
+        let options = window_options(cx);
         let owner = Self::weak_print_parent(cx.weak_entity());
         let candidate = view.clone();
         match gpui_kit::open_window(options, cx, move |destination, app| {
@@ -189,7 +186,9 @@ pub(in crate::gpui_frontend) trait PreviewParent:
                     let _ = target.update(cx, |_, window, _| window.remove_window());
                     return;
                 }
+                let geometry = geometry::PrintGeometry::attach(self.print_context().root, target, cx);
                 *self.print_slot() = Some(PreviewHost {
+                    geometry,
                     presentation: Presentation::Native(target),
                     generation: next,
                     dock: None,
@@ -385,6 +384,7 @@ pub(in crate::gpui_frontend) trait PreviewParent:
                     .unwrap_or(false)
             });
         if docked {
+            geometry::retire(host.geometry.take(), root, cx);
             host.presentation = Presentation::Attached(target);
             host.generation = next;
             let key = host.key();
@@ -430,7 +430,8 @@ pub(in crate::gpui_frontend) trait PreviewParent:
     }
 
     fn take_print_preview(&mut self, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
-        let host = self.print_slot().take()?;
+        let mut host = self.print_slot().take()?;
+        geometry::retire(host.geometry.take(), self.print_context().root.clone(), cx);
         host.view.update(cx, |preview, _| {
             preview.request.fetch_add(1, Ordering::AcqRel);
             preview.invalidate_output();
@@ -458,7 +459,7 @@ impl RootWindow {
             })
     }
 
-    fn print_parent_by_id(&self, id: gpui::EntityId, cx: &App) -> Option<PrintParent> {
+    pub(super) fn print_parent_by_id(&self, id: gpui::EntityId, cx: &App) -> Option<PrintParent> {
         if let Some(studio) = &self.markdown_studio
             && studio
                 .read(cx)

@@ -44,10 +44,12 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         regex_tester::floating::KEY => "regex-tester",
         mkmacro::CATALOG_KEY => "mkmacro-action-catalog",
         mkmacro::EDITOR_KEY => "mkmacro-action-editor",
+        FloatingWindowKey::MkMacroStepSearch => utility_host::MacroChildKind::StepSearch.key(),
         file_search_preview::FLOATING_KEY => "file-preview",
         FloatingWindowKey::MultiManager => "multi-manager",
         FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
         FloatingWindowKey::NoteEditor(_) => "note-editor",
+        FloatingWindowKey::NotePrint(_) => "markdown-print",
         _ => return calculation_pad_child_key(window),
     };
     UtilityToolKey::parse(key).ok()
@@ -64,7 +66,31 @@ pub(super) fn calculation_pad_child_key(window: FloatingWindowKey) -> Option<Uti
     UtilityToolKey::parse(key).ok()
 }
 
+fn attached_key(window: FloatingWindowKey, picker: Option<utility_host::MacroChildKind>) -> Option<UtilityToolKey> {
+    if window == FloatingWindowKey::MkMacroWindowPicker {
+        UtilityToolKey::parse(picker?.key()).ok()
+    } else {
+        utility_key(window)
+    }
+}
+
 impl RootWindow {
+    pub(super) fn attached_size_key(&self, window: FloatingWindowKey) -> Option<UtilityToolKey> {
+        attached_key(window, self.mkmacro_picker_size_kind)
+    }
+
+    pub(super) fn seed_macro_child_size(&mut self, window: FloatingWindowKey, kind: utility_host::MacroChildKind) {
+        let Ok(key) = UtilityToolKey::parse(kind.key()) else { return; };
+        let preference = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).preference(key);
+        if let UtilitySizePreference::Preferred(size) = preference {
+            let (width, height) = kind.sizes().1;
+            self.floating_workspace.seed_preferred_size(window, PreferredWindowSize {
+                width: size.width.max(width), height: size.height.max(height),
+            });
+        }
+    }
+
     pub(super) fn seed_calculation_pad_child_attached_size(&mut self, window: FloatingWindowKey) {
         let Some(key) = calculation_pad_child_key(window) else { return; };
         let preference = self.utility_size_store.lock()
@@ -121,7 +147,7 @@ impl RootWindow {
             let owner_key = match window {
                 FloatingWindowKey::NoteForm(id) => self.form_host_by_id(id, cx)
                     .and_then(|host| host.geometry_key()),
-                _ => utility_key(window),
+                _ => self.attached_size_key(window),
             };
             if owner_key == Some(key) {
                 changed |= self.floating_workspace.reset_preferred_size(window);
@@ -135,6 +161,16 @@ impl RootWindow {
 mod tests {
     use super::*;
     use multi_launcher::settings::UtilitySizeAcknowledgement;
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_picker_attached_size_tracks_only_the_rendered_slot() {
+        use utility_host::MacroChildKind::*;
+        let picker = FloatingWindowKey::MkMacroWindowPicker;
+        assert!(attached_key(picker, None).is_none());
+        assert_eq!(attached_key(picker, Some(WindowPicker)).unwrap().as_str(), "mkmacro-window-picker");
+        assert_eq!(attached_key(picker, Some(LauncherPicker)).unwrap().as_str(), "mkmacro-launcher-picker");
+        assert_eq!(attached_key(FloatingWindowKey::MkMacroStepSearch, Some(LauncherPicker)).unwrap().as_str(), "mkmacro-step-search");
+    }
 
     #[::core::prelude::v1::test]
     fn only_current_committed_explicit_reset_changes_dock_geometry() {

@@ -102,10 +102,8 @@ impl RootWindow {
             return None;
         };
         let origin = self.root_scroll.bounds().origin;
+        self.mount_mkmacro_find(mount);
         let workspace = &mut self.floating_workspace;
-        if !workspace.is_mounted(KEY, mount) {
-            workspace.mount(KEY, mount);
-        }
         let view = pane.read(cx);
         let collapsed = view.collapsed;
         let title_focus = view.title_focus.clone();

@@ -1,10 +1,17 @@
 # GPUI parity continuation status
 
+## Macro picker and Markdown print sizing
+
+On `feat/gpui-ui-parity` after verified GitLab parent `58390aa3`, Macro Step Search, Window Picker, Launcher Picker and Note Editor and Markdown Studio Export / Print have size persistence and live reset handling. Focused verification passed 66/66. [Verification](VALIDATION_LOG.md#g06-macro-picker-and-markdown-print-sizing)
+
+Rebuild the stable executable and perform paired Windows replay for this and the preceding sizing increment. Reconcile Macro Parameters, Recording Annotation and Runtime Prompt ownership against stock. Keep the stock resizable 480 × 470 screen-recording setup open as a separate presentation gap from the GPUI 300 × 128 compact controller. Gesture Ignore Window Picker still has no GPUI host. Native, visual and formal acceptance remain open.
+
+
 ## Note Editor and Macro child sizing
 
 On `feat/gpui-ui-parity` after verified GitLab parent `d846f9257`, independent Note Editors and Macro Action Catalog and Editor (including Recording Review) have attached and native size handling. Wheel input over the utility size list stays in the list, including at its boundaries. [Focused verification](VALIDATION_LOG.md#g06-note-editor-and-macro-child-sizing) passed 189/190 and the isolated PDF test passed 1/1 unchanged outside the sandbox. The previous candidate verified Reference live reset and Dock only. [Reference replay](VALIDATION_LOG.md#g06-calculation-pad-reference-windows-sizing-replay)
 
-Next, cover Macro Step Search and Window and Launcher Picker sizing, then rebuild the stable executable for grouped Windows replay. The Gesture Ignore Window Picker still has no GPUI owner. Native, visual and formal acceptance remain open.
+The next increment above covered Macro Step Search, Window Picker and Launcher Picker. Both increments await grouped Windows replay. The Gesture Ignore Window Picker still has no GPUI owner. Native, visual and formal acceptance remain open.
 
 ## Calculation Pad child window sizing
 
