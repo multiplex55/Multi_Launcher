@@ -872,12 +872,13 @@ impl RootWindow {
         }
         let path = self.settings_path.clone();
         let workers = self.settings_save_workers.clone();
+        let rule_generation = self.virtual_desktop_rules_generation;
         let revision = self
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
         view.update(cx, |view, cx| {
-            view.read(path, workers, permit, revision, window, cx)
+            view.read(path, workers, permit, revision, rule_generation, window, cx)
         });
     }
 }
@@ -1021,12 +1022,13 @@ mod tests {
 }
 
 impl Section {
-    pub(super) fn read(
+    fn read(
         &mut self,
         path: String,
         workers: SettingsSaveWorkerRegistry,
         permit: EffectPermit,
         revision: u64,
+        rule_generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1042,7 +1044,6 @@ impl Section {
         };
         self.attempt = attempt;
         let root = self.root.clone();
-        let rule_generation = root.upgrade().map(|root| root.read(cx).virtual_desktop_rules_generation);
         let receiver = match workers.begin_scoped_preferences_read(path.clone()) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -1110,8 +1111,8 @@ impl Section {
                 }
                 cx.notify();
             });
-            if let (Some(root), Some(generation), Some(settings)) = (root.upgrade(), rule_generation, recovered_settings) {
-                let _ = root.update(cx, |root, cx| root.recover_virtual_desktop_rules(generation, &path, &settings, cx));
+            if let (Some(root), Some(settings)) = (root.upgrade(), recovered_settings) {
+                let _ = root.update(cx, |root, cx| root.recover_virtual_desktop_rules(rule_generation, &path, &settings, cx));
             }
         })
         .detach();

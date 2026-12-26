@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Launcher first draw and Settings construction
+
+On `feat/gpui-ui-parity` after `f73d1894d`, first draw and opening Settings no longer panic in the disposable Windows replay. Focused checks passed 2/2 and 8/8. Pop Out, persisted Hash Generator reset and Dock worked. [Evidence and limitations](VALIDATION_LOG.md#launcher-first-draw-and-settings-construction). The stable slot is free. Next integrate Calculation Pad Charts, Dependencies, Reference and Sensitivity attached and native geometry. Check Macro child windows and independent Note Editor sizing against stock. Gesture Ignore Window Picker still has no GPUI host. Live reset, matched visual and P0 acceptance remain open.
+
 ## Hash Generator native reset
 
 Hash Generator window sizing reset binds the current native host. This checkpoint covers window sizing only. Focused verification passed 17/17. Native, visual and formal acceptance and remaining owners are pending. [Verification](VALIDATION_LOG.md#hash-generator-native-reset)

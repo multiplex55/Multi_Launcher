@@ -19747,10 +19747,16 @@ impl RootWindow {
     }
 }
 
+fn root_render_contexts(window: &Window, root_window: Option<AnyWindowHandle>) -> Vec<KeyContext> {
+    // GPUI draws once inside open_window, before returning the handle and
+    // publishing the first keyboard dispatch tree.
+    root_window.map_or_else(Vec::new, |_| window.context_stack())
+}
+
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let command_blocked = window.has_active_dialog(cx) || window.has_active_prompt()
-            || self.root_menu_or_dialog_open(&window.context_stack());
+            || self.root_menu_or_dialog_open(&root_render_contexts(window, self.root_window));
         self.external_launch.retire_process_if_blocked(command_blocked);
         if command_blocked {
             self.revoke_dashboard_gesture_mutation();
@@ -28795,6 +28801,46 @@ mod tests {
             }
         }
         completed
+    }
+
+    #[test]
+    fn root_render_reads_dispatch_context_only_after_window_opens() {
+        use super::*;
+
+        struct DispatchFixture {
+            root_window: Option<AnyWindowHandle>,
+            focus: FocusHandle,
+            observed_dialog: bool,
+        }
+
+        impl Render for DispatchFixture {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let contexts = root_render_contexts(window, self.root_window);
+                self.observed_dialog = context_stack_has_primary(&contexts, "Dialog");
+                div().key_context("Dialog").track_focus(&self.focus)
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        let handle = app.open_window(size(px(320.0), px(120.0)), |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            DispatchFixture {
+                root_window: None,
+                focus,
+                observed_dialog: false,
+            }
+        });
+        handle.update(&mut app, |fixture, _, cx| {
+            assert!(!fixture.observed_dialog);
+            fixture.root_window = Some(handle.into());
+            cx.notify();
+        }).unwrap();
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle.update(&mut app, |fixture, _, _| {
+            assert!(fixture.observed_dialog);
+        }).unwrap();
     }
 
     fn launcher_search_contexts() -> Vec<KeyContext> {

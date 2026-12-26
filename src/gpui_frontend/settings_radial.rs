@@ -294,9 +294,10 @@ impl RadialSettings {
         self.owner.retire();
     }
 
-    pub(super) fn read(
+    fn read(
         &mut self,
         path: String,
+        profile: multi_launcher::platform::app_data::AppDataRoot,
         workers: SettingsSaveWorkerRegistry,
         permit: EffectPermit,
         visibility_revision: u64,
@@ -326,7 +327,6 @@ impl RadialSettings {
         self.status = None;
         let host_window = window.window_handle();
         let weak = cx.entity().downgrade();
-        let profile = self.root.upgrade().map(|root| root.read(cx).app_data_root.clone());
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             let result = loop {
@@ -344,7 +344,6 @@ impl RadialSettings {
             };
             let settings_for_validation = result.as_ref().ok().cloned();
             let menu_result = cx.background_executor().spawn(async move {
-                let profile = profile.ok_or_else(|| "Settings profile is unavailable.".to_owned())?;
                 let document = read_document(&profile)?;
                 let reserved = settings_for_validation.ok_or_else(|| "Settings unavailable.".to_owned())
                     .and_then(|settings| invocation_reconfigure::radial_settings_reserved_hotkeys(&profile, &settings));
@@ -971,13 +970,14 @@ impl RootWindow {
         let view = cx.new(|cx| RadialSettings::new(root, host, window, cx));
         self.settings_radial = Some(view.clone());
         let path = self.settings_path.clone();
+        let profile = self.app_data_root.clone();
         let workers = self.settings_save_workers.clone();
         let revision = self
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
         view.update(cx, |view, cx| {
-            view.read(path, workers, permit, revision, window, cx)
+            view.read(path, profile, workers, permit, revision, window, cx)
         });
     }
 }
