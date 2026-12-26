@@ -161,6 +161,7 @@ enum FirstRoute {
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
     Process(super::process_search::Authority),
     WindowSwitch(super::window_search::SwitchAuthority, ProviderSettingsWitness),
+    BrowserSwitch(multi_launcher::plugins::browser_tabs::BrowserTabReceipt, ProviderSettingsWitness),
     DesktopSwitch(super::virtual_desktop_search::Authority, ProviderSettingsWitness),
     Omni {
         source: multi_launcher::plugins::omni_search::OmniSource,
@@ -1356,6 +1357,11 @@ impl RootWindow {
 
     #[cfg(windows)]
     pub(super) fn schedule_gesture_query_execution(&mut self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
+        let query = execution.query.clone();
+        let execution = match self.search_catalog.providers.browser_tabs.defer_gesture(execution, &query, self.launcher_results.generation) {
+            Ok(()) => return,
+            Err(execution) => execution,
+        };
         let execution = if !terminal {
             let query = execution.query.clone();
             match self.search_catalog.providers.virtual_desktop.defer_gesture(execution, &query, self.launcher_results.generation) {
@@ -1457,6 +1463,12 @@ impl RootWindow {
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::WindowSwitch(authority, settings)));
+            }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "browser_tabs") {
+                let receipt = self.gesture_browser_switch_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::BrowserSwitch(receipt, settings)));
             }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "virtual_desktop") {
                 let (authority, _) = self.gesture_virtual_desktop_current(&execution.query, &row, self.launcher_results.generation, cx)?;
@@ -1860,6 +1872,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone() };
                 self.start_gesture_window_switch(row.action, authority, query, receipt, window, cx);
             }
+            FirstRoute::BrowserSwitch(authority, settings) => {
+                let Some(current) = self.gesture_browser_switch_current(&query, &row, generation, cx) else { return; };
+                if !settings.current() || !authority.same_source(&current) || self.external_launch.operation_pending() { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let gesture = GestureWindowReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone() };
+                self.start_gesture_browser_switch(row, current, query, generation, gesture, window, cx);
+            }
             FirstRoute::DesktopSwitch(authority, settings) => {
                 let Some((current, catalog)) = self.gesture_virtual_desktop_current(&query, &row, generation, cx) else { return; };
                 if !settings.current() || self.external_launch.operation_pending() || !authority.same_gesture_switch(&current) { return; }
@@ -1957,7 +1978,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
-                    | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
+                    | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

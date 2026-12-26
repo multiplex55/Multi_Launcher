@@ -89,6 +89,7 @@ mod imp {
 
     struct CacheState {
         tabs: Arc<Vec<TabInfo>>,
+        published_ticket: Option<u64>,
         last_refresh: Instant,
         in_flight: bool,
         in_flight_ticket: Option<u64>,
@@ -132,6 +133,7 @@ mod imp {
             let shared = Arc::new(Shared {
                 state: Mutex::new(CacheState {
                     tabs: Arc::new(Vec::new()),
+                    published_ticket: None,
                     last_refresh: Instant::now() - Duration::from_secs(60),
                     in_flight: false,
                     in_flight_ticket: None,
@@ -197,6 +199,7 @@ mod imp {
             let _publication = self.shared.publication.lock().ok();
             if let Ok(mut state) = self.shared.state.lock() {
                 state.tabs = Arc::new(tabs);
+                state.published_ticket = None;
                 state.last_refresh = Instant::now();
                 state.in_flight = false;
                 if let Some(ticket) = state.in_flight_ticket.take() {
@@ -269,6 +272,7 @@ mod imp {
                 state.in_flight = false;
                 if let Ok(tabs) = result {
                     state.tabs = Arc::new(tabs);
+                    state.published_ticket = Some(requested);
                     state.last_refresh = Instant::now();
                     state.messages.push("Tab cache refreshed".into());
                 } else {
@@ -365,6 +369,13 @@ mod imp {
             tab_action(&self.publication[self.index])
         }
 
+        pub fn same_source(&self, other: &Self) -> bool {
+            Weak::ptr_eq(&self.owner, &other.owner)
+                && Arc::ptr_eq(&self.publication, &other.publication)
+                && self.index == other.index
+                && self.target == other.target
+        }
+
         pub fn is_current(&self) -> bool {
             self.with_current(|| true)
         }
@@ -418,6 +429,26 @@ mod imp {
     }
 
     impl BrowserTabsCache {
+        pub(super) fn publication_ticket(&self) -> Option<u64> {
+            self.shared.state.lock().ok()?.published_ticket
+        }
+
+        /// Resolve only the admitted census. An empty successful census is
+        /// terminal too, and a later refresh cannot satisfy an older waiter.
+        pub(super) fn terminal_rows(&self, ticket: u64, filter: &str)
+            -> Option<Option<Vec<(Action, BrowserTabReceipt)>>> {
+            let _publication = self.shared.publication.lock().ok()?;
+            if !self.shared.updates.ticket_resolved("browser_tabs", ticket) { return None; }
+            let current = self.shared.state.lock().ok().is_some_and(|state|
+                !state.shutting_down && state.published_ticket == Some(ticket));
+            Some(current.then(|| self.checked_rows(filter)))
+        }
+
+        pub(super) fn projected_rows(&self, filter: &str) -> (Option<u64>, Vec<(Action, BrowserTabReceipt)>) {
+            let Ok(_publication) = self.shared.publication.lock() else { return (None, Vec::new()); };
+            (self.publication_ticket(), self.checked_rows(filter))
+        }
+
         pub(super) fn checked_rows(&self, filter: &str) -> Vec<(Action, BrowserTabReceipt)> {
             let Ok(state) = self.shared.state.lock() else {
                 return Vec::new();
@@ -508,6 +539,7 @@ mod imp {
         };
         let ticket = if let Ok(mut state) = shared.state.lock() {
             state.tabs = Arc::new(Vec::new());
+            state.published_ticket = None;
             state.last_refresh = Instant::now() - Duration::from_secs(60);
             state.messages.push("Tab cache cleared".into());
             state.in_flight = false;
@@ -833,6 +865,46 @@ mod imp {
         }
 
         #[test]
+        fn gesture_census_resolves_only_its_exact_publication() {
+            let (started_tx, started_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            let (wake_tx, wake_rx) = channel();
+            let updates = Arc::new(PluginSearchUpdates::default());
+            updates.set_repaint_callback(Arc::new(move || { let _ = wake_tx.send(()); }));
+            let cache = BrowserTabsCache::start_with_provider(
+                ControlledProvider { started: started_tx, release: release_rx }, updates,
+            );
+            let first = cache.request_refresh(false).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cache.terminal_rows(first, "docs").is_none());
+            release_tx.send(Vec::new()).unwrap();
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cache.terminal_rows(first, "docs").unwrap().unwrap().is_empty());
+
+            let cancelled = cache.request_refresh(true).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            cache.clear();
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cache.terminal_rows(cancelled, "docs").unwrap().is_none());
+            let next = cache.request_refresh(true).unwrap();
+            release_tx.send(Vec::new()).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            release_tx.send(vec![TabInfo {
+                window: Some(WindowNativeIdentity { hwnd: 17, pid: 19, tid: 23 }),
+                title: "Docs".into(), url: String::new(), runtime_id: vec![1, 2],
+            }]).unwrap();
+            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cache.terminal_rows(first, "docs").unwrap().is_none());
+            assert!(cache.terminal_rows(cancelled, "docs").unwrap().is_none());
+            let (_, receipt) = cache.terminal_rows(next, "docs").unwrap().unwrap().pop().unwrap();
+            let (_, same) = cache.checked_rows("docs").pop().unwrap();
+            assert!(receipt.same_source(&same));
+            cache.clear();
+            assert!(!receipt.is_current());
+            assert!(cache.terminal_rows(next, "docs").unwrap().is_none());
+        }
+
+        #[test]
         fn checked_rows_reject_collisions_replacement_forgery_and_retired_owner() {
             let cache = BrowserTabsCache::start_with_provider(
                 PanicProvider,
@@ -1141,6 +1213,7 @@ mod imp {
                 shared: Arc::new(Shared {
                     state: Mutex::new(CacheState {
                         tabs: Arc::new(Vec::new()),
+                        published_ticket: None,
                         last_refresh: Instant::now() - Duration::from_secs(60),
                         in_flight: false,
                         in_flight_ticket: None,
@@ -1248,6 +1321,17 @@ impl BrowserTabsPlugin {
 
     pub fn checked_tab_rows(&self, filter: &str) -> Vec<(Action, BrowserTabReceipt)> {
         self.cache.checked_rows(&filter.trim().to_lowercase())
+    }
+
+    pub fn projected_tab_rows(&self, filter: &str) -> (Option<u64>, Vec<(Action, BrowserTabReceipt)>) {
+        self.cache.projected_rows(&filter.trim().to_lowercase())
+    }
+
+    pub fn tab_publication_ticket(&self) -> Option<u64> { self.cache.publication_ticket() }
+
+    pub fn terminal_tab_rows(&self, ticket: u64, filter: &str)
+        -> Option<Option<Vec<(Action, BrowserTabReceipt)>>> {
+        self.cache.terminal_rows(ticket, &filter.trim().to_lowercase())
     }
 
     pub fn rebuild_tabs(&self) -> Option<u64> {

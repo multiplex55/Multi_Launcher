@@ -148,3 +148,7 @@ Flowchart Add Edge and Edge Properties use the shared document owner. Native, vi
 ## Mermaid Group authoring
 
 Mermaid Group Add and label editing preserve the stock ID and label. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-group-authoring-and-gesture-stopwatch-commands)
+
+## Mermaid Auto Layout
+
+Mermaid Auto Layout uses the shared layout owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-auto-layout-and-gesture-browser-tab-switch)

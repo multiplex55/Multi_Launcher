@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Auto Layout and Gesture Browser Tab Switch
+
+Mermaid Auto Layout and Gesture Browser Tab Switch are implemented. Focused verification passed 387/387. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-auto-layout-and-gesture-browser-tab-switch)
+
 ## Mermaid Group authoring and Gesture Stopwatch commands
 
 Mermaid Group Add/label and grouped Gesture Stopwatch commands are implemented. Focused verification passed 379/379. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-group-authoring-and-gesture-stopwatch-commands)

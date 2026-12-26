@@ -32,6 +32,11 @@ struct Session {
     projected: Vec<(Action, BrowserTabReceipt)>,
     effective: String,
     raw: String,
+    cold_ticket: Option<u64>,
+    observed_ticket: Option<u64>,
+    terminal_projection: Option<(String, Vec<(Action, BrowserTabReceipt)>)>,
+    #[cfg(windows)]
+    gesture: Option<(String, u64, u64, super::gesture_query::PendingExecution)>,
     alive: Arc<AtomicBool>,
 }
 
@@ -117,14 +122,27 @@ impl Owner {
                 projected: Vec::new(),
                 effective: String::new(),
                 raw: String::new(),
+                cold_ticket: None,
+                observed_ticket: None,
+                terminal_projection: None,
+                #[cfg(windows)]
+                gesture: None,
                 alive: Arc::new(AtomicBool::new(true)),
             }
         });
         if !is_control(term) {
             // Never attach an old query's rows or ticket to a wake. The same
             // provider owns all filtering, refresh coalescing and cancellation.
-            let _ = session.plugin.search_tabs(&effective);
+            let cold = session.plugin.tab_publication_ticket().is_none();
+            let (_, ticket) = session.plugin.search_tabs(&effective);
+            session.cold_ticket = ticket.filter(|_| cold);
+        } else {
+            session.cold_ticket = None;
         }
+        session.terminal_projection = None;
+        session.observed_ticket = None;
+        #[cfg(windows)]
+        if session.gesture.as_ref().is_some_and(|(q, _, _, _)| q != query) { session.gesture = None; }
         watch
     }
 
@@ -147,8 +165,57 @@ impl Owner {
         session.raw = query.to_owned();
         session.effective.clone_from(&effective);
         if let Some(term) = filter(&effective).filter(|term| !is_control(term)) {
-            session.projected = session.plugin.checked_tab_rows(term);
+            session.projected = match session.terminal_projection.take() {
+                Some((raw, rows)) if raw == query => rows,
+                _ => if let Some(ticket) = session.cold_ticket {
+                    match session.plugin.terminal_tab_rows(ticket, term) {
+                        None => Vec::new(),
+                        Some(rows) => {
+                            session.cold_ticket = None;
+                            session.observed_ticket = Some(ticket);
+                            rows.unwrap_or_default()
+                        }
+                    }
+                } else {
+                    let (ticket, rows) = session.plugin.projected_tab_rows(term);
+                    session.observed_ticket = ticket;
+                    rows
+                },
+            };
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&mut self, execution: super::gesture_query::PendingExecution,
+        query: &str, generation: u64) -> Result<(), super::gesture_query::PendingExecution> {
+        let Some(session) = self.session.as_mut() else { return Err(execution); };
+        let Some(ticket) = session.cold_ticket else { return Err(execution); };
+        if session.raw != query || !session.projected.is_empty()
+            || !filter(&session.effective).is_some_and(|term| !is_control(term)) {
+            return Err(execution);
+        }
+        session.gesture = Some((query.to_owned(), generation, ticket, execution));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn take_terminal_gesture(&mut self, query: &str, generation: u64)
+        -> Option<super::gesture_query::PendingExecution> {
+        let session = self.session.as_mut()?;
+        let (issued_query, issued_generation, ticket, _) = session.gesture.as_ref()?;
+        if issued_query != query || *issued_generation != generation {
+            session.gesture = None;
+            return None;
+        }
+        let ticket = *ticket;
+        let term = filter(&session.effective).filter(|term| !is_control(term))?;
+        let terminal = session.plugin.terminal_tab_rows(ticket, term)?;
+        session.cold_ticket = None;
+        let (_, _, _, execution) = session.gesture.take()?;
+        let rows = terminal?;
+        session.observed_ticket = Some(ticket);
+        session.terminal_projection = Some((query.to_owned(), rows));
+        Some(execution)
     }
 
     pub(super) fn revoke_review(&mut self) {
@@ -200,6 +267,15 @@ impl Owner {
     fn take_enabled_wake(&self, wake: &Arc<HashWakeSignal>, membership: Option<&HashSet<String>>,
         caps: Option<&HashMap<String, Vec<String>>>) -> bool {
         enabled(membership, caps) && self.take_wake(wake)
+    }
+
+    fn owns_wake(&self, wake: &Arc<HashWakeSignal>) -> bool {
+        self.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.wake, wake))
+    }
+
+    fn wake_already_projected(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.observed_ticket.is_some()
+            && session.observed_ticket == session.plugin.tab_publication_ticket())
     }
 
     pub(super) fn rows(
@@ -359,6 +435,7 @@ pub(super) struct Delivery {
     generation: Arc<AtomicU64>,
     epoch: Arc<AtomicU64>,
     handoff: Arc<external_launch::EffectGate>,
+    gesture: Option<super::gesture_query::GestureWindowReceipt>,
 }
 
 fn claim_handoff(
@@ -387,6 +464,22 @@ impl Delivery {
     fn signals_current(&self) -> bool {
         self.generation.load(Ordering::Acquire) == self.issued.generation
             && self.epoch.load(Ordering::Acquire) == self.issued.epoch
+            && self.gesture.as_ref().is_none_or(|gesture| gesture.current())
+    }
+
+    pub(super) fn gesture(&self) -> Option<&super::gesture_query::GestureWindowReceipt> {
+        self.gesture.as_ref()
+    }
+
+    pub(super) fn target_current(&self) -> bool {
+        self.receipt.is_current() && multi_launcher::window_catalog::current_switch_window(self.receipt.target().hwnd)
+            .is_some_and(|(_, selected)| selected.native == self.receipt.target())
+    }
+
+    fn claim_visible(&self, guard: &external_launch::OmniGuard, claim: impl FnOnce() -> bool) -> bool {
+        if self.gesture.is_some() {
+            external_launch::claim_gesture_copy_without_visibility_request(&guard.visibility, claim)
+        } else { claim() }
     }
 
     pub(super) fn current(
@@ -400,6 +493,7 @@ impl Delivery {
             && self.issued.current(root, window, cx)
             && !window.has_active_dialog(cx)
             && !root.dashboard_body_owned(cx)
+            && (self.gesture.is_none() || root.gesture_query_destination_available(window, cx))
             && self.issued.action == request.action
             && self.issued.source == request.source
             && self.issued.query == request.query
@@ -408,6 +502,7 @@ impl Delivery {
 
     pub(super) fn live(&self, guard: &external_launch::OmniGuard) -> bool {
         self.signals_current() && guard.receipt_current() && self.receipt.is_current()
+            && (self.gesture.is_none() || external_launch::gesture_copy_visibility_current(&guard.visibility))
     }
 
     pub(super) fn execute(
@@ -430,19 +525,18 @@ impl Delivery {
         let selected = self.receipt.select(
             &request.action,
             || {
-                guard
-                    .effect_gate
-                    .claim(|| valid_request && self.signals_current() && guard.current())
+                self.claim_visible(guard, || guard.effect_gate
+                    .claim(|| valid_request && self.signals_current() && guard.current()))
             },
             || {
-                claim_handoff(
+                self.claim_visible(guard, || claim_handoff(
                     &self.handoff,
                     guard.effect_gate.is_entered(),
                     issuer,
                     self.target(),
                     current_foreground_identity(),
                     || self.signals_current() && guard.receipt_current(),
-                )
+                ))
             },
             || {
                 if !self.live(guard) || native_window_identity(target.hwnd) != Some(target) {
@@ -489,6 +583,52 @@ impl Delivery {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn gesture_browser_switch_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> Option<BrowserTabReceipt> {
+        let membership = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || !enabled(membership.as_deref(), self.enabled_capabilities.as_ref())
+            || self.query.read(cx).value().as_str() != query
+            || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == ID)
+            || !matches!(parse_action(&row.action), Ok(Command::BrowserTab(BrowserTabCommand::Switch(_))))
+            || !self.launcher_results.resolve_result(generation, 0, query).is_some_and(|r|
+                r.action == row.action && matches!(&r.origin, LauncherResultOrigin::Provider(name) if name == ID))
+        { return None; }
+        let owner = &self.search_catalog.providers.browser_tabs;
+        if !owner.current(query, &row.action, membership.as_deref(), self.enabled_capabilities.as_ref()) { return None; }
+        let session = owner.session.as_ref()?;
+        let mut matching = session.projected.iter().filter(|(action, receipt)|
+            action == &row.action && receipt.action() == row.action && receipt.is_current());
+        let (_, receipt) = matching.next()?;
+        if matching.next().is_some() { return None; }
+        Some(receipt.clone())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_browser_switch(&mut self, row: LauncherSearchResult, receipt: BrowserTabReceipt,
+        query: String, generation: u64, gesture: super::gesture_query::GestureWindowReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.gesture_browser_switch_current(&query, &row, generation, cx) else { return; };
+        if !receipt.same_source(&current) || !gesture.matches(&query, &row.action)
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.gesture_query_destination_available(window, cx)
+        { return; }
+        let (Some(session), Some(native)) = (self.search_catalog.providers.browser_tabs.session.as_ref(), self.native_window) else { return; };
+        let issued = Issued { generation, index: 0, epoch: self.search_command_epoch, query: query.clone(),
+            action: row.action.clone(), source: ActivationSource::Gesture, signal: session.wake.clone(), native,
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        if !issued.current(self, window, cx) || !self.root_visibility.is_current_visible_revision(issued.revision, native)
+            || self.root_visibility.has_current_visibility_request() || self.external_launch.operation_pending() { return; }
+        let guard = external_launch::OmniGuard { catalog: session.alive.clone(), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(external_launch::EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: issued.revision, native, admission: self.restart_admission.clone() };
+        let delivery = Delivery { issued, receipt, generation: self.launcher_results.generation_signal.clone(),
+            epoch: self.search_command_epoch_signal.clone(), handoff: Arc::new(external_launch::EffectGate::default()),
+            gesture: Some(gesture) };
+        self.start_checked_browser_switch(row.action, delivery, guard, query, ActivationSource::Gesture, window, cx);
+    }
+
     pub(super) fn browser_tabs_membership_enabled(&self) -> bool {
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
@@ -543,16 +683,31 @@ impl RootWindow {
                     .update(cx, |root, cx| {
                         let effective = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
                         if !root.browser_host_visible()
-                            || !root.search_catalog.providers.browser_tabs.take_enabled_wake(&signal,
-                                effective.as_deref(), root.enabled_capabilities.as_ref())
+                            || !enabled(effective.as_deref(), root.enabled_capabilities.as_ref())
+                            || !root.search_catalog.providers.browser_tabs.owns_wake(&signal)
                         {
                             return;
                         }
                         let query = root.query.read(cx).value().to_string();
+                        #[cfg(windows)]
+                        let provisional = root.launcher_results.generation;
+                        let changed = root.search_catalog.providers.browser_tabs.take_wake(&signal)
+                            && !root.search_catalog.providers.browser_tabs.wake_already_projected();
+                        #[cfg(windows)]
+                        let gesture = root.search_catalog.providers.browser_tabs
+                            .take_terminal_gesture(&query, root.launcher_results.generation);
                         let (effective, _) =
                             multi_launcher::common::query::split_action_filters(&query);
-                        if filter(&effective).is_some_and(|term| !is_control(term)) {
-                            root.refresh_launcher_results_with_viewport(query, false, cx);
+                        if changed && filter(&effective).is_some_and(|term| !is_control(term)) {
+                            let terminal = root.refresh_launcher_results_inner(query.clone(), false, false, cx);
+                            #[cfg(windows)]
+                            if let Some(gesture) = gesture.filter(|_| terminal
+                                && root.launcher_results.generation == provisional.wrapping_add(1).max(1)
+                                && root.query.read(cx).value().as_str() == query) {
+                                root.schedule_gesture_query_execution(gesture, true, cx);
+                            }
+                            #[cfg(not(windows))]
+                            let _ = terminal;
                             cx.notify();
                         }
                     })
@@ -641,6 +796,7 @@ impl RootWindow {
                     generation: self.launcher_results.generation_signal.clone(),
                     epoch: self.search_command_epoch_signal.clone(),
                     handoff: Arc::new(external_launch::EffectGate::default()),
+                    gesture: None,
                 };
                 self.start_checked_browser_switch(
                     issued.action,

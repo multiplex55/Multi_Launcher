@@ -206,3 +206,7 @@ Gesture Virtual Desktop Switch settles the exact stock query without presentatio
 ## Gesture Stopwatch commands
 
 Grouped Gesture Stopwatch commands exclude Gesture from stale fallback. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-group-authoring-and-gesture-stopwatch-commands)
+
+## Gesture Browser Tab Switch
+
+Gesture Browser Tab Switch checks the warm target and first cold ticket. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-auto-layout-and-gesture-browser-tab-switch)

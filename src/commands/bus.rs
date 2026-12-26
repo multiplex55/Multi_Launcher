@@ -723,7 +723,28 @@ impl CommandBus {
         effect: anyhow::Result<()>,
         preferences: LauncherRunPreferences,
     ) -> Result<CommandOutcome, CommandError> {
-        if receipt.action() != *action || !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
+        if !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
+            return Err(CommandError::new("launcher", "Invalid checked browser tab"));
+        }
+        self.complete_browser_switch(receipt, action, source, effect, preferences)
+    }
+
+    /// Settle a Gesture's exact checked tab through the ordinary outcome policy.
+    pub fn complete_checked_gesture_browser_switch(
+        &self, receipt: &crate::plugins::browser_tabs::BrowserTabReceipt, action: &Action,
+        source: ActivationSource, effect: anyhow::Result<()>, preferences: LauncherRunPreferences,
+    ) -> Result<CommandOutcome, CommandError> {
+        if source != ActivationSource::Gesture {
+            return Err(CommandError::new("launcher", "Invalid checked browser tab"));
+        }
+        self.complete_browser_switch(receipt, action, source, effect, preferences)
+    }
+
+    fn complete_browser_switch(
+        &self, receipt: &crate::plugins::browser_tabs::BrowserTabReceipt, action: &Action,
+        source: ActivationSource, effect: anyhow::Result<()>, preferences: LauncherRunPreferences,
+    ) -> Result<CommandOutcome, CommandError> {
+        if receipt.action() != *action {
             return Err(CommandError::new("launcher", "Invalid checked browser tab"));
         }
         let Ok(command @ Command::BrowserTab(super::BrowserTabCommand::Switch(_))) = super::parse_action(action) else {

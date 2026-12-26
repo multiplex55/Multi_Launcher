@@ -50,7 +50,7 @@ fn copy_at_stamped_write_boundary(backend: &dyn multi_launcher::clipboard_modify
     }
 }
 
-fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
+pub(super) fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
     #[cfg(windows)]
     { !visibility.has_current_visibility_request() }
     #[cfg(not(windows))]
@@ -61,7 +61,7 @@ fn gesture_copy_rejects_hide_prompt(provider: &str) -> bool {
     matches!(provider, "calculator" | "unit_convert" | "base_convert" | "text_case" | "date_arithmetic")
 }
 
-fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
+pub(super) fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
     #[cfg(windows)]
     { visibility.claim_without_visibility_request(claim) == Some(true) }
     #[cfg(not(windows))]
@@ -2930,14 +2930,16 @@ fn execute_request(
         }
         RunCommand::BrowserSwitch { delivery, guard } => {
             let effect = delivery.execute(request, guard);
-            CommandBus.complete_checked_browser_switch(
-                &delivery.receipt, &request.action, request.source, effect,
-                multi_launcher::commands::LauncherRunPreferences {
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
                     clear_query_after_run: request.settings.clear_query_after_run,
                     hide_after_run: request.settings.hide_after_run,
                     refocus: false,
-                },
-            )
+                };
+            if delivery.gesture().is_some() {
+                CommandBus.complete_checked_gesture_browser_switch(&delivery.receipt, &request.action, request.source, effect, preferences)
+            } else {
+                CommandBus.complete_checked_browser_switch(&delivery.receipt, &request.action, request.source, effect, preferences)
+            }
         }
         RunCommand::RecycleClean { delivery, guard } => {
             let effect = multi_launcher::actions::system::recycle_clean_checked(|| {
@@ -6193,6 +6195,10 @@ impl RootWindow {
                     receipt.result.outcome.is_ok(), delivery.live(guard), current_foreground_identity(),
                     guard.native.identity, delivery.target(), window.is_window_active(),
                 ) && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && delivery.gesture().is_none_or(|gesture| receipt.request.source == ActivationSource::Gesture
+                        && gesture.matches(&receipt.request.query, &receipt.request.action)
+                        && delivery.target_current()
+                        && !self.root_menu_or_dialog_open(&window.context_stack()))
             }
             RunCommand::WindowSwitch(checked) => {
                 let initiating = ForegroundIdentity {
@@ -6504,6 +6510,11 @@ impl RootWindow {
                 .and_then(|gesture| gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered())),
             _ => None,
         };
+        let browser_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::BrowserSwitch { delivery, guard }, Some(query)) => delivery.gesture()
+                .and_then(|gesture| gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered())),
+            _ => None,
+        };
         if let Some(query) = query_to_apply {
             changed_query = Some(query.to_owned());
             self.query_history.reset();
@@ -6528,6 +6539,16 @@ impl RootWindow {
                 if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide && (!desktop_gesture || desktop_handoff) {
                     if let Some(target) = switch_target {
                         let current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
+                            RunCommand::BrowserSwitch { delivery, guard } if delivery.gesture().is_some() => {
+                                let delivery = delivery.clone();
+                                let gesture = delivery.gesture().unwrap().clone();
+                                let lease = guard.lease.clone();
+                                let settlement = browser_gesture_settlement.clone();
+                                let query_changed = changed_query.is_some();
+                                Some(Arc::new(move || lease.load(Ordering::Acquire) && delivery.target_current()
+                                    && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                        else { gesture.current() }))
+                            }
                             RunCommand::GestureWindowSwitch { delivery, .. } => {
                                 let authority = delivery.authority.clone();
                                 let receipt = delivery.receipt.clone();
@@ -6553,9 +6574,10 @@ impl RootWindow {
                             }
                             _ => None,
                         };
-                        if matches!(&receipt.request.command, RunCommand::VirtualDesktop { authority, .. } if authority.gesture_receipt().is_some()) {
+                        if matches!(&receipt.request.command, RunCommand::VirtualDesktop { authority, .. } if authority.gesture_receipt().is_some())
+                            || matches!(&receipt.request.command, RunCommand::BrowserSwitch { delivery, .. } if delivery.gesture().is_some()) {
                             if let Some(current) = current {
-                                self.root_visibility.request_gesture_desktop_switch_hide(
+                                self.root_visibility.request_gesture_switch_hide(
                                     revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query), current,
                                 );
                             }

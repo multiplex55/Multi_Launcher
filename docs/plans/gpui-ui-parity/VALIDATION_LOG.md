@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Auto Layout and Gesture Browser Tab Switch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::layout) | test(mermaid_graph) | test(gesture_query) | test(browser_tabs) | test(external_launch) | test(checked_browser)'`
+
+Elevated run `9db93a61-3dda-4a47-a0e4-54271942803e` passed 387/387, with 11999 skipped, exit 0. Build took 10m53s and tests took 29.195s. Log `gpui-mermaid-auto-layout-gesture-browser-tab-verification.log`.
+
+Browser Tab Switch checks the exact warm target and first cold ticket with fake effects. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Group authoring and Gesture Stopwatch commands
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::model) | test(mermaid_graph) | test(gesture_query) | test(stopwatch) | test(external_launch)'`

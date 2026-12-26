@@ -251,12 +251,14 @@ impl DiagramStudio {
         let Some((revision, graph)) = self.native_graph() else {
             return controls.child(Button::new("diagram-mermaid-add-node").label("Add node").disabled(true))
                 .child(Button::new("diagram-mermaid-add-edge").label("Add edge").disabled(true))
-                .child(Button::new("diagram-mermaid-add-group").label("Add group").disabled(true));
+                .child(Button::new("diagram-mermaid-add-group").label("Add group").disabled(true))
+                .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(true));
         };
         let receipt = self.graph_receipt(revision);
         let add_receipt = receipt.clone();
         let edge_receipt = receipt.clone();
         let group_receipt = receipt.clone();
+        let layout_receipt = receipt.clone();
         let locked = locked || !self.mermaid_graph_rehost_ready(cx) || self.source.read(cx).has_active_composition();
         let selected = self.mermaid_graph.selected.as_ref();
         let mut rows = vec![(GraphChoice::Select(None), "None".to_owned(), selected.is_none())];
@@ -285,6 +287,8 @@ impl DiagramStudio {
             .child(Button::new("diagram-mermaid-add-group").label("Add group")
                 .disabled(locked || graph.groups.len() >= MAX_DIAGRAM_GROUPS)
                 .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))))
+            .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(locked)
+                .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))))
             .child(self.graph_picker("diagram-mermaid-select-element", selected.map_or("Selection: None".into(), GraphElement::label),
                 rows, receipt, None, locked, cx))
     }
@@ -481,24 +485,44 @@ impl DiagramStudio {
         let Some(document) = self.document.as_mut() else { return; };
         match document.apply_transaction(operations) {
             Ok(true) => {
-                let Some(session) = document.session() else { return; };
-                let source = session.draft().to_owned();
-                let editor = self.source.read(cx);
-                let range = editor.selected_range();
-                let reversed = editor.is_selection_reversed();
-                self.source.update(cx, |editor, cx| {
-                    editor.set_value(source, window, cx);
-                    editor.set_selected_range_with_direction(range, reversed, cx);
-                });
-                if let Some(element) = select { self.select_mermaid_element(Some(element), window, cx); }
                 self.message = None;
-                self.refresh_preview(cx);
-                self.publish_viewer(cx);
+                self.sync_mermaid_graph_edit(select, window, cx);
             }
             Ok(false) => {}
             Err(error) => self.message = Some(error.to_string()),
         }
         cx.notify();
+    }
+
+    fn auto_layout_mermaid_graph(&mut self, receipt: &GraphReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.current(self, window, cx) { return; }
+        let Some(document) = self.document.as_mut() else { return; };
+        match document.auto_layout() {
+            Ok(true) => {
+                self.message = Some("Automatic layout applied.".into());
+                self.sync_mermaid_graph_edit(None, window, cx);
+            }
+            Ok(false) => return,
+            Err(error) => self.message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn sync_mermaid_graph_edit(&mut self, select: Option<GraphElement>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.document.as_ref().and_then(DiagramDocumentController::session) else { return; };
+        let source = session.draft().to_owned();
+        let editor = self.source.read(cx);
+        if editor.value().as_str() != source {
+            let range = editor.selected_range();
+            let reversed = editor.is_selection_reversed();
+            self.source.update(cx, |editor, cx| {
+                editor.set_value(source, window, cx);
+                editor.set_selected_range_with_direction(range, reversed, cx);
+            });
+        }
+        if let Some(element) = select { self.select_mermaid_element(Some(element), window, cx); }
+        self.refresh_preview(cx);
+        self.publish_viewer(cx);
     }
 }
 
@@ -509,6 +533,41 @@ mod tests {
         default_edge_operation, edge_operations, new_group_operation, next_mermaid_node, node_placement_center,
     };
     use multi_launcher::diagram::{NodePosition, Position, ScenePoint};
+
+    #[test]
+    fn mermaid_auto_layout_updates_retained_preview_once_and_preserves_graph_ids() {
+        use multi_launcher::diagram::{RasterSize, format_mermaid, render_structural_mermaid_preview};
+
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nA --> B\nA --> C\n").unwrap();
+        let canonical = format_mermaid(document.session().unwrap().current_graph().unwrap()).unwrap();
+        document.replace_source(&canonical).unwrap();
+        let manual = document.session().unwrap().current_graph().unwrap().nodes.iter().enumerate().map(|(index, node)| NodePosition {
+            id: node.id.clone(), position: Position::new(560. + index as f32 * 75., 720. + index as f32 * 180.).unwrap(),
+        }).collect();
+        document.apply_transaction(&[GraphOperation::MoveNodes { positions: manual }]).unwrap();
+        let capture = |document: &DiagramDocumentController| {
+            let graph = document.session().unwrap().current_graph().unwrap();
+            render_structural_mermaid_preview(graph, RasterSize::new(320, 240).unwrap()).unwrap().raster.rgba
+        };
+        let before = capture(&document);
+        let revision = document.session().unwrap().revision();
+        let depth = document.session().unwrap().undo_depth();
+        let edge = document.session().unwrap().current_graph().unwrap().edges[0].id;
+        let selection = GraphElement::Edge(edge);
+        assert!(document.auto_layout().unwrap());
+        let after = capture(&document);
+        assert_ne!(before, after);
+        assert_eq!(document.session().unwrap().draft(), canonical);
+        assert!(selection.exists(document.session().unwrap().current_graph().unwrap()));
+        assert!(!document.auto_layout().unwrap());
+        assert_eq!(document.session().unwrap().revision(), revision + 1);
+        assert_eq!(document.session().unwrap().undo_depth(), depth + 1);
+        assert!(document.undo().unwrap());
+        assert_eq!(capture(&document), before);
+        assert!(document.redo().unwrap());
+        assert_eq!(capture(&document), after);
+    }
 
     #[test]
     fn mermaid_add_node_without_current_raster_uses_far_offset_retained_scene() {
