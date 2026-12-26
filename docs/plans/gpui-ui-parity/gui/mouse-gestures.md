@@ -190,3 +190,7 @@ Cold Markdown Gesture Pop Out lease repair covers the matrix and rollback model.
 ## Deferred Gesture Pop Out
 
 JSON, Diff and Regex cold Gesture Pop Out lease repair passed focused verification. Writer-acquisition revocation/popup and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)
+
+## Clipboard deferred Pop Out
+
+Clipboard History and Modify cold Pop Out bind cancellation to the exact live editor and avoid premature clipboard reads. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)

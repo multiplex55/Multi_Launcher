@@ -128,6 +128,7 @@ pub(super) struct DiagramStudio {
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
+    help: document_templates::HelpState,
     recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -263,6 +264,7 @@ impl DiagramStudio {
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
+            help: document_templates::HelpState::default(),
             recents,
             open: true,
             popout: false,
@@ -388,6 +390,7 @@ impl DiagramStudio {
         self.source_subscription = Self::observe_source(&replacement, cx);
         self.source = replacement;
         self.host = host;
+        self.help = document_templates::HelpState::default();
         self.editor_camera.retire_viewport();
         self.visual.cancel_drag();
         self.rebind_visual_properties(window, cx);
@@ -585,6 +588,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.help = document_templates::HelpState::default();
         self.mermaid_import = None;
         self.recents.retire_duplicate();
         self.visual_export.cancel();
@@ -633,6 +637,7 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
+            self.help = document_templates::HelpState::default();
             self.mermaid_colors.clear_document();
             self.mermaid_graph = mermaid_graph::GraphPanel::default();
             self.editor_camera.replace_document();

@@ -1455,8 +1455,33 @@ impl RootWindow {
             view.receipt.clone()
         });
         self.clipboard_history = Some(view.clone());
-        self.start_hosted_rehost::<ClipboardHistory>(true, None, mount, None, Some(source), cx);
-        view.update(cx, |view, cx| { if !view.rehosting && !view.popout && view.provisional_open.is_some() { view.rollback_gesture_open(cx); } });
+        // The caller still leases the root Window. Start the cold host only
+        // after its source-window checks can acquire that window.
+        cx.spawn(async move |root, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.clipboard_popup.is_none()
+                    && root.clipboard_history.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let state = view.read(app);
+                        state.rehosting && state.is_mounted_in(source.host.window_id(), false) && state.native == Some(source.native)
+                            && mount.matches(&state.receipt)
+                            && state.provisional_open.as_ref().is_some_and(|open| open.owner == view.entity_id() && open.mount.matches(&mount))
+                            && state.gesture_open.is_some() && state.gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<ClipboardHistory>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.receipt) && !view.popout
+                        && view.provisional_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !view.rehosting) {
+                        view.rehosting = false;
+                        view.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
         cx.notify();
     }
 

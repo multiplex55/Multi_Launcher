@@ -269,3 +269,7 @@ Mermaid Show preview uses the shared preview owner. Native, visual and formal ac
 ## Mermaid Help Copy/Open
 
 Canonical Mermaid Help Copy/Open passed focused verification. Full Help prose/display and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)
+
+## Bounded Mermaid Help guide
+
+The Help guide uses bounded scrolling. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)

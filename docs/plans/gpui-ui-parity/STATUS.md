@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Bounded Mermaid Help guide and Clipboard deferred Pop Out
+
+The bounded scroll Help guide and Clipboard History/Modify deferred cold Pop Out passed focused verification 663/663. Cancellation binds the exact live editor and avoids premature clipboard reads. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)
+
 ## Mermaid Help Copy/Open and deferred Gesture Pop Out
 
 Canonical Mermaid Help Copy/Open and JSON, Diff and Regex deferred cold Gesture Pop Out passed focused verification 610/610. Full Help prose/display, writer-acquisition revocation/popup and native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)

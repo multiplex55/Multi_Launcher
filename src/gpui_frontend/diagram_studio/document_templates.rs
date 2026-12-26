@@ -1,8 +1,9 @@
 //! Template selection uses the same document transition owner as New and Open.
 use super::*;
 use super::super::{external_launch, json_utility};
+use gpui_kit::component::popover::{Popover, PopoverState};
 use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
-use multi_launcher::diagram::{DiagramTemplate, MermaidStyle, MermaidTheme, VisualAuthoringTemplate, HELP_COLOR_EXAMPLE};
+use multi_launcher::diagram::{DiagramFamily, DiagramTemplate, MermaidStyle, MermaidTheme, VisualAuthoringTemplate, HELP_COLOR_EXAMPLE};
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,13 +34,106 @@ enum HelpChoice {
     Open(DiagramTemplate),
 }
 
-fn help_choices() -> Vec<(String, HelpChoice)> {
-    let mut choices = vec![("Copy color example".into(), HelpChoice::Copy(HelpExample::Color))];
-    for template in DiagramTemplate::ALL {
-        choices.push((format!("Copy {} example", template.name()), HelpChoice::Copy(HelpExample::Template(template))));
-        choices.push((format!("Open {} example", template.name()), HelpChoice::Open(template)));
+impl HelpChoice {
+    fn accessible_name(self) -> String {
+        match self {
+            Self::Copy(HelpExample::Color) => "Copy color example".into(),
+            Self::Copy(HelpExample::Template(template)) => format!("Copy {} example", template.name()),
+            Self::Open(template) => format!("Open {} example", template.name()),
+        }
     }
-    choices
+}
+
+const HELP_GUIDE: &[&str] = &[
+    "Flowcharts are editable on the canvas. Other supported families render from source. Source remains authoritative.",
+    "Tab indents and Shift+Tab removes indentation in Source. Ctrl+Z and Ctrl+Y use document history.",
+    "Use Source, Split, Visual and Show preview to change the Mermaid view. Colors is available with the source or preview.",
+    "In Visual documents, Align and Distribute are above the canvas. Show properties or Hide properties controls the sidebar.",
+    "From and To show an object's text and ID. Add connector connects two selected objects or lets you choose endpoints. Escape cancels. Drag an endpoint handle to reconnect it. Double-click a connector for properties or a primitive to edit its label.",
+    "Use File for New, Open, Save and Export. A stale preview shows the last successful result until the new source renders.",
+    "Sources are limited to 65,536 bytes, 4,096 lines and 8,192 bytes per line. Unsupported CSS, frontmatter and configuration remain in the draft with a diagnostic.",
+    "Colors accepts #RGB or #RRGGBB. Presets and overrides use a bounded Mermaid JSON init directive. Native nodes support style ID fill, stroke and color.",
+    "ER headers use secondaryColor and sectioned Gantt tasks use primaryBorderColor and automatic label contrast. Pie slices, GitGraph branches and Timeline cards use their respective palette keys.",
+    "Mindmap indentation defines hierarchy. Branch palettes have up to eight colors, and global edge overrides branch edges. Renderer keys include mindmapRootFill, mindmapRootText, mindmapEdgeColor, mindmapSectionColors, mindmapSectionLabelColors, mindmapSectionLineColors, timelineEventColors, pieColors, gitColors, gitInvColors and gitBranchLabelColors.",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HelpEntry {
+    example: HelpExample,
+    title: &'static str,
+    guidance: &'static str,
+}
+
+impl HelpEntry {
+    fn actions(self) -> Vec<(&'static str, HelpChoice)> {
+        match self.example {
+            HelpExample::Color => vec![("Copy color example", HelpChoice::Copy(self.example))],
+            HelpExample::Template(template) => vec![
+                ("Copy example", HelpChoice::Copy(self.example)),
+                ("Open example", HelpChoice::Open(template)),
+            ],
+        }
+    }
+}
+
+fn help_entries() -> Vec<HelpEntry> {
+    let mut entries = vec![HelpEntry { example: HelpExample::Color, title: "Color example", guidance: "" }];
+    for template in DiagramTemplate::ALL {
+        let guidance = match template.family() {
+            DiagramFamily::Flowchart => "Flowchart: declare nodes and --> edges; native canvas editing is available.",
+            DiagramFamily::Mindmap => "Mindmap: indent child nodes beneath their parent.",
+            DiagramFamily::Sequence => "Sequence: declare participants and arrow messages.",
+            DiagramFamily::Class => "Class: declare classes, members and relationships.",
+            DiagramFamily::State => "State: use --> transitions, including [*] start and end.",
+            DiagramFamily::EntityRelationship => "ER: use labeled relationship statements.",
+            DiagramFamily::Gantt => "Gantt: use sections, dates and task statements.",
+            DiagramFamily::Timeline => "Timeline: use time : event lines and optional sections.",
+            DiagramFamily::UserJourney => "Journey: use task: score: actors, with scores from 0 to 5.",
+            DiagramFamily::Pie => "Pie: use quoted labels and positive values.",
+            DiagramFamily::GitGraph => "GitGraph: use commits, branches, checkout and merge.",
+            DiagramFamily::Other => "Other Mermaid syntax may be unsupported.",
+        };
+        let title = if template == DiagramTemplate::Linear { "Flowchart" } else { template.name() };
+        let guidance = if matches!(template, DiagramTemplate::Decision | DiagramTemplate::Process) { "" } else { guidance };
+        entries.push(HelpEntry { example: HelpExample::Template(template), title, guidance });
+    }
+    entries
+}
+
+#[derive(Clone)]
+struct HelpOpening {
+    token: Rc<()>,
+    receipt: MenuReceipt,
+}
+
+#[derive(Default)]
+pub(super) struct HelpState(HelpPhase);
+
+#[derive(Default)]
+enum HelpPhase {
+    #[default]
+    Closed,
+    Open(HelpOpening),
+    Delivering(HelpOpening, HelpChoice),
+}
+
+impl HelpState {
+    fn opening(&self) -> Option<&HelpOpening> {
+        match &self.0 { HelpPhase::Open(opening) => Some(opening), _ => None }
+    }
+
+    fn queue(&mut self, token: &Rc<()>, choice: HelpChoice) -> bool {
+        let HelpPhase::Open(opening) = &self.0 else { return false; };
+        if !Rc::ptr_eq(&opening.token, token) { return false; }
+        self.0 = HelpPhase::Delivering(opening.clone(), choice);
+        true
+    }
+
+    fn take(&mut self, token: &Rc<()>) -> Option<(MenuReceipt, HelpChoice)> {
+        if !matches!(&self.0, HelpPhase::Delivering(opening, _) if Rc::ptr_eq(&opening.token, token)) { return None; }
+        let HelpPhase::Delivering(opening, choice) = std::mem::take(&mut self.0) else { return None; };
+        Some((opening.receipt, choice))
+    }
 }
 
 fn copy_help_example(backend: &dyn ClipboardBackend, example: HelpExample, current: &dyn Fn() -> bool) -> Result<(), String> {
@@ -50,6 +144,73 @@ fn open_help_example(document: &mut DiagramDocumentController, template: Diagram
     -> Result<TransitionOutcome, DiagramDocumentError>
 {
     document.request_template_with_style(template, template_style(preset))
+}
+
+fn help_action_button(
+    index: usize,
+    label: &'static str,
+    choice: HelpChoice,
+    opening: HelpOpening,
+    owner: WeakEntity<DiagramStudio>,
+    popover: WeakEntity<PopoverState>,
+) -> impl IntoElement {
+    Button::new(("diagram-help-action", index)).label(label).accessibility_label(choice.accessible_name()).on_click(move |_, window, app| {
+        let token = opening.token.clone();
+        let accepted = owner.update(app, |studio, cx| {
+            studio.menu_action_current(&opening.receipt, window, cx) && studio.help.queue(&token, choice)
+        }).unwrap_or(false);
+        if !accepted { return; }
+        if popover.update(app, |state, cx| state.dismiss(window, cx)).is_err() {
+            let _ = owner.update(app, |studio, _| { studio.help.take(&token); });
+            return;
+        }
+        let owner = owner.clone();
+        window.defer(app, move |window, app| {
+            let _ = owner.update(app, |studio, cx| {
+                if let Some((receipt, choice)) = studio.help.take(&token) {
+                    studio.apply_help_choice(&receipt, choice, window, cx);
+                }
+            });
+        });
+    })
+}
+
+fn help_source_block(index: usize, source: &'static str) -> impl IntoElement {
+    let lines = source.split('\n').map(|line| {
+        div().whitespace_nowrap().child(if line.is_empty() { " " } else { line })
+    });
+    div().id(("diagram-help-source", index)).w_full().min_w_0().overflow_x_scroll()
+        .child(div().flex().flex_col().font_family("Consolas").text_size(px(12.)).children(lines))
+}
+
+fn help_content(
+    opening: HelpOpening,
+    owner: WeakEntity<DiagramStudio>,
+    popover: WeakEntity<PopoverState>,
+    width: gpui::Pixels,
+    height: gpui::Pixels,
+) -> impl IntoElement {
+    let mut body = div().id("diagram-help-scroll").flex().flex_col().gap_2()
+        .w(width).max_h(height).overflow_y_scroll()
+        .child(Label::new("Diagram Studio — Mermaid guide"));
+    for paragraph in HELP_GUIDE {
+        body = body.child(Label::new(*paragraph).whitespace_normal());
+    }
+    for (index, entry) in help_entries().into_iter().enumerate() {
+        let mut actions = div().flex().gap_1();
+        for (action_index, (label, choice)) in entry.actions().into_iter().enumerate() {
+            actions = actions.child(help_action_button(index * 2 + action_index, label, choice,
+                opening.clone(), owner.clone(), popover.clone()));
+        }
+        body = body.child(div().flex().flex_col().gap_1().child(Label::new(entry.title))
+            .when(!entry.guidance.is_empty(), |section| section.child(Label::new(entry.guidance).whitespace_normal()))
+            .child(help_source_block(index, entry.example.source())).child(actions));
+    }
+    div().flex().flex_col().gap_2().child(body).child(
+        Button::new("diagram-help-close").label("Close help").on_click(move |_, window, app| {
+            let _ = popover.update(app, |state, cx| state.dismiss(window, cx));
+        }),
+    )
 }
 
 const PRESETS: [(Option<MermaidTheme>, &str); 5] = [
@@ -227,25 +388,37 @@ impl DiagramStudio {
     }
 
     pub(super) fn help_examples_menu(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let receipt = self.template_receipt(cx);
+        let available = self.template_receipt(cx).is_some();
+        let opening = self.help.opening().cloned();
         let owner = cx.weak_entity();
-        Button::new("diagram-studio-help").label("Help examples").disabled(locked || receipt.is_none())
-            .dropdown_menu(move |mut menu, _, _| {
-                if let Some(receipt) = &receipt {
-                    menu = menu.item(PopupMenuItem::label("Examples"));
-                    for (label, choice) in help_choices() {
-                        let receipt = receipt.clone();
-                        let owner = owner.clone();
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
-                            let receipt = receipt.clone();
-                            let owner = owner.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |studio, cx| studio.apply_help_choice(&receipt, choice, window, cx));
-                            });
-                        }));
+        let open_owner = owner.clone();
+        let mount = self.mount.clone();
+        Popover::new(SharedString::from(format!("diagram-help-popover-{}", mount.generation())))
+            .trigger(Button::new("diagram-studio-help").label("Help").disabled(locked || !available))
+            .overlay_closable(true)
+            .open(opening.is_some())
+            .on_open_change(move |open, window, app| {
+                let _ = open_owner.update(app, |studio, cx| {
+                    if !mount.is_current() || !studio.mount.matches(&mount) || window.window_handle().window_id() != studio.host.window_id() { return; }
+                    if *open {
+                        studio.help = HelpState::default();
+                        if !locked && studio.input_owner_current(window, cx) && !window.has_active_prompt()
+                            && let Some(receipt) = studio.template_receipt(cx)
+                        {
+                            studio.help.0 = HelpPhase::Open(HelpOpening { token: Rc::new(()), receipt });
+                        }
+                    } else if matches!(&studio.help.0, HelpPhase::Open(_)) {
+                        studio.help = HelpState::default();
                     }
-                }
-                menu
+                    cx.notify();
+                });
+            })
+            .content(move |_, window, cx| {
+                let Some(opening) = opening.clone() else { return div().into_any_element(); };
+                let viewport = window.viewport_size();
+                let width = (viewport.width - px(32.)).max(px(80.)).min(px(480.));
+                let height = (viewport.height - px(100.)).max(px(80.)).min(px(560.));
+                help_content(opening, owner.clone(), cx.weak_entity(), width, height).into_any_element()
             })
     }
 
@@ -301,15 +474,24 @@ mod tests {
     #[::core::prelude::v1::test]
     fn help_copies_each_unstyled_canonical_example_and_rejects_revocation() {
         let clipboard = HelpClipboard::default();
-        let choices = help_choices();
-        assert_eq!(choices.len(), 1 + 2 * DiagramTemplate::ALL.len());
-        assert_eq!(choices[0].1, HelpChoice::Copy(HelpExample::Color));
+        let entries = help_entries();
+        assert_eq!(entries.len(), 1 + DiagramTemplate::ALL.len());
+        assert_eq!(entries[0].example, HelpExample::Color);
+        assert_eq!(entries[0].actions(), vec![("Copy color example", HelpChoice::Copy(HelpExample::Color))]);
         copy_help_example(&clipboard, HelpExample::Color, &|| true).unwrap();
         assert_eq!(clipboard.read_text().unwrap(), HELP_COLOR_EXAMPLE);
         assert!(multi_launcher::diagram::parse_mermaid(HELP_COLOR_EXAMPLE).is_ok());
         for (index, template) in DiagramTemplate::ALL.into_iter().enumerate() {
-            assert_eq!(choices[1 + 2 * index].1, HelpChoice::Copy(HelpExample::Template(template)));
-            assert_eq!(choices[2 + 2 * index].1, HelpChoice::Open(template));
+            let entry = entries[index + 1];
+            assert_eq!(entry.example, HelpExample::Template(template));
+            assert_eq!(entry.title, if template == DiagramTemplate::Linear { "Flowchart" } else { template.name() });
+            assert_eq!(entry.guidance.is_empty(), matches!(template, DiagramTemplate::Decision | DiagramTemplate::Process));
+            assert_eq!(entry.actions(), vec![
+                ("Copy example", HelpChoice::Copy(HelpExample::Template(template))),
+                ("Open example", HelpChoice::Open(template)),
+            ]);
+            assert_eq!(HelpChoice::Copy(entry.example).accessible_name(), format!("Copy {} example", template.name()));
+            assert_eq!(HelpChoice::Open(template).accessible_name(), format!("Open {} example", template.name()));
             copy_help_example(&clipboard, HelpExample::Template(template), &|| true).unwrap();
             assert_eq!(clipboard.read_text().unwrap(), template.source());
         }

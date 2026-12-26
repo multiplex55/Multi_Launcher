@@ -335,6 +335,14 @@ fn provisional_reopen_can_restore<T: PartialEq>(issued: T, current: Option<T>, p
     current == Some(issued) && !popup_present && retired_mount
 }
 
+fn unstarted_gesture_owned(
+    issued: &utility_mount::MountReceipt, mounted: &utility_mount::MountReceipt,
+    attempt: &Arc<()>, current_attempt: Option<&Arc<()>>, rehosting: bool, popout: bool, transfer_started: bool,
+) -> bool {
+    issued.is_current() && issued.matches(mounted) && current_attempt.is_some_and(|current| Arc::ptr_eq(attempt, current))
+        && rehosting && !popout && !transfer_started
+}
+
 #[derive(Clone)]
 struct GestureOpen {
     receipt: gesture_query::GestureClipboardReceipt,
@@ -343,6 +351,7 @@ struct GestureOpen {
     section: Section,
     query: String,
     action: Action,
+    attempt: Arc<()>,
 }
 
 struct ProvisionalGestureOpen {
@@ -679,6 +688,28 @@ impl ClipboardModifyView {
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn cancel_unstarted_gesture_rehost(
+        &mut self, mount: &utility_mount::MountReceipt, attempt: &Arc<()>, cx: &mut Context<Self>,
+    ) -> Option<transfer::HostFocus> {
+        if !unstarted_gesture_owned(mount, &self.mount, attempt, self.gesture_open.as_ref().map(|open| &open.attempt),
+            self.rehosting, self.popout, self.pending_editor_transfer.is_some()) { return None; }
+        if self.provisional_gesture_open.is_some() {
+            self.rehosting = false;
+            self.settle_provisional_gesture_open(cx);
+            return None;
+        }
+        // A live editor's open plan never queues an initial read. Keep any
+        // independently queued reload and preserve the existing controls.
+        let focus = self.transition_focus_hint.take();
+        self.gesture_open = None;
+        self.rehosting = false;
+        self.rehost_readonly = false;
+        self.floating_dock_staged = false;
+        self.sync_editor_readonly(cx);
+        cx.notify();
+        focus
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open || !self.mount.is_current() { return; }
@@ -3767,7 +3798,7 @@ impl RootWindow {
         // The claim and visibility publication share the queue lock. No
         // visibility check runs inside this closure.
         if self.root_visibility.claim_without_visibility_request(|| receipt.claim()) != Some(true) { return; }
-        let gesture = GestureOpen { receipt, native, revision, section, query, action };
+        let gesture = GestureOpen { receipt, native, revision, section, query, action, attempt: Arc::new(()) };
         self.open_clipboard_modify_with_origin(section, None, Some(gesture), window, cx);
     }
 
@@ -3937,6 +3968,7 @@ impl RootWindow {
         if let Some(gesture) = gesture && plan.popout {
             let native = gesture.native;
             let revision = gesture.revision;
+            let attempt = gesture.attempt.clone();
             let staged = view.update(cx, |view, cx| {
                 if view.reading || view.pumping || view.preview.is_active() || view.blocked() { return None; }
                 if let Err(error) = transfer::source_eligibility(view, cx) {
@@ -3949,13 +3981,54 @@ impl RootWindow {
                 Some((view.mount.clone(), view.focus.clone()))
             });
             if let Some((mount, focus)) = staged {
+                // Staging changes the focused control. Retain that exact focus
+                // as the source of the native transition.
                 let origin = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus, revision };
-                self.start_hosted_rehost::<ClipboardModifyView>(true, None, mount, None, Some(origin), cx);
-                if provisional {
-                    view.update(cx, |view, cx| {
-                        if !view.rehosting && !view.popout { view.settle_provisional_gesture_open(cx); }
+                cx.spawn(async move |root, cx| {
+                    let _ = root.update(cx, |root, cx| {
+                        let owns_view = root.clipboard_modify_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id());
+                        if !owns_view || root.clipboard_modify_popup.is_some() { return; }
+                        // Staging makes `blocked()` true through `rehosting`.
+                        // Recheck the remaining blockers and editor eligibility
+                        // before allocating a native transfer ticket.
+                        let eligible = view.update(cx, |view, cx| {
+                            unstarted_gesture_owned(&mount, &view.mount, &attempt, view.gesture_open.as_ref().map(|open| &open.attempt),
+                                view.rehosting, view.popout, view.pending_editor_transfer.is_some())
+                                && !view.reading && !view.pumping && !view.preview.is_active() && !view.blocks_close()
+                                && transfer::source_eligibility(view, cx).is_ok()
+                        });
+                        let current = eligible && origin.host.update(cx, |_, window, app| {
+                            let modal = window.has_active_dialog(app);
+                            let state = view.read(app);
+                            unstarted_gesture_owned(&mount, &state.mount, &attempt, state.gesture_open.as_ref().map(|open| &open.attempt),
+                                state.rehosting, state.popout, state.pending_editor_transfer.is_some())
+                                && state.is_mounted_in(origin.host.window_id(), false) && state.native == Some(origin.native)
+                                && state.rehost_readonly && state.gesture_open.as_ref().is_some_and(|open| open.current(root, app))
+                                && root.root_window.is_some_and(|host| host.window_id() == origin.host.window_id())
+                                && root.native_window == Some(origin.native) && checked_native_window(window).ok().flatten() == Some(origin.native)
+                                && current_foreground_identity() == Some(origin.native.identity) && window.is_window_active()
+                                && !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                                && origin.focus.is_focused(window) && root.external_owner_is_current(Some(&origin.focus), window, app)
+                        }).unwrap_or(false);
+                        if current {
+                            root.start_hosted_rehost::<ClipboardModifyView>(true, None, mount.clone(), None, Some(origin), cx);
+                        } else {
+                            let focus = view.update(cx, |view, cx| view.cancel_unstarted_gesture_rehost(&mount, &attempt, cx));
+                            if let Some(focus) = focus {
+                                let _ = origin.host.update(cx, |_, window, app| {
+                                    let modal = window.has_active_dialog(app);
+                                    if root.native_window == Some(origin.native) && current_foreground_identity() == Some(origin.native.identity)
+                                        && checked_native_window(window).ok().flatten() == Some(origin.native) && window.is_window_active()
+                                        && !modal && !window.has_active_prompt() && origin.focus.is_focused(window)
+                                        && root.external_owner_is_current(Some(&origin.focus), window, app)
+                                        && json_utility::native_host_current(&root.root_visibility, origin.revision, Some(origin.native), false) {
+                                        view.update(app, |view, cx| { transfer::focus_target(view, focus, window, cx); });
+                                    }
+                                });
+                            }
+                        }
                     });
-                }
+                }).detach();
             } else if provisional {
                 view.update(cx, |view, cx| view.settle_provisional_gesture_open(cx));
             }
@@ -4109,6 +4182,25 @@ mod tests {
         // A newer docked mount can also reuse the same view after cancellation.
         assert!(!provisional_reopen_can_restore(1, Some(1), false, false));
     }
+
+    #[::core::prelude::v1::test]
+    fn unstarted_gesture_cancellation_cannot_touch_an_adopted_or_transferred_mount() {
+        use super::{unstarted_gesture_owned, utility_mount};
+        use std::sync::Arc;
+        let owner = utility_mount::MountOwner::default();
+        let issued = owner.attach();
+        let attempt = Arc::new(());
+        let newer = Arc::new(());
+        assert!(unstarted_gesture_owned(&issued, &issued, &attempt, Some(&attempt), true, false, false));
+        assert!(!unstarted_gesture_owned(&issued, &issued, &attempt, Some(&newer), true, false, false));
+        assert!(!unstarted_gesture_owned(&issued, &issued, &attempt, None, true, false, false));
+        assert!(!unstarted_gesture_owned(&issued, &issued, &attempt, Some(&attempt), false, false, false));
+        assert!(!unstarted_gesture_owned(&issued, &issued, &attempt, Some(&attempt), true, true, false));
+        assert!(!unstarted_gesture_owned(&issued, &issued, &attempt, Some(&attempt), true, false, true));
+        let adopted = owner.attach();
+        assert!(!unstarted_gesture_owned(&issued, &adopted, &attempt, Some(&attempt), true, false, false));
+    }
+
     #[test]
     fn clipboard_open_promotes_a_live_editor_without_a_second_initial_read() {
         use super::{InitialReadPoint::*, clipboard_open_plan, settings_editor::SettingsPresentation::*};

@@ -1,5 +1,15 @@
 # Validation log
 
+## Bounded Mermaid Help guide and Clipboard deferred Pop Out
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(clipboard_history) | test(clipboard_modify) | test(gesture_query) | test(utility_host)'`
+
+Elevated run `85ee6787-88b9-462f-9978-2308f23f1d7a` passed 663/663, with 11804 skipped, exit 0. Build took 3m55s and tests took 52.459s. Log `gpui-mermaid-help-guide-clipboard-cold-popout-verification.log`.
+
+Cancellation binds the exact live editor and avoids premature clipboard reads. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Help Copy/Open and deferred Gesture Pop Out
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::templates) | test(json_utility) | test(diff_view) | test(regex_tester) | test(gesture_query) | test(utility_host)'`
