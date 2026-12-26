@@ -130,6 +130,7 @@ fn reveal_source_window_current(strict_gesture: bool, prompt: bool, menu_or_dial
 /// A checked geometry observer owned by one utility shell mount.
 pub(super) struct ShellGeometry {
     key: UtilityToolKey,
+    pub(super) native: NativeWindow,
     pub(super) receipt: utility_mount::MountReceipt,
     stamp: NativeGeometryStamp,
     slot: NativeGeometrySlot,
@@ -188,6 +189,7 @@ impl ShellGeometry {
         }
         Ok(Self {
             key,
+            native,
             receipt,
             stamp,
             slot,
@@ -234,6 +236,7 @@ pub(super) enum DedicatedResetHost {
     Settings,
     Xml,
     CalculationPad,
+    FilePreview,
 }
 
 impl DedicatedResetHost {
@@ -242,6 +245,7 @@ impl DedicatedResetHost {
             Self::Settings => settings_host::UTILITY_KEY,
             Self::Xml => "xml-toolkit",
             Self::CalculationPad => "calculation-pad",
+            Self::FilePreview => "file-preview",
         }
     }
 }
@@ -249,6 +253,7 @@ impl DedicatedResetHost {
 struct DedicatedResetOwner {
     geometry: HostedResetOwner,
     calculation_pad: Option<calculation_pad_host::HostReceipt>,
+    preview: Option<super::file_search::PreviewResetReceipt>,
 }
 
 impl DedicatedResetOwner {
@@ -258,6 +263,11 @@ impl DedicatedResetOwner {
             || self.geometry.window.window_id() != current.geometry.window.window_id()
             || self.geometry.native != current.geometry.native
         { return false; }
+        match (&self.preview, &current.preview) {
+            (Some(issued), Some(current)) if issued.matches_current(current) => {}
+            (None, None) => {}
+            _ => return false,
+        }
         match (&self.calculation_pad, &current.calculation_pad) {
             (Some(issued), Some(current_host)) => calculation_pad_host::reset_receipts_current(
                 &self.geometry.mount, &current.geometry.mount, issued, current_host,
@@ -3554,6 +3564,10 @@ impl RootWindow {
                 self.schedule_dedicated_native_reset(DedicatedResetHost::CalculationPad, revision, cx);
                 return;
             }
+            "file-preview" => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::FilePreview, revision, cx);
+                return;
+            }
             _ => {}
         }
         // Each route uses the same type that opened the shell. Hosts with
@@ -3605,6 +3619,7 @@ impl RootWindow {
                 Some(DedicatedResetOwner {
                     geometry: HostedResetOwner { mount: receipt.mount().clone(), window: host.window, native: host.native },
                     calculation_pad: None,
+                    preview: None,
                 })
             }
             DedicatedResetHost::Xml => {
@@ -3617,6 +3632,7 @@ impl RootWindow {
                 Some(DedicatedResetOwner {
                     geometry: HostedResetOwner { mount, window: popup.window, native: popup.native? },
                     calculation_pad: None,
+                    preview: None,
                 })
             }
             DedicatedResetHost::CalculationPad => {
@@ -3632,6 +3648,15 @@ impl RootWindow {
                 Some(DedicatedResetOwner {
                     geometry: HostedResetOwner { mount: geometry.receipt.clone(), window: host.window, native: host.native },
                     calculation_pad: Some(receipt),
+                    preview: None,
+                })
+            }
+            DedicatedResetHost::FilePreview => {
+                let receipt = self.file_search.as_ref()?.read(cx).native_preview_reset_receipt(cx)?;
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner { mount: receipt.load().clone(), window: receipt.window, native: receipt.native },
+                    calculation_pad: None,
+                    preview: Some(receipt),
                 })
             }
         }
@@ -3642,6 +3667,18 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
             DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
             DedicatedResetHost::CalculationPad => self.calculation_pad_native_host.get_mut()?.geometry.as_mut(),
+            DedicatedResetHost::FilePreview => None,
+        }
+    }
+
+    fn with_dedicated_reset_geometry<R>(
+        &mut self, kind: DedicatedResetHost, cx: &mut Context<Self>, f: impl FnOnce(&mut ShellGeometry) -> R,
+    ) -> Option<R> {
+        match kind {
+            DedicatedResetHost::FilePreview => {
+                self.file_search.clone()?.update(cx, |view, _| view.with_preview_geometry(f))
+            }
+            _ => self.dedicated_reset_geometry_mut(kind).map(f),
         }
     }
 
@@ -3663,27 +3700,35 @@ impl RootWindow {
             DedicatedResetHost::CalculationPad => (
                 calculation_pad_host::NATIVE_DEFAULT_SIZE, calculation_pad_host::NATIVE_MINIMUM_SIZE,
             ),
+            DedicatedResetHost::FilePreview => (
+                super::file_search::PREVIEW_CLIENT_SIZE,
+                (super::file_search::PREVIEW_MINIMUM.0 as f32, super::file_search::PREVIEW_MINIMUM.1 as f32),
+            ),
         };
         let target = checked_geometry_target(owner.geometry.native)?;
-        let geometry = self.dedicated_reset_geometry_mut(kind)?;
-        if geometry.key != key || !geometry.receipt.matches(&owner.geometry.mount)
-            || !geometry._binding.is_live() || geometry._binding.window_handle() != Some(target.hwnd)
-        { return None; }
+        let geometry_current = self.with_dedicated_reset_geometry(kind, cx, |geometry| {
+            geometry.key == key && geometry.native == owner.geometry.native
+                && geometry.receipt.matches(&owner.geometry.mount) && geometry._binding.is_live()
+                && geometry._binding.window_handle() == Some(target.hwnd)
+        })?;
+        if !geometry_current { return None; }
         if !owner.geometry.window.update(cx, |_, window, _| {
             checked_native_window(window).ok().flatten() == Some(owner.geometry.native)
         }).unwrap_or(false) { return None; }
-        let geometry = self.dedicated_reset_geometry_mut(kind)?;
-        if geometry.pending_reset == Some(revision) { geometry.pending_reset = None; }
+        self.with_dedicated_reset_geometry(kind, cx, |geometry| {
+            if geometry.pending_reset == Some(revision) { geometry.pending_reset = None; }
+        })?;
         match kind {
             DedicatedResetHost::Settings => self.drain_settings_native_geometry(cx, false),
             DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
             DedicatedResetHost::CalculationPad => self.drain_calculation_pad_native_geometry(cx, false),
+            DedicatedResetHost::FilePreview => self.drain_file_preview_geometry(cx, false),
         }
         let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = store.is_current_accepted_native_reset(key, revision);
         drop(store);
         if !current { return None; }
-        let suppression = self.dedicated_reset_geometry_mut(kind)?.prepare_reset(revision)?;
+        let suppression = self.with_dedicated_reset_geometry(kind, cx, |geometry| geometry.prepare_reset(revision))??;
         Some((target, suppression, client, minimum))
     }
 
@@ -3718,6 +3763,13 @@ impl RootWindow {
                             if let Some(view) = root.calculation_pad_view.clone() {
                                 view.update(cx, |view, cx| view.report_host_message(
                                     format!("Could not reset Calculation Pad window size: {error}"), cx,
+                                ));
+                            }
+                        }
+                        DedicatedResetHost::FilePreview => {
+                            if let Some(view) = root.file_search.clone() {
+                                view.update(cx, |view, cx| view.set_preview_geometry_error(
+                                    Some(format!("Could not reset File Preview window size: {error}")), cx,
                                 ));
                             }
                         }

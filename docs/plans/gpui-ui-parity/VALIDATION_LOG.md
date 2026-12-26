@@ -1,5 +1,15 @@
 # Validation log
 
+## File Preview live native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(file_search) | test(utility_host)'`
+
+Elevated run `f0b64209-9dc6-4f88-a3f8-e00258813652` passed 124/124, with 2699 skipped, exit 0. Build took 4m00s and tests took 6.704s. Log `gpui-file-preview-native-size-reset-verification.log`.
+
+Reset binds the exact parent, child, current load and host receipt. Both creation paths use 860 × 620 with minimum 320 × 240. Stale transitions and active gesture, position and size precedence are covered. Native, visual and formal acceptance and other native owners remain pending.
+
+
+
 ## Calculation Pad dedicated native reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(calculation_pad_host) | test(calculation_pad_recovery) | test(utility_host)'`

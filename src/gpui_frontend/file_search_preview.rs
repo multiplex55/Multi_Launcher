@@ -213,6 +213,13 @@ impl FileSearchPreview {
     }
     pub(super) fn effect_pending(&self) -> bool { self.pending }
     pub(super) fn load_receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    pub(super) fn popup_reset_host(
+        &self, window: WindowId, native: NativeWindow, parent: &utility_mount::MountReceipt,
+    ) -> Option<utility_mount::MountReceipt> {
+        (self.popup && self.host() == window && self.native_matches(native)
+            && self.parent_matches(parent) && self.host_mount.is_current() && self.scope_current())
+            .then(|| self.host_mount.clone())
+    }
     pub(super) fn revoke_effect_lease(&self) {
         if let Some(lease) = &self.effect_lease { lease.store(false, Ordering::Release); }
     }

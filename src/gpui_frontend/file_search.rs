@@ -1,6 +1,7 @@
 //! Retained File Search workspace and native host.
 use super::*;
 use gpui_kit::{KeyUpEvent, base::Selectable};
+use multi_launcher::settings::UtilitySizeRevision;
 use multi_launcher::file_search::{
     coordinator::SearchCoordinator,
     model::{
@@ -50,8 +51,8 @@ pub(super) use floating::{
 
 const EVENT_BATCH: usize = 128;
 const MOUNTED_ROWS: usize = 100;
-const PREVIEW_CLIENT_SIZE: (f32, f32) = (860.0, 620.0);
-const PREVIEW_MINIMUM: (i32, i32) = (320, 240);
+pub(super) const PREVIEW_CLIENT_SIZE: (f32, f32) = (860.0, 620.0);
+pub(super) const PREVIEW_MINIMUM: (i32, i32) = (320, 240);
 
 fn preview_popup_options(cx: &App) -> WindowOptions {
     WindowOptions {
@@ -164,6 +165,38 @@ impl SelectionReceipt {
             && self.content_key == other.content_key
     }
 }
+
+fn preview_reset_mount_current(issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
+    issued.is_current() && current.is_current() && issued.matches(current)
+}
+
+#[derive(Clone)]
+pub(super) struct PreviewResetReceipt {
+    child: EntityId,
+    source: SelectionReceipt,
+    parent: utility_mount::MountReceipt,
+    load: utility_mount::MountReceipt,
+    host: utility_mount::MountReceipt,
+    ticket: u64,
+    pub(super) window: AnyWindowHandle,
+    pub(super) native: NativeWindow,
+}
+
+impl PreviewResetReceipt {
+    pub(super) fn load(&self) -> &utility_mount::MountReceipt { &self.load }
+
+    pub(super) fn matches_current(&self, current: &Self) -> bool {
+        self.child == current.child && self.source == current.source && self.ticket == current.ticket
+            && self.window.window_id() == current.window.window_id() && self.native == current.native
+            && preview_reset_mount_current(&self.parent, &current.parent)
+            && preview_reset_mount_current(&self.load, &current.load)
+            && preview_reset_mount_current(&self.host, &current.host)
+    }
+}
+
+pub(super) type PreviewGeometrySample = (
+    UtilityNativeGeometrySample, Option<PreferredWindowSize>, NativeWindow,
+);
 
 fn manual_arrival_defers_entry_focus(
     rehosting: bool, manual: bool, destination: Option<&utility_mount::MountReceipt>,
@@ -1052,8 +1085,35 @@ impl FileSearchView {
         self.preview_popup.take().map(|window| RetiringHashWindow { window, native_window })
     }
 
-    pub(super) fn take_preview_geometry(&mut self, detach: bool) -> Option<(UtilityNativeGeometrySample, Option<PreferredWindowSize>)> {
-        let sample = self.preview_geometry.as_ref().and_then(utility_host::ShellGeometry::take);
+    pub(super) fn native_preview_reset_receipt(&self, cx: &App) -> Option<PreviewResetReceipt> {
+        if !self.open || self.rehosting || self.preview_host_pending || self.preview_dock.is_some()
+            || !self.mount_receipt.is_current() || self.admission.is_fenced()
+        { return None; }
+        let child = self.preview_entity(cx)?;
+        let preview = child.read(cx);
+        let window = self.preview_popup?;
+        let native = preview.native()?;
+        let load = preview.load_receipt();
+        let geometry = self.preview_geometry.as_ref()?;
+        if geometry.native != native || !preview_reset_mount_current(&geometry.receipt, &load) { return None; }
+        let host = preview.popup_reset_host(window.window_id(), native, &self.mount_receipt)?;
+        Some(PreviewResetReceipt {
+            child: child.entity_id(), source: preview.receipt().clone(), parent: self.mount_receipt.clone(),
+            load, host, ticket: self.preview_host_ticket, window, native,
+        })
+    }
+
+    pub(super) fn with_preview_geometry<R>(&mut self, f: impl FnOnce(&mut utility_host::ShellGeometry) -> R) -> Option<R> {
+        self.preview_geometry.as_mut().map(f)
+    }
+
+    pub(super) fn take_ready_preview_reset(&mut self) -> Option<UtilitySizeRevision> {
+        self.preview_geometry.as_mut().and_then(utility_host::ShellGeometry::take_ready_reset)
+    }
+
+    pub(super) fn take_preview_geometry(&mut self, detach: bool) -> Option<PreviewGeometrySample> {
+        let sample = self.preview_geometry.as_ref()
+            .and_then(|geometry| geometry.take().map(|(sample, factory)| (sample, factory, geometry.native)));
         if detach { self.preview_geometry = None; }
         sample
     }
@@ -3477,11 +3537,15 @@ impl multi_launcher::plugin::Plugin for ScopedStockRow {
 }
 
 impl RootWindow {
-    pub(super) fn record_file_preview_geometry(&mut self, (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>), cx: &mut Context<Self>) {
+    pub(super) fn record_file_preview_geometry(&mut self, (sample, factory, native): PreviewGeometrySample, cx: &mut Context<Self>) {
         let Ok(key) = UtilityToolKey::parse("file-preview") else { return; };
         let result = {
             let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let factory = store.effective_native_geometry(key).is_none().then_some(factory).flatten();
+            let factory = if store.native_reset_size_is_current(key) {
+                utility_host::reset_factory_outer_size(native, PREVIEW_CLIENT_SIZE)
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+            };
             store.observe_native_geometry(key, sample, factory)
         };
         match result {
@@ -3493,8 +3557,15 @@ impl RootWindow {
         }
     }
     pub(super) fn drain_file_preview_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
-        let sample = self.file_search.clone().and_then(|view| view.update(cx, |view, _| view.take_preview_geometry(detach)));
+        let (sample, pending_reset) = self.file_search.clone().map(|view| view.update(cx, |view, _| {
+            let sample = view.take_preview_geometry(detach);
+            let pending = if detach { None } else { view.take_ready_preview_reset() };
+            (sample, pending)
+        })).unwrap_or((None, None));
         if let Some(sample) = sample { self.record_file_preview_geometry(sample, cx); }
+        if let Some(revision) = pending_reset {
+            self.schedule_dedicated_native_reset(utility_host::DedicatedResetHost::FilePreview, revision, cx);
+        }
     }
 
     pub(super) fn gesture_file_search_current(&self, query: &str, row: &LauncherSearchResult,
@@ -3997,6 +4068,27 @@ mod typed_tests {
         assert!(!current(true, 5, 4, true, true));
         assert!(!current(true, 4, 4, false, true));
         assert!(!current(true, 4, 4, true, false));
+    }
+
+    #[test]
+    fn preview_reset_requires_independent_live_parent_load_and_host_mounts() {
+        use super::{preview_reset_mount_current as current, utility_mount::MountOwner};
+        let parent_owner = MountOwner::default();
+        let load_owner = MountOwner::default();
+        let host_owner = MountOwner::default();
+        let parent = parent_owner.attach();
+        let load = load_owner.attach();
+        let host = host_owner.attach();
+        assert!(current(&parent, &parent) && current(&load, &load) && current(&host, &host));
+        assert!(!current(&parent, &load) && !current(&load, &host));
+        let next_load = load_owner.attach();
+        assert!(!current(&load, &next_load));
+        assert!(current(&parent, &parent) && current(&host, &host));
+        let next_host = host_owner.attach();
+        assert!(!current(&host, &next_host));
+        assert!(current(&next_load, &next_load));
+        parent_owner.retire();
+        assert!(!current(&parent, &parent));
     }
 
     #[test]

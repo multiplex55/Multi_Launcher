@@ -203,3 +203,7 @@ Settings and XML reset bind the exact current shell and XML owner. Settings uses
 ## Calculation Pad dedicated native reset
 
 Calculation Pad reset binds the exact current host with separate editor and observer mounts. Factory size is 1080 × 760 with minimum 500 × 380. Reset retains editor, recovery and focus. Focused verification passed 18/18. Native, visual and formal acceptance and other native owners remain pending. [Verification](../VALIDATION_LOG.md#calculation-pad-dedicated-native-reset)
+
+## File Preview live native reset
+
+File Preview reset binds the exact parent, child, current load and host receipt. Both creation paths use 860 × 620 with minimum 320 × 240. Stale transitions and active gesture, position and size precedence are covered by the repair. Focused verification passed 124/124. Native, visual and formal acceptance and other native owners remain pending. [Verification](../VALIDATION_LOG.md#file-preview-live-native-reset)
