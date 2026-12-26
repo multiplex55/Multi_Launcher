@@ -1,5 +1,15 @@
 # Validation log
 
+## Structural editor world-space camera and Gesture Media control
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::export) | test(preview_camera) | test(gesture_query) | test(media_search) | test(external_launch) | test(checked_media)'`
+
+Elevated run `433bbe96-7285-407d-ab80-053247810cf6` passed 381/381, with 12015 skipped, exit 0. Build took 9m42s and tests took 28.875s. Log `gpui-structural-camera-gesture-media-verification.log`.
+
+Camera checks stale preview lifecycle. Media checks actual clip and 1x playback with fake effects. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Direction and Gesture Timer Pause/Resume
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(gesture_query) | test(timer_search) | test(timer_session) | test(timer_pause) | test(external_launch)'`

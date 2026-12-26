@@ -156,3 +156,7 @@ Mermaid Auto Layout uses the shared layout owner. Native, visual and formal acce
 ## Mermaid Direction
 
 Mermaid Direction preserves positions and selection. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-direction-and-gesture-timer-pauseresume)
+
+## Structural editor world-space camera
+
+Structural editor world-space camera handles current and stale preview lifecycle. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-editor-world-space-camera-and-gesture-media-control)

@@ -465,7 +465,8 @@ impl DiagramStudio {
         if !receipt.current(self, window, cx) { return; }
         let Some((revision, graph)) = self.native_graph() else { return; };
         if graph.nodes.len() >= MAX_DIAGRAM_NODES { return; }
-        let accepted = self.mermaid_preview_key(revision).and_then(|key| self.preview.structural_center(&key));
+        let accepted = self.editor_camera.placement_center()
+            .or_else(|| self.mermaid_preview_key(revision).and_then(|key| self.preview.structural_center(&key)));
         let placement = node_placement_center(graph, accepted).map_err(|error| error.to_string())
             .and_then(|center| next_mermaid_node(graph, center));
         match placement {
@@ -521,6 +522,9 @@ impl DiagramStudio {
         let Some(document) = self.document.as_mut() else { return; };
         match document.auto_layout() {
             Ok(true) => {
+                if let Some(session) = document.session() {
+                    self.editor_camera.request_fit_for_revision(session.revision());
+                }
                 self.message = Some("Automatic layout applied.".into());
                 self.sync_mermaid_graph_edit(None, window, cx);
             }

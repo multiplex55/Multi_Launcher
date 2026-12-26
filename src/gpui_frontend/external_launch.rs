@@ -1003,6 +1003,7 @@ pub(super) enum RunCommand {
         generation_signal: Arc<AtomicU64>,
         input_epoch: u64,
         input_epoch_signal: Arc<AtomicU64>,
+        gesture: Option<super::gesture_query::GestureMediaReceipt>,
     },
     DashboardMedia { origin: super::dashboard::DashboardMediaOrigin, guard: OmniGuard },
     DashboardSystem { origin: super::dashboard::DashboardSystemOrigin, guard: OmniGuard },
@@ -2642,27 +2643,38 @@ fn execute_request(
             });
             CommandBus.complete_checked_dashboard_media_action(command, &request.action, result)
         }
-        RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
+        RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
             let command = multi_launcher::commands::parse_action(&request.action)
                 .map_err(|error| CommandError::new("media", error.to_string()))?;
             let invocation = multi_launcher::commands::CommandInvocation {
                 command, original_action: request.action.clone(), query_override: None, source: request.source,
             };
-            super::media_search::execute_checked(
-                &request.query, &invocation, None, None,
-                multi_launcher::commands::LauncherRunPreferences {
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
                     clear_query_after_run: request.settings.clear_query_after_run,
                     hide_after_run: request.settings.hide_after_run, refocus: true,
-                },
-                |command, _| {
+                };
+            if let Some(gesture) = gesture {
+                if request.source != ActivationSource::Gesture || !gesture.matches(&request.query, &request.action) {
+                    return Err(CommandError::new("media", "Invalid checked Media Gesture"));
+                }
+                return super::media_search::execute_gesture_checked(&request.query, &invocation, preferences, |command, _| {
+                    let current = || guard.current() && gesture.identity_current()
+                        && gesture_copy_visibility_current(&guard.visibility)
+                        && generation_signal.load(Ordering::Acquire) == *generation
+                        && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+                    super::media_search::execute_gesture_effect(|| gesture.current(guard) && current(),
+                        || claim_gesture_copy_without_visibility_request(&guard.visibility, || gesture.identity_current() && guard.effect_current()),
+                        || multi_launcher::commands::execute_media(command))
+                });
+            }
+            super::media_search::execute_checked(&request.query, &invocation, None, None, preferences, |command, _| {
                     let current = || guard.current()
                         && generation_signal.load(Ordering::Acquire) == *generation
                         && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
                     anyhow::ensure!(current() && guard.effect_gate.claim(current) && current(),
                         "The Media action was superseded.");
                     multi_launcher::commands::execute_media(command)
-                },
-            )
+                })
         }
         RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
             let command = multi_launcher::commands::parse_action(&request.action)
@@ -4091,7 +4103,27 @@ impl RootWindow {
             generation_signal: self.launcher_results.generation_signal.clone(),
             input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
+            gesture: None,
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_media(&mut self, action: Action, command: multi_launcher::commands::MediaCommand,
+        query: String, gesture: super::gesture_query::GestureMediaReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone() };
+        if !gesture.matches(&query, &action) || !gesture.current(&guard) || !gesture.ui_current(self, command, cx)
+            || !super::stopwatch_search::gesture_ui_ready(window.is_window_active(), self.query.focus_handle(cx).is_focused(window),
+                window.has_active_dialog(cx), window.has_active_prompt(), self.root_menu_or_dialog_open(&window.context_stack()))
+            || self.dashboard_body_owned(cx) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        self.start_run(action, RunCommand::MediaSearch { guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(), gesture: Some(gesture),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     fn media_search_result_current(&self, query: &str, action: &Action, generation: u64, cx: &Context<Self>) -> bool {
@@ -5798,13 +5830,17 @@ impl RootWindow {
                                 }
                                 RunCommand::DashboardMedia { origin, guard } => guard.current()
                                     && origin.current_ui(root, window, cx) && request.action == origin.action(),
-                                RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
+                                RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
                                     guard.current() && root.native_window == Some(guard.native)
                                         && generation_signal.load(Ordering::Acquire) == *generation
                                         && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                         && !root.dashboard_body_owned(cx)
                                         && root.media_search_result_current(&request.query, &request.action, *generation, cx)
+                                        && gesture.as_ref().is_none_or(|g| request.source == ActivationSource::Gesture
+                                            && g.current(guard) && g.matches(&request.query, &request.action) && g.ui_action_current(root, &request.action, cx)
+                                            && super::stopwatch_search::gesture_ui_ready(window.is_window_active(), root.query.focus_handle(cx).is_focused(window),
+                                                window.has_active_dialog(cx), window.has_active_prompt(), root.root_menu_or_dialog_open(&window.context_stack())))
                                 }
                                 RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
                                     guard.current() && root.native_window == Some(guard.native)
@@ -6347,12 +6383,16 @@ impl RootWindow {
                 && self.keys_search_result_current(&receipt.request.query, &receipt.request.action, *generation, cx),
             RunCommand::DashboardMedia { origin, guard } => guard.current()
                 && origin.current_ui(self, window, cx) && receipt.request.action == origin.action(),
-            RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => guard.current()
+            RunCommand::MediaSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => guard.current()
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                 && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                && self.media_search_result_current(&receipt.request.query, &receipt.request.action, *generation, cx),
+                && self.media_search_result_current(&receipt.request.query, &receipt.request.action, *generation, cx)
+                && gesture.as_ref().is_none_or(|g| receipt.request.source == ActivationSource::Gesture && g.current(guard)
+                    && g.matches(&receipt.request.query, &receipt.request.action) && g.ui_action_current(self, &receipt.request.action, cx)
+                    && window.is_window_active()
+                    && self.query.focus_handle(cx).is_focused(window) && !self.root_menu_or_dialog_open(&window.context_stack())),
             RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => (guard.current() || task_manager_handoff)
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
@@ -6546,6 +6586,11 @@ impl RootWindow {
                 gesture.acknowledge_refresh(guard.effect_gate.is_entered()),
             _ => None,
         };
+        let media_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::MediaSearch { gesture: Some(gesture), guard, .. }, Some(query)) =>
+                gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            _ => None,
+        };
         let stopwatch_refresh = matches!(&receipt.request.command, RunCommand::StopwatchSearch { gesture: Some(_), .. })
             && receipt.result.outcome.as_ref().is_ok_and(|outcome| outcome.search) && query_to_apply.is_none();
         let stopwatch_gesture_settlement = match (&receipt.request.command, query_to_apply) {
@@ -6659,11 +6704,13 @@ impl RootWindow {
                     } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. }
                         | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::StopwatchSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::MediaSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerSearchMutation { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let strict_gesture_hide = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
+                                | RunCommand::MediaSearch { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. })
                                 || matches!(&receipt.request.command, RunCommand::CheckedProviderCopy { provider, gesture: Some(_), .. }
                                     if gesture_copy_rejects_hide_prompt(provider));
@@ -6712,6 +6759,15 @@ impl RootWindow {
                                         && if own_change { settlement.as_ref().is_some_and(|s| s.current()) }
                                             else { gesture.identity_current() }))
                                 }
+                                RunCommand::MediaSearch { gesture: Some(gesture), guard, .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = media_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
+                                    let visibility = guard.visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility)
+                                        && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                            else { gesture.identity_current() }))
+                                }
                                 RunCommand::StopwatchSearch { gesture: Some(gesture), guard, .. } => {
                                     let gesture = gesture.clone();
                                     let settlement = stopwatch_gesture_settlement.clone();
@@ -6742,6 +6798,7 @@ impl RootWindow {
                                 | RunCommand::CheckedProviderCopy { gesture: Some(_), .. }
                                 | RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
+                                | RunCommand::MediaSearch { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. }) && changed_query.is_some() {
                                 let expected_query = changed_query.clone().unwrap_or_default();
                                 let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);

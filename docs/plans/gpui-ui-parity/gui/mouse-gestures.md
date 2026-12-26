@@ -142,3 +142,7 @@ Gesture Browser Tab Switch checks the warm target and first cold ticket. Native,
 ## Gesture Timer Pause/Resume
 
 Gesture Timer Pause/Resume checks the exact timer occurrence. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-direction-and-gesture-timer-pauseresume)
+
+## Gesture Media control
+
+Gesture Media control checks the actual clip and 1x playback. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-editor-world-space-camera-and-gesture-media-control)

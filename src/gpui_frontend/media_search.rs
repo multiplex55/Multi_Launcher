@@ -20,6 +20,25 @@ impl super::RootWindow {
         membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
             && provider_is_current(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
+
+    pub(super) fn gesture_media_current(&self, query: &str, row: &super::LauncherSearchResult,
+        generation: u64, cx: &super::App) -> Option<MediaCommand> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        gesture_published_command(&self.launcher_results, query, row, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), self.plugin_membership_pending)
+    }
+}
+
+fn gesture_published_command(results: &super::LauncherSearchResults, query: &str, row: &super::LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<PluginMembershipTarget>) -> Option<MediaCommand> {
+    if !membership_enabled(enabled, pending) { return None; }
+    let selected = results.resolve_result(generation, 0, query)?;
+    if selected != *row || !matches!(&selected.origin, super::LauncherResultOrigin::Provider(name) if name == "media")
+        || !provider_is_current(query, &selected.action, enabled, caps) { return None; }
+    let Command::Media(command) = parse_action(&selected.action).ok()? else { return None; };
+    Some(command)
 }
 
 pub(super) fn dashboard_query(command: MediaCommand) -> &'static str {
@@ -71,19 +90,44 @@ pub(super) fn execute_checked(
     preferences: LauncherRunPreferences,
     execute: impl FnOnce(MediaCommand, &Action) -> anyhow::Result<()>,
 ) -> Result<CommandOutcome, CommandError> {
+    execute_checked_for(query, invocation, enabled, caps, preferences, false, execute)
+}
+
+pub(super) fn execute_gesture_checked(
+    query: &str, invocation: &CommandInvocation, preferences: LauncherRunPreferences,
+    execute: impl FnOnce(MediaCommand, &Action) -> anyhow::Result<()>,
+) -> Result<CommandOutcome, CommandError> {
+    execute_checked_for(query, invocation, None, None, preferences, true, execute)
+}
+
+/// Claim at the native effect boundary, then recheck authority before entering it.
+pub(super) fn execute_gesture_effect(current: impl Fn() -> bool, claim: impl FnOnce() -> bool,
+    execute: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    anyhow::ensure!(current() && claim() && current(), "The Media Gesture was superseded.");
+    execute()
+}
+
+fn execute_checked_for(
+    query: &str, invocation: &CommandInvocation, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>, preferences: LauncherRunPreferences, gesture: bool,
+    execute: impl FnOnce(MediaCommand, &Action) -> anyhow::Result<()>,
+) -> Result<CommandOutcome, CommandError> {
     let Command::Media(command) = invocation.command else {
         return Err(CommandError::new("launcher", "The selected action is not a Media Search action."));
     };
-    if !matches!(invocation.source, ActivationSource::Click | ActivationSource::Enter)
+    if !(if gesture { invocation.source == ActivationSource::Gesture }
+        else { matches!(invocation.source, ActivationSource::Click | ActivationSource::Enter) })
         || !provider_is_current(query, &invocation.original_action, enabled, caps)
         || parse_action(&invocation.original_action).ok() != Some(Command::Media(command))
     {
         return Err(CommandError::new("launcher", "The Media action is no longer available for this Search query."));
     }
     let result = execute(command, &invocation.original_action);
-    CommandBus.complete_checked_media_search_action(
-        command, &invocation.original_action, invocation.source, preferences, result,
-    )
+    if gesture {
+        CommandBus.complete_checked_gesture_media_search_action(command, &invocation.original_action, invocation.source, preferences, result)
+    } else {
+        CommandBus.complete_checked_media_search_action(command, &invocation.original_action, invocation.source, preferences, result)
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +225,83 @@ mod tests {
             Err(anyhow::anyhow!("media failed"))
         }).unwrap_err().to_string().contains("media failed"));
         assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn gesture_media_requires_exact_first_stock_row_and_enabled_search() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let actions = MediaPlugin.search("media");
+        let row = |index: usize| LauncherSearchResult { action: actions[index].clone(),
+            origin: LauncherResultOrigin::Provider("media".into()), display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        results.query = "media".into();
+        results.generation = 7;
+        results.actions = vec![row(0), row(1), row(2), row(3)];
+        let selected = row(0);
+        assert_eq!(gesture_published_command(&results, "media", &selected, 7, None, None, None), Some(MediaCommand::Play));
+        assert!(gesture_published_command(&results, "media", &row(1), 7, None, None, None).is_none());
+        assert!(gesture_published_command(&results, "media", &selected, 6, None, None, None).is_none());
+        assert!(gesture_published_command(&results, "media pause", &selected, 7, None, None, None).is_none());
+        assert!(gesture_published_command(&results, "media", &selected, 7, Some(&HashSet::new()), None, None).is_none());
+        let caps = HashMap::from([("media".into(), Vec::new())]);
+        assert!(gesture_published_command(&results, "media", &selected, 7, None, Some(&caps), None).is_none());
+        assert!(gesture_published_command(&results, "media", &selected, 7, None, None, Some(PluginMembershipTarget::Media)).is_none());
+        let mut forged = selected.clone();
+        forged.origin = LauncherResultOrigin::Saved;
+        results.actions[0] = forged.clone();
+        assert!(gesture_published_command(&results, "media", &forged, 7, None, None, None).is_none());
+        forged = selected.clone();
+        forged.action.label.push('!');
+        results.actions[0] = forged.clone();
+        assert!(gesture_published_command(&results, "media", &forged, 7, None, None, None).is_none());
+    }
+
+    #[test]
+    fn gesture_media_checked_executor_and_completion_preserve_policy() {
+        use multi_launcher::commands::{HistoryPolicy, QueryPolicy, VisibilityPolicy};
+        let calls = Cell::new(0);
+        let claimed = Cell::new(false);
+        for command in [MediaCommand::Play, MediaCommand::Pause, MediaCommand::Next, MediaCommand::Previous] {
+            let action = dashboard_action(command);
+            let mut invocation = invocation(action.clone());
+            invocation.source = ActivationSource::Gesture;
+            claimed.set(false);
+            let execute = |actual, _: &Action| {
+                anyhow::ensure!(!claimed.replace(true), "already used");
+                assert_eq!(actual, command);
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let outcome = execute_gesture_checked("media", &invocation, preferences(), execute).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.query, QueryPolicy::Set(String::new()));
+            assert_eq!(outcome.visibility, VisibilityPolicy::Keep);
+            assert!(execute_gesture_checked("media", &invocation, preferences(), execute).is_err());
+            assert!(execute_checked("media", &invocation, None, None, preferences(), |_, _| panic!("wrong source")).is_err());
+            invocation.source = ActivationSource::Enter;
+            assert!(execute_gesture_checked("media", &invocation, preferences(), |_, _| panic!("wrong source")).is_err());
+        }
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn gesture_media_effect_rechecks_visibility_and_claims_once() {
+        let current = Cell::new(true);
+        let claimed = Cell::new(false);
+        let calls = Cell::new(0);
+        let invoke = || execute_gesture_effect(|| current.get(), || !claimed.replace(true), || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        current.set(false);
+        assert!(invoke().is_err());
+        assert!(!claimed.get());
+        current.set(true);
+        assert!(invoke().is_ok());
+        assert!(invoke().is_err());
+        assert_eq!(calls.get(), 1);
+        claimed.set(false);
+        assert!(execute_gesture_effect(|| current.get(), || { current.set(false); true },
+            || panic!("superseded after claim")).is_err());
     }
 }

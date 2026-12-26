@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 use multi_launcher::diagram::{
-    DiagramDocument, DiagramFamily, DiagramRenderOutput, DiagramSession, PreviewState, RasterImage,
+    CanvasMapping, DiagramDocument, DiagramFamily, DiagramRenderOutput, DiagramScene, DiagramSession, PreviewState, RasterImage,
     RasterSize, RenderKey, ScenePoint, generic_preview_family, render_mermaid_preview_with_options,
     render_structural_mermaid_preview,
 };
@@ -34,7 +34,7 @@ pub(super) struct RenderedFrame {
     display: Frame,
     rendered: Option<Arc<DiagramRenderOutput>>,
     stale: Option<String>,
-    structural_center: Option<ScenePoint>,
+    structural: Option<(Arc<DiagramScene>, CanvasMapping)>,
 }
 
 impl Request {
@@ -65,7 +65,7 @@ impl Request {
                 let frame = render_structural_mermaid_preview(graph, self.key.size).map_err(|error| error.to_string())?;
                 Ok(RenderedFrame {
                     display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone(),
-                    structural_center: stale.is_none().then_some(frame.mapping.center),
+                    structural: Some((frame.scene, frame.mapping)),
                 })
             }
             PreviewInput::Source(source) => {
@@ -73,13 +73,13 @@ impl Request {
                     .map_err(|error| error.to_string())?;
                 let display = display_raster(&output.raster)?;
                 let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
-                Ok(RenderedFrame { display, rendered, stale: None, structural_center: None })
+                Ok(RenderedFrame { display, rendered, stale: None, structural: None })
             }
         }
     }
 }
 
-fn display_raster(raster: &RasterImage) -> Result<Frame, String> {
+pub(super) fn display_raster(raster: &RasterImage) -> Result<Frame, String> {
     let rgba = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba.to_vec())
         .ok_or("The diagram renderer returned an invalid raster.")?;
     let pixels = super::super::screenshot_editor::bgra_for_render_image(&rgba)
@@ -94,6 +94,7 @@ fn display_raster(raster: &RasterImage) -> Result<Frame, String> {
 /// Own one active render and a single replaceable pending request.
 #[derive(Default)]
 pub(super) struct Preview {
+    lifecycle: u64,
     wanted: Option<PreviewKey>,
     running: Option<PreviewKey>,
     pending: Option<Request>,
@@ -103,6 +104,7 @@ pub(super) struct Preview {
 
 impl Preview {
     pub(super) fn clear(&mut self, replacing_document: bool) {
+        self.lifecycle = self.lifecycle.wrapping_add(1);
         self.wanted = None;
         self.pending = None;
         self.error = None;
@@ -115,6 +117,7 @@ impl Preview {
         if self.wanted.as_ref() == Some(&request.key) {
             return;
         }
+        self.lifecycle = self.lifecycle.wrapping_add(1);
         self.wanted = Some(request.key.clone());
         self.pending = Some(request);
         self.error = None;
@@ -160,9 +163,17 @@ impl Preview {
 
     pub(super) fn structural_center(&self, expected: &PreviewKey) -> Option<ScenePoint> {
         let (key, frame) = self.shown.as_ref()?;
-        if key != expected || self.wanted.as_ref() != Some(expected) { return None; }
-        frame.structural_center
+        if key != expected || self.wanted.as_ref() != Some(expected) || frame.stale.is_some() { return None; }
+        frame.structural.as_ref().map(|(_, mapping)| mapping.center)
     }
+
+    pub(super) fn structural_view(&self) -> Option<(&PreviewKey, &Frame, &Arc<DiagramScene>, CanvasMapping)> {
+        let (key, frame) = self.shown.as_ref()?;
+        let (scene, mapping) = frame.structural.as_ref()?;
+        Some((key, &frame.display, scene, *mapping))
+    }
+
+    pub(super) fn lifecycle(&self) -> u64 { self.lifecycle }
 
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
@@ -287,8 +298,20 @@ mod tests {
         let moved = request_session(&session).render().unwrap().display.image;
         assert_ne!(moved.as_bytes(0).unwrap(), previous.as_bytes(0).unwrap());
 
+        let mut still_visible = Preview::default();
+        let accepted = request_session(&session);
+        let accepted_key = accepted.key.clone();
+        still_visible.request(accepted);
+        let render = still_visible.start().unwrap();
+        let image = render.render();
+        still_visible.complete(render.key, image);
+        let lifecycle = still_visible.lifecycle();
         session.replace_source("flowchart TD\nA --> [\n").unwrap();
         let stale = request_session(&session);
+        still_visible.request(request_session(&session));
+        assert_ne!(still_visible.lifecycle(), lifecycle);
+        assert_eq!(still_visible.structural_view().unwrap().0, &accepted_key);
+        assert!(still_visible.frame().unwrap().1);
         let stale_key = stale.key.clone();
         let mut reopened = Preview::default();
         reopened.request(stale);

@@ -53,7 +53,7 @@ pub use export::{
     DiagramVisualExportOptions, DiagramVisualSnapshot, MAX_EXPORT_PIXELS, MAX_EXPORT_SIDE,
     MAX_PNG_BYTES, MAX_PREPARED_GLYPHS, MAX_RASTER_PIXEL_VISITS, MAX_SVG_BYTES,
     StagedDiagramExport, DiagramExportDestination, prepare_diagram_export_destination,
-    StructuralMermaidPreview, render_structural_mermaid_preview,
+    StructuralMermaidPreview, render_structural_mermaid_preview, render_structural_mermaid_view,
     same_export_destination, visual_export_warning_summary,
 };
 pub(crate) use export::stage_resolved_visual_image;

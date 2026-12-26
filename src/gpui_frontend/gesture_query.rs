@@ -145,6 +145,7 @@ enum FirstRoute {
     FileSearch(super::file_search::ScopedReceipt, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     TimerMutation(super::timer_search::SearchRow, ProviderSettingsWitness),
+    Media(multi_launcher::commands::MediaCommand, ProviderSettingsWitness),
     Stopwatch(super::stopwatch_search::SearchRow, ProviderSettingsWitness),
     Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     UnitConvert(String, ProviderSettingsWitness),
@@ -504,6 +505,27 @@ impl GestureTimerReceipt {
 pub(super) struct GestureTimerSettlement { receipt: GestureTimerReceipt, generation: u64 }
 impl GestureTimerSettlement {
     pub(super) fn current(&self) -> bool { self.receipt.current_at_generation(self.generation) }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureMediaReceipt(GestureTimerReceipt);
+impl GestureMediaReceipt {
+    pub(super) fn identity_current(&self) -> bool { self.0.identity_current() }
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool { self.0.current(guard) }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool { self.0.matches(query, action) }
+    pub(super) fn ui_current(&self, root: &RootWindow, command: multi_launcher::commands::MediaCommand, cx: &App) -> bool {
+        root.native_window == Some(self.0.request.root)
+            && root.gesture_media_current(&self.0.query, &self.0.row, self.0.generation, cx) == Some(command)
+    }
+    pub(super) fn ui_action_current(&self, root: &RootWindow, action: &Action, cx: &App) -> bool {
+        multi_launcher::commands::parse_action(action).ok().is_some_and(|command| match command {
+            Command::Media(command) => self.ui_current(root, command, cx),
+            _ => false,
+        })
+    }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureTimerSettlement> {
+        self.0.acknowledge_query_change(previous, next, entered)
+    }
 }
 
 #[derive(Clone)]
@@ -1465,6 +1487,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::TimerCreate(command, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "media") {
+                let command = self.gesture_media_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Media(command, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::TimerMutation(_)) {
                 let entry = self.gesture_timer_mutation_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1756,6 +1784,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row });
                 self.start_gesture_timer_mutation(entry, query, generation, activation_epoch, receipt, window, cx);
             }
+            FirstRoute::Media(command, settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || self.gesture_media_current(&query, &row, generation, cx) != Some(command) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureMediaReceipt(GestureTimerReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() });
+                self.start_gesture_media(row.action, command, query, receipt, window, cx);
+            }
             FirstRoute::Stopwatch(entry, settings) => {
                 if !settings.current() || self.external_launch.operation_pending()
                     || self.gesture_stopwatch_current(&query, &row, generation, cx).as_ref() != Some(&entry) { return; }
@@ -2014,7 +2051,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
-                    | FirstRoute::TimerMutation(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
+                    | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

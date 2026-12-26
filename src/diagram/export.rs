@@ -748,7 +748,18 @@ pub fn render_structural_mermaid_preview(
             .min((height - padding * 2.) / bounds.height().max(1.)).min(1.);
         (bounds.center(), scale)
     });
-    let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: width, y: height } };
+    let (mapping, raster) = render_structural_mermaid_view(&scene, size, center, scale)?;
+    Ok(StructuralMermaidPreview { scene, mapping, raster })
+}
+
+/// Draw the same structural scene at a specific viewport center and world zoom.
+pub fn render_structural_mermaid_view(
+    scene: &DiagramScene, size: RasterSize, center: ScenePoint, scale: f64,
+) -> Result<(CanvasMapping, super::rendering::RasterImage), DiagramExportError> {
+    if !scale.is_finite() || scale <= 0. || !center.x.is_finite() || !center.y.is_finite() {
+        return Err(DiagramExportError::InvalidScale);
+    }
+    let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: f64::from(size.width()), y: f64::from(size.height()) } };
     let mapping = CanvasMapping { viewport, clip: viewport, center, zoom: scale };
     let transform = ExportTransform {
         scale,
@@ -757,11 +768,11 @@ pub fn render_structural_mermaid_preview(
         pixels: u64::from(size.width()) * u64::from(size.height()),
         scene_min: mapping.screen_to_world(ScenePoint { x: EXPORT_PADDING, y: EXPORT_PADDING }),
     };
-    let (image, _) = rasterize_structural_scene(&scene, transform, default_font_set()?)?;
+    let (image, _) = rasterize_structural_scene(scene, transform, default_font_set()?)?;
     let raster = super::rendering::RasterImage {
         width: size.width(), height: size.height(), rgba: Arc::from(image.into_raw()),
     };
-    Ok(StructuralMermaidPreview { scene, mapping, raster })
+    Ok((mapping, raster))
 }
 
 fn rasterize_structural_scene(

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Structural editor world-space camera and Gesture Media control
+
+Structural editor world-space camera and Gesture Media control are implemented. Focused verification passed 381/381. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#structural-editor-world-space-camera-and-gesture-media-control)
+
 ## Mermaid Direction and Gesture Timer Pause/Resume
 
 Mermaid Direction and Gesture Timer Pause/Resume are implemented. Focused verification passed 371/371. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-direction-and-gesture-timer-pauseresume)

@@ -240,9 +240,28 @@ impl CommandBus {
         preferences: LauncherRunPreferences,
         result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter) {
+            return Err(CommandError::new("launcher", "Invalid checked Media Search action"));
+        }
+        self.complete_media_search_action(command, action, source, preferences, result)
+    }
+
+    pub fn complete_checked_gesture_media_search_action(
+        &self, command: super::MediaCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if source != ActivationSource::Gesture {
+            return Err(CommandError::new("launcher", "Invalid checked Media Gesture"));
+        }
+        self.complete_media_search_action(command, action, source, preferences, result)
+    }
+
+    fn complete_media_search_action(
+        &self, command: super::MediaCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
         use crate::plugin::Plugin;
-        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
-            || super::parse_action(action).ok() != Some(Command::Media(command))
+        if super::parse_action(action).ok() != Some(Command::Media(command))
             || !crate::plugins::media::MediaPlugin.search("media").contains(action)
         {
             return Err(CommandError::new("launcher", "Invalid checked Media Search action"));

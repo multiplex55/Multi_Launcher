@@ -14,6 +14,7 @@ mod drawio;
 mod markdown_link;
 mod mermaid_graph;
 mod preview;
+mod preview_camera;
 mod source_assistance;
 mod source_colors;
 mod viewer;
@@ -67,6 +68,7 @@ pub(super) struct DiagramStudio {
     source: Entity<TextareaState>,
     source_subscription: Subscription,
     preview: Preview,
+    editor_camera: preview_camera::EditorCamera,
     visual: visual_canvas::CanvasState,
     visual_export: visual_export::VisualExport,
     drawio_export: drawio::ExportWorkflow,
@@ -198,6 +200,7 @@ impl DiagramStudio {
             source,
             source_subscription,
             preview: Preview::default(),
+            editor_camera: preview_camera::EditorCamera::default(),
             visual: visual_canvas::CanvasState::default(),
             visual_export: visual_export::VisualExport::new(window, cx),
             drawio_export: drawio::ExportWorkflow::default(),
@@ -279,6 +282,7 @@ impl DiagramStudio {
             return;
         };
         self.preview.request(request);
+        self.refresh_editor_camera(cx);
         self.start_preview(cx);
     }
 
@@ -303,6 +307,7 @@ impl DiagramStudio {
                 studio.preview.complete(key, result);
                 if studio.open {
                     studio.start_preview(cx);
+                    studio.refresh_editor_camera(cx);
                     studio.publish_viewer(cx);
                     cx.notify();
                 }
@@ -330,6 +335,7 @@ impl DiagramStudio {
         self.source_subscription = Self::observe_source(&replacement, cx);
         self.source = replacement;
         self.host = host;
+        self.editor_camera.retire_viewport();
         self.visual.cancel_drag();
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
@@ -555,6 +561,7 @@ impl DiagramStudio {
         if replaced {
             self.mermaid_colors.clear_document();
             self.mermaid_graph = mermaid_graph::GraphPanel::default();
+            self.editor_camera.replace_document();
             self.drawio_export.retire();
             self.retire_visual_assets(cx);
             self.visual.reset_for_document();
@@ -643,6 +650,7 @@ impl DiagramStudio {
         cx: &mut Context<Self>,
     ) {
         if self.inline_label_key(event, window, cx) { return; }
+        if self.editor_camera_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
             || self.mermaid_color_focused(window, cx) || self.mermaid_graph_focused(window, cx)
         {
@@ -949,6 +957,7 @@ impl Render for DiagramStudio {
         self.retire_stale_drawio_export(cx);
         self.refresh_mermaid_colors(window, cx);
         self.reconcile_mermaid_graph();
+        self.refresh_editor_camera(cx);
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -1154,7 +1163,8 @@ impl Render for DiagramStudio {
                         pane.when(stale, |pane| {
                             pane.child(Label::new("Showing last good preview"))
                         })
-                        .child(
+                        .when_some(self.structural_editor_preview(locked, cx), |pane, editor| pane.child(editor))
+                        .when(self.preview.structural_view().is_none(), |pane| pane.child(
                             div()
                                 .id("diagram-studio-preview-scroll")
                                 .flex_1()
@@ -1165,7 +1175,7 @@ impl Render for DiagramStudio {
                                         .w(px(frame.width as f32))
                                         .h(px(frame.height as f32)),
                                 ),
-                        )
+                        ))
                     }),
             );
         }
