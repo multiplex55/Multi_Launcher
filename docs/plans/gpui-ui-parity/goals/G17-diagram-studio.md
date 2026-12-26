@@ -273,3 +273,7 @@ Canonical Mermaid Help Copy/Open passed focused verification. Full Help prose/di
 ## Bounded Mermaid Help guide
 
 The Help guide uses bounded scrolling. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)
+
+## Mermaid Source/Preview splitter
+
+Source/Preview splitter follows stock outer geometry and ratio. Native pointer rebind, popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)

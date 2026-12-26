@@ -194,3 +194,7 @@ JSON, Diff and Regex cold Gesture Pop Out lease repair passed focused verificati
 ## Clipboard deferred Pop Out
 
 Clipboard History and Modify cold Pop Out bind cancellation to the exact live editor and avoid premature clipboard reads. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)
+
+## Gesture Diagram Studio Open
+
+Exact Diagram Studio Gesture Open preserves the distinct Viewer origin. Native pointer rebind, popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)

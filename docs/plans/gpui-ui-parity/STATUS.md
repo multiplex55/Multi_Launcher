@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Source/Preview splitter and Gesture Diagram Studio Open
+
+G17 Mermaid Source/Preview splitter follows stock outer geometry and ratio. G21 exact Diagram Studio Gesture Open preserves the distinct Viewer origin. Focused verification passed 356/356. Native pointer rebind, popup, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)
+
 ## Bounded Mermaid Help guide and Clipboard deferred Pop Out
 
 The bounded scroll Help guide and Clipboard History/Modify deferred cold Pop Out passed focused verification 663/663. Cancellation binds the exact live editor and avoids premature clipboard reads. Native scroll, focus and staged editor checks, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#bounded-mermaid-help-guide-and-clipboard-deferred-pop-out)

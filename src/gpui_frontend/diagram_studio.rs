@@ -21,6 +21,8 @@ mod recents;
 mod source_assistance;
 mod source_colors;
 mod source_indentation;
+mod source_split;
+mod source_split_view;
 mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
@@ -30,6 +32,47 @@ pub(super) use floating::{
 };
 
 const KEY: &str = "diagram-studio";
+fn gesture_diagram_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    if !effective.trim().eq_ignore_ascii_case("diagram studio") { return false; }
+    let plugin = multi_launcher::plugins::diagram_studio::DiagramStudioPlugin;
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "diagram_studio")
+        && row.action.action == "diagram:studio" && row.action.args.is_none()
+        && search_providers::search_routed([&plugin as &dyn multi_launcher::plugin::Plugin], &effective, enabled, caps)
+            .iter().any(|(name, action)| name == "diagram_studio" && action == &row.action)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+struct GestureDiagramOpen {
+    receipt: gesture_query::GestureDiagramOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalDiagramOpen {
+    owner: EntityId,
+    previous: Option<Entity<DiagramStudio>>,
+    mount: utility_mount::MountReceipt,
+}
+
+fn diagram_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, popup: bool, retired: bool) -> bool {
+    current == Some(owner) && !popup && retired
+}
+
+fn diagram_gesture_popup_current(view: &DiagramStudio, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
+    let contexts = window.context_stack();
+    mount.is_current() && mount.matches(&view.mount) && !view.rehosting && view.gesture_idle(cx)
+        && view.mounted(window.window_handle().window_id(), true) && view.native == Some(native)
+        && checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native)
+        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+        && !context_stack_has_primary(&contexts, "AlertDialog")
+}
 pub(super) const CLOSE_REQUIRED: &str =
     "Save or close Diagram Studio before quitting or restarting Multi Launcher.";
 
@@ -113,6 +156,8 @@ pub(super) struct DiagramStudio {
     document: Option<DiagramDocumentController>,
     links: Links,
     pub(super) opening_origin: Option<Origin>,
+    gesture_open: Option<GestureDiagramOpen>,
+    provisional_open: Option<ProvisionalDiagramOpen>,
     identity: RenderDocumentIdentity,
     source: Entity<TextareaState>,
     source_subscription: Subscription,
@@ -129,6 +174,7 @@ pub(super) struct DiagramStudio {
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
     help: document_templates::HelpState,
+    source_split: source_split_view::SplitView,
     recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -249,6 +295,8 @@ impl DiagramStudio {
             document: Some(document),
             links: Links::default(),
             opening_origin: None,
+            gesture_open: None,
+            provisional_open: None,
             identity: RenderDocumentIdentity::fresh(),
             source,
             source_subscription,
@@ -265,6 +313,7 @@ impl DiagramStudio {
             mode: ViewMode::Split,
             template_preset: None,
             help: document_templates::HelpState::default(),
+            source_split: source_split_view::SplitView::default(),
             recents,
             open: true,
             popout: false,
@@ -378,6 +427,9 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_source_split(window, cx);
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         let input = self.source.read(cx);
         let value = input.value();
         let selection = input.selected_range();
@@ -401,6 +453,95 @@ impl DiagramStudio {
         self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.clone(); }
+    }
+
+    fn gesture_editor_ready(&self, cx: &App) -> bool {
+        self.document.is_some() && !self.recents.duplicating() && !self.visual_asset_importing()
+            && !self.visual_export.running() && !self.drawio_export.running() && self.mermaid_import.is_none()
+            && !self.pending() && self.opening_origin.is_none()
+            && !self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).transfer_pending())
+            && !self.inline_label_active() && !self.visual.connector_tool_active() && !self.visual.template_interaction_blocked()
+            && !self.editor_camera.structural_capture_active() && self.diagram_editor_rehost_ready(cx)
+            && self.source.read(cx).preflight_transfer_to(self.source.read(cx)).is_ok()
+    }
+
+    fn gesture_idle(&self, cx: &App) -> bool { !self.rehosting && self.gesture_editor_ready(cx) }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount)
+                && root.diagram_studio.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_some_and(|open| {
+            let staged_host_current = if self.popout {
+                self.mounted(self.host.window_id(), true) && root.diagram_studio_popup.as_ref().is_some_and(|popup|
+                    popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+            } else {
+                self.mounted(open.source.host.window_id(), false) && self.native == Some(open.source.native)
+            };
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && staged_host_current && self.gesture_editor_ready(cx) && !self.visual_properties_dirty(cx)
+                && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn gesture_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open_current(root, cx) && self.rehosting && self.popout && self.mount.is_current()
+            && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+                && root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native)))
+    }
+
+    pub(super) fn settle_gesture_open(&mut self, cx: &mut Context<Self>) {
+        if self.gesture_open.is_none() { return; }
+        if self.popout { self.gesture_open = None; self.provisional_open = None; }
+        else { self.rollback_gesture_open(cx); }
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) { return; }
+        let host = self.host.window_id();
+        let native = self.native;
+        self.shutdown(cx);
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.diagram_studio.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount)
+                });
+                let popup_conflict = root.diagram_studio_popup.as_ref().is_some_and(|popup|
+                    popup.window.window_id() != host || popup.native != native);
+                if !diagram_gesture_restore_current(open.owner, root.diagram_studio.as_ref().map(|view| view.entity_id()),
+                    popup_conflict, owns) { return; }
+                root.diagram_studio = open.previous;
+                root.floating_workspace.unmount(FLOATING_KEY);
+                if root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.diagram_studio_popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.diagram_studio_retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.diagram_studio_retiring.retain(|item| item.window.window_id() != host));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
         self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
@@ -435,7 +576,9 @@ impl DiagramStudio {
             || !self.mermaid_colors_rehost_ready(cx) || !self.recent_search_rehost_ready(cx)
             || self.document.as_ref().and_then(DiagramDocumentController::session).is_none()
         { return; }
-        self.mode = self.mode.apply(action);
+        let mode = self.mode.apply(action);
+        if self.mode != mode { self.reset_source_split(window, cx); }
+        self.mode = mode;
         self.focus_host(window, cx);
         cx.notify();
     }
@@ -588,6 +731,9 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.retire_source_split(cx);
+        self.gesture_open = None;
+        self.provisional_open = None;
         self.help = document_templates::HelpState::default();
         self.mermaid_import = None;
         self.recents.retire_duplicate();
@@ -637,6 +783,7 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
+            self.reset_source_split(window, cx);
             self.help = document_templates::HelpState::default();
             self.mermaid_colors.clear_document();
             self.mermaid_graph = mermaid_graph::GraphPanel::default();
@@ -728,6 +875,12 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.source_split_active() {
+            if event.keystroke.key == "escape" { self.cancel_source_split(window, cx); }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.inline_label_key(event, window, cx) { return; }
         if self.editor_camera_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
@@ -1223,7 +1376,14 @@ impl Render for DiagramStudio {
                     .disabled(locked)
                     .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))),
             );
-        let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap_2();
+        let split_enabled = is_mermaid && self.mode == ViewMode::Split;
+        let split_panes = match self.source_split_layout(split_enabled, window, cx) {
+            source_split::Layout::Wide(panes) => Some(panes),
+            source_split::Layout::Stacked => None,
+        };
+        let split_frame = source_split_view::Frame::default();
+        let mut panes = div().relative().flex().flex_1().min_h_0().min_w_0()
+            .when(split_panes.is_none(), |panes| panes.gap_2());
         if let Some(name) = visual_document {
             panes = panes.child(
                 div()
@@ -1242,23 +1402,26 @@ impl Render for DiagramStudio {
         } else {
             px(self.attached_width)
         };
-        if width < px(700.) {
+        if split_enabled && split_panes.is_none() || split_panes.is_none() && width < px(700.) {
             panes = panes.flex_col();
         }
         if is_mermaid && self.mode != ViewMode::Visual {
-            panes = panes.child(
-                div()
+            let source_pane = div()
                     .flex()
                     .flex_col()
-                    .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .when_some(split_panes, |pane, split| pane.w(px(split.source)).flex_shrink_0())
+                    .when(split_panes.is_none(), |pane| pane.flex_1())
                     .child(Label::new("Source"))
                     .child(self.source_suggestions(locked, cx))
                     .child(self.mermaid_colors_panel(locked, cx))
                     .child(source_indentation::source_scope(div().flex_1().min_h_0(), cx, Self::source_indentation_action)
-                        .child(Textarea::new(&self.source).disabled(locked).h_full())),
-            );
+                        .child(Textarea::new(&self.source).disabled(locked).h_full()));
+            panes = panes.child(source_pane);
+            if let Some(split) = split_panes {
+                panes = panes.child(self.source_split_grip(split, split_frame.clone(), cx));
+            }
         }
         if is_mermaid && !self.mode.is_source() {
             let frame = self.preview.frame();
@@ -1266,9 +1429,10 @@ impl Render for DiagramStudio {
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .when_some(split_panes, |pane, split| pane.w(px(split.preview)).flex_shrink_0())
+                    .when(split_panes.is_none(), |pane| pane.flex_1())
                     .track_focus(&self.preview_focus)
                     .child(Label::new("Visual"))
                     .when(self.mode == ViewMode::Visual, |pane| pane.child(self.mermaid_colors_panel(locked, cx)))
@@ -1305,6 +1469,9 @@ impl Render for DiagramStudio {
                         ))
                     }),
             );
+        }
+        if split_enabled {
+            panes = panes.child(self.source_split_measurement(split_panes, split_frame, cx));
         }
         div()
             .size_full()
@@ -1363,6 +1530,58 @@ impl Render for DiagramStudio {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn gesture_diagram_requires_exact_published_rank_and_provider() {
+        use super::{gesture_diagram_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::{plugin::Plugin, plugins::diagram_studio::DiagramStudioPlugin};
+        use std::collections::{HashMap, HashSet};
+        for query in ["diagram studio", "  Diagram Studio\t", "kind:diagram diagram studio"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: DiagramStudioPlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("diagram_studio".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_diagram_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_diagram_row_current(&results, query, &row, 2, None, None));
+            assert!(!gesture_diagram_row_current(&results, "diagram studio help", &row, 3, None, None));
+            assert!(!gesture_diagram_row_current(&results, query, &row, 3, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("diagram_studio".into(), Vec::new())]);
+            assert!(!gesture_diagram_row_current(&results, query, &row, 3, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_diagram_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_diagram_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_diagram_row_current(&results, query, &forged, 3, None, None));
+        }
+        let query = "!kind:diagram diagram studio";
+        let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+        let row = LauncherSearchResult { action: DiagramStudioPlugin.search(&effective).remove(0),
+            origin: LauncherResultOrigin::Provider("diagram_studio".into()), display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        results.query = query.into();
+        results.generation = 3;
+        results.actions.push(row.clone());
+        assert!(!gesture_diagram_row_current(&results, query, &row, 3, None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_diagram_rollback_preserves_superseding_owner_or_popup() {
+        use super::diagram_gesture_restore_current;
+        assert!(diagram_gesture_restore_current(1, Some(1), false, true));
+        assert!(!diagram_gesture_restore_current(1, Some(2), false, true));
+        assert!(!diagram_gesture_restore_current(1, Some(1), true, true));
+        assert!(!diagram_gesture_restore_current(1, Some(1), false, false));
+        assert!(!diagram_gesture_restore_current(1, None, false, true));
+    }
+
     use super::{DiagramDocumentController, MermaidFile, PreparedMermaidImport, TransitionDecision, TransitionOutcome, accept_prepared_mermaid_import, mermaid_import_target};
     use super::{PreviewMode, ViewAction, ViewMode};
     use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
@@ -1439,6 +1658,136 @@ mod tests {
     }
 }
 impl RootWindow {
+    pub(super) fn gesture_diagram_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "diagram_studio")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_diagram_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_diagram(&mut self, receipt: gesture_query::GestureDiagramOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.current(self, cx) || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility,
+                self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.diagram_studio.clone();
+        if let Some(popup) = &self.diagram_studio_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || !state.gesture_idle(cx) || !state.mounted(popup.window.window_id(), true) { return; }
+            let mount = state.mount.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx|
+                diagram_gesture_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx)
+                || !self.diagram_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.diagram_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.diagram_studio_source_retained(&source, cx)
+                    && root.diagram_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.diagram_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if diagram_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { view.focus_host(window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.gesture_open.is_some() || !view.gesture_idle(cx)
+                || (view.open && !view.mounted(window.window_handle().window_id(), false))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        if let Some(view) = existing.as_ref().filter(|view| view.read(cx).open) {
+            self.raise_diagram_studio_workspace(window, cx);
+            view.update(cx, |view, cx| view.focus_host(window, cx));
+            cx.notify();
+            return;
+        }
+        let popout = multi_launcher::settings::UtilityToolKey::parse(KEY).ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
+        let recent_index_path = self.app_data_root.path().join("diagram-recents.json");
+        let view = cx.new(|cx| DiagramStudio::new(root, admission, Some(native), recent_index_path, window, cx));
+        self.diagram_studio = Some(view.clone());
+        if !popout {
+            self.raise_diagram_studio_workspace(window, cx);
+            view.update(cx, |view, cx| view.focus_host(window, cx));
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |view, cx| {
+            view.rehosting = true;
+            view.provisional_open = Some(ProvisionalDiagramOpen { owner: cx.entity().entity_id(), previous: existing, mount: view.mount.clone() });
+            view.gesture_open = Some(GestureDiagramOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            view.mount.clone()
+        });
+        // The caller still leases the root Window. Start after its lease ends.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.diagram_studio_popup.is_none()
+                    && root.diagram_studio.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let studio = view.read(app);
+                        studio.rehosting && studio.mounted(source.host.window_id(), false) && studio.native == Some(source.native)
+                            && mount.matches(&studio.mount)
+                            && studio.provisional_open.as_ref().is_some_and(|open| open.owner == view.entity_id() && open.mount.matches(&mount))
+                            && studio.gesture_open.is_some() && studio.gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<DiagramStudio>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |studio, cx| {
+                    if mount.is_current() && mount.matches(&studio.mount) && !studio.popout
+                        && studio.provisional_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !studio.rehosting) {
+                        studio.rehosting = false;
+                        studio.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn open_diagram_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() {
             return;

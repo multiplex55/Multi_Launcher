@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Source/Preview splitter and Gesture Diagram Studio Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(gesture_query) | test(utility_host)'`
+
+The first build encountered E0599 for ActiveTheme. The correction included stale-paint gating. Elevated run `6ed82135-d465-41a9-b03e-20cd27935e97` passed 356/356, with 12117 skipped, exit 0. Build took 3m51s and tests took 28.274s. Log `gpui-mermaid-source-split-gesture-diagram-studio-reverification.log`.
+
+The splitter follows stock outer geometry and ratio. Gesture Open preserves distinct Viewer origin. PID28184 still holds the stable executable. Native pointer rebind, popup, visual and formal acceptance remain pending.
+
+
+
 ## Bounded Mermaid Help guide and Clipboard deferred Pop Out
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(clipboard_history) | test(clipboard_modify) | test(gesture_query) | test(utility_host)'`
