@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::diagram::{CanvasMapping, DiagramScene, MAX_EXPORT_SIDE, ScenePoint, SceneRect, render_structural_mermaid_view};
-use super::mermaid_graph::{DragFrame, GraphDrag, GraphPress, project_graph_drag};
+use super::mermaid_graph::{DragFrame, GraphDrag, GraphPress, GraphShortcut, project_graph_drag};
 
 const MIN_ZOOM: f64 = 0.025;
 const MAX_ZOOM: f64 = 8.;
@@ -384,8 +384,31 @@ impl DiagramStudio {
             cx.stop_propagation();
             return true;
         }
+        if event.keystroke.key == "escape" && self.editor_camera.selection_press.take().is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
         let modifiers = event.keystroke.modifiers;
-        let primary = if cfg!(target_os = "macos") { modifiers.platform && !modifiers.control } else { modifiers.control && !modifiers.platform };
+        let primary = primary_modifier(modifiers, cfg!(target_os = "macos"));
+        let capture = GraphCapture { pan: self.editor_camera.pan.is_some(), node_drag: self.editor_camera.drag.is_some(),
+            pending: self.editor_camera.selection_press.is_some() };
+        let shortcut = graph_shortcut_route(event.keystroke.key.as_str(), modifiers, cfg!(target_os = "macos"), capture);
+        if shortcut == GraphShortcutRoute::Consume {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if let GraphShortcutRoute::Execute(shortcut) = shortcut {
+            if !self.mermaid_canvas_shortcut(shortcut, window, cx) { return false; }
+            self.editor_camera.selection_press = None;
+            self.editor_camera.drag = None;
+            self.refresh_editor_camera(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         if !primary || modifiers.alt || modifiers.function { return false; }
         let action = match event.keystroke.key.as_str() {
             "left" if !modifiers.shift => CameraAction::Pan(-KEY_PAN, 0.),
@@ -718,6 +741,32 @@ fn node_drag_threshold(start: ScenePoint, current: ScenePoint) -> bool {
     (current.x - start.x).hypot(current.y - start.y) >= 6.
 }
 
+fn primary_modifier(modifiers: gpui::Modifiers, macos: bool) -> bool {
+    if macos { modifiers.platform && !modifiers.control } else { modifiers.control && !modifiers.platform }
+}
+
+fn graph_shortcut(key: &str, modifiers: gpui::Modifiers, macos: bool) -> Option<GraphShortcut> {
+    match key {
+        "delete" | "backspace" if !modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.shift && !modifiers.function => Some(GraphShortcut::Remove),
+        "a" if primary_modifier(modifiers, macos) && !modifiers.alt && !modifiers.shift && !modifiers.function => Some(GraphShortcut::SelectAll),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphShortcutRoute { Unhandled, Consume, Execute(GraphShortcut) }
+
+#[derive(Clone, Copy, Default)]
+struct GraphCapture { pan: bool, node_drag: bool, pending: bool }
+
+fn graph_shortcut_route(key: &str, modifiers: gpui::Modifiers, macos: bool, capture: GraphCapture) -> GraphShortcutRoute {
+    match graph_shortcut(key, modifiers, macos) {
+        Some(_) if capture.pan || capture.node_drag || capture.pending => GraphShortcutRoute::Consume,
+        Some(shortcut) => GraphShortcutRoute::Execute(shortcut),
+        None => GraphShortcutRoute::Unhandled,
+    }
+}
+
 fn fallback_image_bounds(base: CanvasMapping, pose: CameraPose, clip: gpui::Bounds<Pixels>, width: f64, height: f64) -> gpui::Bounds<Pixels> {
     let world_origin = base.screen_to_world(ScenePoint::default());
     let origin = gpui::point(
@@ -730,13 +779,47 @@ fn fallback_image_bounds(base: CanvasMapping, pose: CameraPose, clip: gpui::Boun
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraAction, CameraKey, CameraPose, DragFrame, EditorCamera, NodeDragAnchor, PaintedMapping, PreviewKey, fallback_image_bounds,
-        node_drag_threshold, pan_from_press, same_drag_view, gpui, px};
+    use super::{CameraAction, CameraKey, CameraPose, DragFrame, EditorCamera, GraphCapture, GraphShortcut, GraphShortcutRoute, NodeDragAnchor, PaintedMapping, PreviewKey, fallback_image_bounds,
+        graph_shortcut, graph_shortcut_route, node_drag_threshold, pan_from_press, same_drag_view, gpui, px};
     use multi_launcher::diagram::{
         CanvasMapping, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint,
         SceneRect, build_scene, moved_positions, parse_mermaid, render_structural_mermaid_view,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn graph_shortcuts_require_exact_canvas_modifiers() {
+        let none = gpui::Modifiers::default();
+        let control = gpui::Modifiers { control: true, ..none };
+        let command = gpui::Modifiers { platform: true, ..none };
+        assert_eq!(graph_shortcut("delete", none, false), Some(GraphShortcut::Remove));
+        assert_eq!(graph_shortcut("backspace", none, true), Some(GraphShortcut::Remove));
+        assert_eq!(graph_shortcut("a", control, false), Some(GraphShortcut::SelectAll));
+        assert_eq!(graph_shortcut("a", command, true), Some(GraphShortcut::SelectAll));
+        assert_eq!(graph_shortcut("a", control, true), None);
+        assert_eq!(graph_shortcut("a", command, false), None);
+        assert_eq!(graph_shortcut("delete", gpui::Modifiers { shift: true, ..none }, false), None);
+        assert_eq!(graph_shortcut("a", gpui::Modifiers { alt: true, ..control }, false), None);
+        assert_eq!(graph_shortcut("a", gpui::Modifiers { shift: true, ..command }, true), None);
+    }
+
+    #[test]
+    fn graph_shortcuts_are_consumed_during_each_pointer_capture() {
+        let none = gpui::Modifiers::default();
+        let control = gpui::Modifiers { control: true, ..none };
+        for capture in [
+            GraphCapture { pan: true, ..Default::default() },
+            GraphCapture { node_drag: true, ..Default::default() },
+            GraphCapture { pending: true, ..Default::default() },
+        ] {
+            assert_eq!(graph_shortcut_route("delete", none, false, capture), GraphShortcutRoute::Consume);
+            assert_eq!(graph_shortcut_route("backspace", none, false, capture), GraphShortcutRoute::Consume);
+            assert_eq!(graph_shortcut_route("a", control, false, capture), GraphShortcutRoute::Consume);
+            assert_eq!(graph_shortcut_route("escape", none, false, capture), GraphShortcutRoute::Unhandled);
+        }
+        assert_eq!(graph_shortcut_route("delete", none, false, GraphCapture::default()), GraphShortcutRoute::Execute(GraphShortcut::Remove));
+        assert_eq!(graph_shortcut_route("a", control, false, GraphCapture::default()), GraphShortcutRoute::Execute(GraphShortcut::SelectAll));
+    }
 
     #[test]
     fn node_drag_snaps_from_the_threshold_event_instead_of_the_press() {

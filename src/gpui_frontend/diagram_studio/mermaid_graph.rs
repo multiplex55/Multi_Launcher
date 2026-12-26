@@ -42,7 +42,28 @@ impl GraphSelection {
             }
         }
     }
+
+    fn all_nodes(graph: &DiagramDocument) -> Self {
+        let nodes: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.clone()).collect();
+        let primary = nodes.last().cloned().map(GraphElement::Node);
+        Self { primary, nodes }
+    }
+
+    fn removal(&self) -> Option<GraphOperation> {
+        if !self.nodes.is_empty() {
+            return Some(GraphOperation::RemoveNodes { ids: self.nodes.iter().cloned().collect() });
+        }
+        match &self.primary {
+            Some(GraphElement::Node(id)) => Some(GraphOperation::RemoveNode { id: id.clone() }),
+            Some(GraphElement::Edge(id)) => Some(GraphOperation::RemoveEdge { id: *id }),
+            Some(GraphElement::Group(id)) => Some(GraphOperation::RemoveGroup { id: id.clone() }),
+            None => None,
+        }
+    }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GraphShortcut { SelectAll, Remove }
 
 fn screen_bounds(rect: SceneRect, mapping: PaintedMapping) -> SceneRect {
     SceneRect { min: mapping.world_to_screen(rect.min), max: mapping.world_to_screen(rect.max) }
@@ -465,6 +486,7 @@ impl DiagramStudio {
             return controls.child(Button::new("diagram-mermaid-add-node").label("Add node").disabled(true))
                 .child(Button::new("diagram-mermaid-add-edge").label("Add edge").disabled(true))
                 .child(Button::new("diagram-mermaid-add-group").label("Add group").disabled(true))
+                .child(Button::new("diagram-mermaid-remove-selection").label("Remove selection").disabled(true))
                 .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(true))
                 .child(Button::new("diagram-mermaid-direction").label("Direction").disabled(true));
         };
@@ -472,6 +494,7 @@ impl DiagramStudio {
         let add_receipt = receipt.clone();
         let edge_receipt = receipt.clone();
         let group_receipt = receipt.clone();
+        let remove_receipt = receipt.clone();
         let layout_receipt = receipt.clone();
         let directions = DIRECTIONS.into_iter().map(|choice| {
             (GraphChoice::Direction { expected: graph.direction, choice }, choice.as_mermaid().to_owned(), choice == graph.direction)
@@ -504,6 +527,9 @@ impl DiagramStudio {
             .child(Button::new("diagram-mermaid-add-group").label("Add group")
                 .disabled(locked || graph.groups.len() >= MAX_DIAGRAM_GROUPS)
                 .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))))
+            .child(Button::new("diagram-mermaid-remove-selection").label("Remove selection")
+                .disabled(locked || selected.is_none())
+                .on_click(cx.listener(move |studio, _, window, cx| studio.remove_mermaid_selection(&remove_receipt, window, cx))))
             .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(locked)
                 .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))))
             .child(self.graph_picker("diagram-mermaid-direction", format!("Direction: {}", graph.direction.as_mermaid()),
@@ -679,6 +705,35 @@ impl DiagramStudio {
         }
     }
 
+    fn set_mermaid_selection(&mut self, next: GraphSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if next == self.mermaid_graph.selection { return; }
+        if next.primary != self.mermaid_graph.selection.primary {
+            self.select_mermaid_element(next.primary.clone(), window, cx);
+            if self.mermaid_graph.selection.primary != next.primary { return; }
+        }
+        if next != self.mermaid_graph.selection { self.mermaid_graph.selection_token = Rc::new(()); }
+        self.mermaid_graph.selection = next;
+        cx.notify();
+    }
+
+    pub(super) fn mermaid_canvas_shortcut(&mut self, action: GraphShortcut, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((revision, _)) = self.native_graph() else { return false; };
+        let Some((source, _, _, _)) = self.preview.structural_view() else { return false; };
+        if !canvas_frame_is_current(self.mermaid_preview_key(revision).as_ref(), source) { return false; }
+        let receipt = self.graph_receipt(revision);
+        if !receipt.current(self, window, cx) { return false; }
+        match action {
+            GraphShortcut::SelectAll => {
+                if let Some((_, graph)) = self.native_graph() {
+                    let next = GraphSelection::all_nodes(graph);
+                    self.set_mermaid_selection(next, window, cx);
+                }
+            }
+            GraphShortcut::Remove => self.remove_mermaid_selection(&receipt, window, cx),
+        }
+        true
+    }
+
     pub(super) fn mermaid_canvas_selection(&self) -> GraphSelection {
         self.mermaid_graph.selection.clone()
     }
@@ -750,12 +805,7 @@ impl DiagramStudio {
         if !same_canvas_target(press.mapping, &press.target, mapping, &released) { return; }
         let mut next = self.mermaid_graph.selection.clone();
         next.pick(press.target, extend);
-        if next.primary != self.mermaid_graph.selection.primary {
-            self.select_mermaid_element(next.primary.clone(), window, cx);
-            if self.mermaid_graph.selection.primary != next.primary { return; }
-        }
-        if next != self.mermaid_graph.selection { self.mermaid_graph.selection_token = Rc::new(()); }
-        self.mermaid_graph.selection = next;
+        self.set_mermaid_selection(next, window, cx);
         self.preview_focus.focus(window, cx);
         cx.notify();
     }
@@ -793,6 +843,13 @@ impl DiagramStudio {
         }
     }
 
+    fn remove_mermaid_selection(&mut self, receipt: &GraphReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.current(self, window, cx) { return; }
+        if let Some(operation) = receipt.selection.removal() {
+            self.apply_mermaid_graph_transaction(&[operation], None, window, cx);
+        }
+    }
+
     fn apply_mermaid_properties(&mut self, receipt: &GraphReceipt, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.current(self, window, cx) { return; }
         let Some(draft) = self.current_graph_draft(Some(token), receipt.revision) else { return; };
@@ -808,6 +865,7 @@ impl DiagramStudio {
         match document.apply_transaction(operations) {
             Ok(true) => {
                 self.message = None;
+                self.reconcile_mermaid_graph();
                 self.sync_mermaid_graph_edit(select, window, cx);
             }
             Ok(false) => {}
@@ -861,6 +919,22 @@ mod tests {
     };
     use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, moved_positions, parse_mermaid};
     use std::sync::Arc;
+
+    #[test]
+    fn mermaid_select_all_and_removal_use_stable_node_edge_and_group_ids() {
+        let graph = parse_mermaid("flowchart TD\nsubgraph G[\"Group\"]\nB --> A\nend\nC\n").unwrap();
+        let mut selection = GraphSelection::all_nodes(&graph);
+        assert_eq!(selection.primary, Some(GraphElement::Node(NodeId::new("C").unwrap())));
+        assert_eq!(selection.removal(), Some(GraphOperation::RemoveNodes {
+            ids: ["A", "B", "C"].map(|id| NodeId::new(id).unwrap()).into(),
+        }));
+        selection.pick(Some(GraphElement::Edge(graph.edges[0].id)), false);
+        assert_eq!(selection.removal(), Some(GraphOperation::RemoveEdge { id: graph.edges[0].id }));
+        selection.pick(Some(GraphElement::Group(graph.groups[0].id.clone())), true);
+        assert_eq!(selection.removal(), Some(GraphOperation::RemoveGroup { id: graph.groups[0].id.clone() }));
+        selection.pick(None, false);
+        assert!(selection.removal().is_none());
+    }
 
     #[test]
     fn mermaid_drag_preview_moves_only_selected_nodes_without_changing_document() {

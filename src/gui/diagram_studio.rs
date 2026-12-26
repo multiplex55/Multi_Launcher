@@ -14596,10 +14596,7 @@ fn removal_operations(
     selected_nodes: &BTreeSet<NodeId>,
 ) -> Vec<GraphOperation> {
     if !selected_nodes.is_empty() {
-        return selected_nodes
-            .iter()
-            .map(|id| GraphOperation::RemoveNode { id: id.clone() })
-            .collect();
+        return vec![GraphOperation::RemoveNodes { ids: selected_nodes.iter().cloned().collect() }];
     }
     match selection {
         Some(DiagramElement::Node(id)) => vec![GraphOperation::RemoveNode { id: id.clone() }],

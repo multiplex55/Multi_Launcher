@@ -213,6 +213,21 @@ impl CommandBus {
         handle_checked_headless_effect(preferences, &invocation, result)
     }
 
+    /// Complete only the exact stock Task Manager action admitted by a Gesture.
+    pub fn complete_checked_gesture_task_manager_action(
+        &self, action: &Action, source: ActivationSource, preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use crate::plugin::Plugin as _;
+        let command = Command::Shell(super::ShellCommand::TaskManager);
+        if source != ActivationSource::Gesture || super::parse_action(action).ok() != Some(command.clone())
+            || !crate::plugins::task_manager::TaskManagerPlugin.search("tm").contains(action) {
+            return Err(CommandError::new("launcher", "Invalid checked Task Manager Gesture"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
+
     /// Settle a completed Media Search effect using the ordinary launcher policy.
     pub fn complete_checked_dashboard_media_action(
         &self, command: super::MediaCommand, action: &Action, result: anyhow::Result<()>,

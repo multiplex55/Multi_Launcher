@@ -168,3 +168,7 @@ Structural canvas selection checks the same press and release target and painted
 ## Structural node drag
 
 Structural node drag checks the exact drag threshold. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-node-drag-and-gesture-clipboard-history-open)
+
+## Mermaid Remove Selection/Select All
+
+Mermaid Remove Selection/Select All use the checked selection and undo owner. Native, visual and formal acceptance remain pending. Nextest reports 389/389 passed. [Verification](../VALIDATION_LOG.md#mermaid-remove-selectionselect-all-and-gesture-task-manager-open)

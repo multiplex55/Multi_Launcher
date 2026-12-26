@@ -126,6 +126,9 @@ pub enum GraphOperation {
     RemoveNode {
         id: NodeId,
     },
+    RemoveNodes {
+        ids: Vec<NodeId>,
+    },
     SetNodeLabel {
         id: NodeId,
         label: String,
@@ -182,6 +185,8 @@ pub enum DiagramSessionError {
     TooManyOperations { max_operations: usize },
     TooManyMoveTargets { max_targets: usize },
     DuplicateMoveTarget(NodeId),
+    TooManyRemoveTargets { max_targets: usize },
+    DuplicateRemoveTarget(NodeId),
     NodeNotFound(NodeId),
     EdgeNotFound(EdgeId),
     GroupNotFound(GroupId),
@@ -214,6 +219,8 @@ impl fmt::Display for DiagramSessionError {
             Self::DuplicateMoveTarget(id) => {
                 write!(formatter, "node {id} occurs more than once in a move")
             }
+            Self::TooManyRemoveTargets { max_targets } => write!(formatter, "removal exceeds the {max_targets}-node target limit"),
+            Self::DuplicateRemoveTarget(id) => write!(formatter, "node {id} occurs more than once in a removal"),
             Self::NodeNotFound(id) => write!(formatter, "node {id} was not found"),
             Self::EdgeNotFound(id) => write!(formatter, "edge {} was not found", id.get()),
             Self::GroupNotFound(id) => write!(formatter, "group {id} was not found"),
@@ -626,13 +633,11 @@ fn preserve_comments(
             edge_ids.insert(edge.id, id);
         }
     }
-    let removed_nodes: HashSet<_> = operations
-        .iter()
-        .filter_map(|operation| match operation {
-            GraphOperation::RemoveNode { id } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
+    let removed_nodes: HashSet<_> = operations.iter().flat_map(|operation| match operation {
+        GraphOperation::RemoveNode { id } => std::slice::from_ref(id),
+        GraphOperation::RemoveNodes { ids } => ids.as_slice(),
+        _ => &[],
+    }).cloned().collect();
     let removed_groups: HashSet<_> = operations
         .iter()
         .filter_map(|operation| match operation {
@@ -1119,6 +1124,15 @@ fn preflight_operations(operations: &[GraphOperation]) -> Result<(), DiagramSess
                     }
                 }
             }
+            GraphOperation::RemoveNodes { ids } => {
+                if ids.len() > MAX_DIAGRAM_NODES {
+                    return Err(DiagramSessionError::TooManyRemoveTargets { max_targets: MAX_DIAGRAM_NODES });
+                }
+                let mut seen = HashSet::with_capacity(ids.len());
+                for id in ids {
+                    if !seen.insert(id) { return Err(DiagramSessionError::DuplicateRemoveTarget(id.clone())); }
+                }
+            }
             GraphOperation::AddEdge { label, .. } | GraphOperation::SetEdgeLabel { label, .. } => {
                 if let Some(label) = label {
                     validate_operation_label(label)?;
@@ -1153,6 +1167,17 @@ fn validate_operation_position(position: Position) -> Result<(), DiagramSessionE
         .map_err(DiagramSessionError::Graph)
 }
 
+fn remove_nodes(graph: &mut DiagramDocument, ids: &[NodeId]) -> Result<(), DiagramSessionError> {
+    for id in ids {
+        if graph.node_index(id).is_none() { return Err(DiagramSessionError::NodeNotFound(id.clone())); }
+    }
+    let removed: HashSet<_> = ids.iter().cloned().collect();
+    graph.nodes.retain(|node| !removed.contains(&node.id));
+    graph.node_styles.retain(|id, _| !removed.contains(id));
+    graph.edges.retain(|edge| !removed.contains(&edge.from) && !removed.contains(&edge.to));
+    Ok(())
+}
+
 fn apply_operations(
     graph: &mut DiagramDocument,
     operations: &[GraphOperation],
@@ -1172,16 +1197,8 @@ fn apply_operations(
                 position: *position,
                 group: group.clone(),
             }),
-            GraphOperation::RemoveNode { id } => {
-                let Some(index) = graph.node_index(id) else {
-                    return Err(DiagramSessionError::NodeNotFound(id.clone()));
-                };
-                graph.nodes.remove(index);
-                graph.node_styles.remove(id);
-                graph
-                    .edges
-                    .retain(|edge| &edge.from != id && &edge.to != id);
-            }
+            GraphOperation::RemoveNode { id } => remove_nodes(graph, std::slice::from_ref(id))?,
+            GraphOperation::RemoveNodes { ids } => remove_nodes(graph, ids)?,
             GraphOperation::SetNodeLabel { id, label } => {
                 let Some(node) = graph.nodes.iter_mut().find(|node| &node.id == id) else {
                     return Err(DiagramSessionError::NodeNotFound(id.clone()));
@@ -1301,6 +1318,62 @@ mod tests {
 
     fn baseline(session: &DiagramSession) -> Vec<u8> {
         session.encode().unwrap()
+    }
+
+    #[test]
+    fn bulk_node_removal_is_bounded_atomic_and_undoes_cascades_once() {
+        let mut source = String::from("flowchart TD\n%% Keep this comment\n");
+        for index in 0..300 { source.push_str(&format!("N{index:03}\n")); }
+        source.push_str("N000 --> N299\nN001 --> N299\n");
+        let mut session = DiagramSession::new();
+        session.replace_source(&source).unwrap();
+        let original = session.current_graph().unwrap().clone();
+        let ids: Vec<_> = original.nodes.iter().map(|node| node.id.clone()).collect();
+        let revision = session.revision();
+        let history = session.undo_depth();
+        assert!(matches!(session.apply_transaction(&[GraphOperation::RemoveNodes {
+            ids: vec![ids[0].clone(), ids[0].clone()],
+        }]), Err(DiagramSessionError::DuplicateRemoveTarget(_))));
+        assert!(matches!(session.apply_transaction(&[GraphOperation::RemoveNodes {
+            ids: vec![ids[0].clone(), NodeId::new("Missing").unwrap()],
+        }]), Err(DiagramSessionError::NodeNotFound(_))));
+        assert!(matches!(session.apply_transaction(&[GraphOperation::RemoveNodes {
+            ids: vec![ids[0].clone(); crate::diagram::MAX_DIAGRAM_NODES + 1],
+        }]), Err(DiagramSessionError::TooManyRemoveTargets { .. })));
+        assert_eq!(session.draft(), source);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.undo_depth(), history);
+        assert_eq!(session.current_graph().unwrap(), &original);
+
+        assert!(session.apply_transaction(&[GraphOperation::RemoveNodes { ids }]).unwrap());
+        let remaining = session.current_graph().unwrap();
+        assert!(remaining.nodes.is_empty());
+        assert!(remaining.edges.is_empty());
+        assert!(crate::diagram::parse_mermaid(session.draft()).unwrap().nodes.is_empty());
+        assert!(session.draft().contains("%% Keep this comment"));
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.undo_depth(), history + 1);
+        assert!(session.undo().unwrap());
+        assert_eq!(session.draft(), source);
+        assert_eq!(session.current_graph().unwrap(), &original);
+        assert!(session.redo().unwrap());
+        assert!(session.current_graph().unwrap().nodes.is_empty());
+    }
+
+    #[test]
+    fn removing_group_preserves_member_nodes_and_edges() {
+        let mut session = DiagramSession::new();
+        session.replace_source("flowchart TD\nsubgraph G[\"Group\"]\nA --> B\nend\nB --> C\n").unwrap();
+        let original = session.current_graph().unwrap().clone();
+        let group = original.groups[0].id.clone();
+        assert!(session.apply_transaction(&[GraphOperation::RemoveGroup { id: group }]).unwrap());
+        let graph = session.current_graph().unwrap();
+        assert!(graph.groups.is_empty());
+        assert_eq!(graph.nodes.len(), original.nodes.len());
+        assert!(graph.nodes.iter().all(|node| node.group.is_none()));
+        assert_eq!(graph.edges, original.edges);
+        assert!(session.undo().unwrap());
+        assert_eq!(session.current_graph().unwrap(), &original);
     }
 
     #[test]

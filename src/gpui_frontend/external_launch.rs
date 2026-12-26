@@ -485,6 +485,16 @@ fn checked_task_manager_effect(
     execute()
 }
 
+fn checked_task_manager_gesture_effect(current: impl Fn() -> bool, claim: impl FnOnce() -> bool,
+    execute: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    anyhow::ensure!(current() && claim() && current(), "The Task Manager Gesture was superseded.");
+    execute()
+}
+
+fn task_manager_gesture_may_hide(active: bool, foreground: Option<ForegroundIdentity>, native: ForegroundIdentity) -> bool {
+    active && foreground == Some(native)
+}
+
 // An entered launch can transfer focus to another process. A different
 // window in this process, or an unknown foreground, is not a handoff.
 fn task_manager_foreground_departure(
@@ -508,8 +518,33 @@ fn task_manager_handoff_current(
 
 #[cfg(test)]
 mod task_manager_effect_tests {
-    use super::{checked_task_manager_effect, task_manager_handoff_current, EffectGate, ForegroundIdentity};
+    use super::{checked_task_manager_effect, checked_task_manager_gesture_effect, task_manager_gesture_may_hide,
+        task_manager_handoff_current, EffectGate, ForegroundIdentity};
     use std::cell::Cell;
+
+    #[test]
+    fn gesture_task_manager_effect_and_hide_require_current_owned_authority() {
+        let current = Cell::new(false);
+        let claimed = Cell::new(false);
+        let calls = Cell::new(0);
+        let execute = || checked_task_manager_gesture_effect(|| current.get(), || !claimed.replace(true), || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(execute().is_err());
+        assert!(!claimed.get());
+        current.set(true);
+        assert!(execute().is_ok());
+        assert!(execute().is_err());
+        assert_eq!(calls.get(), 1);
+        assert!(checked_task_manager_gesture_effect(|| current.get(), || { current.set(false); true }, || panic!("revoked")).is_err());
+        let native = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let unrelated = ForegroundIdentity { hwnd: 4, process_id: 5, thread_id: 6 };
+        assert!(task_manager_gesture_may_hide(true, Some(native), native));
+        assert!(!task_manager_gesture_may_hide(false, Some(native), native));
+        assert!(!task_manager_gesture_may_hide(true, Some(unrelated), native));
+        assert!(!task_manager_gesture_may_hide(true, None, native));
+    }
 
     #[test]
     fn task_manager_effect_rejects_stale_and_never_retries_a_failed_launch() {
@@ -1014,6 +1049,7 @@ pub(super) enum RunCommand {
         generation_signal: Arc<AtomicU64>,
         input_epoch: u64,
         input_epoch_signal: Arc<AtomicU64>,
+        gesture: Option<super::gesture_query::GestureTaskManagerReceipt>,
     },
     VirtualDesktop { authority: super::virtual_desktop_search::Authority, guard: OmniGuard, switched: Arc<AtomicBool> },
     ProcessSwitch { delivery: ProcessDelivery, guard: OmniGuard },
@@ -2725,12 +2761,30 @@ fn execute_request(
                     multi_launcher::commands::execute_media(command)
                 })
         }
-        RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
+        RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
             let command = multi_launcher::commands::parse_action(&request.action)
                 .map_err(|error| CommandError::new("task_manager", error.to_string()))?;
             let invocation = multi_launcher::commands::CommandInvocation {
                 command, original_action: request.action.clone(), query_override: None, source: request.source,
             };
+            if let Some(gesture) = gesture {
+                if request.source != ActivationSource::Gesture || !gesture.matches(&request.query, &request.action) {
+                    return Err(CommandError::new("task_manager", "The Task Manager Gesture was superseded."));
+                }
+                return super::task_manager_search::execute_gesture_checked(&request.query, &invocation,
+                    multi_launcher::commands::LauncherRunPreferences {
+                        clear_query_after_run: request.settings.clear_query_after_run,
+                        hide_after_run: request.settings.hide_after_run, refocus: true,
+                    }, || {
+                        let current = || gesture.current(guard)
+                            && generation_signal.load(Ordering::Acquire) == *generation
+                            && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+                        checked_task_manager_gesture_effect(current,
+                            || claim_gesture_copy_without_visibility_request(&guard.visibility,
+                                || gesture.identity_current() && guard.effect_current()),
+                            multi_launcher::commands::execute_task_manager)
+                    });
+            }
             super::task_manager_search::execute_checked(
                 &request.query, &invocation, None, None,
                 multi_launcher::commands::LauncherRunPreferences {
@@ -4276,7 +4330,27 @@ impl RootWindow {
             generation_signal: self.launcher_results.generation_signal.clone(),
             input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
+            gesture: None,
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_task_manager(&mut self, action: Action, query: String,
+        gesture: super::gesture_query::GestureTaskManagerReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone() };
+        if !gesture.matches(&query, &action) || !gesture.current(&guard) || !gesture.ui_current(self, cx)
+            || !super::stopwatch_search::gesture_ui_ready(window.is_window_active(), self.query.focus_handle(cx).is_focused(window),
+                window.has_active_dialog(cx), window.has_active_prompt(), self.root_menu_or_dialog_open(&window.context_stack()))
+            || self.dashboard_body_owned(cx) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        self.start_run(action, RunCommand::TaskManagerSearch { guard, generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(), gesture: Some(gesture),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     fn task_manager_search_result_current(&self, query: &str, action: &Action, generation: u64, cx: &Context<Self>) -> bool {
@@ -5933,13 +6007,17 @@ impl RootWindow {
                                             && super::stopwatch_search::gesture_ui_ready(window.is_window_active(), root.query.focus_handle(cx).is_focused(window),
                                                 window.has_active_dialog(cx), window.has_active_prompt(), root.root_menu_or_dialog_open(&window.context_stack())))
                                 }
-                                RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
+                                RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
                                     guard.current() && root.native_window == Some(guard.native)
                                         && generation_signal.load(Ordering::Acquire) == *generation
                                         && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                         && !root.dashboard_body_owned(cx)
                                         && root.task_manager_search_result_current(&request.query, &request.action, *generation, cx)
+                                        && gesture.as_ref().is_none_or(|g| request.source == ActivationSource::Gesture
+                                            && g.current(guard) && g.matches(&request.query, &request.action) && g.ui_current(root, cx)
+                                            && super::stopwatch_search::gesture_ui_ready(window.is_window_active(), root.query.focus_handle(cx).is_focused(window),
+                                                window.has_active_dialog(cx), window.has_active_prompt(), root.root_menu_or_dialog_open(&window.context_stack())))
                                 }
                                 RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, gesture, .. } => {
                                     guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
@@ -6246,13 +6324,23 @@ impl RootWindow {
         let keys_handoff = matches!(&receipt.request.command,
             RunCommand::KeysSearch { target, guard, .. }
                 if guard.effect_gate.is_entered() && guard.receipt_current() && target.is_foreground());
+        let task_manager_gesture = matches!(&receipt.request.command, RunCommand::TaskManagerSearch { gesture: Some(_), .. });
+        // The stock launcher starts a shell process without returning a target window.
+        // A Gesture may settle its query and history after that launch, but it has
+        // no authority to hide or refocus a different foreground application.
+        let task_manager_gesture_terminal = matches!(&receipt.request.command,
+            RunCommand::TaskManagerSearch { guard, gesture: Some(gesture), .. }
+                if receipt.request.source == ActivationSource::Gesture && receipt.result.outcome.is_ok()
+                    && guard.effect_gate.is_entered() && guard.receipt_current() && gesture.identity_current()
+                    && gesture.matches(&receipt.request.query, &receipt.request.action)
+                    && self.native_window == Some(guard.native) && gesture_copy_visibility_current(&guard.visibility));
         let task_manager_handoff = matches!(&receipt.request.command,
-            RunCommand::TaskManagerSearch { guard, .. }
+            RunCommand::TaskManagerSearch { guard, gesture: None, .. }
                 if task_manager_handoff_current(
                     receipt.result.outcome.is_ok(), guard.effect_gate.is_entered(),
                     guard.receipt_current(), window.is_window_active(),
                     current_foreground_identity(), guard.native.identity,
-                ));
+                )) || task_manager_gesture_terminal;
         let dashboard_shell_handoff = matches!(&receipt.request.command,
             RunCommand::DashboardDocument { guard, origin, .. }
                 if receipt.result.outcome.is_ok()
@@ -6493,12 +6581,15 @@ impl RootWindow {
                     && g.matches(&receipt.request.query, &receipt.request.action) && g.ui_action_current(self, &receipt.request.action, cx)
                     && window.is_window_active()
                     && self.query.focus_handle(cx).is_focused(window) && !self.root_menu_or_dialog_open(&window.context_stack())),
-            RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal } => (guard.current() || task_manager_handoff)
+            RunCommand::TaskManagerSearch { guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => (guard.current() || task_manager_handoff)
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                 && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                && self.task_manager_search_result_current(&receipt.request.query, &receipt.request.action, *generation, cx),
+                && self.task_manager_search_result_current(&receipt.request.query, &receipt.request.action, *generation, cx)
+                && gesture.as_ref().is_none_or(|g| receipt.request.source == ActivationSource::Gesture
+                    && g.identity_current() && g.matches(&receipt.request.query, &receipt.request.action) && g.ui_current(self, cx)
+                    && !self.root_menu_or_dialog_open(&window.context_stack())),
             RunCommand::StopwatchSearch { input_epoch, input_epoch_signal, guard, gesture, .. } => guard.current()
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
                 && gesture.as_ref().is_none_or(|g| receipt.request.source == ActivationSource::Gesture
@@ -6665,7 +6756,8 @@ impl RootWindow {
         };
         let focus_owned = !desktop_gesture && may_refocus
             && local_focus_owned
-            && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileOpen { .. })
+            && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileOpen { .. }
+                    | RunCommand::TaskManagerSearch { gesture: Some(_), .. })
                 || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)));
         let settings = &receipt.request.settings;
         let mut changed_query = None;
@@ -6697,6 +6789,11 @@ impl RootWindow {
         };
         let media_gesture_settlement = match (&receipt.request.command, query_to_apply) {
             (RunCommand::MediaSearch { gesture: Some(gesture), guard, .. }, Some(query)) =>
+                gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            _ => None,
+        };
+        let task_manager_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::TaskManagerSearch { gesture: Some(gesture), guard, .. }, Some(query)) =>
                 gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
             _ => None,
         };
@@ -6755,7 +6852,10 @@ impl RootWindow {
                 if snippet && outcome.focus && focus_owned && switch_target.is_none() {
                     self.query.focus_handle(cx).focus(window, cx);
                 }
-                if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide && (!desktop_gesture || desktop_handoff) {
+                if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide && (!desktop_gesture || desktop_handoff)
+                    && (!task_manager_gesture || self.native_window.is_some_and(|native| task_manager_gesture_may_hide(
+                        window.is_window_active(), current_foreground_identity(), native.identity) && !window.has_active_dialog(cx)
+                        && !window.has_active_prompt() && !self.root_menu_or_dialog_open(&window.context_stack()))) {
                     if let Some(target) = switch_target {
                         let current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
                             RunCommand::BrowserSwitch { delivery, guard } if delivery.gesture().is_some() => {
@@ -6820,6 +6920,7 @@ impl RootWindow {
                         | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::StopwatchSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::MediaSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::TaskManagerSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TempfileCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TempfileOpen { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerSearchMutation { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
@@ -6828,6 +6929,7 @@ impl RootWindow {
                             let strict_gesture_hide = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::MediaSearch { gesture: Some(_), .. }
+                                | RunCommand::TaskManagerSearch { gesture: Some(_), .. }
                                 | RunCommand::TempfileCreate { gesture: Some(_), .. }
                                 | RunCommand::TempfileOpen { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. })
@@ -6887,6 +6989,15 @@ impl RootWindow {
                                         && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
                                             else { gesture.identity_current() }))
                                 }
+                                RunCommand::TaskManagerSearch { gesture: Some(gesture), guard, .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = task_manager_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
+                                    let visibility = guard.visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility)
+                                        && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                            else { gesture.identity_current() }))
+                                }
                                 RunCommand::TempfileCreate { gesture: Some(gesture), guard, .. }
                                 | RunCommand::TempfileOpen { gesture: Some(gesture), guard, .. } => {
                                     let gesture = gesture.clone();
@@ -6928,6 +7039,7 @@ impl RootWindow {
                                 | RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::MediaSearch { gesture: Some(_), .. }
+                                | RunCommand::TaskManagerSearch { gesture: Some(_), .. }
                                 | RunCommand::TempfileCreate { gesture: Some(_), .. }
                                 | RunCommand::TempfileOpen { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. }) && changed_query.is_some() {

@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Remove Selection/Select All and Gesture Task Manager Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::session) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(task_manager_search) | test(external_launch) | test(checked_task_manager)'`
+
+Elevated run `84ee6739-e939-40b4-af4b-3229058c2944` reported 389/389 passed, with 12032 skipped. Build took 18m02s and tests took 29.907s. Log `gpui-mermaid-remove-selection-gesture-task-manager-verification.log` retained the complete summary after session reset. The coordinator confirmed the processes exited. The raw exit code was unavailable.
+
+Remove Selection guards capture and tests the 300-to-empty undo. Task Manager uses a fake executor. Native, visual and formal acceptance remain pending.
+
+
+
 ## Structural node drag and Gesture Clipboard History Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::session) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(clipboard_history) | test(utility_host)'`
