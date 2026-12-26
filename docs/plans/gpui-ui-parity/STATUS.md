@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Retained structural Mermaid preview and Gesture Snippet Edit Open
+
+Retained structural Mermaid preview and named Gesture Snippet Edit Open are implemented. Focused verification passed 445/445. Small-graph scale and native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#retained-structural-mermaid-preview-and-gesture-snippet-edit-open)
+
 ## Visual move snapping and Gesture Text Case Copy
 
 Visual move snapping and Gesture Text Case Copy are implemented. Focused verification passed 645/645. Text Case uses literal GPUI matching. Stock reserved-looking behavior needs native comparison. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-move-snapping-and-gesture-text-case-copy)

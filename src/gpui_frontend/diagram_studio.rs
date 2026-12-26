@@ -268,17 +268,14 @@ impl DiagramStudio {
             self.preview.clear(true);
             return;
         };
-        if session.draft().trim().is_empty() {
-            self.preview.clear(true);
-            return;
-        }
         let Some(key) = self.mermaid_preview_key(session.revision()) else {
             return;
         };
-        self.preview.request(Request {
-            key,
-            source: session.draft().to_owned(),
-        });
+        let Some(request) = Request::from_session(key, session) else {
+            self.preview.clear(true);
+            return;
+        };
+        self.preview.request(request);
         self.start_preview(cx);
     }
 

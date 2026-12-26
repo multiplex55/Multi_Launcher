@@ -1,5 +1,15 @@
 # Validation log
 
+## Retained structural Mermaid preview and Gesture Snippet Edit Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::export) | test(diagram::rendering) | test(gesture_query) | test(snippets) | test(snippet_prompt) | test(utility_host)'`
+
+Initial build exited 101 with E0501/E0500 at snippets.rs:2749–2752. Observing the modal before the borrow corrected the errors. Elevated run `e6ab9e81-b077-4eb7-aa50-e60713faff8f` passed 445/445, with 11924 skipped, exit 0. Build took 14m46s and tests took 34.928s. Logs `gpui-structural-preview-gesture-snippet-edit-verification.log` and `gpui-structural-preview-gesture-snippet-edit-reverification.log`.
+
+Preview retains current and stale structural renders. Small-graph scale needs native comparison. Named Gesture Snippet Edit guards the exact popup commit. Native, visual and formal acceptance remain pending.
+
+
+
 ## Visual move snapping and Gesture Text Case Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(gesture_query) | test(text_emoji_search) | test(external_launch) | test(clipboard_modify)'`

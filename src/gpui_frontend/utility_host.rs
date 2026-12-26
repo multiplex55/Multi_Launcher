@@ -819,7 +819,7 @@ impl HostedUtility for super::snippets::SnippetsView {
     fn rehosting(&self) -> bool { self.rehosting }
     fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool { self.named_source_current(root, window, cx, modal) }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool { self.named_intent_current(root, cx) }
-    fn transfer_requires_activation(&self) -> bool { self.has_pending_named() || self.has_cold_origin() }
+    fn transfer_requires_activation(&self) -> bool { self.has_pending_named() || self.has_cold_origin() || self.has_gesture_open() }
     fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
         super::snippets::SnippetsView::begin_editor_transfer(self, source, target_popout, cx)
     }

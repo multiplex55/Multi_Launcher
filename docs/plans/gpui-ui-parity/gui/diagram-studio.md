@@ -132,3 +132,7 @@ Mermaid global Colors use the source editing owner. Native, visual and formal ac
 ## Visual move snapping
 
 Visual move snapping is implemented. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-move-snapping-and-gesture-text-case-copy)
+
+## Retained structural Mermaid preview
+
+Structural Mermaid preview retains current and stale render results. Small-graph scale remains open for native comparison. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#retained-structural-mermaid-preview-and-gesture-snippet-edit-open)

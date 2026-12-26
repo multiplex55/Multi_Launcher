@@ -2,7 +2,11 @@
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
-use multi_launcher::diagram::{DiagramFamily, DiagramRenderOutput, RasterSize, RenderKey, render_mermaid_preview_with_options};
+use multi_launcher::diagram::{
+    DiagramDocument, DiagramFamily, DiagramRenderOutput, DiagramSession, PreviewState, RasterImage,
+    RasterSize, RenderKey, generic_preview_family, render_mermaid_preview_with_options,
+    render_structural_mermaid_preview,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreviewKey {
@@ -12,7 +16,12 @@ pub(super) struct PreviewKey {
 
 pub(super) struct Request {
     pub key: PreviewKey,
-    pub source: String,
+    input: PreviewInput,
+}
+
+enum PreviewInput {
+    Source(String),
+    Structural { graph: DiagramDocument, stale: Option<String> },
 }
 
 pub(super) struct Frame {
@@ -24,29 +33,58 @@ pub(super) struct Frame {
 pub(super) struct RenderedFrame {
     display: Frame,
     rendered: Option<Arc<DiagramRenderOutput>>,
+    stale: Option<String>,
 }
 
 impl Request {
-    pub(super) fn render(&self) -> Result<RenderedFrame, String> {
-        let output = render_mermaid_preview_with_options(
-            &self.source,
-            self.key.size,
-            self.key.render.options,
-        )
-        .map_err(|error| error.to_string())?;
-        let raster = &output.raster;
-        let rgba = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba.to_vec())
-            .ok_or("The diagram renderer returned an invalid raster.")?;
-        let pixels = super::super::screenshot_editor::bgra_for_render_image(&rgba)
-            .ok_or("Could not display the Mermaid raster.")?;
-        let display = Frame {
-            image: Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])),
-            width: raster.width,
-            height: raster.height,
+    pub(super) fn from_session(key: PreviewKey, session: &DiagramSession) -> Option<Self> {
+        let source = session.draft();
+        let input = if generic_preview_family(source).is_some() {
+            PreviewInput::Source(source.to_owned())
+        } else if let Some(graph) = session.preview_graph() {
+            let status = session.status();
+            let stale = (status.preview != PreviewState::Current).then(|| {
+                status.diagnostic.map_or_else(
+                    || "The graph does not match the current Mermaid source.".into(),
+                    |error| error.to_string(),
+                )
+            });
+            PreviewInput::Structural { graph: graph.clone(), stale }
+        } else if source.trim().is_empty() {
+            return None;
+        } else {
+            PreviewInput::Source(source.to_owned())
         };
-        let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
-        Ok(RenderedFrame { display, rendered })
+        Some(Self { key, input })
     }
+
+    pub(super) fn render(&self) -> Result<RenderedFrame, String> {
+        match &self.input {
+            PreviewInput::Structural { graph, stale } => {
+                let frame = render_structural_mermaid_preview(graph, self.key.size).map_err(|error| error.to_string())?;
+                Ok(RenderedFrame { display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone() })
+            }
+            PreviewInput::Source(source) => {
+                let output = render_mermaid_preview_with_options(source, self.key.size, self.key.render.options)
+                    .map_err(|error| error.to_string())?;
+                let display = display_raster(&output.raster)?;
+                let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
+                Ok(RenderedFrame { display, rendered, stale: None })
+            }
+        }
+    }
+}
+
+fn display_raster(raster: &RasterImage) -> Result<Frame, String> {
+    let rgba = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba.to_vec())
+        .ok_or("The diagram renderer returned an invalid raster.")?;
+    let pixels = super::super::screenshot_editor::bgra_for_render_image(&rgba)
+        .ok_or("Could not display the Mermaid raster.")?;
+    Ok(Frame {
+        image: Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])),
+        width: raster.width,
+        height: raster.height,
+    })
 }
 
 /// Own one active render and a single replaceable pending request.
@@ -96,7 +134,10 @@ impl Preview {
             return;
         }
         match result {
-            Ok(frame) => self.shown = Some((key, frame)),
+            Ok(frame) => {
+                self.error = frame.stale.clone();
+                self.shown = Some((key, frame));
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -104,7 +145,7 @@ impl Preview {
     pub(super) fn frame(&self) -> Option<(&Frame, bool)> {
         self.shown
             .as_ref()
-            .map(|(key, frame)| (&frame.display, self.wanted.as_ref() != Some(key)))
+            .map(|(key, frame)| (&frame.display, frame.stale.is_some() || self.wanted.as_ref() != Some(key)))
     }
 
     pub(super) fn accepted_image(&self, expected: &PreviewKey) -> Option<Option<Arc<DiagramRenderOutput>>> {
@@ -125,9 +166,12 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
-    use multi_launcher::diagram::{RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions};
+    use multi_launcher::diagram::{
+        DiagramSession, GraphOperation, NodePosition, Position, RasterSize, RenderDocumentIdentity,
+        RenderKey, RenderOptions, format_mermaid,
+    };
 
-    use super::{Preview, PreviewKey, Request};
+    use super::{Preview, PreviewInput, PreviewKey, Request};
 
     fn request(document: &RenderDocumentIdentity, revision: u64) -> Request {
         Request {
@@ -135,7 +179,7 @@ mod tests {
                 render: RenderKey::new(document.clone(), revision, RenderOptions::default()),
                 size: RasterSize::new(640, 480).unwrap(),
             },
-            source: "flowchart TD\n    A --> B".into(),
+            input: PreviewInput::Source("flowchart TD\n    A --> B".into()),
         }
     }
 
@@ -186,7 +230,7 @@ mod tests {
     fn diagram_preview_exports_only_the_exact_accepted_generic_render() {
         let document = RenderDocumentIdentity::fresh();
         let mut initial = request(&document, 1);
-        initial.source = "timeline\n    title ExactAccepted\n    2025 : Planning\n".into();
+        initial.input = PreviewInput::Source("timeline\n    title ExactAccepted\n    2025 : Planning\n".into());
         let initial_key = initial.key.clone();
         let mut preview = Preview::default();
         preview.request(initial);
@@ -210,5 +254,41 @@ mod tests {
         preview.complete(running.key, Err("Current export render failed".into()));
         assert!(preview.accepted_image(&replacement_key).is_none());
         assert!(rendered.svg.contains("ExactAccepted"));
+    }
+
+    #[test]
+    fn diagram_preview_uses_retained_graph_positions_and_marks_reopened_last_good_stale() {
+        let identity = RenderDocumentIdentity::fresh();
+        let mut session = DiagramSession::new();
+        session.replace_source("flowchart TD\nA[\"Alpha\"] --> B[\"Beta\"]\n").unwrap();
+        let source = format_mermaid(session.current_graph().unwrap()).unwrap();
+        session.replace_source(&source).unwrap();
+        let request_session = |session: &DiagramSession| {
+            Request::from_session(request(&identity, session.revision()).key, session).unwrap()
+        };
+        let initial = request_session(&session);
+        assert!(matches!(&initial.input, PreviewInput::Structural { stale: None, .. }));
+        let previous = initial.render().unwrap().display.image;
+        let id = session.current_graph().unwrap().nodes[0].id.clone();
+        assert!(session.apply_transaction(&[GraphOperation::MoveNodes {
+            positions: vec![NodePosition { id, position: Position::new(240., -110.).unwrap() }],
+        }]).unwrap());
+        assert_eq!(session.draft(), source);
+        let moved = request_session(&session).render().unwrap().display.image;
+        assert_ne!(moved.as_bytes(0).unwrap(), previous.as_bytes(0).unwrap());
+
+        session.replace_source("flowchart TD\nA --> [\n").unwrap();
+        let stale = request_session(&session);
+        let stale_key = stale.key.clone();
+        let mut reopened = Preview::default();
+        reopened.request(stale);
+        let pending = reopened.start().unwrap();
+        let result = pending.render();
+        reopened.complete(pending.key, result);
+        let (frame, stale) = reopened.frame().unwrap();
+        assert!(stale);
+        assert!(reopened.error().is_some());
+        assert!(reopened.accepted_image(&stale_key).is_none());
+        assert_eq!(frame.image.as_bytes(0).unwrap(), moved.as_bytes(0).unwrap());
     }
 }

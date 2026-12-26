@@ -1,7 +1,7 @@
 //! Bounded, current-only Mermaid, SVG, and PNG export from the shared Diagram scene.
 
 use super::assets::decode_visual_asset_payload;
-use super::model::NodeShape;
+use super::model::{DiagramDocument, NodeShape};
 use super::persistence::{
     DiagramExportPublicationError, ResolvedExportDestination, StagedUnoccupiedFile,
     resolve_export_destination, stage_export_unoccupied,
@@ -21,6 +21,7 @@ use super::visual_scene::{
     MAX_VISUAL_TEXT_LINES_PER_SCENE, ProjectedStrokePrimitive, ProjectedVisualItem,
     VisualProjectedKind, VisualSceneProjection, color_with_opacity,
 };
+use super::visual_canvas::CanvasMapping;
 use ab_glyph::{Font, FontArc, FontRef, FontVec, OutlineCurve, ScaleFont, point};
 use base64::Engine as _;
 use eframe::egui::{FontDefinitions, FontFamily, FontTweak};
@@ -700,26 +701,7 @@ fn encode_png_with_font_set(
     fonts: &FontSet,
 ) -> Result<DiagramExportArtifact, DiagramExportError> {
     let transform = ExportTransform::new(snapshot.scene.bounds, scale)?;
-    let text = prepare_raster_text(&snapshot.scene, transform, fonts)?;
-    let work = estimate_raster_work(&snapshot.scene, transform, &text)?;
-    if work > MAX_RASTER_PIXEL_VISITS {
-        return Err(DiagramExportError::RasterWorkLimit {
-            estimated: work,
-            max: MAX_RASTER_PIXEL_VISITS,
-        });
-    }
-    let byte_len = usize::try_from(transform.pixels)
-        .ok()
-        .and_then(|count| count.checked_mul(4))
-        .ok_or(DiagramExportError::ImageAllocation)?;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(byte_len)
-        .map_err(|_| DiagramExportError::ImageAllocation)?;
-    pixels.resize(byte_len, 0);
-    let mut image = RgbaImage::from_raw(transform.width, transform.height, pixels)
-        .ok_or(DiagramExportError::ImageAllocation)?;
-    draw_scene(&mut image, &snapshot.scene, transform, &text, fonts);
+    let (image, glyph_substitutions) = rasterize_structural_scene(&snapshot.scene, transform, fonts)?;
     let mut writer = BoundedBytes::new(MAX_PNG_BYTES);
     let result = image::codecs::png::PngEncoder::new(&mut writer).write_image(
         image.as_raw(),
@@ -740,10 +722,65 @@ fn encode_png_with_font_set(
         bytes: writer.bytes,
         dimensions: Some((transform.width, transform.height)),
         warnings: DiagramExportWarnings {
-            glyph_substitutions: text.glyph_substitutions,
+            glyph_substitutions,
             ..DiagramExportWarnings::default()
         },
     })
+}
+
+/// Retained graph geometry and straight-alpha pixels for one fitted native Mermaid preview.
+pub struct StructuralMermaidPreview {
+    pub scene: Arc<DiagramScene>,
+    pub mapping: CanvasMapping,
+    pub raster: super::rendering::RasterImage,
+}
+
+pub fn render_structural_mermaid_preview(
+    graph: &DiagramDocument,
+    size: RasterSize,
+) -> Result<StructuralMermaidPreview, DiagramExportError> {
+    let scene = Arc::new(build_scene(graph, SceneMetrics::default()).map_err(DiagramExportError::Scene)?);
+    let width = f64::from(size.width());
+    let height = f64::from(size.height());
+    let padding = EXPORT_PADDING.min((width.min(height) - 1.) / 2.);
+    let (center, scale) = scene.bounds.map_or((ScenePoint::default(), 1.), |bounds| {
+        let scale = ((width - padding * 2.) / bounds.width().max(1.))
+            .min((height - padding * 2.) / bounds.height().max(1.)).min(1.);
+        (bounds.center(), scale)
+    });
+    let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: width, y: height } };
+    let mapping = CanvasMapping { viewport, clip: viewport, center, zoom: scale };
+    let transform = ExportTransform {
+        scale,
+        width: size.width(),
+        height: size.height(),
+        pixels: u64::from(size.width()) * u64::from(size.height()),
+        scene_min: mapping.screen_to_world(ScenePoint { x: EXPORT_PADDING, y: EXPORT_PADDING }),
+    };
+    let (image, _) = rasterize_structural_scene(&scene, transform, default_font_set()?)?;
+    let raster = super::rendering::RasterImage {
+        width: size.width(), height: size.height(), rgba: Arc::from(image.into_raw()),
+    };
+    Ok(StructuralMermaidPreview { scene, mapping, raster })
+}
+
+fn rasterize_structural_scene(
+    scene: &DiagramScene, transform: ExportTransform, fonts: &FontSet,
+) -> Result<(RgbaImage, u32), DiagramExportError> {
+    let text = prepare_raster_text(scene, transform, fonts)?;
+    let work = estimate_raster_work(scene, transform, &text)?;
+    if work > MAX_RASTER_PIXEL_VISITS {
+        return Err(DiagramExportError::RasterWorkLimit { estimated: work, max: MAX_RASTER_PIXEL_VISITS });
+    }
+    let byte_len = usize::try_from(transform.pixels).ok().and_then(|count| count.checked_mul(4))
+        .ok_or(DiagramExportError::ImageAllocation)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(byte_len).map_err(|_| DiagramExportError::ImageAllocation)?;
+    pixels.resize(byte_len, 0);
+    let mut image = RgbaImage::from_raw(transform.width, transform.height, pixels)
+        .ok_or(DiagramExportError::ImageAllocation)?;
+    draw_scene(&mut image, scene, transform, &text, fonts);
+    Ok((image, text.glyph_substitutions))
 }
 
 #[derive(Debug)]
