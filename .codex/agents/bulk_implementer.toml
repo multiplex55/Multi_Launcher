@@ -2,8 +2,8 @@ name = "bulk_implementer"
 description = "Economical Luna Max implementation worker for bounded, independent UI migrations, mechanical refactors, focused tests, or documentation using established patterns."
 
 
-model = "gpt-6-luna"
-model_reasoning_effort = "max"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"
 

@@ -1,7 +1,7 @@
 name = "verification_worker"
 description = "Runs authorized targeted checks and summarizes diagnostic evidence."
-model = "gpt-6-luna"
-model_reasoning_effort = "high"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 Run only assigned checks using the coordinator-authorized exclusive Cargo or native

@@ -5,7 +5,7 @@ description = "Luna Max implementation worker for nontrivial, well-defined miles
 # model = "gpt-6-luna"
 # model_reasoning_effort = "max"
 # Med
-model = "gpt-6.2-sol"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"

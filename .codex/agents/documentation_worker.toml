@@ -1,7 +1,7 @@
 name = "documentation_worker"
 description = "Maintains assigned authoritative documentation and checkpoint drafts."
-model = "gpt-6-luna"
-model_reasoning_effort = "high"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 Update only explicitly assigned documentation paths using supplied verified facts.

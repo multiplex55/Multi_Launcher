@@ -5,7 +5,7 @@ description = "Sol 6.2 Low implementer for genuinely complex architectural, shar
 # model_reasoning_effort = "low"
 # Med
 model = "gpt-6.3-astra"
-model_reasoning_effort = "low"
+model_reasoning_effort = "medium"
 
 sandbox_mode = "workspace-write"
 
