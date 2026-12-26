@@ -215,7 +215,7 @@ impl CalculationPadView {
                 {
                     return;
                 }
-                view.invalidate();
+                view.invalidate(cx);
             }
             if target.window_id() == window.window_handle().window_id() {
                 if !view.open {
@@ -250,12 +250,14 @@ struct Ticket {
     anchor: Option<Anchor>,
 }
 
-pub(super) struct Companion {
+pub(in crate::gpui_frontend) struct Companion {
     parent: WeakEntity<CalculationPadView>,
     root: WeakEntity<RootWindow>,
     incarnation: DocumentIncarnation,
     open: bool,
     native: bool,
+    geometry: Option<utility_host::PadChildGeometry>,
+    geometry_owner: utility_mount::MountOwner,
     attached_collapsed: bool,
     host: AnyWindowHandle,
     identity: Option<NativeWindow>,
@@ -320,6 +322,8 @@ impl Companion {
             incarnation,
             open: false,
             native: false,
+            geometry: None,
+            geometry_owner: utility_mount::MountOwner::default(),
             attached_collapsed: false,
             host: window.window_handle(),
             identity: None,
@@ -342,7 +346,8 @@ impl Companion {
             activation: None,
         }
     }
-    fn invalidate(&mut self) {
+    fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.retire_geometry(cx);
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.open = false;
         self.review = None;
@@ -353,8 +358,31 @@ impl Companion {
         }
         self.activation = None;
     }
+    pub(in crate::gpui_frontend) fn native_geometry(&self) -> Option<(&utility_host::ShellGeometry, AnyWindowHandle)> {
+        let geometry = self.geometry.as_ref()?.shell();
+        (self.open && self.native && self.identity == Some(geometry.native)
+            && geometry.receipt.is_current()).then_some((geometry, self.host))
+    }
+
+    pub(in crate::gpui_frontend) fn native_geometry_slot(&mut self) -> &mut Option<utility_host::PadChildGeometry> {
+        &mut self.geometry
+    }
+
+    fn attach_geometry(&mut self, setup: &utility_host::PadChildGeometrySetup) {
+        if let Some(native) = self.identity {
+            self.geometry = setup.attach(native, self.geometry_owner.attach());
+        }
+    }
+
+    fn retire_geometry(&mut self, cx: &mut Context<Self>) {
+        utility_host::retire_pad_child_geometry(
+            &mut self.geometry, utility_host::PadChildKind::Reference, self.root.clone(), cx,
+        );
+        self.geometry_owner.retire();
+    }
+
     fn bind(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.invalidate();
+        self.invalidate(cx);
         self.host = window.window_handle();
         self.identity = checked_native_window(window).ok().flatten();
         self.native = native;
@@ -527,6 +555,7 @@ impl Companion {
                         return;
                     }
                     root.floating_workspace.mount(KEY, mount);
+                    root.seed_calculation_pad_child_attached_size(KEY);
                     root.floating_workspace.raise(KEY);
                 } else if root
                     .reference_mount(cx)
@@ -540,7 +569,7 @@ impl Companion {
     }
     fn close(&mut self, cx: &mut Context<Self>) {
         let popup = self.popup();
-        self.invalidate();
+        self.invalidate(cx);
         self.feedback = None;
         self.mount_workspace(cx);
         if let Some(popup) = popup {
@@ -595,12 +624,18 @@ impl Companion {
             }
             let weak = view.downgrade();
             let candidate = view.clone();
+            let Some(root) = state.root.upgrade() else { return; };
+            let root_state = root.read(app);
+            let geometry = utility_host::PadChildGeometrySetup::new(
+                root_state, utility_host::PadChildKind::Reference,
+            );
+            let (client, minimum) = utility_host::PadChildKind::Reference.native_sizes();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
-                    size(px(DEFAULT_SIZE.width), px(DEFAULT_SIZE.height)),
+                    size(px(client.width), px(client.height)),
                     app,
                 )),
-                window_min_size: Some(size(px(MIN_SIZE.width), px(MIN_SIZE.height))),
+                window_min_size: Some(size(px(minimum.width), px(minimum.height))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(TITLE.into()),
                     ..Default::default()
@@ -611,7 +646,7 @@ impl Companion {
                 window.on_window_should_close(app, move |window, app| {
                     let _ = weak.update(app, |view, cx| {
                         if view.native && view.host == window.window_handle() {
-                            view.invalidate();
+                            view.invalidate(cx);
                             view.feedback = None;
                             cx.notify();
                         }
@@ -621,9 +656,16 @@ impl Companion {
                 candidate
             }) {
                 Ok((target, _)) => {
+                    let native = target
+                        .update(app, |_, window, _| checked_native_window(window).ok().flatten())
+                        .ok()
+                        .flatten();
+                    if let Some(native) = native {
+                        geometry.restore(native);
+                    }
                     let moved = target
                         .update(app, |_, window, app| {
-                            if checked_native_window(window).ok().flatten().is_none() {
+                            if native.is_none() || checked_native_window(window).ok().flatten() != native {
                                 return false;
                             }
                             view.update(app, |view, cx| {
@@ -631,6 +673,7 @@ impl Companion {
                                     return false;
                                 }
                                 view.bind(true, window, cx);
+                                view.attach_geometry(&geometry);
                                 view.mount_workspace(cx);
                                 true
                             })
@@ -1547,7 +1590,15 @@ impl BrowserPane<'_> {
 }
 
 impl RootWindow {
-    fn reference_view(&self, cx: &App) -> Option<Entity<Companion>> {
+    pub(in crate::gpui_frontend) fn reference_geometry_view(&self, cx: &App) -> Option<Entity<Companion>> {
+        let pad = self.calculation_pad_view.as_ref()?.read(cx);
+        let session = pad.session.as_ref()?;
+        let view = pad.reference.as_ref()?;
+        (pad.open && !pad.transition_pending && !pad.admission.is_fenced()
+            && session.document_incarnation() == Some(view.read(cx).incarnation)).then(|| view.clone())
+    }
+
+    pub(in crate::gpui_frontend) fn reference_view(&self, cx: &App) -> Option<Entity<Companion>> {
         self.calculation_pad_view
             .as_ref()?
             .read(cx)

@@ -317,6 +317,7 @@ pub(in crate::gpui_frontend) struct Explorer {
     identity: Option<NativeWindow>,
     open: bool,
     native: bool,
+    geometry: Option<utility_host::PadChildGeometry>,
     attached_collapsed: bool,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
@@ -366,6 +367,7 @@ impl Explorer {
             identity: Some(native),
             open: true,
             native: false,
+            geometry: None,
             attached_collapsed: false,
             mount: owner.attach(),
             owner,
@@ -427,7 +429,30 @@ impl Explorer {
                     && root.floating_workspace.focused_window() == Some(KEY)
                     && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
     }
+    pub(in crate::gpui_frontend) fn native_geometry(&self) -> Option<(&utility_host::ShellGeometry, AnyWindowHandle)> {
+        let geometry = self.geometry.as_ref()?.shell();
+        (self.open && self.native && self.identity == Some(geometry.native)
+            && geometry.receipt.is_current()).then_some((geometry, self.host))
+    }
+
+    pub(in crate::gpui_frontend) fn native_geometry_slot(&mut self) -> &mut Option<utility_host::PadChildGeometry> {
+        &mut self.geometry
+    }
+
+    fn attach_geometry(&mut self, setup: &utility_host::PadChildGeometrySetup) {
+        if let Some(native) = self.identity {
+            self.geometry = setup.attach(native, self.mount.clone());
+        }
+    }
+
+    fn retire_geometry(&mut self, cx: &mut Context<Self>) {
+        utility_host::retire_pad_child_geometry(
+            &mut self.geometry, utility_host::PadChildKind::Dependencies, self.root.clone(), cx,
+        );
+    }
+
     fn bind(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_geometry(cx);
         self.mount = self.owner.attach();
         self.host = window.window_handle();
         self.identity = checked_native_window(window).ok().flatten();
@@ -453,6 +478,7 @@ impl Explorer {
                 }
                 if let Some(mount) = mount {
                     root.floating_workspace.mount(KEY, mount);
+                    root.seed_calculation_pad_child_attached_size(KEY);
                     root.floating_workspace.raise(KEY);
                 } else {
                     root.floating_workspace.unmount(KEY);
@@ -462,6 +488,7 @@ impl Explorer {
         });
     }
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.retire_geometry(cx);
         let popup = self.popup();
         self.open = false;
         self.owner.retire();
@@ -560,12 +587,16 @@ impl Explorer {
             let Some(_permit) = state.restart_admission.admit() else {
                 return;
             };
+            let geometry = utility_host::PadChildGeometrySetup::new(
+                state, utility_host::PadChildKind::Dependencies,
+            );
+            let (client, minimum) = utility_host::PadChildKind::Dependencies.native_sizes();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
-                    size(px(DEFAULT_SIZE.width), px(DEFAULT_SIZE.height)),
+                    size(px(client.width), px(client.height)),
                     app,
                 )),
-                window_min_size: Some(size(px(MIN_SIZE.width), px(MIN_SIZE.height))),
+                window_min_size: Some(size(px(minimum.width), px(minimum.height))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(TITLE.into()),
                     ..Default::default()
@@ -589,9 +620,16 @@ impl Explorer {
             });
             let error = match result {
                 Ok((target, _)) => {
+                    let native = target
+                        .update(app, |_, window, _| checked_native_window(window).ok().flatten())
+                        .ok()
+                        .flatten();
+                    if let Some(native) = native {
+                        geometry.restore(native);
+                    }
                     let moved = target
                         .update(app, |_, window, app| {
-                            if checked_native_window(window).ok().flatten().is_none() {
+                            if native.is_none() || checked_native_window(window).ok().flatten() != native {
                                 return false;
                             }
                             owner.update(app, |view, cx| {
@@ -600,6 +638,7 @@ impl Explorer {
                                     return false;
                                 }
                                 view.bind(true, window, cx);
+                                view.attach_geometry(&geometry);
                                 true
                             })
                         })

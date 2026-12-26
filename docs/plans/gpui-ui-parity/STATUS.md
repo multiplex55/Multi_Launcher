@@ -1,7 +1,11 @@
 # GPUI parity continuation status
+## Calculation Pad child window sizing
+
+Paused at user request for a configuration change on `feat/gpui-ui-parity` after the sizing checkpoint based on verified GitLab commit `5f16bf46a`. Charts, Dependencies, Reference and Sensitivity have attached and native size handling. [Focused verification passed 125/125](VALIDATION_LOG.md#calculation-pad-child-window-sizing). No active worker, build or replay. Six pre-existing untracked files remain untouched. Resume after configuration change by reconciling HEAD and runtime, rebuilding the stable launcher for paired child geometry replay, then checking Macro and Note Editor owners. The previous stable executable predates this batch.
+
 ## Launcher first draw and Settings construction
 
-On `feat/gpui-ui-parity` after `f73d1894d`, first draw and opening Settings no longer panic in the disposable Windows replay. Focused checks passed 2/2 and 8/8. Pop Out, persisted Hash Generator reset and Dock worked. [Evidence and limitations](VALIDATION_LOG.md#launcher-first-draw-and-settings-construction). The stable slot is free. Next integrate Calculation Pad Charts, Dependencies, Reference and Sensitivity attached and native geometry. Check Macro child windows and independent Note Editor sizing against stock. Gesture Ignore Window Picker still has no GPUI host. Live reset, matched visual and P0 acceptance remain open.
+On `feat/gpui-ui-parity` after `f73d1894d`, first draw and opening Settings no longer panic in the disposable Windows replay. Focused checks passed 2/2 and 8/8. Pop Out, persisted Hash Generator reset and Dock worked. [Evidence and limitations](VALIDATION_LOG.md#launcher-first-draw-and-settings-construction). The stable slot is free. Check Macro child windows and independent Note Editor sizing against stock. Gesture Ignore Window Picker still has no GPUI host. Live reset, matched visual and P0 acceptance remain open.
 
 ## Hash Generator native reset
 

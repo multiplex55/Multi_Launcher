@@ -47,12 +47,52 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         file_search_preview::FLOATING_KEY => "file-preview",
         FloatingWindowKey::MultiManager => "multi-manager",
         FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
+        _ => return calculation_pad_child_key(window),
+    };
+    UtilityToolKey::parse(key).ok()
+}
+
+pub(super) fn calculation_pad_child_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
+    let key = match window {
+        FloatingWindowKey::CalculationCharts => "calculation-pad-charts",
+        FloatingWindowKey::CalculationDependencies => "calculation-pad-dependencies",
+        FloatingWindowKey::CalculationReference => "calculation-pad-reference",
+        FloatingWindowKey::CalculationSensitivity => "calculation-pad-sensitivity",
         _ => return None,
     };
     UtilityToolKey::parse(key).ok()
 }
 
 impl RootWindow {
+    pub(super) fn seed_calculation_pad_child_attached_size(&mut self, window: FloatingWindowKey) {
+        let Some(key) = calculation_pad_child_key(window) else { return; };
+        let preference = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preference(key);
+        if let UtilitySizePreference::Preferred(size) = preference {
+            self.floating_workspace.seed_preferred_size(window, size);
+        }
+    }
+
+    pub(super) fn save_calculation_pad_child_attached_size(
+        &mut self,
+        key: UtilityToolKey,
+        size: PreferredWindowSize,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_preferred_size(key, size);
+        match result {
+            Ok(_) => self.start_utility_size_ack_poll(cx),
+            Err(error) => {
+                self.launcher_search_error =
+                    Some(format!("Could not save attached size for {}: {error}", key.as_str()));
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn apply_docked_utility_reset(
         &mut self,
         key: UtilityToolKey,
@@ -178,5 +218,56 @@ mod tests {
         assert_eq!(utility_key(diagram_studio::FLOATING_KEY), UtilityToolKey::parse("diagram-studio").ok());
         assert_eq!(utility_key(diagram_studio::VIEWER_KEY), UtilityToolKey::parse("diagram-viewer").ok());
         assert_eq!(utility_key(FloatingWindowKey::Settings), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn calculation_pad_child_dock_sizes_have_independent_catalog_keys() {
+        for (window, name) in [
+            (FloatingWindowKey::CalculationCharts, "calculation-pad-charts"),
+            (FloatingWindowKey::CalculationDependencies, "calculation-pad-dependencies"),
+            (FloatingWindowKey::CalculationReference, "calculation-pad-reference"),
+            (FloatingWindowKey::CalculationSensitivity, "calculation-pad-sensitivity"),
+        ] {
+            let key = UtilityToolKey::parse(name).unwrap();
+            assert_eq!(calculation_pad_child_key(window), Some(key));
+            assert_eq!(utility_key(window), Some(key));
+        }
+        assert_eq!(calculation_pad_child_key(FloatingWindowKey::CalculationPad), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn calculation_pad_child_dock_reset_preserves_sibling_and_placement() {
+        use floating_workspace::{FloatingWorkspace, MountIdentity, PointerKind};
+        let target = FloatingWindowKey::CalculationCharts;
+        let sibling = FloatingWindowKey::CalculationDependencies;
+        let target_mount = MountIdentity { generation: 1, session_epoch: 12 };
+        let sibling_mount = MountIdentity { generation: 2, session_epoch: 12 };
+        let factory = PreferredWindowSize { width: 700.0, height: 560.0 };
+        let saved = PreferredWindowSize { width: 800.0, height: 630.0 };
+        let viewport = AppliedWindowSize { width: 1516.0, height: 906.0 };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(target, target_mount);
+        workspace.mount(sibling, sibling_mount);
+        workspace.seed_preferred_size(target, saved);
+        workspace.seed_preferred_size(sibling, saved);
+        let frame = workspace.fitted_rect(target, factory, viewport).unwrap();
+        let capture = workspace.reserve_capture(target, target_mount, PointerKind::Resize).unwrap();
+        assert!(workspace.begin_capture(capture, 0.0, 0.0, frame));
+        let focus = workspace.focused_window();
+
+        let key = UtilityToolKey::parse("calculation-pad-charts").unwrap();
+        for window in [target, sibling] {
+            if utility_key(window) == Some(key) {
+                assert!(workspace.reset_preferred_size(window));
+            }
+        }
+        assert_eq!(workspace.preferred_size(target, factory), factory);
+        assert_eq!(workspace.preferred_size(sibling, factory), saved);
+        assert!(workspace.is_mounted(target, target_mount));
+        assert!(workspace.is_mounted(sibling, sibling_mount));
+        let reset = workspace.fitted_rect(target, factory, viewport).unwrap().requested;
+        assert_eq!((reset.x, reset.y), (frame.requested.x, frame.requested.y));
+        assert_eq!(workspace.focused_window(), focus);
+        assert!(!workspace.capture_is_current(capture));
     }
 }

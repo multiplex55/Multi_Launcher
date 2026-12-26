@@ -246,6 +246,7 @@ pub(super) enum DedicatedResetHost {
     Settings,
     Xml,
     CalculationPad,
+    CalculationPadChild(PadChildKind),
     FilePreview,
     GestureBinding,
     GesturePicker,
@@ -257,10 +258,131 @@ impl DedicatedResetHost {
             Self::Settings => settings_host::UTILITY_KEY,
             Self::Xml => "xml-toolkit",
             Self::CalculationPad => "calculation-pad",
+            Self::CalculationPadChild(child) => child.key(),
             Self::FilePreview => "file-preview",
             Self::GestureBinding => "gesture-binding-editor",
             Self::GesturePicker => "gesture-settings-window-picker",
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PadChildKind { Charts, Dependencies, Reference, Sensitivity }
+
+impl PadChildKind {
+    const ALL: [Self; 4] = [Self::Charts, Self::Dependencies, Self::Reference, Self::Sensitivity];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Charts => "calculation-pad-charts",
+            Self::Dependencies => "calculation-pad-dependencies",
+            Self::Reference => "calculation-pad-reference",
+            Self::Sensitivity => "calculation-pad-sensitivity",
+        }
+    }
+
+    pub(super) fn native_sizes(self) -> (PreferredWindowSize, PreferredWindowSize) {
+        match self {
+            Self::Charts | Self::Dependencies | Self::Sensitivity => (
+                PreferredWindowSize { width: 560.0, height: 500.0 },
+                PreferredWindowSize { width: 320.0, height: 240.0 },
+            ),
+            Self::Reference => (super::calculation_pad::reference::DEFAULT_SIZE, super::calculation_pad::reference::MIN_SIZE),
+        }
+    }
+}
+
+pub(super) struct PadChildGeometrySetup {
+    kind: PadChildKind,
+    key: UtilityToolKey,
+    saved: Option<NativeWindowGeometry>,
+    sequence: Arc<AtomicU64>,
+    wake: Arc<HashWakeSignal>,
+    store: Arc<Mutex<UtilitySizeStore>>,
+}
+
+impl PadChildGeometrySetup {
+    pub(super) fn new(root: &RootWindow, kind: PadChildKind) -> Self {
+        let key = UtilityToolKey::parse(kind.key()).expect("registered Calculation Pad child geometry key");
+        let saved = root.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .effective_native_geometry(key);
+        Self {
+            kind, key, saved,
+            sequence: Arc::clone(&root.hash_geometry_sequence),
+            wake: Arc::clone(&root.hash_wake_signal),
+            store: Arc::clone(&root.utility_size_store),
+        }
+    }
+
+    pub(super) fn restore(&self, native: NativeWindow) {
+        let (_, minimum) = self.kind.native_sizes();
+        if let Some(target) = checked_geometry_target(native)
+            && let Some(saved) = self.saved
+            && let Err(error) = restore_native_window_geometry(
+                target, Some(saved), (minimum.width as i32, minimum.height as i32), 1.0,
+            )
+        {
+            tracing::warn!(%error, utility = self.kind.key(), "could not restore Calculation Pad child geometry");
+        }
+    }
+
+    pub(super) fn attach(&self, native: NativeWindow, receipt: utility_mount::MountReceipt) -> Option<PadChildGeometry> {
+        match ShellGeometry::attach(native, self.key, receipt, Arc::clone(&self.sequence), Arc::clone(&self.wake)) {
+            Ok(shell) => Some(PadChildGeometry { shell, store: Arc::clone(&self.store) }),
+            Err(error) => {
+                tracing::warn!(%error, utility = self.kind.key(), "could not observe Calculation Pad child geometry");
+                None
+            }
+        }
+    }
+}
+
+pub(super) struct PadChildGeometry {
+    shell: ShellGeometry,
+    store: Arc<Mutex<UtilitySizeStore>>,
+}
+
+impl PadChildGeometry {
+    pub(super) fn shell(&self) -> &ShellGeometry {
+        &self.shell
+    }
+}
+
+fn save_pad_child_geometry(
+    store: &Mutex<UtilitySizeStore>, kind: PadChildKind, native: NativeWindow,
+    (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>),
+) -> bool {
+    let Ok(key) = UtilityToolKey::parse(kind.key()) else { return false; };
+    let result = {
+        let mut store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client = kind.native_sizes().0;
+        let factory = if store.native_reset_size_is_current(key) {
+            reset_factory_outer_size(native, (client.width, client.height))
+        } else {
+            store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+        };
+        store.observe_native_geometry(key, sample, factory)
+    };
+    match result {
+        Ok(Some(_)) => true,
+        Err(error) => {
+            tracing::warn!(%error, utility = kind.key(), "could not save Calculation Pad child geometry");
+            false
+        }
+        Ok(None) => false,
+    }
+}
+
+pub(super) fn retire_pad_child_geometry<T: 'static>(
+    geometry: &mut Option<PadChildGeometry>, kind: PadChildKind, root: WeakEntity<RootWindow>, cx: &mut Context<T>,
+) {
+    let Some(geometry) = geometry.take() else { return; };
+    let Some(sample) = geometry.shell.take() else { return; };
+    // Submit the old mount's last observation before its successor reads the saved size.
+    if save_pad_child_geometry(&geometry.store, kind, geometry.shell.native, sample) {
+        cx.defer(move |app| {
+            let _ = root.update(app, |root, cx| root.start_utility_size_ack_poll(cx));
+        });
     }
 }
 
@@ -326,6 +448,12 @@ pub(super) struct GestureChildGeometryDrain {
 pub(super) fn drain_gesture_child_geometry(
     geometry: &mut Option<ShellGeometry>, client: (f32, f32), detach: bool,
 ) -> Option<GestureChildGeometryDrain> {
+    drain_native_child_geometry(geometry, client, detach)
+}
+
+fn drain_native_child_geometry(
+    geometry: &mut Option<ShellGeometry>, client: (f32, f32), detach: bool,
+) -> Option<GestureChildGeometryDrain> {
     let live = geometry.as_mut()?;
     let drain = GestureChildGeometryDrain {
         sample: live.take(), native: live.native, client,
@@ -342,13 +470,20 @@ struct DedicatedResetOwner {
     gesture_child: Option<GestureChildResetReceipt>,
 }
 
+fn reset_shell_is_current(
+    issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
+    issued_window: WindowId, current_window: WindowId, issued_native: NativeWindow, current_native: NativeWindow,
+) -> bool {
+    issued.is_current() && issued.matches(current) && issued_window == current_window && issued_native == current_native
+}
+
 impl DedicatedResetOwner {
     fn matches_current(&self, current: &Self) -> bool {
-        if !self.geometry.mount.is_current()
-            || !self.geometry.mount.matches(&current.geometry.mount)
-            || self.geometry.window.window_id() != current.geometry.window.window_id()
-            || self.geometry.native != current.geometry.native
-        { return false; }
+        if !reset_shell_is_current(
+            &self.geometry.mount, &current.geometry.mount,
+            self.geometry.window.window_id(), current.geometry.window.window_id(),
+            self.geometry.native, current.geometry.native,
+        ) { return false; }
         match (&self.preview, &current.preview) {
             (Some(issued), Some(current)) if issued.matches_current(current) => {}
             (None, None) => {}
@@ -3654,6 +3789,10 @@ impl RootWindow {
             self.schedule_note_form_native_reset(key, revision, cx);
             return;
         }
+        if let Some(kind) = PadChildKind::ALL.into_iter().find(|kind| kind.key() == key.as_str()) {
+            self.schedule_dedicated_native_reset(DedicatedResetHost::CalculationPadChild(kind), revision, cx);
+            return;
+        }
         match key.as_str() {
             settings_host::UTILITY_KEY => {
                 self.schedule_dedicated_native_reset(DedicatedResetHost::Settings, revision, cx);
@@ -3716,6 +3855,58 @@ impl RootWindow {
         }
     }
 
+    fn pad_child_reset_owner(&self, kind: PadChildKind, cx: &App) -> Option<HostedResetOwner> {
+        let owner = |(geometry, window): (&ShellGeometry, AnyWindowHandle)| HostedResetOwner {
+            mount: geometry.receipt.clone(), window, native: geometry.native,
+        };
+        match kind {
+            PadChildKind::Charts => self.charts.clone()?.read(cx).native_geometry().map(owner),
+            PadChildKind::Dependencies => self.dependency_explorer.clone()?.read(cx).native_geometry().map(owner),
+            PadChildKind::Reference => self.reference_geometry_view(cx)?.read(cx).native_geometry().map(owner),
+            PadChildKind::Sensitivity => self.sensitivity_explorer.clone()?.read(cx).native_geometry().map(owner),
+        }
+    }
+
+    fn with_pad_child_geometry<R>(
+        &mut self, kind: PadChildKind, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<PadChildGeometry>) -> R,
+    ) -> Option<R> {
+        Some(match kind {
+            PadChildKind::Charts => self.charts.clone()?.update(cx, |view, _| f(view.native_geometry_slot())),
+            PadChildKind::Dependencies => self.dependency_explorer.clone()?.update(cx, |view, _| f(view.native_geometry_slot())),
+            PadChildKind::Reference => self.reference_view(cx)?.update(cx, |view, _| f(view.native_geometry_slot())),
+            PadChildKind::Sensitivity => self.sensitivity_explorer.clone()?.update(cx, |view, _| f(view.native_geometry_slot())),
+        })
+    }
+
+    fn drain_pad_child_geometry(&mut self, kind: PadChildKind, cx: &mut Context<Self>, detach: bool) {
+        let factory = kind.native_sizes().0;
+        let drain = self.with_pad_child_geometry(kind, cx, |geometry| {
+            let child = geometry.as_mut()?;
+            let drain = GestureChildGeometryDrain {
+                sample: child.shell.take(), native: child.shell.native,
+                client: (factory.width, factory.height),
+                pending_reset: if detach { None } else { child.shell.take_ready_reset() },
+            };
+            if detach { geometry.take(); }
+            Some(drain)
+        }).flatten();
+        let Some(drain) = drain else { return; };
+        if let Some(sample) = drain.sample {
+            if save_pad_child_geometry(&self.utility_size_store, kind, drain.native, sample) {
+                self.start_utility_size_ack_poll(cx);
+            }
+        }
+        if let Some(revision) = drain.pending_reset {
+            self.schedule_dedicated_native_reset(DedicatedResetHost::CalculationPadChild(kind), revision, cx);
+        }
+    }
+
+    pub(super) fn drain_calculation_pad_children_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        for kind in PadChildKind::ALL {
+            self.drain_pad_child_geometry(kind, cx, detach);
+        }
+    }
+
     fn dedicated_reset_owner(&self, kind: DedicatedResetHost, cx: &App) -> Option<DedicatedResetOwner> {
         if self.restart_admission.is_fenced() { return None; }
         match kind {
@@ -3765,6 +3956,10 @@ impl RootWindow {
                     gesture_child: None,
                 })
             }
+            DedicatedResetHost::CalculationPadChild(kind) => Some(DedicatedResetOwner {
+                geometry: self.pad_child_reset_owner(kind, cx)?,
+                calculation_pad: None, preview: None, gesture_child: None,
+            }),
             DedicatedResetHost::FilePreview => {
                 let receipt = self.file_search.as_ref()?.read(cx).native_preview_reset_receipt(cx)?;
                 Some(DedicatedResetOwner {
@@ -3793,7 +3988,7 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
             DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
             DedicatedResetHost::CalculationPad => self.calculation_pad_native_host.get_mut()?.geometry.as_mut(),
-            DedicatedResetHost::FilePreview | DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => None,
+            DedicatedResetHost::CalculationPadChild(_) | DedicatedResetHost::FilePreview | DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => None,
         }
     }
 
@@ -3801,6 +3996,7 @@ impl RootWindow {
         &mut self, kind: DedicatedResetHost, cx: &mut Context<Self>, f: impl FnOnce(&mut ShellGeometry) -> R,
     ) -> Option<R> {
         match kind {
+            DedicatedResetHost::CalculationPadChild(kind) => self.with_pad_child_geometry(kind, cx, |geometry| geometry.as_mut().map(|child| f(&mut child.shell))).flatten(),
             DedicatedResetHost::FilePreview => {
                 self.file_search.clone()?.update(cx, |view, _| view.with_preview_geometry(f))
             }
@@ -3832,6 +4028,10 @@ impl RootWindow {
             DedicatedResetHost::CalculationPad => (
                 calculation_pad_host::NATIVE_DEFAULT_SIZE, calculation_pad_host::NATIVE_MINIMUM_SIZE,
             ),
+            DedicatedResetHost::CalculationPadChild(kind) => {
+                let (client, minimum) = kind.native_sizes();
+                ((client.width, client.height), (minimum.width, minimum.height))
+            }
             DedicatedResetHost::FilePreview => (
                 super::file_search::PREVIEW_CLIENT_SIZE,
                 (super::file_search::PREVIEW_MINIMUM.0 as f32, super::file_search::PREVIEW_MINIMUM.1 as f32),
@@ -3858,6 +4058,7 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.drain_settings_native_geometry(cx, false),
             DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
             DedicatedResetHost::CalculationPad => self.drain_calculation_pad_native_geometry(cx, false),
+            DedicatedResetHost::CalculationPadChild(kind) => self.drain_pad_child_geometry(kind, cx, false),
             DedicatedResetHost::FilePreview => self.drain_file_preview_geometry(cx, false),
             DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
                 self.drain_gesture_child_reset_geometry(kind, cx, false);
@@ -3904,6 +4105,9 @@ impl RootWindow {
                                     format!("Could not reset Calculation Pad window size: {error}"), cx,
                                 ));
                             }
+                        }
+                        DedicatedResetHost::CalculationPadChild(kind) => {
+                            tracing::warn!(%error, utility = kind.key(), "could not reset Calculation Pad child window size");
                         }
                         DedicatedResetHost::FilePreview => {
                             if let Some(view) = root.file_search.clone() {
@@ -6145,6 +6349,88 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn calculation_pad_native_geometry_routes_use_distinct_catalog_keys_and_factory_sizes() {
+        use super::{DedicatedResetHost, PadChildKind, UtilityToolKey};
+        let expected = [
+            ("calculation-pad-charts", (560.0, 500.0), (320.0, 240.0)),
+            ("calculation-pad-dependencies", (560.0, 500.0), (320.0, 240.0)),
+            ("calculation-pad-reference", (620.0, 540.0), (360.0, 280.0)),
+            ("calculation-pad-sensitivity", (560.0, 500.0), (320.0, 240.0)),
+        ];
+        for (kind, (key, client, minimum)) in PadChildKind::ALL.into_iter().zip(expected) {
+            let registered = UtilityToolKey::parse(key).unwrap();
+            assert_eq!(DedicatedResetHost::CalculationPadChild(kind).key(), registered.as_str());
+            let (actual_client, actual_minimum) = kind.native_sizes();
+            assert_eq!((actual_client.width, actual_client.height), client);
+            assert_eq!((actual_minimum.width, actual_minimum.height), minimum);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn calculation_pad_native_geometry_rejects_retired_mount_and_other_window() {
+        use super::*;
+        let owner = utility_mount::MountOwner::default();
+        let original = owner.attach();
+        let window = WindowId::from(10);
+        let native = NativeWindow {
+            identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 },
+        };
+        assert!(reset_shell_is_current(&original, &original, window, window, native, native));
+
+        let replacement = owner.attach();
+        assert!(!reset_shell_is_current(&original, &replacement, window, window, native, native));
+        assert!(!reset_shell_is_current(&original, &original, window, window, native, native));
+        assert!(!reset_shell_is_current(&replacement, &replacement, window, WindowId::from(11), native, native));
+        let other_native = NativeWindow { identity: ForegroundIdentity { hwnd: 2, ..native.identity } };
+        assert!(!reset_shell_is_current(&replacement, &replacement, window, window, native, other_native));
+        let sibling_owner = utility_mount::MountOwner::default();
+        let sibling = sibling_owner.attach();
+        assert!(!reset_shell_is_current(&replacement, &sibling, window, window, native, native));
+        assert!(reset_shell_is_current(&replacement, &replacement, window, window, native, native));
+        owner.retire();
+        assert!(!reset_shell_is_current(&replacement, &replacement, window, window, native, native));
+    }
+
+    #[::core::prelude::v1::test]
+    fn calculation_pad_native_geometry_retirement_respects_reset_and_newer_resize() {
+        use multi_launcher::settings::{Settings, UtilityDialogSizes};
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let path = path.to_string_lossy().into_owned();
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        settings.save(&path).unwrap();
+
+        let workers = SettingsSaveWorkerRegistry::default();
+        let store = Mutex::new(UtilitySizeStore::new(path, workers.clone(), UtilityDialogSizes::default()));
+        let kind = PadChildKind::Charts;
+        let key = UtilityToolKey::parse(kind.key()).unwrap();
+        let sibling = UtilityToolKey::parse(PadChildKind::Sensitivity.key()).unwrap();
+        let native = NativeWindow {
+            identity: ForegroundIdentity { hwnd: 0, process_id: 0, thread_id: 0 },
+        };
+        let sample = |sequence, width| {
+            let bounds = PhysicalWindowRect { left: 50, top: 60, right: 50 + width, bottom: 560 };
+            (UtilityNativeGeometrySample {
+                position: bounds, position_scale: 1.0, position_sequence: sequence,
+                size: Some(bounds), size_sequence: Some(sequence),
+            }, None)
+        };
+        assert!(save_pad_child_geometry(&store, kind, native, sample(4, 600)));
+        store.lock().unwrap().reset(key, 6).unwrap();
+        assert!(!save_pad_child_geometry(&store, kind, native, sample(5, 640)));
+        assert_eq!(store.lock().unwrap().effective_native_geometry(key), None);
+
+        assert!(save_pad_child_geometry(&store, kind, native, sample(8, 720)));
+        assert!(!save_pad_child_geometry(&store, kind, native, sample(7, 680)));
+        assert_eq!(store.lock().unwrap().effective_native_geometry(key).unwrap().size.width, 720.0);
+        assert_eq!(store.lock().unwrap().effective_native_geometry(sibling), None);
+        workers.join_all();
+    }
+
     #[::core::prelude::v1::test]
     fn gesture_child_reset_identity_requires_exact_live_owner() {
         use super::{Arc, AtomicBool, AtomicU64, EntityId, GestureChildIdentity as Identity, Ordering};

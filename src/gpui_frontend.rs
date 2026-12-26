@@ -9344,7 +9344,11 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MultiManagerPaths =>
                     self.save_multi_manager_attached_size(key, preferred, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, preferred, cx),
-                _ => {}
+                _ => {
+                    if let Some(tool) = docked_utility_sizes::calculation_pad_child_key(key) {
+                        self.save_calculation_pad_child_attached_size(tool, preferred, cx);
+                    }
+                }
             }
         }
         cx.notify();
@@ -9436,7 +9440,11 @@ impl RootWindow {
                         | floating_workspace::FloatingWindowKey::MultiManagerPaths =>
                             self.save_multi_manager_attached_size(key, size, cx),
                         floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, size, cx),
-                        _ => {}
+                        _ => {
+                            if let Some(tool) = docked_utility_sizes::calculation_pad_child_key(key) {
+                                self.save_calculation_pad_child_attached_size(tool, size, cx);
+                            }
+                        }
                     }
                 }
             }
@@ -10808,6 +10816,7 @@ impl RootWindow {
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
         self.drain_gesture_children_geometry(cx, false);
+        self.drain_calculation_pad_children_geometry(cx, false);
         self.drain_gesture_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
@@ -11752,6 +11761,7 @@ impl RootWindow {
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_children_geometry(cx, true);
+        self.drain_calculation_pad_children_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
         self.drain_plugin_editor_geometry(cx, true);
@@ -19418,6 +19428,7 @@ impl RootWindow {
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_children_geometry(cx, true);
+        self.drain_calculation_pad_children_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
         self.drain_plugin_editor_geometry(cx, true);
@@ -24345,6 +24356,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_quick_notes_geometry(cx, true);
                     root.drain_timer_geometry(cx, true);
                     root.drain_gesture_children_geometry(cx, true);
+                    root.drain_calculation_pad_children_geometry(cx, true);
                     root.drain_gesture_geometry(cx, true);
                     root.drain_gesture_settings_geometry(cx, true);
                     root.drain_plugin_editor_geometry(cx, true);
@@ -25647,6 +25659,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_quick_notes_geometry(cx, true);
                         root.drain_timer_geometry(cx, true);
                         root.drain_gesture_children_geometry(cx, true);
+                        root.drain_calculation_pad_children_geometry(cx, true);
                         root.drain_gesture_geometry(cx, true);
                         root.drain_gesture_settings_geometry(cx, true);
                         root.drain_plugin_editor_geometry(cx, true);
@@ -25674,6 +25687,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
                         root.drain_gesture_children_geometry(cx, false);
+                        root.drain_calculation_pad_children_geometry(cx, false);
                         root.drain_gesture_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
