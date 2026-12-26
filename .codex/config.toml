@@ -1,5 +1,8 @@
-
-model = "gpt-6.2-sol"
+# Low
+# model = "gpt-6.2-sol"
+# model_reasoning_effort = "low"
+# Med
+model = "gpt-6.3-astra"
 model_reasoning_effort = "low"
 service_tier = "default"
 # Keep explicit Plan mode economical; delegate deeper planning when justified.

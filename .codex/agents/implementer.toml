@@ -1,8 +1,12 @@
 name = "implementer"
 description = "Luna Max implementation worker for nontrivial, well-defined milestones with bounded ownership."
 
-model = "gpt-6-luna"
-model_reasoning_effort = "max"
+# Low
+# model = "gpt-6-luna"
+# model_reasoning_effort = "max"
+# Med
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"
 

@@ -1,7 +1,10 @@
 name = "complex_implementer"
 description = "Sol 6.2 Low implementer for genuinely complex architectural, shared-infrastructure, and high-risk milestones."
-
-model = "gpt-6.2-sol"
+# Low
+# model = "gpt-6.2-sol"
+# model_reasoning_effort = "low"
+# Med
+model = "gpt-6.3-astra"
 model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"

@@ -1,9 +1,13 @@
 name = "escalation_implementer"
 description = "Astra 6.3 Low escalation worker for bounded difficult debugging or architectural blockers, using prior evidence to avoid repeated failed work."
 
-
+# Low
+# model = "gpt-6.3-astra"
+# model_reasoning_effort = "low"
+# Med
 model = "gpt-6.3-astra"
-model_reasoning_effort = "low"
+model_reasoning_effort = "medium"
+
 sandbox_mode = "workspace-write"
 
 developer_instructions = """

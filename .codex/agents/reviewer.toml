@@ -1,7 +1,11 @@
 name = "reviewer"
 description = "Independent, checkpoint-based architecture, behavioral parity, and regression reviewer for completed implementation batches."
 
-model = "gpt-6.2-sol"
+# Low
+# model = "gpt-6.2-sol"
+# model_reasoning_effort = "low"
+# Med
+model = "gpt-6.3-astra"
 model_reasoning_effort = "low"
 
 sandbox_mode = "read-only"
