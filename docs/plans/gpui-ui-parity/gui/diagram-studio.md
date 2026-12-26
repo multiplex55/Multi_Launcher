@@ -84,3 +84,7 @@ Assign selected objects to a frame, reparent them or detach them through the exi
 ## Visual containers and swimlanes
 
 Standalone containers and horizontal and vertical swimlanes can be authored in the canvas. Native, visual and formal acceptance remain pending. Compact-height native reachability remains open. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)
+
+## Lane orientation
+
+Horizontal and vertical lane orientation is available. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)

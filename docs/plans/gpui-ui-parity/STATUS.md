@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Lane orientation and Gesture IP Copy
+
+G17 lane orientation and G21 Gesture IP Copy are implemented. Focused verification passed 649/649 with fake network and clipboard effects. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)
+
 ## Visual containers and Gesture Timestamp Copy
 
 G17 adds standalone containers and horizontal and vertical swimlanes. G21 Timestamp Copy uses checked stamped acquired writes with fake clipboard effects. Focused verification passed 639/639. Native, visual and formal acceptance remain pending, including compact-height reachability. [Verification](VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)

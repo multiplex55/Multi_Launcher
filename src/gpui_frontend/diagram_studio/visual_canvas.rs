@@ -393,6 +393,30 @@ struct Properties {
     revision: u64,
     fields: Vec<Entity<TextareaState>>,
     initial: Vec<String>,
+    orientation: Option<SwimlaneOrientationDraft>,
+}
+
+#[derive(Clone, Copy)]
+struct SwimlaneOrientationDraft {
+    initial: VisualSwimlaneOrientation,
+    current: VisualSwimlaneOrientation,
+}
+
+impl SwimlaneOrientationDraft {
+    fn is_dirty(self) -> bool { self.initial != self.current }
+
+    fn apply(self, orientation: &mut VisualSwimlaneOrientation) -> bool {
+        if *orientation != self.initial { return false; }
+        *orientation = self.current;
+        true
+    }
+}
+
+fn swimlane_orientation_label(orientation: VisualSwimlaneOrientation) -> &'static str {
+    match orientation {
+        VisualSwimlaneOrientation::Horizontal => "Horizontal",
+        VisualSwimlaneOrientation::Vertical => "Vertical",
+    }
 }
 
 struct InlineLabel {
@@ -1090,7 +1114,8 @@ impl DiagramStudio {
 
     pub(super) fn visual_properties_dirty(&self, cx: &App) -> bool {
         self.visual.properties.as_ref().is_some_and(|properties| {
-            properties.fields.iter().zip(&properties.initial).any(|(field, initial)| {
+            properties.orientation.is_some_and(SwimlaneOrientationDraft::is_dirty)
+                || properties.fields.iter().zip(&properties.initial).any(|(field, initial)| {
                 let field = field.read(cx);
                 property_changed(field.value().as_str(), initial, field.has_active_composition())
             })
@@ -1189,10 +1214,12 @@ impl DiagramStudio {
         let id = properties.id;
         let revision = properties.revision;
         let initial = properties.initial.clone();
+        let orientation = properties.orientation;
         let values: Vec<_> = properties.fields.iter().map(|field| field.read(cx).value()).collect();
         self.open_visual_properties(id, window, cx);
         if let Some(properties) = self.visual.properties.as_mut().filter(|p| p.id == id && p.revision == revision) {
             properties.initial = initial;
+            properties.orientation = orientation;
             for (field, value) in properties.fields.iter().zip(values) {
                 field.update(cx, |field, cx| field.set_value(value, window, cx));
             }
@@ -1219,6 +1246,43 @@ impl DiagramStudio {
         let cancel_token = token.clone();
         let mount = self.mount.clone();
         let identity = self.identity.clone();
+        if let Some(orientation) = properties.orientation {
+            let owner = cx.weak_entity();
+            let menu_mount = mount.clone();
+            let menu_identity = identity.clone();
+            let menu_token = token.clone();
+            form = form.child(Button::new("diagram-visual-swimlane-orientation")
+                .label(format!("Lane orientation: {}", swimlane_orientation_label(orientation.current)))
+                .disabled(locked)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for choice in [VisualSwimlaneOrientation::Horizontal, VisualSwimlaneOrientation::Vertical] {
+                        let owner = owner.clone();
+                        let mount = menu_mount.clone();
+                        let identity = menu_identity.clone();
+                        let token = menu_token.clone();
+                        menu = menu.item(PopupMenuItem::new(swimlane_orientation_label(choice))
+                            .checked(orientation.current == choice)
+                            .on_click(move |_, window, app| {
+                                let owner = owner.clone();
+                                let mount = mount.clone();
+                                let identity = identity.clone();
+                                let token = token.clone();
+                                window.defer(app, move |window, app| {
+                                    let _ = owner.update(app, |studio, cx| {
+                                        if window.has_active_prompt() || !studio.visual_current(&mount, &identity, Some(revision), window, cx) { return; }
+                                        let Some(draft) = studio.visual.properties.as_mut().filter(|draft| {
+                                            draft.id == id && draft.revision == revision && Rc::ptr_eq(&draft.token, &token)
+                                        }).and_then(|draft| draft.orientation.as_mut()) else { return; };
+                                        if draft.current != orientation.current { return; }
+                                        draft.current = choice;
+                                        cx.notify();
+                                    });
+                                });
+                            }));
+                    }
+                    menu
+                }));
+        }
         Some(form.child(Button::new("diagram-visual-apply-properties").label("Apply properties").disabled(locked)
             .on_click(cx.listener(move |studio, _, window, cx| {
                 if studio.visual_current(&mount, &identity, Some(revision), window, cx)
@@ -1259,6 +1323,10 @@ impl DiagramStudio {
         let Some(revision) = document.visual_revision() else { return; };
         let Some(object) = document.visual_scene().and_then(|scene| scene.objects.iter().find(|object| object.id == id)) else { return; };
         let transform = object.transform;
+        let orientation = match &object.kind {
+            VisualObjectKind::Swimlane { orientation, .. } => Some(SwimlaneOrientationDraft { initial: *orientation, current: *orientation }),
+            _ => None,
+        };
         let label = match &object.kind {
             VisualObjectKind::Text { text } => text.clone(),
             VisualObjectKind::Container { label } | VisualObjectKind::Swimlane { label, .. } => label.clone(),
@@ -1285,7 +1353,7 @@ impl DiagramStudio {
             field.update(cx, |field, cx| field.set_value(value.clone(), window, cx));
             field
         }).collect();
-        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values });
+        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values, orientation });
     }
 
     fn current_frame_operation(&self, request: &FrameMembershipRequest, window: &mut Window, cx: &mut Context<Self>) -> Option<VisualOperation> {
@@ -1456,7 +1524,11 @@ impl DiagramStudio {
         object.style.opacity = opacity;
         match &mut object.kind {
             VisualObjectKind::Text { text } => *text = values[7].clone(),
-            VisualObjectKind::Container { label } | VisualObjectKind::Swimlane { label, .. } => *label = values[7].clone(),
+            VisualObjectKind::Container { label } => *label = values[7].clone(),
+            VisualObjectKind::Swimlane { orientation, label } => {
+                if !properties.orientation.is_some_and(|draft| draft.apply(orientation)) { return; }
+                *label = values[7].clone();
+            }
             VisualObjectKind::Connector { connector } => {
                 let route = match values[10].trim().to_ascii_lowercase().as_str() {
                     "straight" => VisualConnectorRoute::Straight, "elbow" => VisualConnectorRoute::Elbow,
@@ -2175,6 +2247,33 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn swimlane_orientation_draft_reverts_and_applies_in_one_undoable_edit() {
+        use VisualSwimlaneOrientation::{Horizontal, Vertical};
+        let (mut document, _) = route_test_document();
+        let draft = visual_frame_draft(document.visual_scene(), Some(Horizontal));
+        let id = document.apply_visual_transaction(&[VisualOperation::AddObject(draft)]).unwrap().created_objects[0];
+        let original = document.visual_scene().unwrap().objects.iter().find(|object| object.id == id).unwrap().clone();
+        let mut replacement = original.clone();
+        let mut draft = SwimlaneOrientationDraft { initial: Horizontal, current: Horizontal };
+        assert!(!draft.is_dirty());
+        draft.current = Vertical;
+        assert!(draft.is_dirty());
+        let mut stale = Vertical;
+        assert!(!draft.apply(&mut stale));
+        draft.current = Horizontal;
+        assert!(!draft.is_dirty());
+        draft.current = Vertical;
+        let VisualObjectKind::Swimlane { orientation, .. } = &mut replacement.kind else { panic!("Expected lane") };
+        assert!(draft.apply(orientation));
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(replacement.clone())]).unwrap();
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&replacement));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&original));
+        assert!(document.redo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&replacement));
+    }
 
     #[::core::prelude::v1::test]
     fn standalone_frame_drafts_use_stock_defaults_and_individual_history() {

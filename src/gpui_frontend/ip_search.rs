@@ -6,6 +6,19 @@ use multi_launcher::plugins::ip::IpPlugin;
 
 const ID: &str = "ip";
 
+pub(super) fn gesture_copy_payload(row: &Action) -> Option<&str> {
+    let value = row.action.strip_prefix("clipboard:")?;
+    (row.desc == "IP" && row.args.is_none() && value.parse::<std::net::IpAddr>().is_ok()
+        && row.label.strip_suffix(value).is_some_and(|label| label.ends_with(": ")))
+        .then_some(value)
+}
+
+fn gesture_published_payload<'a>(results: &LauncherSearchResults, query: &str, action: &'a Action, generation: u64) -> Option<&'a str> {
+    let result = results.resolve_result(generation, 0, query)?;
+    if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == ID) || result.action != *action { return None; }
+    gesture_copy_payload(action)
+}
+
 fn eligible(
     query: &str,
     enabled: Option<&HashSet<String>>,
@@ -30,6 +43,7 @@ impl Source for IpPlugin {
 #[derive(Clone)]
 pub(super) struct Shutdown {
     source: Arc<Mutex<Option<Arc<dyn Source>>>>,
+    projection: Arc<Mutex<Projection>>,
     signal: Arc<HashWakeSignal>,
     request_epoch: Arc<AtomicU64>,
     row_epoch: Arc<AtomicU64>,
@@ -37,10 +51,13 @@ pub(super) struct Shutdown {
 
 impl Shutdown {
     pub(super) fn take(&self) -> Option<Arc<dyn Source>> {
+        let mut source = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = source.take();
         self.signal.close();
         self.request_epoch.fetch_add(1, Ordering::AcqRel);
         self.row_epoch.fetch_add(1, Ordering::AcqRel);
-        self.source.lock().unwrap_or_else(|e| e.into_inner()).take()
+        *self.projection.lock().unwrap_or_else(|e| e.into_inner()) = Projection::default();
+        retired
     }
 }
 
@@ -50,6 +67,19 @@ struct Request {
     revision: u64,
     native: Option<NativeWindow>,
     epoch: u64,
+}
+
+impl Request {
+    fn same(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && self.query == other.query
+            && self.revision == other.revision && self.native == other.native
+    }
+}
+
+#[cfg(any(test, windows))]
+fn take_owned_gesture<T>(pending: &mut Option<(Request, u64, T)>, request: &Request) -> Option<(u64, T)> {
+    if !pending.as_ref().is_some_and(|(owned, _, _)| owned.same(request)) { return None; }
+    pending.take().map(|(_, generation, execution)| (generation, execution))
 }
 
 // Revalidate after the background task is scheduled, before adapter enumeration
@@ -73,11 +103,14 @@ fn sample_if_current(
 struct Projection {
     request: Option<Request>,
     rows: Vec<Action>,
+    published: bool,
+    #[cfg(windows)]
+    gesture: Option<(Request, u64, super::gesture_query::PendingExecution)>,
 }
 
 pub(super) struct Owner {
     shutdown: Shutdown,
-    projection: Mutex<Projection>,
+    projection: Arc<Mutex<Projection>>,
 }
 
 impl Default for Owner {
@@ -116,14 +149,16 @@ impl Authority {
 
 impl Owner {
     fn with_source(signal: Arc<HashWakeSignal>, source: Arc<dyn Source>) -> Self {
+        let projection = Arc::new(Mutex::new(Projection::default()));
         Self {
             shutdown: Shutdown {
                 source: Arc::new(Mutex::new(Some(source))),
+                projection: projection.clone(),
                 signal,
                 request_epoch: Arc::new(AtomicU64::new(0)),
                 row_epoch: Arc::new(AtomicU64::new(0)),
             },
-            projection: Mutex::new(Projection::default()),
+            projection,
         }
     }
 
@@ -135,6 +170,9 @@ impl Owner {
         let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
         if projection.request.take().is_some() {
             projection.rows.clear();
+            projection.published = false;
+            #[cfg(windows)]
+            { projection.gesture = None; }
             self.shutdown.request_epoch.fetch_add(1, Ordering::AcqRel);
             self.shutdown.row_epoch.fetch_add(1, Ordering::AcqRel);
             self.shutdown.signal.notify();
@@ -142,13 +180,9 @@ impl Owner {
     }
 
     fn admit(&self, query: &str, revision: u64, native: Option<NativeWindow>) {
-        if self
-            .shutdown
-            .source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
+        let source = self.shutdown.source.lock().unwrap_or_else(|e| e.into_inner());
+        if source.is_none() {
+            drop(source);
             self.retire();
             return;
         }
@@ -163,6 +197,9 @@ impl Owner {
         let epoch = self.shutdown.request_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.shutdown.row_epoch.fetch_add(1, Ordering::AcqRel);
         projection.rows.clear();
+        projection.published = false;
+        #[cfg(windows)]
+        { projection.gesture = None; }
         projection.request = Some(Request {
             query: query.to_owned(),
             revision,
@@ -172,20 +209,38 @@ impl Owner {
         self.shutdown.signal.notify();
     }
 
-    fn publish(&self, request: &Request, rows: Vec<Action>) -> bool {
+    /// A successful unchanged sample is terminal too, including an empty sample.
+    fn publish(&self, request: &Request, rows: Vec<Action>) -> Option<bool> {
         let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
         if !projection
             .request
             .as_ref()
-            .is_some_and(|r| r.epoch == request.epoch)
+            .is_some_and(|r| r.same(request))
             || self.shutdown.request_epoch.load(Ordering::Acquire) != request.epoch
-            || projection.rows == rows
         {
-            return false;
+            return None;
         }
+        projection.published = true;
+        if projection.rows == rows { return Some(false); }
         self.shutdown.row_epoch.fetch_add(1, Ordering::AcqRel);
         projection.rows = rows;
-        true
+        Some(true)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64)
+        -> Result<(), super::gesture_query::PendingExecution> {
+        let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(request) = projection.request.as_ref().filter(|r| r.query == query).cloned() else { return Err(execution); };
+        if projection.published { return Err(execution); }
+        projection.gesture = Some((request, generation, execution));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn take_gesture(&self, request: &Request) -> Option<(u64, super::gesture_query::PendingExecution)> {
+        let mut projection = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        take_owned_gesture(&mut projection.gesture, request)
     }
 
     pub(super) fn authority(
@@ -195,7 +250,8 @@ impl Owner {
         enabled: Option<&HashSet<String>>,
         caps: Option<&HashMap<String, Vec<String>>>,
     ) -> Option<Authority> {
-        if !eligible(query, enabled, caps) || self.shutdown.source.lock().ok()?.is_none() {
+        let source = self.shutdown.source.lock().ok()?;
+        if !eligible(query, enabled, caps) || source.is_none() {
             return None;
         }
         let projection = self.projection.lock().ok()?;
@@ -271,6 +327,13 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn ip_gesture_copy_current(&self, query: &str, action: &Action, generation: u64, cx: &App) -> Option<Authority> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+        let value = gesture_published_payload(&self.launcher_results, query, action, generation)?;
+        let authority = self.ip_authority(query, action)?;
+        (authority.value() == value).then_some(authority)
+    }
+
     pub(super) fn ip_authority(&self, query: &str, action: &Action) -> Option<Authority> {
         let enabled = plugin_editor::effective_membership(
             self.enabled_plugins.as_ref(), self.plugin_membership_pending,
@@ -344,7 +407,16 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while shutdown.signal.wait().await {
-                let Ok(request) = root.update(cx, |root, cx| root.ip_request(cx)) else {
+                let Ok(request) = root.update(cx, |root, cx| {
+                    let request = root.ip_request(cx);
+                    #[cfg(windows)]
+                    if request.is_none() {
+                        // No current visible request can own this waiter. A
+                        // future sample must never revive it after a hide.
+                        root.search_catalog.providers.ip.projection.lock().unwrap_or_else(|e| e.into_inner()).gesture.take();
+                    }
+                    request
+                }) else {
                     break;
                 };
                 let Some(request) = request else { continue };
@@ -377,20 +449,43 @@ impl RootWindow {
                         )
                     })
                     .await;
-                let Some(rows) = rows else { continue };
+                let Some(rows) = rows else {
+                    #[cfg(windows)]
+                    let _ = root.update(cx, |root, _| { root.search_catalog.providers.ip.take_gesture(&request); });
+                    continue;
+                };
                 if root
                     .update(cx, |root, cx| {
-                        if root
-                            .ip_request(cx)
-                            .is_some_and(|r| r.epoch == request.epoch)
-                            && root.search_catalog.providers.ip.publish(&request, rows)
-                        {
+                        if !root.ip_request(cx).is_some_and(|r| r.same(&request)) {
+                            #[cfg(windows)]
+                            { root.search_catalog.providers.ip.take_gesture(&request); }
+                            return;
+                        }
+                        let Some(changed) = root.search_catalog.providers.ip.publish(&request, rows) else {
+                            #[cfg(windows)]
+                            { root.search_catalog.providers.ip.take_gesture(&request); }
+                            return;
+                        };
+                        #[cfg(windows)]
+                        let execution = root.search_catalog.providers.ip.take_gesture(&request)
+                            .filter(|(generation, _)| *generation == root.launcher_results.generation);
+                        #[cfg(not(windows))]
+                        let has_execution = false;
+                        #[cfg(windows)]
+                        let has_execution = execution.is_some();
+                        if changed || has_execution {
                             root.refresh_launcher_results_with_viewport(
                                 request.query.clone(),
                                 false,
                                 cx,
                             );
                             cx.notify();
+                        }
+                        #[cfg(windows)]
+                        if let Some((generation, execution)) = execution {
+                            if root.launcher_results.generation == generation.wrapping_add(1).max(1) {
+                                root.schedule_gesture_query_execution(execution, true, cx);
+                            }
                         }
                     })
                     .is_err()
@@ -466,6 +561,64 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn gesture_copy_requires_the_exact_first_published_ip_row() {
+        let local = Action { label: "Ethernet: 192.0.2.1".into(), desc: "IP".into(),
+            action: "clipboard:192.0.2.1".into(), args: None };
+        let public = row("2001:db8::1");
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("ip".into(), vec![local.clone(), public.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Provider(ID.into());
+        results.actions[1].origin = LauncherResultOrigin::Provider(ID.into());
+        let generation = results.generation;
+        assert_eq!(gesture_published_payload(&results, "ip", &local, generation), Some("192.0.2.1"));
+        assert!(gesture_published_payload(&results, "ip", &public, generation).is_none());
+        assert!(gesture_published_payload(&results, "other", &local, generation).is_none());
+        results.actions.swap(0, 1);
+        assert_eq!(gesture_published_payload(&results, "ip", &public, generation), Some("2001:db8::1"));
+        results.actions[0].origin = LauncherResultOrigin::Provider("other".into());
+        assert!(gesture_published_payload(&results, "ip", &public, generation).is_none());
+        for invalid in [
+            Action { args: Some("forged".into()), ..local.clone() },
+            Action { desc: "Timestamp".into(), ..local.clone() },
+            Action { action: "clipboard:not-an-ip".into(), ..local.clone() },
+            Action { label: "Ethernet: 192.0.2.2".into(), ..local.clone() },
+        ] { assert!(gesture_copy_payload(&invalid).is_none()); }
+        results.replace_test_actions("ip".into(), vec![local.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Provider(ID.into());
+        assert!(gesture_published_payload(&results, "ip", &local, generation).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn first_sample_is_terminal_even_when_empty_and_later_public_refresh_revokes_authority() {
+        let source = Arc::new(CountingSource(AtomicU64::new(0)));
+        let owner = Owner::with_source(Arc::new(HashWakeSignal::default()), source.clone());
+        owner.admit("ip", 1, None);
+        let request = owner.request("ip").unwrap();
+        assert_eq!(owner.publish(&request, Vec::new()), Some(false));
+        assert!(owner.projection.lock().unwrap().published);
+        let local = Action { label: "Ethernet: 192.0.2.1".into(), desc: "IP".into(),
+            action: "clipboard:192.0.2.1".into(), args: None };
+        assert_eq!(owner.publish(&request, vec![local.clone()]), Some(true));
+        let authority = owner.authority("ip", &local, None, None).unwrap();
+        assert!(authority.live());
+        assert_eq!(owner.publish(&request, vec![local, row("203.0.113.1")]), Some(true));
+        assert!(!authority.live());
+        assert_eq!(source.0.load(Ordering::Acquire), 0); // Publication never samples or starts a lookup.
+        owner.retire();
+        assert_eq!(owner.publish(&request, Vec::new()), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejected_or_superseded_sample_cannot_take_a_newer_gesture() {
+        let old = Request { query: "ip".into(), revision: 1, native: None, epoch: 1 };
+        let newer = Request { query: "ip other".into(), revision: 1, native: None, epoch: 2 };
+        let mut pending = Some((newer.clone(), 7, "new"));
+        assert!(take_owned_gesture(&mut pending, &old).is_none());
+        assert_eq!(take_owned_gesture(&mut pending, &newer), Some((7, "new")));
+        assert!(take_owned_gesture(&mut pending, &newer).is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn cached_projection_checks_membership_exact_row_and_revokes_old_authority() {
         let source = Arc::new(FakeSource {
             rows: Mutex::new(vec![row("203.0.113.1")]),
@@ -476,7 +629,7 @@ mod tests {
         assert!(owner.search("ip").is_empty());
         owner.admit("ip", 1, None);
         let request = owner.request("ip").unwrap();
-        assert!(owner.publish(&request, source.sample("ip")));
+        assert_eq!(owner.publish(&request, source.sample("ip")), Some(true));
         let first = row("203.0.113.1");
         assert_eq!(owner.search("ip"), vec![first.clone()]);
         let authority = owner.authority("ip", &first, Some(&enabled), None).unwrap();
@@ -490,7 +643,7 @@ mod tests {
         assert!(!owner.current("ip other", &first, Some(&enabled), None));
 
         *source.rows.lock().unwrap() = vec![row("203.0.113.2")];
-        assert!(owner.publish(&request, source.sample("ip")));
+        assert_eq!(owner.publish(&request, source.sample("ip")), Some(true));
         assert!(!authority.live());
         assert!(!owner.current("ip", &first, Some(&enabled), None));
         let second = owner
@@ -498,7 +651,7 @@ mod tests {
             .unwrap();
         owner.retire();
         assert!(!second.live());
-        assert!(!owner.publish(&request, source.sample("ip")));
+        assert_eq!(owner.publish(&request, source.sample("ip")), None);
         assert!(owner.search("ip").is_empty());
     }
 
@@ -514,7 +667,7 @@ mod tests {
         owner.admit("ip", 1, None);
         let old = owner.request("ip").unwrap();
         let first = row("192.0.2.1");
-        assert!(owner.publish(&old, vec![first.clone()]));
+        assert_eq!(owner.publish(&old, vec![first.clone()]), Some(true));
         let authority = owner.authority("ip", &first, Some(&canonical), None).unwrap();
         owner.retire();
         assert!(!authority.live());
@@ -525,8 +678,8 @@ mod tests {
         owner.admit("ip", 1, None);
         let fresh = owner.request("ip").unwrap();
         assert_ne!(old.epoch, fresh.epoch);
-        assert!(!owner.publish(&old, vec![first.clone()]));
-        assert!(owner.publish(&fresh, vec![first.clone()]));
+        assert_eq!(owner.publish(&old, vec![first.clone()]), None);
+        assert_eq!(owner.publish(&fresh, vec![first.clone()]), Some(true));
         assert!(!authority.live());
         assert!(owner.authority("ip", &first, Some(&canonical), None).unwrap().live());
     }
@@ -542,9 +695,9 @@ mod tests {
         owner.admit("ip", 1, None);
         let old = owner.request("ip").unwrap();
         owner.admit("ip other", 2, None);
-        assert!(!owner.publish(&old, source.sample("ip")));
+        assert_eq!(owner.publish(&old, source.sample("ip")), None);
         let current = owner.request("ip other").unwrap();
-        assert!(owner.publish(&current, source.sample("ip other")));
+        assert_eq!(owner.publish(&current, source.sample("ip other")), Some(true));
         let authority = owner
             .authority("ip other", &row("192.0.2.1"), None, None)
             .unwrap();
@@ -552,7 +705,7 @@ mod tests {
         assert!(shutdown.take().is_some());
         assert!(shutdown.take().is_none());
         assert!(!authority.live());
-        assert!(!owner.publish(&current, source.sample("ip other")));
+        assert_eq!(owner.publish(&current, source.sample("ip other")), None);
         assert!(!owner.current("ip other", &row("192.0.2.1"), None, None));
         assert!(signal.state.lock().unwrap().closed);
     }

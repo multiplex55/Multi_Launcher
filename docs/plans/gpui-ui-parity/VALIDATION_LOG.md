@@ -1,5 +1,15 @@
 # Validation log
 
+## Lane orientation and Gesture IP Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(ip_search) | test(timestamp_search) | test(external_launch) | test(clipboard_modify)'`
+
+Elevated run `e88d7854-63c6-449f-b1d0-02aa3e66f116` passed 649/649, with 11667 skipped, exit 0. Build took 3m46s and tests took 52.141s. Log `gpui-lane-orientation-gesture-ip-verification.log`.
+
+Network and clipboard effects were fake. Native, visual and formal acceptance remain pending.
+
+
+
 ## Standalone frames and Gesture Timestamp Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(timestamp_search) | test(external_launch) | test(clipboard_modify)'`

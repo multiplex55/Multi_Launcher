@@ -149,3 +149,7 @@ Frame assignment, reparenting and detachment stage the selected objects and use 
 ## Visual containers and swimlanes
 
 Standalone containers and horizontal and vertical swimlanes use the shared visual document owner. Native, visual and formal acceptance remain pending. Compact-height native reachability remains open. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)
+
+## Lane orientation
+
+Lane orientation is implemented. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)

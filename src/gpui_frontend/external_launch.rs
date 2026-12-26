@@ -85,6 +85,16 @@ fn checked_timestamp_gesture_copy_with(
     checked_copy_payload_with(action, text, current, copy)
 }
 
+fn checked_ip_gesture_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(source == ActivationSource::Gesture
+        && super::ip_search::gesture_copy_payload(action) == Some(text), "Invalid IP gesture copy.");
+    checked_copy_payload_with(action, text, current, copy)
+}
+
 fn checked_copy_payload_with(
     action: &Action, text: &str, current: impl Fn() -> bool,
     copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
@@ -2424,7 +2434,7 @@ fn execute_request(
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
-                && gesture.as_ref().is_none_or(|receipt| *provider == "timestamp"
+                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip")
                     && receipt.matches(&request.query, &request.action))
                 && authority();
             let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
@@ -2453,7 +2463,11 @@ fn execute_request(
                 else { copy_at_write_boundary(backend, text, &claim) }
             };
             let effect = if gesture.is_some() {
-                checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy)
+                match *provider {
+                    "timestamp" => checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy),
+                    "ip" => checked_ip_gesture_copy_with(&request.action, source, text, current, copy),
+                    _ => Err(anyhow::anyhow!("Invalid gesture copy provider.")),
+                }
             } else {
                 checked_provider_copy_with(&request.action, source, text, current, copy)
             };
@@ -3479,10 +3493,15 @@ impl RootWindow {
         request: &Request, generation: u64, cx: &Context<Self>,
     ) -> bool {
         match gesture {
-            Some(gesture) => provider == "timestamp" && request.source == ActivationSource::Gesture
+            Some(gesture) => request.source == ActivationSource::Gesture
                 && gesture_copy_visibility_current(&self.root_visibility)
                 && gesture.matches(&request.query, &request.action)
-                && self.timestamp_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
+                && match provider {
+                    "timestamp" => self.timestamp_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
+                    "ip" => self.ip_gesture_copy_current(&request.query, &request.action, generation, cx)
+                        .is_some_and(|authority| authority.value() == text),
+                    _ => false,
+                },
             None => request.source != ActivationSource::Gesture,
         }
     }
@@ -3539,6 +3558,33 @@ impl RootWindow {
             native, admission: self.restart_admission.clone() };
         self.start_run(action, RunCommand::CheckedProviderCopy {
             provider: "timestamp", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_ip_copy(
+        &mut self, action: Action, authority: super::ip_search::Authority, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action) || !authority.live()
+            || !self.ip_gesture_copy_current(&query, &action, self.launcher_results.generation, cx)
+                .is_some_and(|current| current.value() == authority.value())
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let text = authority.value().to_owned();
+        let authority = Arc::new(move || authority.live());
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "ip", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, ActivationSource::Gesture, None, window, cx);
@@ -6682,6 +6728,43 @@ mod tests {
         let backend = Backend(AtomicBool::new(false));
         assert!(copy_at_write_boundary(&backend, "123", &|| true).is_ok());
         assert!(backend.0.load(Ordering::Acquire));
+    }
+
+    #[::core::prelude::v1::test]
+    fn ip_gesture_copy_uses_exact_local_or_public_text_and_stamped_claim() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        struct Backend { expected: String, changed: bool, writes: AtomicU64 }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                assert_eq!(text, self.expected);
+                if self.changed || !current() { return Ok(false); }
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Ok(true)
+            }
+        }
+        for (label, value) in [("Ethernet", "192.0.2.1"), ("Public", "2001:db8::1")] {
+            let action = Action { label: format!("{label}: {value}"), desc: "IP".into(),
+                action: format!("clipboard:{value}"), args: None };
+            for changed in [false, true] {
+                let backend = Backend { expected: value.into(), changed, writes: AtomicU64::new(0) };
+                let gate = EffectGate::default();
+                let copy = || checked_ip_gesture_copy_with(&action, ActivationSource::Gesture, value, || true,
+                    |text, current| copy_at_stamped_write_boundary(&backend, text, &|| gate.claim(current)));
+                assert_eq!(copy().is_ok(), !changed);
+                assert_eq!(gate.is_entered(), !changed);
+                assert!(copy().is_err());
+                assert_eq!(backend.writes.load(Ordering::Acquire), if changed { 0 } else { 1 });
+            }
+            for (source, text, current) in [(ActivationSource::Click, value, true),
+                (ActivationSource::Gesture, "forged", true), (ActivationSource::Gesture, value, false)] {
+                assert!(checked_ip_gesture_copy_with(&action, source, text, || current,
+                    |_, _| panic!("Rejected IP copy must not acquire a writer")).is_err());
+            }
+            assert!(checked_provider_copy_with(&action, ActivationSource::Gesture, value, || true,
+                |_, _| panic!("Generic Copy must reject Gesture")).is_err());
+        }
     }
 
     #[cfg(windows)]

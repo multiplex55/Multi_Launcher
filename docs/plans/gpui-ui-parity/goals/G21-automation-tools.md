@@ -142,3 +142,7 @@ Direct Gesture Window Search Switch binds rank-zero results and checks native ta
 ## Gesture Timestamp Copy
 
 Gesture Timestamp Copy uses the shared stamped acquired writer with checked authority and fake clipboard verification. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#standalone-frames-and-gesture-timestamp-copy)
+
+## Gesture IP Copy
+
+Gesture IP Copy uses checked stamped clipboard authority. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#lane-orientation-and-gesture-ip-copy)
