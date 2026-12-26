@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Direction and Gesture Timer Pause/Resume
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(gesture_query) | test(timer_search) | test(timer_session) | test(timer_pause) | test(external_launch)'`
+
+Elevated run `27f2d479-74f5-4d78-a3db-01a617bd2487` passed 371/371, with 12019 skipped, exit 0. Build took 11m25s and tests took 28.755s. Log `gpui-mermaid-direction-gesture-timer-pause-verification.log`.
+
+Direction preserves positions and selection. Timer Pause/Resume checks the exact occurrence using fake effects. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Auto Layout and Gesture Browser Tab Switch
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::layout) | test(mermaid_graph) | test(gesture_query) | test(browser_tabs) | test(external_launch) | test(checked_browser)'`

@@ -1039,6 +1039,7 @@ pub(super) enum RunCommand {
         input_epoch_signal: Arc<AtomicU64>,
         guard: OmniGuard,
         _lane: Arc<super::timer_view::TypedTimerLane>,
+        gesture: Option<super::gesture_query::GestureTimerMutationReceipt>,
     },
     StopwatchSearch {
         entry: super::stopwatch_search::SearchRow,
@@ -2683,28 +2684,47 @@ fn execute_request(
                 },
             )
         }
-        RunCommand::TimerSearchMutation { session, entry, input_epoch, input_epoch_signal, guard, .. } => {
+        RunCommand::TimerSearchMutation { session, entry, input_epoch, input_epoch_signal, guard, gesture, .. } => {
             let Some(exact) = entry.occurrence else {
                 return Err(CommandError::new("launcher", "The exact Timer result is no longer available."));
             };
-            if request.action != entry.action || !matches!(request.source, ActivationSource::Click | ActivationSource::Enter) {
+            if request.action != entry.action || !match gesture {
+                Some(gesture) => request.source == ActivationSource::Gesture && gesture.matches(&request.query, &request.action)
+                    && entry.gesture_occurrence() == Some(exact),
+                None => matches!(request.source, ActivationSource::Click | ActivationSource::Enter),
+            } {
                 return Err(CommandError::new("launcher", "Invalid checked Timer Search action"));
             }
-            let current = || guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
-            let claim = || current() && guard.effect_current();
-            let effect = session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
-                .map_err(anyhow::Error::msg).and_then(|changed| {
-                    anyhow::ensure!(changed, "Timer changed; choose the current result again.");
-                    Ok(())
-                });
-            CommandBus.complete_checked_timer_search_mutation(
-                entry.command(), &request.action, request.source,
-                multi_launcher::commands::LauncherRunPreferences {
+            let effect = if let Some(gesture) = gesture {
+                // Session checks the exact occurrence while holding its owner lock.
+                // The callbacks only inspect authority and never reacquire that lock.
+                let current = || guard.current() && gesture.identity_current()
+                    && gesture_copy_visibility_current(&guard.visibility)
+                    && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+                let claim = || claim_gesture_copy_without_visibility_request(&guard.visibility, ||
+                    gesture.identity_current() && guard.effect_current());
+                super::timer_search::execute_gesture(entry, &current, &claim, |exact, current, claim|
+                    session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                        .map_err(anyhow::Error::msg))
+            } else {
+                let current = || guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+                let claim = || current() && guard.effect_current();
+                session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                    .map_err(anyhow::Error::msg).and_then(|changed| {
+                        anyhow::ensure!(changed, "Timer changed; choose the current result again.");
+                        Ok(())
+                    })
+            };
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
                     clear_query_after_run: request.settings.clear_query_after_run,
                     hide_after_run: request.settings.hide_after_run,
                     refocus: true,
-                }, effect,
-            )
+                };
+            if gesture.is_some() {
+                CommandBus.complete_checked_gesture_timer_mutation(entry.command(), &request.action, request.source, preferences, effect)
+            } else {
+                CommandBus.complete_checked_timer_search_mutation(entry.command(), &request.action, request.source, preferences, effect)
+            }
         }
         RunCommand::StopwatchSearch { entry, command, input_epoch, input_epoch_signal, guard, gesture, .. } => {
             if request.action != entry.action
@@ -3651,8 +3671,29 @@ impl RootWindow {
         };
         self.start_run(entry.action.clone(), RunCommand::TimerSearchMutation {
             session, entry, generation, index, input_epoch,
-            input_epoch_signal: self.search_command_epoch_signal.clone(), guard, _lane: lane,
+            input_epoch_signal: self.search_command_epoch_signal.clone(), guard, _lane: lane, gesture: None,
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_timer_mutation(&mut self, entry: super::timer_search::SearchRow,
+        query: String, generation: u64, input_epoch: u64, gesture: super::gesture_query::GestureTimerMutationReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone() };
+        if !gesture.matches(&query, &entry.action) || !gesture.current(&guard) || !gesture.ui_current(self, &entry, cx)
+            || !super::stopwatch_search::gesture_ui_ready(window.is_window_active(), self.query.focus_handle(cx).is_focused(window),
+                window.has_active_dialog(cx), window.has_active_prompt(), self.root_menu_or_dialog_open(&window.context_stack()))
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let Some(session) = self.timer_session.clone() else { return; };
+        let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
+        self.start_run(entry.action.clone(), RunCommand::TimerSearchMutation {
+            session, entry, generation, index: 0, input_epoch, input_epoch_signal: self.search_command_epoch_signal.clone(),
+            guard, _lane: lane, gesture: Some(gesture),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     fn checked_provider_copy_current(
@@ -5773,11 +5814,15 @@ impl RootWindow {
                                         && !root.dashboard_body_owned(cx)
                                         && root.task_manager_search_result_current(&request.query, &request.action, *generation, cx)
                                 }
-                                RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, .. } => {
+                                RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, gesture, .. } => {
                                     guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                                         && !window.has_active_dialog(cx)
                                         && root.timer_search_selection_current(entry, &request.query, *generation, *index, cx)
+                                        && gesture.as_ref().is_none_or(|g| request.source == ActivationSource::Gesture
+                                            && g.current(guard) && g.matches(&request.query, &request.action) && g.ui_current(root, entry, cx)
+                                            && super::stopwatch_search::gesture_ui_ready(window.is_window_active(), root.query.focus_handle(cx).is_focused(window),
+                                                window.has_active_dialog(cx), window.has_active_prompt(), root.root_menu_or_dialog_open(&window.context_stack())))
                                 }
                                 RunCommand::StopwatchSearch { entry, generation, index, input_epoch, input_epoch_signal, guard, gesture, .. } => {
                                     guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
@@ -6276,9 +6321,14 @@ impl RootWindow {
             RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
             RunCommand::DashboardClipboardCopy { guard, origin } => guard.current()
                 && !window.has_active_dialog(cx) && self.dashboard_clipboard_history_origin_current(origin, window, cx),
-            RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, .. } => guard.current()
+            RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, gesture, .. } => guard.current()
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
-                && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session)),
+                && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                && gesture.as_ref().is_none_or(|g| receipt.request.source == ActivationSource::Gesture
+                    && g.current(guard) && g.matches(&receipt.request.query, &receipt.request.action)
+                    && self.native_window == Some(guard.native) && window.is_window_active()
+                    && self.query.focus_handle(cx).is_focused(window) && !window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&window.context_stack())),
             RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => guard.current()
                 && self.native_window == Some(guard.native)
                 && generation_signal.load(Ordering::Acquire) == *generation
@@ -6485,9 +6535,15 @@ impl RootWindow {
             }
             _ => None,
         };
+        let timer_mutation_refresh = matches!(&receipt.request.command, RunCommand::TimerSearchMutation { gesture: Some(_), .. })
+            && receipt.result.outcome.as_ref().is_ok_and(|outcome| outcome.search) && query_to_apply.is_none();
         let timer_gesture_settlement = match (&receipt.request.command, query_to_apply) {
             (RunCommand::TimerCreate { gesture: Some(gesture), guard, .. }, Some(query)) =>
                 gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            (RunCommand::TimerSearchMutation { gesture: Some(gesture), guard, .. }, Some(query)) =>
+                gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            (RunCommand::TimerSearchMutation { gesture: Some(gesture), guard, .. }, None) if timer_mutation_refresh =>
+                gesture.acknowledge_refresh(guard.effect_gate.is_entered()),
             _ => None,
         };
         let stopwatch_refresh = matches!(&receipt.request.command, RunCommand::StopwatchSearch { gesture: Some(_), .. })
@@ -6522,6 +6578,9 @@ impl RootWindow {
             self.query.update(cx, |state, cx| state.replace_all(query.to_owned(), window, cx));
         }
         if stopwatch_refresh && stopwatch_gesture_settlement.is_some() {
+            self.refresh_launcher_results_with_viewport(receipt.request.query.clone(), false, cx);
+        }
+        if timer_mutation_refresh && timer_gesture_settlement.is_some() {
             self.refresh_launcher_results_with_viewport(receipt.request.query.clone(), false, cx);
         }
         match &receipt.result.outcome {
@@ -6600,9 +6659,11 @@ impl RootWindow {
                     } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. }
                         | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::StopwatchSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::TimerSearchMutation { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let strict_gesture_hide = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. }
+                                | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. })
                                 || matches!(&receipt.request.command, RunCommand::CheckedProviderCopy { provider, gesture: Some(_), .. }
                                     if gesture_copy_rejects_hide_prompt(provider));
@@ -6642,6 +6703,15 @@ impl RootWindow {
                                         && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
                                             else { gesture.identity_current() }))
                                 }
+                                RunCommand::TimerSearchMutation { gesture: Some(gesture), guard, .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = timer_gesture_settlement.clone();
+                                    let own_change = changed_query.is_some() || timer_mutation_refresh;
+                                    let visibility = guard.visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility)
+                                        && if own_change { settlement.as_ref().is_some_and(|s| s.current()) }
+                                            else { gesture.identity_current() }))
+                                }
                                 RunCommand::StopwatchSearch { gesture: Some(gesture), guard, .. } => {
                                     let gesture = gesture.clone();
                                     let settlement = stopwatch_gesture_settlement.clone();
@@ -6671,6 +6741,7 @@ impl RootWindow {
                             if matches!(&receipt.request.command, RunCommand::SnippetRun { .. }
                                 | RunCommand::CheckedProviderCopy { gesture: Some(_), .. }
                                 | RunCommand::TimerCreate { gesture: Some(_), .. }
+                                | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. }) && changed_query.is_some() {
                                 let expected_query = changed_query.clone().unwrap_or_default();
                                 let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
@@ -6697,8 +6768,10 @@ impl RootWindow {
                                         }
                                     });
                                 });
-                            } else if stopwatch_refresh {
-                                if !window.has_active_prompt() && stopwatch_gesture_settlement.as_ref().is_some_and(|s| s.current()) {
+                            } else if stopwatch_refresh || timer_mutation_refresh {
+                                let settled = if timer_mutation_refresh { timer_gesture_settlement.as_ref().is_some_and(|s| s.current()) }
+                                    else { stopwatch_gesture_settlement.as_ref().is_some_and(|s| s.current()) };
+                                if !window.has_active_prompt() && settled {
                                     self.root_visibility.request_strict_gesture_hide(revision, native.identity,
                                         self.launcher_results.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
                                 }

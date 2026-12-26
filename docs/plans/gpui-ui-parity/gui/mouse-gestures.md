@@ -138,3 +138,7 @@ Grouped Gesture Stopwatch commands exclude Gesture from stale fallback. Native, 
 ## Gesture Browser Tab Switch
 
 Gesture Browser Tab Switch checks the warm target and first cold ticket. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-auto-layout-and-gesture-browser-tab-switch)
+
+## Gesture Timer Pause/Resume
+
+Gesture Timer Pause/Resume checks the exact timer occurrence. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-direction-and-gesture-timer-pauseresume)

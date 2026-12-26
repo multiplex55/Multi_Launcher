@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::diagram::{
-    DiagramDocument, EdgeId, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
+    DiagramDocument, EdgeId, FlowDirection, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
     MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MermaidColor, MermaidNodeStyle, NodeId, NodeShape,
     SceneError, SceneMetrics, ScenePoint, build_scene, next_mermaid_group, next_mermaid_node,
 };
@@ -75,6 +75,14 @@ const COLORS: [&str; 3] = ["Fill", "Border", "Text"];
 const SHAPES: [(NodeShape, &str); 3] = [
     (NodeShape::Rectangle, "Rectangle"), (NodeShape::Rounded, "Rounded"), (NodeShape::Diamond, "Diamond"),
 ];
+const DIRECTIONS: [FlowDirection; 5] = [
+    FlowDirection::TopDown, FlowDirection::TopBottom, FlowDirection::LeftRight,
+    FlowDirection::RightLeft, FlowDirection::BottomTop,
+];
+
+fn direction_operation(current: FlowDirection, expected: FlowDirection, choice: FlowDirection) -> Option<GraphOperation> {
+    (current == expected && choice != current).then_some(GraphOperation::SetDirection(choice))
+}
 
 fn node_placement_center(graph: &DiagramDocument, accepted: Option<ScenePoint>) -> Result<ScenePoint, SceneError> {
     if let Some(center) = accepted { return Ok(center); }
@@ -189,6 +197,7 @@ enum GraphChoice {
     Shape(NodeShape),
     Group(Option<GroupId>),
     Endpoint { end: EdgeEnd, expected: NodeId, node: NodeId },
+    Direction { expected: FlowDirection, choice: FlowDirection },
 }
 
 impl DiagramStudio {
@@ -252,13 +261,17 @@ impl DiagramStudio {
             return controls.child(Button::new("diagram-mermaid-add-node").label("Add node").disabled(true))
                 .child(Button::new("diagram-mermaid-add-edge").label("Add edge").disabled(true))
                 .child(Button::new("diagram-mermaid-add-group").label("Add group").disabled(true))
-                .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(true));
+                .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(true))
+                .child(Button::new("diagram-mermaid-direction").label("Direction").disabled(true));
         };
         let receipt = self.graph_receipt(revision);
         let add_receipt = receipt.clone();
         let edge_receipt = receipt.clone();
         let group_receipt = receipt.clone();
         let layout_receipt = receipt.clone();
+        let directions = DIRECTIONS.into_iter().map(|choice| {
+            (GraphChoice::Direction { expected: graph.direction, choice }, choice.as_mermaid().to_owned(), choice == graph.direction)
+        }).collect();
         let locked = locked || !self.mermaid_graph_rehost_ready(cx) || self.source.read(cx).has_active_composition();
         let selected = self.mermaid_graph.selected.as_ref();
         let mut rows = vec![(GraphChoice::Select(None), "None".to_owned(), selected.is_none())];
@@ -289,6 +302,8 @@ impl DiagramStudio {
                 .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))))
             .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(locked)
                 .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))))
+            .child(self.graph_picker("diagram-mermaid-direction", format!("Direction: {}", graph.direction.as_mermaid()),
+                directions, receipt.clone(), None, locked, cx))
             .child(self.graph_picker("diagram-mermaid-select-element", selected.map_or("Selection: None".into(), GraphElement::label),
                 rows, receipt, None, locked, cx))
     }
@@ -334,6 +349,13 @@ impl DiagramStudio {
                                         {
                                             let current = match end { EdgeEnd::From => from, EdgeEnd::To => to };
                                             if *current == expected { *current = node; }
+                                        }
+                                    }
+                                    GraphChoice::Direction { expected, choice } => {
+                                        if let Some((_, graph)) = studio.native_graph()
+                                            && let Some(operation) = direction_operation(graph.direction, expected, choice)
+                                        {
+                                            studio.apply_mermaid_graph_transaction(&[operation], None, window, cx);
                                         }
                                     }
                                 }
@@ -529,10 +551,50 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiagramDocumentController, GraphElement, GraphOperation, MermaidColor, NodeShape, NodeValues,
-        default_edge_operation, edge_operations, new_group_operation, next_mermaid_node, node_placement_center,
+        DIRECTIONS, DiagramDocumentController, FlowDirection, GraphElement, GraphOperation, MermaidColor,
+        NodeShape, NodeValues, default_edge_operation, direction_operation, edge_operations, new_group_operation,
+        next_mermaid_node, node_placement_center,
     };
     use multi_launcher::diagram::{NodePosition, Position, ScenePoint};
+
+    #[test]
+    fn mermaid_direction_checks_current_choice_and_preserves_positions_and_history() {
+        assert_eq!(DIRECTIONS.map(FlowDirection::as_mermaid), ["TD", "TB", "LR", "RL", "BT"]);
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nA[\"First\"] --> B[\"Second\"]\n").unwrap();
+        let graph = document.session().unwrap().current_graph().unwrap();
+        let node_id = graph.nodes[0].id.clone();
+        document.apply_transaction(&[GraphOperation::MoveNodes {
+            positions: vec![NodePosition { id: node_id, position: Position::new(760., -240.).unwrap() }],
+        }]).unwrap();
+        let graph = document.session().unwrap().current_graph().unwrap();
+        let nodes = graph.nodes.clone();
+        let edges = graph.edges.clone();
+        let depth = document.session().unwrap().undo_depth();
+        let source = document.session().unwrap().draft().to_owned();
+        let mut current = graph.direction;
+        assert!(direction_operation(current, FlowDirection::TopDown, FlowDirection::BottomTop).is_none());
+        assert!(direction_operation(current, current, current).is_none());
+        assert_eq!(document.session().unwrap().undo_depth(), depth);
+        for direction in DIRECTIONS {
+            let operation = direction_operation(current, current, direction).unwrap();
+            assert!(document.apply_transaction(&[operation]).unwrap());
+            let session = document.session().unwrap();
+            let graph = session.current_graph().unwrap();
+            assert_eq!(graph.direction, direction);
+            assert_eq!(graph.nodes, nodes);
+            assert_eq!(graph.edges, edges);
+            assert!(session.draft().starts_with(&format!("flowchart {}\n", direction.as_mermaid())));
+            current = direction;
+        }
+        assert_eq!(document.session().unwrap().undo_depth(), depth + DIRECTIONS.len());
+        for _ in DIRECTIONS { assert!(document.undo().unwrap()); }
+        assert_eq!(document.session().unwrap().draft(), source);
+        for _ in DIRECTIONS { assert!(document.redo().unwrap()); }
+        let graph = document.session().unwrap().current_graph().unwrap();
+        assert_eq!(graph.direction, FlowDirection::BottomTop);
+        assert_eq!(graph.nodes, nodes);
+    }
 
     #[test]
     fn mermaid_auto_layout_updates_retained_preview_once_and_preserves_graph_ids() {

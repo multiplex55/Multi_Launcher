@@ -217,3 +217,7 @@ Mermaid Group Add and label editing preserve the stock ID and label. Native, vis
 ## Mermaid Auto Layout
 
 Mermaid Auto Layout uses the shared layout owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-auto-layout-and-gesture-browser-tab-switch)
+
+## Mermaid Direction
+
+Mermaid Direction preserves positions and selection. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-direction-and-gesture-timer-pauseresume)

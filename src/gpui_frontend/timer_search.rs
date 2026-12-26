@@ -97,6 +97,35 @@ impl SearchRow {
     pub(super) fn command(&self) -> TimerCommand {
         self.operation.command(self.id)
     }
+
+    /// Only an exact live Pause or Resume occurrence can enter the Gesture lane.
+    pub(super) fn gesture_occurrence(&self) -> Option<Occurrence> {
+        if !matches!(self.operation, Operation::Pause | Operation::Resume)
+            || self.action.args.is_some() || self.action.desc != "Timer" { return None; }
+        let occurrence = self.occurrence?;
+        (occurrence.id == self.id && occurrence.paused == self.operation.expected_paused()
+            && multi_launcher::commands::parse_action(&self.action).ok() == Some(Command::Timer(self.command())))
+            .then_some(occurrence)
+    }
+}
+
+fn gesture_published_row(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<SearchRow> {
+    if !enabled(plugins, caps) { return None; }
+    let selected = results.resolve_result(generation, 0, query)?;
+    if selected != *row { return None; }
+    let LauncherResultOrigin::TimerMutation(entry) = &selected.origin else { return None; };
+    if entry.action != selected.action || entry.gesture_occurrence().is_none() { return None; }
+    Some(entry.clone())
+}
+
+/// The session owns the occurrence check and the one-shot claim under its lock.
+pub(super) fn execute_gesture(entry: &SearchRow, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+    apply: impl FnOnce(Occurrence, &dyn Fn() -> bool, &dyn Fn() -> bool) -> anyhow::Result<bool>) -> anyhow::Result<()> {
+    let occurrence = entry.gesture_occurrence().ok_or_else(|| anyhow::anyhow!("Invalid Timer gesture"))?;
+    anyhow::ensure!(current(), "Timer gesture was superseded.");
+    anyhow::ensure!(apply(occurrence, current, claim)?, "Timer changed; choose the current result again.");
+    Ok(())
 }
 
 fn search_request(raw: &str) -> Option<(Operation, Option<u64>)> {
@@ -323,6 +352,15 @@ impl Retry {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_timer_mutation_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> Option<SearchRow> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer") { return None; }
+        let entry = gesture_published_row(&self.launcher_results, query, row, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())?;
+        self.timer_search_selection_current(&entry, query, generation, 0, cx).then_some(entry)
+    }
+
     fn project_timer_search_mutations(&self, query: &str) -> Projection {
         if !requires_owner(query)
             || self
@@ -505,6 +543,65 @@ mod tests {
         ));
         selected.action.label = "forged".into();
         assert!(!selection_is_current(&resume[0], &selected, &resume));
+    }
+
+    #[test]
+    fn gesture_requires_exact_first_live_pause_or_resume() {
+        use super::{gesture_published_row, LauncherResultOrigin, LauncherSearchResults};
+        let timers = [row(5, 3, TimerKind::Alarm, false), row(6, 4, TimerKind::Countdown, false)];
+        let entries = project("timer pause", &timers);
+        let selected = LauncherSearchResult { action: entries[0].action.clone(),
+            origin: LauncherResultOrigin::TimerMutation(entries[0].clone()), display_label: None, hide_description: false };
+        let other = LauncherSearchResult { action: entries[1].action.clone(),
+            origin: LauncherResultOrigin::TimerMutation(entries[1].clone()), display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        results.query = "timer pause".into();
+        results.generation = 4;
+        results.actions = vec![selected.clone(), other.clone()];
+        assert_eq!(gesture_published_row(&results, "timer pause", &selected, 4, None, None), Some(entries[0].clone()));
+        assert!(gesture_published_row(&results, "timer pause", &other, 4, None, None).is_none());
+        assert!(gesture_published_row(&results, "timer pause", &selected, 3, None, None).is_none());
+        assert!(gesture_published_row(&results, "timer resume", &selected, 4, None, None).is_none());
+        assert!(gesture_published_row(&results, "timer pause", &selected, 4, Some(&HashSet::new()), None).is_none());
+        let caps = HashMap::from([("timer".into(), vec!["completion_dialog".into()])]);
+        assert!(gesture_published_row(&results, "timer pause", &selected, 4, None, Some(&caps)).is_none());
+        for query in ["timer list", "timer cancel", "timer rm"] {
+            assert!(project(query, &timers).iter().all(|entry| entry.gesture_occurrence().is_none()));
+        }
+        let mut forged = entries[0].clone();
+        forged.action.action = "timer:resume:5".into();
+        assert!(forged.gesture_occurrence().is_none());
+        let missing = project("timer pause 99", &timers).remove(0);
+        assert!(missing.gesture_occurrence().is_none());
+    }
+
+    #[test]
+    fn gesture_timer_owner_checks_occurrence_and_claims_once() {
+        use std::cell::Cell;
+        let initial = row(5, 3, TimerKind::Alarm, false);
+        let store = Cell::new(super::Occurrence::from(&initial));
+        let live = Cell::new(true);
+        let claimed = Cell::new(false);
+        let invoke = |entry: &super::SearchRow| super::execute_gesture(entry, &|| live.get(), &|| !claimed.replace(true),
+            |expected, current, claim| {
+                anyhow::ensure!(store.get() == expected && current() && claim(), "stale timer");
+                store.set(super::Occurrence { generation: expected.generation + 1, paused: !expected.paused, ..expected });
+                Ok(true)
+            });
+        let pause = project("timer pause", std::slice::from_ref(&initial)).remove(0);
+        assert!(invoke(&pause).is_ok());
+        assert!(invoke(&pause).is_err());
+        let mut paused = initial.clone();
+        paused.generation += 1;
+        paused.paused = true;
+        let resume = project("timer resume", &[paused]).remove(0);
+        claimed.set(false);
+        live.set(false);
+        assert!(invoke(&resume).is_err());
+        assert!(!claimed.get());
+        live.set(true);
+        assert!(invoke(&resume).is_ok());
+        assert!(invoke(&resume).is_err());
     }
 
     #[::core::prelude::v1::test]

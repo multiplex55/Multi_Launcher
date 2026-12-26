@@ -313,9 +313,30 @@ impl CommandBus {
         preferences: LauncherRunPreferences,
         result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
-        if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_) | super::TimerCommand::Cancel(_))
-            || !matches!(source, ActivationSource::Click | ActivationSource::Enter
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter
                 | ActivationSource::RadialRelease | ActivationSource::RadialShortcut | ActivationSource::RadialHotstring)
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Timer Search action"));
+        }
+        self.complete_timer_search_mutation(command, action, source, preferences, result)
+    }
+
+    /// Settle only a checked Gesture Pause or Resume.
+    pub fn complete_checked_gesture_timer_mutation(
+        &self, command: super::TimerCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if source != ActivationSource::Gesture || !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_)) {
+            return Err(CommandError::new("launcher", "Invalid checked Timer Gesture"));
+        }
+        self.complete_timer_search_mutation(command, action, source, preferences, result)
+    }
+
+    fn complete_timer_search_mutation(
+        &self, command: super::TimerCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(command, super::TimerCommand::Pause(_) | super::TimerCommand::Resume(_) | super::TimerCommand::Cancel(_))
             || action.desc != "Timer" || action.args.is_some()
             || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))
         {
@@ -1353,6 +1374,26 @@ mod tests {
         }
         action.desc = "Stopwatch".into();
         assert!(complete(timer, &action, ActivationSource::Enter, Ok(())).is_err());
+    }
+
+    #[test]
+    fn checked_gesture_timer_mutation_preserves_policy_and_rejects_other_commands() {
+        use crate::commands::{ActivationSource, HistoryPolicy, LauncherRunPreferences, QueryPolicy, TimerCommand, VisibilityPolicy};
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        for (wire, command) in [("timer:pause:42", TimerCommand::Pause(42)), ("timer:resume:42", TimerCommand::Resume(42))] {
+            let action = crate::actions::Action { label: "Timer".into(), desc: "Timer".into(), action: wire.into(), args: None };
+            let outcome = CommandBus.complete_checked_gesture_timer_mutation(command.clone(), &action, ActivationSource::Gesture, preferences, Ok(())).unwrap();
+            assert_eq!(outcome.history, HistoryPolicy::Record);
+            assert_eq!(outcome.query, QueryPolicy::Set(String::new()));
+            assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+            assert!(outcome.search && outcome.invalidate_results);
+            assert!(CommandBus.complete_checked_gesture_timer_mutation(command, &action, ActivationSource::Enter, preferences, Ok(())).is_err());
+        }
+        let cancel = crate::actions::Action { label: "Cancel".into(), desc: "Timer".into(), action: "timer:cancel:42".into(), args: None };
+        assert!(CommandBus.complete_checked_gesture_timer_mutation(TimerCommand::Cancel(42), &cancel, ActivationSource::Gesture, preferences, Ok(())).is_err());
+        let pause = crate::actions::Action { action: "timer:pause:42".into(), ..cancel };
+        assert!(CommandBus.complete_checked_gesture_timer_mutation(TimerCommand::Pause(43), &pause, ActivationSource::Gesture, preferences, Ok(())).is_err());
+        assert!(CommandBus.complete_checked_gesture_timer_mutation(TimerCommand::Pause(42), &pause, ActivationSource::Gesture, preferences, Err(anyhow::anyhow!("revoked"))).is_err());
     }
 
     #[test]
