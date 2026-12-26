@@ -237,6 +237,8 @@ pub(super) enum DedicatedResetHost {
     Xml,
     CalculationPad,
     FilePreview,
+    GestureBinding,
+    GesturePicker,
 }
 
 impl DedicatedResetHost {
@@ -246,14 +248,88 @@ impl DedicatedResetHost {
             Self::Xml => "xml-toolkit",
             Self::CalculationPad => "calculation-pad",
             Self::FilePreview => "file-preview",
+            Self::GestureBinding => "gesture-binding-editor",
+            Self::GesturePicker => "gesture-settings-window-picker",
         }
     }
+}
+
+#[derive(Clone)]
+enum GestureChildIdentity {
+    Binding(EntityId, Arc<AtomicBool>),
+    Picker(u64, Arc<AtomicU64>),
+}
+
+impl GestureChildIdentity {
+    fn matches_current(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::Binding(a, lease), Self::Binding(b, other)) => {
+                a == b && Arc::ptr_eq(lease, other) && lease.load(Ordering::Acquire)
+            }
+            // Activation changes with focus. The epoch and activation owner identify the live picker.
+            (Self::Picker(a, lease), Self::Picker(b, other)) => a == b && Arc::ptr_eq(lease, other),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureChildResetReceipt {
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) window: AnyWindowHandle,
+    pub(super) native: NativeWindow,
+    identity: GestureChildIdentity,
+    client: (f32, f32),
+    minimum: (f32, f32),
+}
+
+impl GestureChildResetReceipt {
+    pub(super) fn binding(
+        mount: utility_mount::MountReceipt, window: AnyWindowHandle, native: NativeWindow,
+        child: EntityId, lease: Arc<AtomicBool>, client: (f32, f32), minimum: (f32, f32),
+    ) -> Self {
+        Self { mount, window, native, identity: GestureChildIdentity::Binding(child, lease), client, minimum }
+    }
+
+    pub(super) fn picker(
+        mount: utility_mount::MountReceipt, window: AnyWindowHandle, native: NativeWindow,
+        epoch: u64, activation: Arc<AtomicU64>, client: (f32, f32), minimum: (f32, f32),
+    ) -> Self {
+        Self { mount, window, native, identity: GestureChildIdentity::Picker(epoch, activation), client, minimum }
+    }
+
+    fn matches_current(&self, current: &Self) -> bool {
+        if !self.mount.is_current() || !self.mount.matches(&current.mount)
+            || self.window.window_id() != current.window.window_id() || self.native != current.native
+        { return false; }
+        self.identity.matches_current(&current.identity)
+    }
+}
+
+pub(super) struct GestureChildGeometryDrain {
+    pub(super) sample: Option<(UtilityNativeGeometrySample, Option<PreferredWindowSize>)>,
+    pub(super) native: NativeWindow,
+    pub(super) client: (f32, f32),
+    pub(super) pending_reset: Option<UtilitySizeRevision>,
+}
+
+pub(super) fn drain_gesture_child_geometry(
+    geometry: &mut Option<ShellGeometry>, client: (f32, f32), detach: bool,
+) -> Option<GestureChildGeometryDrain> {
+    let live = geometry.as_mut()?;
+    let drain = GestureChildGeometryDrain {
+        sample: live.take(), native: live.native, client,
+        pending_reset: if detach { None } else { live.take_ready_reset() },
+    };
+    if detach { geometry.take(); }
+    Some(drain)
 }
 
 struct DedicatedResetOwner {
     geometry: HostedResetOwner,
     calculation_pad: Option<calculation_pad_host::HostReceipt>,
     preview: Option<super::file_search::PreviewResetReceipt>,
+    gesture_child: Option<GestureChildResetReceipt>,
 }
 
 impl DedicatedResetOwner {
@@ -264,6 +340,11 @@ impl DedicatedResetOwner {
             || self.geometry.native != current.geometry.native
         { return false; }
         match (&self.preview, &current.preview) {
+            (Some(issued), Some(current)) if issued.matches_current(current) => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        match (&self.gesture_child, &current.gesture_child) {
             (Some(issued), Some(current)) if issued.matches_current(current) => {}
             (None, None) => {}
             _ => return false,
@@ -3568,6 +3649,14 @@ impl RootWindow {
                 self.schedule_dedicated_native_reset(DedicatedResetHost::FilePreview, revision, cx);
                 return;
             }
+            "gesture-binding-editor" => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::GestureBinding, revision, cx);
+                return;
+            }
+            "gesture-settings-window-picker" => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::GesturePicker, revision, cx);
+                return;
+            }
             _ => {}
         }
         // Each route uses the same type that opened the shell. Hosts with
@@ -3620,6 +3709,7 @@ impl RootWindow {
                     geometry: HostedResetOwner { mount: receipt.mount().clone(), window: host.window, native: host.native },
                     calculation_pad: None,
                     preview: None,
+                    gesture_child: None,
                 })
             }
             DedicatedResetHost::Xml => {
@@ -3633,6 +3723,7 @@ impl RootWindow {
                     geometry: HostedResetOwner { mount, window: popup.window, native: popup.native? },
                     calculation_pad: None,
                     preview: None,
+                    gesture_child: None,
                 })
             }
             DedicatedResetHost::CalculationPad => {
@@ -3649,6 +3740,7 @@ impl RootWindow {
                     geometry: HostedResetOwner { mount: geometry.receipt.clone(), window: host.window, native: host.native },
                     calculation_pad: Some(receipt),
                     preview: None,
+                    gesture_child: None,
                 })
             }
             DedicatedResetHost::FilePreview => {
@@ -3657,6 +3749,18 @@ impl RootWindow {
                     geometry: HostedResetOwner { mount: receipt.load().clone(), window: receipt.window, native: receipt.native },
                     calculation_pad: None,
                     preview: Some(receipt),
+                    gesture_child: None,
+                })
+            }
+            DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
+                let receipt = if matches!(kind, DedicatedResetHost::GestureBinding) {
+                    self.gesture_editor.as_ref()?.read(cx).binding_reset_receipt(self, cx)?
+                } else {
+                    self.gesture_settings.as_ref()?.read(cx).picker_reset_receipt(self)?
+                };
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner { mount: receipt.mount.clone(), window: receipt.window, native: receipt.native },
+                    calculation_pad: None, preview: None, gesture_child: Some(receipt),
                 })
             }
         }
@@ -3667,7 +3771,7 @@ impl RootWindow {
             DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
             DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
             DedicatedResetHost::CalculationPad => self.calculation_pad_native_host.get_mut()?.geometry.as_mut(),
-            DedicatedResetHost::FilePreview => None,
+            DedicatedResetHost::FilePreview | DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => None,
         }
     }
 
@@ -3677,6 +3781,12 @@ impl RootWindow {
         match kind {
             DedicatedResetHost::FilePreview => {
                 self.file_search.clone()?.update(cx, |view, _| view.with_preview_geometry(f))
+            }
+            DedicatedResetHost::GestureBinding => {
+                self.gesture_editor.clone()?.update(cx, |view, cx| view.with_binding_reset_geometry(cx, f))
+            }
+            DedicatedResetHost::GesturePicker => {
+                self.gesture_settings.clone()?.update(cx, |view, _| view.with_picker_reset_geometry(f))
             }
             _ => self.dedicated_reset_geometry_mut(kind).map(f),
         }
@@ -3704,6 +3814,10 @@ impl RootWindow {
                 super::file_search::PREVIEW_CLIENT_SIZE,
                 (super::file_search::PREVIEW_MINIMUM.0 as f32, super::file_search::PREVIEW_MINIMUM.1 as f32),
             ),
+            DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
+                let child = owner.gesture_child.as_ref()?;
+                (child.client, child.minimum)
+            }
         };
         let target = checked_geometry_target(owner.geometry.native)?;
         let geometry_current = self.with_dedicated_reset_geometry(kind, cx, |geometry| {
@@ -3723,6 +3837,9 @@ impl RootWindow {
             DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
             DedicatedResetHost::CalculationPad => self.drain_calculation_pad_native_geometry(cx, false),
             DedicatedResetHost::FilePreview => self.drain_file_preview_geometry(cx, false),
+            DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
+                self.drain_gesture_child_reset_geometry(kind, cx, false);
+            }
         }
         let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = store.is_current_accepted_native_reset(key, revision);
@@ -3772,6 +3889,9 @@ impl RootWindow {
                                     Some(format!("Could not reset File Preview window size: {error}")), cx,
                                 ));
                             }
+                        }
+                        DedicatedResetHost::GestureBinding | DedicatedResetHost::GesturePicker => {
+                            tracing::warn!(%error, "could not reset Gesture child window size");
                         }
                     }
                 }
@@ -4469,6 +4589,43 @@ impl RootWindow {
     pub(super) fn drain_quick_notes_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::quick_notes::QuickNotesView>(cx, detach);
     }
+    fn drain_gesture_child_reset_geometry(&mut self, kind: DedicatedResetHost, cx: &mut Context<Self>, detach: bool) {
+        let drain = match kind {
+            DedicatedResetHost::GestureBinding => self.gesture_editor.clone().and_then(|view| {
+                view.update(cx, |view, cx| view.drain_binding_geometry(detach, cx))
+            }),
+            DedicatedResetHost::GesturePicker => self.gesture_settings.clone().and_then(|view| {
+                view.update(cx, |view, _| view.drain_picker_geometry(detach))
+            }),
+            _ => None,
+        };
+        let Some(drain) = drain else { return; };
+        if let Some((sample, factory)) = drain.sample && let Ok(key) = UtilityToolKey::parse(kind.key()) {
+            let result = {
+                let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let factory = if store.native_reset_size_is_current(key) {
+                    reset_factory_outer_size(drain.native, drain.client)
+                } else {
+                    store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+                };
+                store.observe_native_geometry(key, sample, factory)
+            };
+            match result {
+                Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+                Err(error) => tracing::warn!(%error, "could not save Gesture child window geometry"),
+                Ok(None) => {}
+            }
+        }
+        if let Some(revision) = drain.pending_reset {
+            self.schedule_dedicated_native_reset(kind, revision, cx);
+        }
+    }
+
+    pub(super) fn drain_gesture_children_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_gesture_child_reset_geometry(DedicatedResetHost::GestureBinding, cx, detach);
+        self.drain_gesture_child_reset_geometry(DedicatedResetHost::GesturePicker, cx, detach);
+    }
+
     pub(super) fn drain_gesture_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::gesture_editor::GestureEditor>(cx, detach);
     }
@@ -5966,6 +6123,26 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn gesture_child_reset_identity_requires_exact_live_owner() {
+        use super::{Arc, AtomicBool, AtomicU64, EntityId, GestureChildIdentity as Identity, Ordering};
+        let lease = Arc::new(AtomicBool::new(true));
+        let binding = Identity::Binding(EntityId::from(3), lease.clone());
+        assert!(binding.matches_current(&Identity::Binding(EntityId::from(3), lease.clone())));
+        assert!(!binding.matches_current(&Identity::Binding(EntityId::from(4), lease.clone())));
+        assert!(!binding.matches_current(&Identity::Binding(EntityId::from(3), Arc::new(AtomicBool::new(true)))));
+        lease.store(false, Ordering::Release);
+        assert!(!binding.matches_current(&binding));
+
+        let activation = Arc::new(AtomicU64::new(1));
+        let picker = Identity::Picker(7, activation.clone());
+        activation.fetch_add(1, Ordering::AcqRel);
+        assert!(picker.matches_current(&Identity::Picker(7, activation.clone())));
+        assert!(!picker.matches_current(&Identity::Picker(8, activation.clone())));
+        assert!(!picker.matches_current(&Identity::Picker(7, Arc::new(AtomicU64::new(2)))));
+        assert!(!picker.matches_current(&binding));
+    }
+
     #[::core::prelude::v1::test]
     fn deferred_native_reset_waits_for_gesture_end_and_is_taken_once() {
         use super::{take_ready_hosted_reset, UtilitySizeRevision};

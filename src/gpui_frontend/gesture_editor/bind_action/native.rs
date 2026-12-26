@@ -14,7 +14,7 @@ pub(super) struct NativeHost {
     pub(super) window: AnyWindowHandle,
     pub(super) native: NativeWindow,
     pub(super) lease: Arc<AtomicBool>,
-    geometry: Option<ShellGeometry>,
+    pub(super) geometry: Option<ShellGeometry>,
     _closed: Subscription,
 }
 
@@ -44,8 +44,8 @@ struct Transfer {
 }
 
 impl BindAction {
-    fn geometry_root(&self, cx: &App) -> Option<Entity<RootWindow>> {
-        self.manager.upgrade()?.read(cx).root.upgrade()
+    fn geometry_root(&self, _cx: &App) -> Option<Entity<RootWindow>> {
+        self.root.upgrade()
     }
 
     fn place_native(&self, native: NativeWindow, cx: &App) -> Result<(), String> {
@@ -82,15 +82,21 @@ impl BindAction {
     }
 
     fn save_native_geometry(&self, host: &NativeHost, cx: &mut Context<Self>) {
-        if self.parent_native(cx).is_none() || !native_window_is_valid(host.native) {
+        if !self.mount.is_current() || !host.lease.load(Ordering::Acquire) || !native_window_is_valid(host.native) {
             return;
         }
         let Some((sample, factory)) = host.geometry.as_ref().and_then(ShellGeometry::take) else { return; };
-        let Some(root) = self.geometry_root(cx) else { return; };
+        let root = self.root.clone();
+        let native = host.native;
         let Ok(key) = UtilityToolKey::parse(GEOMETRY_KEY) else { return; };
-        root.update(cx, |root, cx| {
+        cx.spawn(async move |_, cx| {
+          let _ = root.update(cx, |root, cx| {
             let mut store = root.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let factory = if store.effective_native_geometry(key).is_none() { factory } else { None };
+            let factory = if store.native_reset_size_is_current(key) {
+                crate::gpui_frontend::utility_host::reset_factory_outer_size(native, (DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+            };
             let result = store.observe_native_geometry(key, sample, factory);
             drop(store);
             match result {
@@ -98,7 +104,8 @@ impl BindAction {
                 Err(error) => tracing::warn!(%error, "could not save Bind action window geometry"),
                 Ok(None) => {}
             }
-        });
+          });
+        }).detach();
     }
 
     fn parent_native(&self, cx: &Context<Self>) -> Option<NativeWindow> {

@@ -64,6 +64,7 @@ struct Drag {
 
 pub(super) struct BindAction {
     manager: WeakEntity<GestureEditor>,
+    root: WeakEntity<RootWindow>,
     pub(super) mount: utility_mount::MountReceipt,
     index: usize,
     expected: GestureEntry,
@@ -88,6 +89,32 @@ pub(super) struct BindAction {
 }
 
 impl BindAction {
+    pub(super) fn native_reset_receipt(
+        &self, child: EntityId, parent_mount: &utility_mount::MountReceipt,
+        parent_window: WindowId, parent_native: NativeWindow,
+    ) -> Option<utility_host::GestureChildResetReceipt> {
+        let host = self.native.as_ref()?;
+        let geometry = host.geometry.as_ref()?;
+        if self.pending.is_some() || !self.mount.is_current() || !self.mount.matches(parent_mount)
+            || self.parent.window_id() != parent_window || host.window.window_id() == parent_window
+            || host.native == parent_native || geometry.native != host.native
+            || !geometry.receipt.matches(&self.mount) || !host.lease.load(Ordering::Acquire)
+            || !native_window_is_valid(host.native)
+        { return None; }
+        Some(utility_host::GestureChildResetReceipt::binding(
+            self.mount.clone(), host.window, host.native, child, host.lease.clone(),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT), (MIN_WIDTH, MIN_HEIGHT),
+        ))
+    }
+
+    pub(super) fn with_native_reset_geometry<R>(&mut self, f: impl FnOnce(&mut utility_host::ShellGeometry) -> R) -> Option<R> {
+        self.native.as_mut()?.geometry.as_mut().map(f)
+    }
+
+    pub(super) fn drain_native_geometry(&mut self, detach: bool) -> Option<utility_host::GestureChildGeometryDrain> {
+        utility_host::drain_gesture_child_geometry(&mut self.native.as_mut()?.geometry, (DEFAULT_WIDTH, DEFAULT_HEIGHT), detach)
+    }
+
     fn move_pointer(&mut self, position: Point<Pixels>, available: AppliedWindowSize, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else { return; };
         let delta = position - drag.origin;
@@ -176,6 +203,7 @@ impl BindAction {
         };
         let view = Self {
             manager,
+            root: root.clone(),
             mount,
             index,
             expected,

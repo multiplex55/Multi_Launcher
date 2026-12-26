@@ -1,5 +1,15 @@
 # Validation log
 
+## Gesture Bind Action and Settings window picker live reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gesture_editor) | test(gesture_settings) | test(utility_host)'`
+
+Elevated run `3797fe42-a9e2-454e-9159-b68284ba8ee2` passed 48/48, with 2776 skipped, exit 0. Build took 3m54s and tests took 2.511s. Log `gpui-gesture-child-native-size-reset-verification.log`.
+
+Reset binds exact lease/epoch, parent and current native host. Factory and minimum sizes, form/focus and unchanged drag through root wake are covered. No live GPUI geometry owner was found for gesture-ignore-window-picker. Native, visual and formal acceptance and other native owners remain pending.
+
+
+
 ## File Preview live native reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(file_search) | test(utility_host)'`

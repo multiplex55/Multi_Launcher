@@ -158,3 +158,7 @@ Calculation Pad reset binds the exact current host with separate editor and obse
 ## File Preview live native reset
 
 File Preview reset binds the exact parent, child, current load and host receipt. Both creation paths use 860 × 620 with minimum 320 × 240. Stale transitions and active gesture, position and size precedence are covered by the repair. Focused verification passed 124/124. Native, visual and formal acceptance and other native owners remain pending. [Verification](../VALIDATION_LOG.md#file-preview-live-native-reset)
+
+## Gesture Bind Action and Settings window picker live reset
+
+Gesture Bind Action and the Gesture Settings window picker bind exact lease/epoch, parent and current native host. Reset uses existing factory and minimum sizes, preserves form and focus, and retains unchanged drag through root wake. No live GPUI geometry owner was found for gesture-ignore-window-picker. Separate ignore picker and other native owners remain pending. Focused verification passed 48/48. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#gesture-bind-action-and-settings-window-picker-live-reset)

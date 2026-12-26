@@ -10740,6 +10740,7 @@ impl RootWindow {
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
+        self.drain_gesture_children_geometry(cx, false);
         self.drain_gesture_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
@@ -11683,6 +11684,7 @@ impl RootWindow {
         self.drain_settings_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
+        self.drain_gesture_children_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
         self.drain_plugin_editor_geometry(cx, true);
@@ -19348,6 +19350,7 @@ impl RootWindow {
         self.drain_hash_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
+        self.drain_gesture_children_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
         self.drain_plugin_editor_geometry(cx, true);
@@ -24247,6 +24250,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_snippets_geometry(cx, true);
                     root.drain_quick_notes_geometry(cx, true);
                     root.drain_timer_geometry(cx, true);
+                    root.drain_gesture_children_geometry(cx, true);
                     root.drain_gesture_geometry(cx, true);
                     root.drain_gesture_settings_geometry(cx, true);
                     root.drain_plugin_editor_geometry(cx, true);
@@ -25548,6 +25552,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_settings_native_geometry(cx, true);
                         root.drain_quick_notes_geometry(cx, true);
                         root.drain_timer_geometry(cx, true);
+                        root.drain_gesture_children_geometry(cx, true);
                         root.drain_gesture_geometry(cx, true);
                         root.drain_gesture_settings_geometry(cx, true);
                         root.drain_plugin_editor_geometry(cx, true);
@@ -25574,6 +25579,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
+                        root.drain_gesture_children_geometry(cx, false);
                         root.drain_gesture_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);

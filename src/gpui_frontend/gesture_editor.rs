@@ -316,6 +316,29 @@ pub(super) struct GestureEditor {
 }
 
 impl GestureEditor {
+    pub(super) fn binding_reset_receipt(
+        &self, root: &RootWindow, cx: &App,
+    ) -> Option<utility_host::GestureChildResetReceipt> {
+        let native = self.host_native?;
+        if !self.open || self.rehosting || self.transition.is_some() || self.lost_host.is_some()
+            || !self.mount.is_current() || !native_window_is_valid(native) || !self.host_is_tracked(root, native)
+        { return None; }
+        let child = self.binding_child.as_ref()?;
+        child.read(cx).native_reset_receipt(child.entity_id(), &self.mount, self.host.window_id(), native)
+    }
+
+    pub(super) fn with_binding_reset_geometry<R>(
+        &self, cx: &mut Context<Self>, f: impl FnOnce(&mut utility_host::ShellGeometry) -> R,
+    ) -> Option<R> {
+        self.binding_child.as_ref()?.update(cx, |child, _| child.with_native_reset_geometry(f))
+    }
+
+    pub(super) fn drain_binding_geometry(
+        &self, detach: bool, cx: &mut Context<Self>,
+    ) -> Option<utility_host::GestureChildGeometryDrain> {
+        self.binding_child.as_ref()?.update(cx, |child, _| child.drain_native_geometry(detach))
+    }
+
     pub(super) fn revoke_token_copy(&mut self) {
         if let Some(lease) = self.token_copy.take() { lease.store(false, Ordering::Release); }
         self.token_copy_guard = None;

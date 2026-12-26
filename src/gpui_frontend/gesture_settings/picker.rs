@@ -85,6 +85,37 @@ impl Picker {
 }
 
 impl GestureSettingsEditor {
+    pub(in crate::gpui_frontend) fn picker_reset_receipt(
+        &self, root: &RootWindow,
+    ) -> Option<utility_host::GestureChildResetReceipt> {
+        let parent_native = self.native?;
+        let picker = self.picker.as_ref()?;
+        let host = picker.native.as_ref()?;
+        let geometry = host.geometry.as_ref()?;
+        if !self.mounted(self.host.window_id(), self.popout) || self.rehosting || self.transition.is_some()
+            || !native_window_is_valid(parent_native) || !self.tracked_host(root, self.host.window_id(), parent_native, self.popout)
+            || (!self.popout && !root.floating_workspace.is_mounted(FLOATING_KEY, self.floating_mount()))
+            || picker.opening || !picker.owns(picker.epoch, &self.mount)
+            || host.host.window_id() == self.host.window_id() || host.native == parent_native
+            || !native_window_is_valid(host.native) || geometry.native != host.native
+            || !geometry.receipt.is_current() || !geometry.receipt.matches(&self.mount)
+        { return None; }
+        Some(utility_host::GestureChildResetReceipt::picker(
+            self.mount.clone(), host.host, host.native, picker.epoch, host.activation.clone(),
+            PICKER_SIZE, (PICKER_MINIMUM.0 as f32, PICKER_MINIMUM.1 as f32),
+        ))
+    }
+
+    pub(in crate::gpui_frontend) fn with_picker_reset_geometry<R>(
+        &mut self, f: impl FnOnce(&mut utility_host::ShellGeometry) -> R,
+    ) -> Option<R> {
+        self.picker.as_mut()?.native.as_mut()?.geometry.as_mut().map(f)
+    }
+
+    pub(in crate::gpui_frontend) fn drain_picker_geometry(&mut self, detach: bool) -> Option<utility_host::GestureChildGeometryDrain> {
+        utility_host::drain_gesture_child_geometry(&mut self.picker.as_mut()?.native.as_mut()?.geometry, PICKER_SIZE, detach)
+    }
+
     pub(super) fn visible_picker_for_parent(&self, root: &RootWindow) -> Option<NativeWindow> {
         let picker = self.picker.as_ref()?;
         let parent = self.native?;
@@ -265,6 +296,7 @@ impl GestureSettingsEditor {
             return;
         };
         let sequence = state.hash_geometry_sequence.clone();
+        let wake = state.hash_wake_signal.clone();
         let saved_geometry = {
             let mut store = state
                 .utility_size_store
@@ -395,7 +427,7 @@ impl GestureSettingsEditor {
                     key,
                     mount.clone(),
                     sequence,
-                    Arc::new(HashWakeSignal::default()),
+                    wake,
                 )
                 .map_err(|error| tracing::warn!(%error, "could not observe window picker geometry"))
                 .ok()
@@ -566,8 +598,9 @@ impl GestureSettingsEditor {
     }
 
     fn persist_picker_geometry(&self, popup: Option<&NativePicker>, cx: &mut Context<Self>) {
-        let Some((sample, factory)) = popup
-            .and_then(|popup| popup.geometry.as_ref())
+        let Some(popup) = popup else { return; };
+        let native = popup.native;
+        let Some((sample, factory)) = popup.geometry.as_ref()
             .and_then(utility_host::ShellGeometry::take)
         else {
             return;
@@ -583,11 +616,11 @@ impl GestureSettingsEditor {
                         .utility_size_store
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let factory = store
-                        .effective_native_geometry(key)
-                        .is_none()
-                        .then_some(factory)
-                        .flatten();
+                    let factory = if store.native_reset_size_is_current(key) {
+                        utility_host::reset_factory_outer_size(native, PICKER_SIZE)
+                    } else {
+                        store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+                    };
                     store.observe_native_geometry(key, sample, factory)
                 };
                 match result {

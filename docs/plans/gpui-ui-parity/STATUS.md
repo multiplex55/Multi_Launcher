@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Gesture Bind Action and Settings window picker live reset
+
+Gesture Bind Action and the Gesture Settings window picker bind exact lease/epoch, parent and current native host. Reset uses existing factory and minimum sizes, preserves form and focus, and retains unchanged drag through root wake. Separate ignore picker, native acceptance and other owners remain pending. Focused verification remains pending.
+
 ## File Preview live native reset
 
 File Preview reset binds the exact parent, child, current load and host receipt. Both creation paths use 860 × 620 with minimum 320 × 240. Stale transitions and active gesture, position and size precedence are covered by the repair. Focused verification passed 124/124. Native, visual and formal acceptance and other native owners remain pending.
@@ -1061,4 +1065,4 @@ P0.18 Gesture Query ExecuteFirst covers exact rank-zero direct Folder, Bookmark 
 
 G17 template Save As binds the exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership.
 
-P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify) [Verification](VALIDATION_LOG.md#utility-window-sizes-settings) [Verification](VALIDATION_LOG.md#clipboard-modify-and-calendar-native-reset-routing) [Verification](VALIDATION_LOG.md#settings-and-xml-dedicated-native-reset) [Verification](VALIDATION_LOG.md#calculation-pad-dedicated-native-reset) [Verification](VALIDATION_LOG.md#file-preview-live-native-reset)
+P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify) [Verification](VALIDATION_LOG.md#utility-window-sizes-settings) [Verification](VALIDATION_LOG.md#clipboard-modify-and-calendar-native-reset-routing) [Verification](VALIDATION_LOG.md#settings-and-xml-dedicated-native-reset) [Verification](VALIDATION_LOG.md#calculation-pad-dedicated-native-reset) [Verification](VALIDATION_LOG.md#file-preview-live-native-reset) [Verification](VALIDATION_LOG.md#gesture-bind-action-and-settings-window-picker-live-reset)
