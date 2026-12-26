@@ -218,3 +218,7 @@ Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. No explicit
 ## Calculation Pad Gesture Open
 
 Exact Calculation Pad Gesture Open uses retained editor and recovery authority. Focused verification covers warm focus and rollback when settlement fails. No evaluation or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#calculation-pad-exact-gesture-open)
+
+## Quick Notes Gesture Open
+
+Exact bare note and notes Gesture Open retains filter and draft through checked cold and warm admission. No write or clipboard effect is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)

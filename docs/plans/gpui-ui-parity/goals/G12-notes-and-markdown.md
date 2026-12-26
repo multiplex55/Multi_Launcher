@@ -76,3 +76,7 @@ Notes Recent uses the shared watched note projection with stock count, snippet a
 ## Notes membership checkpoint
 
 P0.09/P0.14 fences Notes Search and radial activation during checked membership changes. Live or busy editors, Quick Notes and graph surfaces, pending operations and dirty Notes settings prevent conflicting changes. Retained drafts and shared watched notes remain intact. Omni inclusion remains independent after settlement. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## Quick Notes exact Gesture Open
+
+Exact bare note and notes Gesture Open retains the filter and draft through checked cold and warm admission. No write or clipboard effect is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)

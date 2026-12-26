@@ -1,5 +1,15 @@
 # Validation log
 
+## Quick Notes exact Gesture Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(quick_notes) | test(gesture_query) | test(utility_host) | test(search_providers)'`
+
+Initial runs passed 119 and 120 tests. Corrections included E0061 compatibility wrappers and identical-wake generation handling. Elevated run `5509668e-007f-4895-9dec-62bb137e6c36` passed 121/121, with 12374 skipped, exit 0. Build took 2m46s and tests took 14.204s. Log `gpui-gesture-quick-notes-open-wake-reverification.log`.
+
+Exact note and notes Gesture Open retains filter and draft with checked cold and warm admission. No write or clipboard effects were requested. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Calculation Pad exact Gesture Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(gesture_query) | test(calculation_pad_host) | test(calculation_pad_recovery) | test(calculation_pad::tests) | test(calculator_search)'`

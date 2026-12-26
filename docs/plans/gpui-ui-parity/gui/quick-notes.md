@@ -40,3 +40,7 @@ Browse now includes **Open externally**, **Copy link**, and **Copy slug** in sto
 ### Membership transition
 
 An open or rehosting Quick Notes surface blocks a Notes membership change. Pending transitions fence new opens and retire old receipts while retaining drafts and shared note data. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## Quick Notes Gesture Open
+
+Exact bare note and notes Gesture Open retains filter and draft. Cold and warm admission are checked without write or clipboard effects. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)

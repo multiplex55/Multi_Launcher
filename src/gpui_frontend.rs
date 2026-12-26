@@ -3636,6 +3636,22 @@ impl LauncherSearchResults {
         self.page_jump = page_jump;
     }
 
+    fn replace_from_notes_wake(
+        &mut self,
+        query: String,
+        actions: Vec<LauncherSearchResult>,
+        layout: ResolvedQueryResultsLayout,
+        page_jump: usize,
+    ) {
+        // A Notes owner wake can republish the same visible projection while
+        // a Quick Notes open is waiting for its first snapshot.
+        if self.query == query && self.actions == actions && self.layout == layout && self.page_jump == page_jump {
+            self.selected = None;
+        } else {
+            self.replace(query, actions, layout, page_jump);
+        }
+    }
+
     #[cfg(test)]
     fn replace_test_actions(
         &mut self,
@@ -13028,6 +13044,10 @@ impl RootWindow {
         self.refresh_launcher_results_inner(query, false, true, cx);
     }
 
+    fn refresh_launcher_results_for_notes_wake(&mut self, query: String, cx: &mut Context<Self>) {
+        self.refresh_launcher_results_with_notes_wake(query, false, false, true, cx);
+    }
+
     fn start_relationship_search<P: Send + 'static>(
         &mut self,
         project: impl FnOnce() -> Option<P> + Send + 'static,
@@ -13107,7 +13127,13 @@ impl RootWindow {
         }).detach();
     }
 
-    fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
+    fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool,
+        cx: &mut Context<Self>) -> bool {
+        self.refresh_launcher_results_with_notes_wake(query, scroll_to_search, preserve_entered_omni, false, cx)
+    }
+
+    fn refresh_launcher_results_with_notes_wake(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool,
+        preserve_identical_notes_wake: bool, cx: &mut Context<Self>) -> bool {
         self.retire_dashboard_pending_quick_tool();
         self.project_network(&query, cx);
         self.project_layout_preview(&query, cx);
@@ -13155,7 +13181,7 @@ impl RootWindow {
             return false;
         }
         if query.trim().is_empty() {
-            self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search, cx);
+            self.publish_launcher_provider_results_with_notes_wake(query, Vec::new(), scroll_to_search, preserve_identical_notes_wake, cx);
             return true;
         }
         let missing_enabled = missing_search::query_is_missing(&query) && {
@@ -13248,11 +13274,17 @@ impl RootWindow {
             self.start_pending_calculator_search(cx);
             return false;
         }
-        self.publish_launcher_provider_results(query, raw_provider_actions, scroll_to_search, cx);
+        self.publish_launcher_provider_results_with_notes_wake(query, raw_provider_actions, scroll_to_search, preserve_identical_notes_wake, cx);
         !missing_enabled
     }
 
-    fn publish_launcher_provider_results(&mut self, query: String, mut raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool, cx: &mut Context<Self>) {
+    fn publish_launcher_provider_results(&mut self, query: String, raw_provider_actions: Vec<(String, Action)>,
+        scroll_to_search: bool, cx: &mut Context<Self>) {
+        self.publish_launcher_provider_results_with_notes_wake(query, raw_provider_actions, scroll_to_search, false, cx);
+    }
+
+    fn publish_launcher_provider_results_with_notes_wake(&mut self, query: String, mut raw_provider_actions: Vec<(String, Action)>,
+        scroll_to_search: bool, preserve_identical_notes_wake: bool, cx: &mut Context<Self>) {
         self.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
@@ -13499,8 +13531,11 @@ impl RootWindow {
             decorate_folder_descriptions(&mut actions, layout.grid, show_full_path, &aliases);
         }
         let ocr_selection = self.retained_ocr_selection(&query, &actions);
-        self.launcher_results
-            .replace(query.clone(), actions, layout, self.search_catalog.page_jump);
+        if preserve_identical_notes_wake {
+            self.launcher_results.replace_from_notes_wake(query.clone(), actions, layout, self.search_catalog.page_jump);
+        } else {
+            self.launcher_results.replace(query.clone(), actions, layout, self.search_catalog.page_jump);
+        }
         self.arm_stopwatch_search_refresh(&query, &stopwatch_rows, cx);
         if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
         self.screen_draw_host.observe_search_publication(self.launcher_results.generation);

@@ -110,6 +110,26 @@ pub(super) fn current_provider(
         .any(|(name, row)| name == "notes" && row == *action)
 }
 
+fn gesture_quick_notes_row_current(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    results.resolve_result(generation, 0, query).is_some_and(|first| first == *row
+        && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "notes")
+        && current_provider(query, &first.action, enabled, caps))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NotesOwnerReadiness { Ready, Pending, Failed }
+
+fn notes_owner_readiness(ready: bool, started: bool) -> NotesOwnerReadiness {
+    if ready { NotesOwnerReadiness::Ready }
+    else if started { NotesOwnerReadiness::Pending }
+    else { NotesOwnerReadiness::Failed }
+}
+
+fn gesture_owns_notes_mount(owned: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
+    owned.is_current() && owned.matches(current)
+}
+
 #[derive(Clone)]
 struct Row {
     note: Note,
@@ -372,6 +392,16 @@ fn open_row_receipt_current(
     })
 }
 
+struct GestureQuickNotesOpen {
+    receipt: gesture_query::GestureQuickNotesReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    owner: EntityId,
+    mount: utility_mount::MountReceipt,
+    fresh: bool,
+}
+
 pub(super) struct QuickNotesView {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -396,6 +426,7 @@ pub(super) struct QuickNotesView {
     admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    gesture_open: Option<GestureQuickNotesOpen>,
     focus: FocusHandle,
     title_close_focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -464,6 +495,7 @@ impl QuickNotesView {
             admission,
             owner,
             mount,
+            gesture_open: None,
             focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -597,7 +629,12 @@ impl QuickNotesView {
     ) {
         self.cancel_preferred_popout();
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        let carry_gesture = self.transfer_ticket.is_some() && self.gesture_open.as_ref()
+            .is_some_and(|open| open.mount.matches(&self.mount) && open.mount.is_current());
         self.mount = self.owner.attach();
+        if carry_gesture && let Some(open) = self.gesture_open.as_mut() {
+            open.mount = self.mount.clone();
+        }
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
@@ -654,6 +691,96 @@ impl QuickNotesView {
         }
     }
 
+    pub(super) fn set_hosted_rehosting_with_gesture(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.set_hosted_rehosting(value);
+        if !value && self.gesture_open.is_some() {
+            if self.popout { self.gesture_open = None; }
+            else { self.rollback_gesture_open(cx); }
+        }
+    }
+
+    fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| gesture_owns_notes_mount(&open.mount, &self.mount)
+            && root.quick_notes_view.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+            && open.receipt.current(root, cx))
+    }
+
+    fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && open.focus_lease.load(Ordering::Acquire) && open.source.host.window_id() == window.window_handle().window_id()
+                && root.root_window.is_some_and(|host| host.window_id() == open.source.host.window_id())
+                && root.native_window == Some(open.source.native)
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && json_utility::native_host_current(&root.root_visibility, open.source.revision, Some(open.source.native), false)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_open.take() else { return; };
+        if !gesture_owns_notes_mount(&open.mount, &self.mount) || self.popout || self.transition_pending { return; }
+        let mount = self.floating_mount_identity();
+        let key = self.floating_workspace_key();
+        self.open = false;
+        self.owner.retire();
+        self.advance_open_projection_generation();
+        let root = self.root.clone();
+        let owner = open.owner;
+        let fresh = open.fresh;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.quick_notes_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+                    && root.floating_workspace.mounted_identity(key).is_none_or(|current| current == mount) {
+                    if root.floating_workspace.is_mounted(key, mount) { root.floating_workspace.unmount(key); }
+                    if fresh { root.quick_notes_view = None; }
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn defer_gesture_popout(&self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_open.as_ref() else { return; };
+        if self.loading || self.pending || self.rehosting || self.popout { return; }
+        if self.note_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() { return; }
+        let source = open.source.clone();
+        let mount = open.mount.clone();
+        let view = cx.entity().clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if !gesture_owns_notes_mount(&mount, &view.read(cx).mount)
+                    || view.read(cx).rehosting || view.read(cx).gesture_open.is_none() { return; }
+                let current = mount.is_current() && root.quick_notes_popup.is_none()
+                    && root.quick_notes_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        view.read(app).gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    view.update(cx, |view, cx| {
+                        view.requested_focus = Some(if view.draft.is_some() { quick_notes_host::FocusTarget::DraftBody }
+                            else { quick_notes_host::FocusTarget::Filter });
+                        view.rehosting = true;
+                        cx.notify();
+                    });
+                    root.start_hosted_rehost::<QuickNotesView>(true, None, mount.clone(), None, Some(source), cx);
+                    view.update(cx, |view, cx| {
+                        if mount.is_current() && mount.matches(&view.mount) && !view.popout && !view.rehosting {
+                            view.rollback_gesture_open(cx);
+                        }
+                    });
+                } else {
+                    view.update(cx, |view, cx| view.rollback_gesture_open(cx));
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn popout(&self) -> bool {
         self.popout
     }
@@ -698,8 +825,10 @@ impl QuickNotesView {
         &self,
         root: &RootWindow,
         window: &Window,
+        cx: &App,
         modal: bool,
     ) -> bool {
+        if !self.gesture_source_current(root, window, cx, modal) { return false; }
         let Some(ticket) = self.transfer_ticket.as_ref() else {
             return false;
         };
@@ -762,7 +891,8 @@ impl QuickNotesView {
         }
     }
 
-    pub(super) fn transfer_commit_current(&self, root: &RootWindow) -> bool {
+    pub(super) fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        if !self.gesture_open_current(root, cx) { return false; }
         let Some(ticket) = self.transfer_ticket.as_ref() else {
             return false;
         };
@@ -1174,6 +1304,7 @@ impl QuickNotesView {
         self.transition_pending = false;
         self.lost_recovery_pending = false;
         self.rehosting = false;
+        self.gesture_open = None;
         self.reproject(cx);
         cx.notify();
         Ok(())
@@ -2082,6 +2213,8 @@ impl QuickNotesView {
                 }
                 if std::mem::take(&mut view.reload_requested) {
                     view.refresh(cx);
+                } else if view.gesture_open.is_some() {
+                    view.defer_gesture_popout(cx);
                 } else if let Some(origin) = view.requested_popout_after_refresh.clone() {
                     view.defer_preferred_popout(origin, cx);
                 }
@@ -3606,7 +3739,15 @@ impl RootWindow {
                                 && root.external_launch.defer_notes_wake_for_omni())
                             {
                                 let selection = BareNotesSelection::capture(&root.launcher_results, &query);
-                                root.refresh_launcher_results_with_viewport(query, false, cx);
+                                let pending_gesture = root.quick_notes_view.as_ref().is_some_and(|view| {
+                                    let view = view.read(cx);
+                                    view.gesture_open.is_some() && view.gesture_open_current(root, cx)
+                                });
+                                if pending_gesture {
+                                    root.refresh_launcher_results_for_notes_wake(query, cx);
+                                } else {
+                                    root.refresh_launcher_results_with_viewport(query, false, cx);
+                                }
                                 if let Some(index) = selection.and_then(|s| s.index(&root.launcher_results)) {
                                     root.launcher_results.selected = Some(index);
                                     if let Some(child) = root.launcher_results.selected_scroll_child() {
@@ -3625,6 +3766,139 @@ impl RootWindow {
         .detach();
     }
 
+    pub(super) fn gesture_quick_notes_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_quick_notes_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_quick_notes(&mut self, receipt: gesture_query::GestureQuickNotesReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !receipt.current(self, cx) || self.notes_membership_pending()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility, revision, Some(native), false) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(), revision };
+        let existing = self.quick_notes_view.clone();
+        if let Some(popup) = &self.quick_notes_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            let Some(host_receipt) = state.host_receipt() else { return; };
+            let popup_window = popup.window;
+            if !state.is_mounted_in(popup_window.window_id(), true) || state.rehosting || state.transition_pending
+                || state.gesture_open.is_some() || !state.native_host_current(popup_window.window_id()) { return; }
+            let mount = state.mount.clone();
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                let contexts = window.context_stack();
+                !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                    && !context_stack_has_primary(&contexts, "AlertDialog")
+                    && checked_native_window(window).ok().flatten() == Some(target)
+                    && view.native_host_current(popup_window.window_id())
+                    && view.host_receipt().is_some_and(|current| host_receipt.matches(&current))
+            }).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx)
+                || !self.quick_notes_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.quick_notes_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(revision, true)
+                && receipt.claim_admitted(&self.root_visibility)) != Some(true) { return; }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx)
+                    && root.quick_notes_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.quick_notes_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                    && root.quick_notes_host_authority.current(&host_receipt, popup_window.window_id())).unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    let contexts = window.context_stack();
+                    if view.native_host_current(popup_window.window_id()) && window.is_window_active()
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                        && !context_stack_has_primary(&contexts, "AlertDialog")
+                        && checked_native_window(window).ok().flatten() == Some(target)
+                        && current_foreground_identity() == Some(target.identity) && !view.owns_floating_focus(window, cx) {
+                        view.focus_host(window, cx);
+                    }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.transition_pending || view.gesture_open.is_some() || view.lost_recovery_pending()
+                || if view.open { !view.is_mounted_in(window.window_handle().window_id(), false)
+                    || !self.floating_workspace.is_mounted(view.floating_workspace_key(), view.floating_mount_identity()) }
+                else { view.pending || view.draft.is_some()
+                    || self.floating_workspace.mounted_identity(view.floating_workspace_key()).is_some() }
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(revision, true)
+            && receipt.claim_admitted(&self.root_visibility)) != Some(true) { return; }
+        let was_open = existing.as_ref().is_some_and(|view| view.read(cx).open);
+        let popout = !was_open && UtilityToolKey::parse("quick-notes").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        if !popout {
+            self.open_quick_notes(window, cx);
+            return;
+        }
+        let owner_ready = self.search_catalog.providers.notes_owner().lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+        if !owner_ready { self.ensure_notes_owner(cx); }
+        let owner_ready = self.search_catalog.providers.notes_owner().lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+        if notes_owner_readiness(owner_ready, self.search_catalog.providers.notes_started.load(Ordering::Acquire))
+            == NotesOwnerReadiness::Failed { return; }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let view = if let Some(view) = existing.as_ref() {
+            view.update(cx, |view, cx| view.reopen_attached(window, Some(native), cx));
+            view.clone()
+        } else {
+            let root = cx.entity().downgrade();
+            let authority = self.quick_notes_host_authority.clone();
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let settings = self.search_catalog.note_settings.clone();
+            let owner = self.search_catalog.providers.notes_owner();
+            let error = self.search_catalog.providers.notes_error.clone();
+            let wake = self.search_catalog.providers.notes_wake.clone();
+            cx.new(|cx| QuickNotesView::new(window, cx, root, Some(native), authority, visibility, admission, settings, owner, error, wake))
+        };
+        self.quick_notes_view = Some(view.clone());
+        view.update(cx, |view, cx| {
+            view.gesture_open = Some(GestureQuickNotesOpen { receipt, source, focus_lease: lease, _focus_guard: focus_guard,
+                owner: cx.entity().entity_id(), mount: view.mount.clone(), fresh: existing.is_none() });
+            // Publication may have raced the initial refresh. A wake starts a
+            // pending load, and only its completion may start the rehost.
+            if !view.loading { view.refresh(cx); }
+        });
+        drop(permit);
+        cx.notify();
+    }
+
     pub(super) fn open_quick_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes_membership_pending() || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -3635,6 +3909,18 @@ impl RootWindow {
                 .is_some_and(|native| current_foreground_identity() == Some(native.identity))
         {
             return;
+        }
+        if let Some(view) = self.quick_notes_view.clone() {
+            let (provisional, transferring) = {
+                let view = view.read(cx);
+                (view.gesture_open.is_some(), view.rehosting || view.transition_pending || view.popout)
+            };
+            if provisional {
+                if transferring { return; }
+                // A normal open supersedes a waiting gesture. Retire its mount
+                // before the normal owner reopens it.
+                view.update(cx, |view, cx| view.rollback_gesture_open(cx));
+            }
         }
         let attached_native = self.native_window;
         if self.quick_notes_popup.is_some()
@@ -3943,6 +4229,99 @@ mod tests {
         assert_eq!(selection.index(&results), None);
         results.query = "note rm Alpha".into();
         assert!(BareNotesSelection::capture(&results, "note rm Alpha").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn notes_wake_preserves_only_the_identical_complete_projection() {
+        use super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use std::sync::atomic::Ordering;
+        let row = |action| LauncherSearchResult {
+            action, origin: LauncherResultOrigin::Provider("notes".into()), display_label: None, hide_description: false,
+        };
+        let first = row(multi_launcher::plugins::note::quick_notes_action());
+        let mut second = first.clone();
+        second.action.label.push('!');
+        let base_layout = Default::default();
+        let mut results = LauncherSearchResults::default();
+        results.replace("note".into(), vec![first.clone(), second.clone()], base_layout, 2);
+        let generation = results.generation;
+        results.selected = Some(0);
+        results.replace_from_notes_wake("note".into(), vec![first.clone(), second.clone()], base_layout, 2);
+        assert_eq!(results.generation, generation);
+        assert_eq!(results.generation_signal.load(Ordering::Acquire), generation);
+        assert_eq!(results.selected, None);
+        let mut changed_layout = base_layout;
+        changed_layout.grid = !changed_layout.grid;
+        for (query, actions, layout, jump) in [
+            ("notes", vec![first.clone(), second.clone()], base_layout, 2),
+            ("note", vec![second.clone(), first.clone()], base_layout, 2),
+            ("note", vec![first.clone()], base_layout, 2),
+            ("note", vec![first.clone(), second.clone()], changed_layout, 2),
+            ("note", vec![first.clone(), second.clone()], base_layout, 3),
+        ] {
+            let mut changed = LauncherSearchResults::default();
+            changed.replace("note".into(), vec![first.clone(), second.clone()], base_layout, 2);
+            let previous = changed.generation;
+            changed.replace_from_notes_wake(query.into(), actions, layout, jump);
+            assert_ne!(changed.generation, previous);
+            assert_eq!(changed.generation_signal.load(Ordering::Acquire), changed.generation);
+        }
+        results.replace("note".into(), vec![first, second], base_layout, 2);
+        assert_ne!(results.generation, generation);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_notes_waits_for_publication_and_retires_only_its_exact_mount() {
+        use super::{gesture_owns_notes_mount, notes_owner_readiness, utility_mount::MountOwner, NotesOwnerReadiness};
+        assert_eq!(notes_owner_readiness(false, true), NotesOwnerReadiness::Pending);
+        assert_eq!(notes_owner_readiness(false, false), NotesOwnerReadiness::Failed);
+        assert_eq!(notes_owner_readiness(true, true), NotesOwnerReadiness::Ready);
+        assert_eq!(notes_owner_readiness(true, false), NotesOwnerReadiness::Ready);
+        let owner = MountOwner::default();
+        let provisional = owner.attach();
+        assert!(gesture_owns_notes_mount(&provisional, &provisional));
+        owner.retire();
+        let ordinary = owner.attach();
+        assert!(!gesture_owns_notes_mount(&provisional, &ordinary));
+        assert!(gesture_owns_notes_mount(&ordinary, &ordinary));
+        let other_owner = MountOwner::default().attach();
+        assert!(!gesture_owns_notes_mount(&ordinary, &other_owner));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_quick_notes_requires_exact_first_published_row_and_routed_provider() {
+        use super::{gesture_quick_notes_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        for query in ["note", "  NoTeS\t", "kind:note note"] {
+            let row = LauncherSearchResult {
+                action: multi_launcher::plugins::note::quick_notes_action(),
+                origin: LauncherResultOrigin::Provider("notes".into()),
+                display_label: None,
+                hide_description: false,
+            };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_quick_notes_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_quick_notes_row_current(&results, query, &row, 2, None, None));
+            assert!(!gesture_quick_notes_row_current(&results, "note list", &row, 3, None, None));
+            assert!(!gesture_quick_notes_row_current(&results, query, &row, 3, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("notes".into(), Vec::new())]);
+            assert!(!gesture_quick_notes_row_current(&results, query, &row, 3, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_quick_notes_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_quick_notes_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.action.action = "note:open".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_quick_notes_row_current(&results, query, &forged, 3, None, None));
+            results.actions = vec![forged, row.clone()];
+            assert!(!gesture_quick_notes_row_current(&results, query, &row, 3, None, None));
+        }
     }
 
     #[test]

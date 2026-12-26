@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Quick Notes exact Gesture Open
+
+Exact bare note and notes Gesture Open retains filter and draft. Source review covers checked cold and warm admission without write or clipboard effects. Focused verification passed 121/121 after corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#quick-notes-exact-gesture-open)
+
 ## Calculation Pad exact Gesture Open
 
 P0.11/P0.18 Calculation Pad Gesture Open uses retained editor and recovery authority. Source review covers warm focus and rollback when settlement fails. No evaluation or clipboard action is requested. Focused verification passed 63/63 after review corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#calculation-pad-exact-gesture-open)

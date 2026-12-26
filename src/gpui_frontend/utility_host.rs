@@ -2297,11 +2297,11 @@ impl HostedUtility for super::quick_notes::QuickNotesView {
     fn root(&self) -> WeakEntity<RootWindow> { self.root_handle() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting() }
-    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
-        super::quick_notes::QuickNotesView::transfer_source_current(self, root, window, modal)
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        super::quick_notes::QuickNotesView::transfer_source_current(self, root, window, cx, modal)
     }
-    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
-        super::quick_notes::QuickNotesView::transfer_commit_current(self, root)
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        super::quick_notes::QuickNotesView::transfer_commit_current(self, root, cx)
     }
     fn transfer_requires_activation(&self) -> bool {
         super::quick_notes::QuickNotesView::transfer_requires_activation(self)
@@ -2351,7 +2351,7 @@ impl HostedUtility for super::quick_notes::QuickNotesView {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.set_hosted_popout(value); }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.set_hosted_rehosting(value); }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.set_hosted_rehosting_with_gesture(value, cx); }
     fn set_error(&mut self, value: Option<String>) { self.set_host_error(value); }
     fn set_geometry_error(&mut self, value: Option<String>) { self.set_host_geometry_error(value); }
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
@@ -4935,7 +4935,7 @@ impl RootWindow {
                 let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
                 let cold_target_clear = |cx: &mut AsyncApp| {
-                    if cold_origin.is_none() || !matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings) { return true; }
+                    if cold_origin.is_none() || !matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes) { return true; }
                     native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         !target.has_active_dialog(app) && !target.has_active_prompt()
@@ -5033,10 +5033,10 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings), cx)
+                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes), cx)
                         }).unwrap_or(false));
                 }
-                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings) {
+                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()
