@@ -232,3 +232,11 @@ Visual Canvas height retains range, layout and scroll. Native nested scrolling/c
 ## Generic Mermaid editor preview camera
 
 Fit, 100%, Reset, zoom, wheel and pan use the retained natural raster and shared pose. Native clips/wheel/middle delivery, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#generic-mermaid-editor-preview-camera)
+
+## Visual camera shortcuts
+
+Camera shortcuts apply to the focused Visual editor and Viewer canvases. Native, visual and formal acceptance remain pending.
+
+## Diagram Studio Enabled
+
+Diagram Studio Enabled retains the dirty Settings draft. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-camera-shortcuts-and-diagram-studio-enabled)

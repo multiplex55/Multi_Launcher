@@ -1,5 +1,15 @@
 # Validation log
 
+## Visual camera shortcuts and Diagram Studio Enabled
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(plugin_membership) | test(plugin_editor) | test(search_providers)'`
+
+Initial builds encountered E0425/E0502. Corrections and source review covered marquee and minimap guards. Elevated run `9b862698-75af-4e28-b5ec-32bd1ac8d750` passed 432/432, with 12078 skipped, exit 0. Build took 13m54s and tests took 34.698s. Log `gpui-diagram-camera-keys-membership-reverification.log`.
+
+Camera shortcuts apply to focused Visual editor and Viewer canvases. Diagram Studio Enabled retains the dirty Settings draft. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Generic Mermaid editor preview camera
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::rendering)'`

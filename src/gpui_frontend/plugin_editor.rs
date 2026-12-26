@@ -2007,7 +2007,7 @@ mod tests {
 
     #[test]
     fn membership_edit_admits_only_supported_installed_ids() {
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "snippets", "clipboard_modify", "processes", "calculator"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "text_case", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator", "diagram_studio", "snippets", "clipboard_modify", "processes", "calculator"] {
             assert_eq!(editable_membership(name).unwrap().id(), name);
         }
         assert!(editable_membership("uninstalled_plugin").is_none());
@@ -2093,6 +2093,29 @@ mod tests {
         }
         let settled = effective_membership(Some(&canonical), None).unwrap();
         assert_eq!(search("case upper hello", &settled), before);
+    }
+
+    #[::core::prelude::v1::test]
+    fn pending_diagram_studio_membership_fences_search_and_keeps_sibling_installed() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let canonical = HashSet::from(["diagram_studio".to_owned(), "markdown_studio".to_owned(), "custom".to_owned()]);
+        assert_eq!(editable_membership("diagram_studio"), Some(StatelessPlugin::DiagramStudio.into()));
+        assert_eq!(providers.plugins().filter(|provider| provider.name() == "diagram_studio").count(), 1);
+        let search = |query: &str, members: &HashSet<String>| search_routed(providers.plugins(), query, Some(members), None);
+        let diagram = search("diagram studio", &canonical);
+        let markdown = search("markdown studio", &canonical);
+        assert!(diagram.iter().any(|(name, _)| name == "diagram_studio"));
+        assert!(markdown.iter().any(|(name, _)| name == "markdown_studio"));
+        for current in [None, Some(&canonical)] {
+            let pending = effective_membership(current, Some(StatelessPlugin::DiagramStudio.into())).unwrap();
+            assert!(!pending.contains("diagram_studio") && pending.contains("markdown_studio"));
+            assert!(search("diagram studio", &pending).iter().all(|(name, _)| name != "diagram_studio"));
+            assert_eq!(search("markdown studio", &pending), markdown);
+            assert!(!providers.cached_commands(Some(&pending)).iter().any(|row| row.action == "query:diagram studio"));
+        }
+        assert!(canonical.contains("diagram_studio") && canonical.contains("custom"));
+        assert_eq!(search("diagram studio", &canonical), diagram);
     }
 
     #[test]

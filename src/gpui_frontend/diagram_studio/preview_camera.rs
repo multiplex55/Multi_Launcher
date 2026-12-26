@@ -7,7 +7,6 @@ mod generic;
 const MIN_ZOOM: f64 = 0.025;
 const MAX_ZOOM: f64 = 8.;
 const ZOOM_STEP: f64 = 1.2;
-const KEY_PAN: f64 = 64.;
 
 /// The image and clip actually painted, including the temporary affine fallback.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,7 +428,6 @@ impl DiagramStudio {
             return true;
         }
         let modifiers = event.keystroke.modifiers;
-        let primary = primary_modifier(modifiers, cfg!(target_os = "macos"));
         let capture = self.editor_camera.graph_capture();
         let shortcut = graph_shortcut_route(event.keystroke.key.as_str(), modifiers, cfg!(target_os = "macos"), capture);
         if shortcut == GraphShortcutRoute::Consume {
@@ -447,15 +445,15 @@ impl DiagramStudio {
             cx.notify();
             return true;
         }
-        if !primary || modifiers.alt || modifiers.function { return false; }
-        let action = match event.keystroke.key.as_str() {
-            "left" if !modifiers.shift => CameraAction::Pan(-KEY_PAN, 0.),
-            "right" if !modifiers.shift => CameraAction::Pan(KEY_PAN, 0.),
-            "up" if !modifiers.shift => CameraAction::Pan(0., -KEY_PAN),
-            "down" if !modifiers.shift => CameraAction::Pan(0., KEY_PAN),
-            "+" | "=" | "plus" | "equals" => CameraAction::Zoom(ZOOM_STEP),
-            "-" | "minus" if !modifiers.shift => CameraAction::Zoom(1. / ZOOM_STEP),
-            _ => return false,
+        let Some(navigation) = super::camera_keyboard::navigation(event.keystroke.key.as_str(), modifiers, cfg!(target_os = "macos")) else { return false; };
+        if capture.active() || !self.camera_composition_ready(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        let action = match navigation {
+            super::camera_keyboard::Navigation::Pan(x, y) => CameraAction::Pan(x, y),
+            super::camera_keyboard::Navigation::Zoom(factor) => CameraAction::Zoom(factor),
         };
         let Some((key, _, _, _)) = self.preview.structural_view() else { return false; };
         let receipt = self.structural_navigation_receipt(key);

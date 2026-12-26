@@ -132,12 +132,14 @@ pub(in crate::gpui_frontend) struct Viewer {
     owner: MountOwner,
     receipt: Receipt,
     focus: FocusHandle,
+    canvas_focus: FocusHandle,
     pub(in crate::gpui_frontend) resize_focus: FocusHandle,
     camera: Camera,
     viewport: (f32, f32),
     frame: Option<preview::Frame>,
     visual: Option<visual_canvas::VisualViewerSnapshot>,
     visual_center: Option<multi_launcher::diagram::ScenePoint>,
+    raster_center: Option<multi_launcher::diagram::ScenePoint>,
     pan: Option<VisualPan>,
     minimap: Option<ViewerMinimap>,
     status: String,
@@ -636,6 +638,33 @@ impl RootWindow {
 }
 
 impl Viewer {
+    fn image_center(&self) -> multi_launcher::diagram::ScenePoint {
+        self.raster_center.or_else(|| self.frame.as_ref().map(|frame| multi_launcher::diagram::ScenePoint {
+            x: f64::from(frame.width) * 0.5, y: f64::from(frame.height) * 0.5,
+        })).unwrap_or_default()
+    }
+
+    fn keyboard_navigate(&mut self, action: super::camera_keyboard::Navigation, receipt: &Receipt,
+        painted: Option<(gpui::Bounds<Pixels>, gpui::Bounds<Pixels>)>, minimap: Option<multi_launcher::diagram::SceneRect>,
+        image: Option<&Arc<gpui_kit::RenderImage>>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some((bounds, visible)) = painted else { return; };
+        if visible.size.width <= px(0.) || visible.size.height <= px(0.)
+            || self.viewport != (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+            || !self.input_current(receipt, window, cx) || self.pan.is_some() || self.minimap.is_some()
+            || !self.parent.upgrade().is_some_and(|parent| parent.read(cx).camera_composition_ready(cx))
+        { return; }
+        let visual = self.visual.is_some();
+        if visual && super::camera_keyboard::over_minimap(minimap, window.mouse_position()) { return; }
+        if !visual && !self.frame.as_ref().zip(image).is_some_and(|(frame, image)| Arc::ptr_eq(&frame.image, image)) { return; }
+        let (center, zoom) = if visual { (self.visual_center(), self.visual_zoom()) }
+            else { (self.image_center(), f64::from(self.camera.zoom(self.viewport, self.frame.as_ref()))) };
+        let Some((center, zoom)) = action.apply(center, zoom) else { return; };
+        if visual { self.visual_center = Some(center); } else { self.raster_center = Some(center); }
+        self.camera = Camera::Manual(zoom as f32);
+        cx.notify();
+    }
+
     fn visual_center(&self) -> multi_launcher::diagram::ScenePoint {
         self.visual_center.or_else(|| self.visual.as_ref()?.bounds().map(|bounds| multi_launcher::diagram::ScenePoint {
             x: (bounds.min.x + bounds.max.x) / 2., y: (bounds.min.y + bounds.max.y) / 2.,
@@ -745,12 +774,14 @@ impl Viewer {
             owner,
             receipt,
             focus: cx.focus_handle(),
+            canvas_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             camera: Camera::Fit,
             viewport: (0., 0.),
             frame: None,
             visual: None,
             visual_center: None,
+            raster_center: None,
             pan: None,
             minimap: None,
             status: String::new(),
@@ -812,6 +843,7 @@ impl Viewer {
             if key.identity() != self.receipt.document.identity() {
                 self.camera = Camera::Fit;
                 self.visual_center = None;
+                self.raster_center = None;
                 self.pan = None;
             }
             self.receipt.document = key;
@@ -1059,7 +1091,7 @@ impl Render for Viewer {
                     if camera.is_some() && view.minimap.is_some() { return; }
                     if let Some(camera) = camera {
                         view.camera = camera;
-                        if camera == Camera::Fit { view.visual_center = None; }
+                        if camera == Camera::Fit { view.visual_center = None; view.raster_center = None; }
                         view.pan = None;
                         cx.notify();
                     } else {
@@ -1109,10 +1141,14 @@ impl Render for Viewer {
         let host = self.host.window_id();
         let visual = self.visual.clone();
         let visual_center = self.visual_center();
+        let raster = self.frame.as_ref().map(|frame| (frame.image.clone(), frame.width, frame.height));
+        let raster_center = self.image_center();
         let capture = self.minimap.as_ref().map(|drag| drag.drag.capture.clone())
             .or_else(|| self.pan.as_ref().map(|pan| pan.capture.clone())).unwrap_or_else(|| Rc::new(Cell::new(false)));
         let painted_bounds = Rc::new(Cell::new(None));
         let measure_bounds = painted_bounds.clone();
+        let painted_minimap = Rc::new(Cell::new(None));
+        let paint_minimap = painted_minimap.clone();
         let paint_capture = capture.clone();
         let paint_owner = owner.clone();
         let paint_receipt = receipt.clone();
@@ -1136,6 +1172,7 @@ impl Render for Viewer {
             move |bounds, _, window, app| {
                 let visible = bounds.intersect(&window.content_mask().bounds);
                 measure_bounds.set(Some((bounds, visible)));
+                paint_minimap.set(None);
                 let resize_owner = paint_owner.clone();
                 let resize_capture = paint_capture.clone();
                 let resize_receipt = paint_receipt.clone();
@@ -1151,6 +1188,7 @@ impl Render for Viewer {
                     visual.paint(bounds, visual_center, f64::from(zoom), window, app);
                     if let Some(layout) = visual.minimap(bounds, visible, visual_center, f64::from(zoom)) {
                         visual_canvas::paint_minimap(&layout, window);
+                        paint_minimap.set(Some(layout.frame));
                     }
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
@@ -1206,11 +1244,21 @@ impl Render for Viewer {
                             });
                         }
                     });
+                } else if let Some((image, width, height)) = &raster {
+                    window.paint_quad(gpui::fill(visible, gpui::rgb(0xf8f9fb)));
+                    let origin = gpui::point(
+                        bounds.origin.x + bounds.size.width * 0.5 - px((raster_center.x * f64::from(zoom)) as f32),
+                        bounds.origin.y + bounds.size.height * 0.5 - px((raster_center.y * f64::from(zoom)) as f32),
+                    );
+                    let image_bounds = gpui::Bounds { origin, size: gpui::size(px(*width as f32 * zoom), px(*height as f32 * zoom)) };
+                    let _ = window.paint_image(visible, image_bounds, gpui::Corners::default(), image.clone(), 0, false);
                 }
             },
         )
         .absolute()
         .size_full();
+        let key_bounds = painted_bounds.clone();
+        let key_image = self.frame.as_ref().map(|frame| frame.image.clone());
         let pane = div()
             .relative()
             .flex_1()
@@ -1220,10 +1268,14 @@ impl Render for Viewer {
             .flex()
             .items_center()
             .justify_center()
+            .track_focus(&self.canvas_focus)
             .child(measure)
             .on_mouse_down(MouseButton::Left, cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
+                    if view.input_current(&receipt, window, cx) && painted_bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position)) {
+                        view.canvas_focus.focus(window, cx);
+                    }
                     if view.visual.is_some() && !capture.get() && view.input_current(&receipt, window, cx) {
                         if view.pan.is_some() || view.minimap.is_some() { return; }
                         let Some((bounds, visible)) = painted_bounds.get() else { return; };
@@ -1262,6 +1314,15 @@ impl Render for Viewer {
                     }
                 }
             }))
+            .on_mouse_down(MouseButton::Middle, cx.listener({
+                let receipt = self.receipt();
+                let bounds = key_bounds.clone();
+                move |view, event: &MouseDownEvent, window, cx| {
+                    if view.input_current(&receipt, window, cx) && bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position)) {
+                        view.canvas_focus.focus(window, cx);
+                    }
+                }
+            }))
             .on_scroll(cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &gpui::ScrollEvent, window, cx| {
@@ -1275,14 +1336,7 @@ impl Render for Viewer {
                     }
                 }
             }))
-            .when_some(self.frame.as_ref(), |pane, frame| {
-                pane.child(
-                    gpui::img(frame.image.clone())
-                        .flex_none()
-                        .w(px(frame.width as f32 * zoom))
-                        .h(px(frame.height as f32 * zoom)),
-                )
-            });
+            ;
         div()
             .size_full()
             .on_key_down(cx.listener({
@@ -1292,7 +1346,13 @@ impl Render for Viewer {
                         if event.keystroke.key.as_str() == "escape" { view.minimap = None; cx.notify(); }
                         window.prevent_default();
                         cx.stop_propagation();
+                        return;
                     }
+                    if !view.canvas_focus.is_focused(window) { return; }
+                    let Some(action) = super::camera_keyboard::navigation(event.keystroke.key.as_str(), event.keystroke.modifiers, cfg!(target_os = "macos")) else { return; };
+                    view.keyboard_navigate(action, &receipt, key_bounds.get(), painted_minimap.get(), key_image.as_ref(), window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }))
             .flex()

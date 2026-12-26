@@ -183,3 +183,7 @@ P0.14 controls exact installed MkMacro membership through the checked writer and
 ## Missing Enabled membership
 
 P0.14 controls the exact installed Missing provider through the checked writer. Transitions retire direct projection and wake authority, preserving open drafts. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#missing-membership-and-gesture-omni-todo-done)
+
+## Diagram Studio Enabled
+
+Diagram Studio Enabled retains the dirty Settings draft. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-camera-shortcuts-and-diagram-studio-enabled)

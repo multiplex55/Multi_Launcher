@@ -20,6 +20,7 @@ pub enum StatelessPlugin {
     Tempfile,
     Timer,
     HashGenerator,
+    DiagramStudio,
 }
 
 impl StatelessPlugin {
@@ -47,13 +48,16 @@ impl StatelessPlugin {
             Self::HashGenerator => {
                 <crate::plugins::hash_generator::HashGeneratorPlugin as BuiltinIdentity>::ID
             }
+            Self::DiagramStudio => {
+                <crate::plugins::diagram_studio::DiagramStudioPlugin as BuiltinIdentity>::ID
+            }
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::TextCase, Self::Google,
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
-         Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator]
+         Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -875,7 +879,7 @@ mod tests {
 
     #[test]
     fn supported_history_tempfile_timer_hash_membership_preserves_capabilities() {
-        for (plugin, id) in [(StatelessPlugin::History, "history"), (StatelessPlugin::Tempfile, "tempfile"), (StatelessPlugin::Timer, "timer"), (StatelessPlugin::HashGenerator, "hash_generator")] {
+        for (plugin, id) in [(StatelessPlugin::History, "history"), (StatelessPlugin::Tempfile, "tempfile"), (StatelessPlugin::Timer, "timer"), (StatelessPlugin::HashGenerator, "hash_generator"), (StatelessPlugin::DiagramStudio, "diagram_studio")] {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
             let dir = tempfile::tempdir().unwrap();
@@ -892,6 +896,31 @@ mod tests {
             let settings = Settings::read_current(&path).unwrap();
             assert_eq!(settings.enabled_capabilities.unwrap().get(id), Some(&vec!["search".to_owned()]));
         }
+    }
+
+    #[test]
+    fn diagram_studio_membership_preserves_sibling_settings_and_requires_implicit_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"enabled_capabilities":{"diagram_studio":["search"],"markdown_studio":[]},"plugin_settings":{"diagram_studio":{"theme":"dark"},"other":{"keep":true}},"opaque":123456789012345678901}"#).unwrap();
+        let plugin = StatelessPlugin::from_id("diagram_studio").unwrap();
+        assert_eq!(plugin, StatelessPlugin::DiagramStudio);
+        assert!(StatelessPlugin::from_id("Diagram_Studio").is_none());
+        let before = Settings::plugin_membership_snapshot(&path).unwrap();
+        assert_eq!(before.propose(disable(plugin, false)), Err(PluginMembershipError::ReviewRequired));
+        let disabled = Settings::save_plugin_membership_checked(&path, &before, disable(plugin, true), || true).unwrap();
+        let members = disabled.snapshot.enabled.as_ref().unwrap();
+        assert!(!members.contains("diagram_studio") && members.contains("markdown_studio"));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot, PluginMembershipRequest {
+            plugin: plugin.into(), enabled: true, reviewed_all_to_explicit: false,
+        }, || true).unwrap();
+        assert!(enabled.snapshot.enabled.unwrap().contains("diagram_studio"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(settings.plugin_settings["diagram_studio"]["theme"], "dark");
+        assert_eq!(settings.plugin_settings["other"]["keep"], true);
+        assert_eq!(settings.enabled_capabilities.as_ref().unwrap()["diagram_studio"], ["search"]);
+        assert!(settings.enabled_capabilities.as_ref().unwrap()["markdown_studio"].is_empty());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
     }
 
     #[test]

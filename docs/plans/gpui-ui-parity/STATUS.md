@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual camera shortcuts and Diagram Studio Enabled
+
+G17 camera shortcuts apply to the focused Visual editor and Viewer canvases. P0.14 Diagram Studio Enabled retains the dirty Settings draft. Focused verification passed 432/432. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-camera-shortcuts-and-diagram-studio-enabled)
+
 ## Generic Mermaid editor preview camera
 
 Fit, 100%, Reset, zoom, wheel and pan retain the natural raster and shared pose. Focused verification passed 343/343. Native clips/wheel/middle delivery, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#generic-mermaid-editor-preview-camera)

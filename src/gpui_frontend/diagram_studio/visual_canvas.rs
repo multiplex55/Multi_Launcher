@@ -19,7 +19,7 @@ use multi_launcher::diagram::{
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
-use std::{cell::Cell, collections::BTreeSet, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::BTreeSet, rc::Rc};
 mod assets;
 
 pub(super) struct MinimapDrag {
@@ -273,6 +273,7 @@ pub(super) struct CanvasState {
     center: ScenePoint,
     zoom: f64,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
+    keyboard_frame: Rc<RefCell<Option<VisualKeyboardFrame>>>,
     properties: Option<Properties>,
     assets: assets::Cache,
 }
@@ -281,9 +282,20 @@ impl Default for CanvasState {
     fn default() -> Self {
         Self {
             connector_tool: None, frame_target: None, selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
-            bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
+            bounds: Rc::new(Cell::new(None)), keyboard_frame: Rc::new(RefCell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
+}
+
+#[derive(Clone)]
+struct VisualKeyboardFrame {
+    mount: utility_mount::MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    identity: RenderDocumentIdentity,
+    revision: u64,
+    visible: gpui::Bounds<Pixels>,
+    minimap: Option<SceneRect>,
 }
 
 fn selected_primitives(scene: &VisualScene, selection: &BTreeSet<VisualObjectId>) -> Vec<VisualObject> {
@@ -842,7 +854,10 @@ struct TranslationSnap {
 }
 
 impl CanvasState {
+    pub(super) fn retire_keyboard_frame(&self) { self.keyboard_frame.borrow_mut().take(); }
+
     pub(super) fn reset_for_document(&mut self) {
+        self.retire_keyboard_frame();
         // The retired cache still owns any outstanding hydration receipt.
         // Keep it until that worker completes, even when the document changes.
         let assets = std::mem::take(&mut self.assets);
@@ -1168,6 +1183,36 @@ fn paint_projection(projection: &VisualSceneProjection, selected: &BTreeSet<Visu
 }
 
 impl DiagramStudio {
+    pub(super) fn camera_composition_ready(&self, cx: &App) -> bool {
+        !self.source.read(cx).has_active_composition() && self.mermaid_graph_rehost_ready(cx)
+            && self.mermaid_colors_rehost_ready(cx)
+            && self.visual.properties.as_ref().is_none_or(|draft| draft.fields.iter().all(|field| !field.read(cx).has_active_composition()))
+    }
+
+    pub(super) fn visual_camera_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.preview_focus.is_focused(window) || self.document.as_ref().and_then(DiagramDocumentController::visual_revision).is_none() {
+            return false;
+        }
+        let Some(action) = super::camera_keyboard::navigation(event.keystroke.key.as_str(), event.keystroke.modifiers, cfg!(target_os = "macos")) else { return false; };
+        let frame = self.visual.keyboard_frame.borrow().clone();
+        let current = frame.as_ref().is_some_and(|frame| frame.mount.is_current() && self.mount.matches(&frame.mount)
+            && frame.host == self.host.window_id() && frame.host == window.window_handle().window_id() && frame.native == self.native
+            && frame.visible.size.width > px(0.) && frame.visible.size.height > px(0.)
+            && self.visual_current(&frame.mount, &frame.identity, Some(frame.revision), window, cx));
+        if current && !window.has_active_prompt() && !self.source_split_active() && !self.editor_camera.structural_capture_active()
+            && self.visual_inspector_ready(cx) && self.camera_composition_ready(cx)
+            && !super::camera_keyboard::over_minimap(frame.as_ref().and_then(|frame| frame.minimap), window.mouse_position())
+            && let Some((center, zoom)) = action.apply(self.visual.center, self.visual.zoom)
+        {
+            self.visual.center = center;
+            self.visual.zoom = zoom;
+            cx.notify();
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
     pub(super) fn visual_inspector_ready(&self, cx: &App) -> bool {
         self.visual.drag.is_none() && self.visual.minimap.is_none() && self.visual.marquee.is_none()
             && self.visual.inline.is_none() && !self.visual.connector_tool_active()
@@ -1206,7 +1251,7 @@ impl DiagramStudio {
     fn begin_visual_drag(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         if self.visual.drag.is_some() || self.visual.minimap_active() || drag.capture.replace(true) { return; }
         if drag.transform.as_ref().is_some_and(|transform| transform.translation.is_some()) {
-            self.focus.focus(window, cx);
+            self.preview_focus.focus(window, cx);
         }
         let watch = drag.token.clone();
         drag._activation = Some(cx.observe_window_activation(window, move |studio, window, cx| {
@@ -1923,6 +1968,7 @@ impl DiagramStudio {
     pub(super) fn visual_canvas_view(&mut self, locked: bool, split_layout: super::source_split::Layout,
         frame: super::source_split_view::Frame, cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.visual.retire_keyboard_frame();
         self.hydrate_visual_assets(cx);
         if let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) {
             self.visual.selected_preset = current_preset(scene, self.visual.selected_preset);
@@ -1964,6 +2010,10 @@ impl DiagramStudio {
         let down_selected = selected.clone();
         let scene = Arc::new(scene);
         let bounds = self.visual.bounds.clone();
+        let keyboard_frame = self.visual.keyboard_frame.clone();
+        let keyboard_mount = mount.clone();
+        let keyboard_identity = identity.clone();
+        let keyboard_native = self.native;
         let center = self.visual.center;
         let zoom = self.visual.zoom;
         let capture = self.visual.marquee.as_ref().map(|drag| drag.capture.clone())
@@ -1994,6 +2044,10 @@ impl DiagramStudio {
             };
             let projection = paint_scene_source.and_then(|scene| project_visual_scene(scene).ok()).map(Arc::new);
             let minimap = projection.as_deref().and_then(|projection| minimap_layout(projection, tool_mapping));
+            *keyboard_frame.borrow_mut() = revision.filter(|_| projection.is_some()).map(|revision| VisualKeyboardFrame {
+                mount: keyboard_mount.clone(), host: window.window_handle().window_id(), native: keyboard_native,
+                identity: keyboard_identity.clone(), revision, visible, minimap: minimap.as_ref().map(|layout| layout.frame),
+            });
             let minimap_frame = minimap.as_ref().map(|layout| layout.frame);
             paint_bounds.set(Some(bounds));
             render_bounds.set(Some((bounds, visible)));
@@ -2129,7 +2183,7 @@ impl DiagramStudio {
         let down_identity = identity.clone();
         let down_bounds = painted_bounds.clone();
         let down_scene = scene.clone();
-        let surface = div().id("diagram-visual-canvas").aria_label("Visual diagram canvas")
+        let surface = div().id("diagram-visual-canvas").aria_label("Visual diagram canvas").track_focus(&self.preview_focus)
             .flex_1().min_h_0().w_full().child(canvas)
             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
                 if let Some(draft) = studio.visual.inline.as_ref() {
@@ -2144,6 +2198,7 @@ impl DiagramStudio {
                 if studio.visual.center != center || studio.visual.zoom != zoom { return; }
                 let Some(scene) = down_scene.as_ref() else { return; };
                 let Ok(projection) = project_visual_scene(scene) else { return; };
+                if visible.contains(&event.position) { studio.preview_focus.focus(window, cx); }
                 let map = mapping(bounds, center, zoom);
                 let screen = point(event.position);
                 if let Some(tool) = studio.visual.connector_tool.as_mut() {

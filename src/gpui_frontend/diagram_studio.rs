@@ -10,6 +10,7 @@ use preview::{Preview, PreviewKey, Request};
 use std::path::Path;
 
 mod floating;
+mod camera_keyboard;
 mod document_templates;
 mod drawio;
 mod markdown_link;
@@ -461,6 +462,7 @@ impl DiagramStudio {
         self.help = document_templates::HelpState::default();
         self.editor_camera.retire_viewport();
         self.visual.cancel_drag();
+        self.visual.retire_keyboard_frame();
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
         self.rebind_mermaid_colors(window, cx);
@@ -752,6 +754,7 @@ impl DiagramStudio {
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.retire_source_split(cx);
         self.editor_camera.retire_viewport();
+        self.visual.retire_keyboard_frame();
         self.gesture_open = None;
         self.provisional_open = None;
         self.help = document_templates::HelpState::default();
@@ -902,6 +905,7 @@ impl DiagramStudio {
             return;
         }
         if self.inline_label_key(event, window, cx) { return; }
+        if self.visual_camera_key(event, window, cx) { return; }
         if self.editor_camera_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
             || self.mermaid_color_focused(window, cx) || self.mermaid_graph_focused(window, cx)
@@ -1258,6 +1262,7 @@ impl Render for DiagramStudio {
                     .path()
                     .map_or_else(|| "Untitled".into(), |path| path.display().to_string())
             });
+        if visual_document.is_none() { self.visual.retire_keyboard_frame(); }
         let owner = cx.weak_entity();
         let menu_mount = self.mount.clone();
         let menu_identity = self.identity.clone();
