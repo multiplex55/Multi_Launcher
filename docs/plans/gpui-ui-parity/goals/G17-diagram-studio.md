@@ -201,3 +201,7 @@ Visual move snapping is implemented. Native, visual and formal acceptance remain
 ## Retained structural Mermaid preview
 
 Structural Mermaid preview retains current and stale render results. Small-graph scale remains open for native comparison. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#retained-structural-mermaid-preview-and-gesture-snippet-edit-open)
+
+## Flowchart node authoring
+
+Flowchart Add Node and Node Properties use exact placement with a fallback. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)

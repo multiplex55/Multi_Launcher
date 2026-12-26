@@ -77,10 +77,78 @@ pub(super) fn classify(name: &str, action: &Action) -> Option<DateRoute> {
     }
 }
 
+/// The published row owns the reference time used to calculate its value.
+/// Re-running the provider here could change a relative date at midnight.
+fn gesture_published_copy(
+    results: &super::LauncherSearchResults, query: &str, action: &Action, generation: u64,
+    enabled: Option<&HashSet<String>>, capabilities: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+) -> Option<String> {
+    if pending.is_some_and(|target| target.id() == "date_arithmetic")
+        || enabled.is_some_and(|enabled| !enabled.contains("date_arithmetic"))
+        || !multi_launcher::settings::provider_search_capability_enabled(capabilities, "date_arithmetic")
+    { return None; }
+    let row = results.resolve_result(generation, 0, query)?;
+    let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+    if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "date_arithmetic")
+        || row.action != *action
+        || !multi_launcher::actions::search::date_resolved_postfilter_bypass(&effective, &row.action.action)
+    { return None; }
+    let DateRoute::Copy(text) = classify("date_arithmetic", &row.action)? else { return None; };
+    (!text.is_empty() && !text.contains('\0')).then_some(text)
+}
+
+impl super::RootWindow {
+    pub(super) fn date_gesture_copy_current(
+        &self, query: &str, action: &Action, generation: u64, cx: &super::Context<Self>,
+    ) -> Option<String> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        gesture_published_copy(&self.launcher_results, query, action, generation, self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(), self.plugin_membership_pending)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DateRoute, classify};
+    use super::{DateRoute, classify, gesture_published_copy};
     use multi_launcher::{plugin::Plugin, plugins::date_arithmetic::DateArithmeticPlugin};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn gesture_copy_uses_the_published_reference_and_exact_first_row() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResults};
+        use multi_launcher::settings::{PluginMembershipTarget, StatelessPlugin};
+        let query = "date today + 1 day";
+        let reference = |day| chrono::NaiveDate::from_ymd_opt(2026, 10, day).unwrap().and_hms_opt(12, 0, 0).unwrap();
+        let plugin = DateArithmeticPlugin;
+        let row = plugin.search_with_reference(query, reference(5)).remove(0);
+        let tomorrow = plugin.search_with_reference(query, reference(6)).remove(0);
+        assert_ne!(row, tomorrow);
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions(query.into(), vec![row.clone(), tomorrow.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Provider("date_arithmetic".into());
+        results.actions[1].origin = LauncherResultOrigin::Provider("date_arithmetic".into());
+        let generation = results.generation;
+        let enabled = HashSet::from(["date_arithmetic".to_owned()]);
+        let denied = HashMap::from([("date_arithmetic".to_owned(), Vec::new())]);
+        assert_eq!(gesture_published_copy(&results, query, &row, generation, Some(&enabled), None, None).as_deref(), Some("2026-10-06"));
+        assert!(gesture_published_copy(&results, query, &tomorrow, generation, None, None, None).is_none());
+        assert!(gesture_published_copy(&results, query, &row, generation + 1, None, None, None).is_none());
+        assert!(gesture_published_copy(&results, "date tomorrow", &row, generation, None, None, None).is_none());
+        assert!(gesture_published_copy(&results, query, &row, generation, Some(&HashSet::new()), None, None).is_none());
+        assert!(gesture_published_copy(&results, query, &row, generation, None, Some(&denied), None).is_none());
+        assert!(gesture_published_copy(&results, query, &row, generation, None, None,
+            Some(PluginMembershipTarget::Stateless(StatelessPlugin::DateArithmetic))).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Provider("other".into());
+        assert!(gesture_published_copy(&results, query, &row, generation, None, None, None).is_none());
+        for query in ["date studio", "date invalid input"] {
+            let row = plugin.search_with_reference(query, reference(5)).remove(0);
+            results.replace_test_actions(query.into(), vec![row.clone()], Default::default(), 10);
+            results.actions[0].origin = LauncherResultOrigin::Provider("date_arithmetic".into());
+            assert!(gesture_published_copy(&results, query, &row, results.generation, None, None, None).is_none());
+        }
+    }
 
     #[test]
     fn published_date_result_keeps_exact_payload_and_origin() {

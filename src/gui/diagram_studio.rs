@@ -58,6 +58,7 @@ const CAMERA_MAX_ZOOM: f32 = 8.0;
 const CAMERA_KEYBOARD_PAN_SCREEN_POINTS: f64 = 64.0;
 const CAMERA_KEYBOARD_ZOOM_FACTOR: f32 = 1.2;
 const GRID_SPACING: f32 = 10.0;
+#[cfg(test)]
 const DRAG_NODE_SEPARATION: f64 = 120.0;
 const SPLITTER_WIDTH: f32 = 8.0;
 const SOURCE_PANE_MIN_WIDTH: f32 = 280.0;
@@ -8180,7 +8181,7 @@ impl DiagramStudioDialog {
                         && pending.is_none()
                         && let Some(graph) = graph
                     {
-                        match next_node(graph, camera.center) {
+                        match crate::diagram::next_mermaid_node(graph, camera.center) {
                             Ok((id, position)) => {
                                 *pending = Some(PendingMutation::Transaction {
                                     operations: vec![GraphOperation::AddNode {
@@ -14589,48 +14590,6 @@ fn shape_label(shape: NodeShape) -> &'static str {
     }
 }
 
-fn next_node(
-    graph: &DiagramDocument,
-    camera_center: ScenePoint,
-) -> Result<(NodeId, Position), String> {
-    let id = (1..=MAX_DIAGRAM_NODES + 1)
-        .find_map(|index| {
-            let candidate = NodeId::new(format!("Node{index}")).ok()?;
-            (!graph.nodes.iter().any(|node| node.id == candidate)).then_some(candidate)
-        })
-        .ok_or_else(|| "Could not allocate a unique node ID.".to_string())?;
-    let positions = graph
-        .nodes
-        .iter()
-        .map(|node| node.position)
-        .collect::<Vec<_>>();
-    let center_x = snap_world(camera_center.x);
-    let center_y = snap_world(camera_center.y);
-    let position = (0_i32..=32)
-        .flat_map(|radius| {
-            (-radius..=radius).flat_map(move |dy| {
-                (-radius..=radius)
-                    .filter_map(move |dx| (dx.abs().max(dy.abs()) == radius).then_some((dx, dy)))
-            })
-        })
-        .find_map(|(dx, dy)| {
-            let x = center_x + dx as f32 * 180.0;
-            let y = center_y + dy as f32 * 180.0;
-            let candidate = Position::new(x, y).ok()?;
-            positions
-                .iter()
-                .all(|position| {
-                    f64::from(position.x - candidate.x).hypot(f64::from(position.y - candidate.y))
-                        >= DRAG_NODE_SEPARATION
-                })
-                .then_some(candidate)
-        })
-        .ok_or_else(|| {
-            "No separated bounded node position is available near the current view.".to_string()
-        })?;
-    Ok((id, position))
-}
-
 fn next_group_id(graph: &DiagramDocument) -> Result<GroupId, String> {
     (1..=MAX_DIAGRAM_GROUPS + 1)
         .find_map(|index| {
@@ -15201,14 +15160,6 @@ fn moved_positions(
 
 fn snap_delta(value: f64) -> f32 {
     ((value / f64::from(GRID_SPACING)).round() * f64::from(GRID_SPACING)) as f32
-}
-
-fn snap_world(value: f64) -> f32 {
-    let snapped = (value / f64::from(GRID_SPACING)).round() * f64::from(GRID_SPACING);
-    snapped.clamp(
-        -f64::from(crate::diagram::MAX_POSITION_ABS),
-        f64::from(crate::diagram::MAX_POSITION_ABS),
-    ) as f32
 }
 
 fn take_history_shortcut(ui: &mut egui::Ui) -> Option<PendingMutation> {
@@ -20360,7 +20311,7 @@ mod tests {
             x: 240.0,
             y: -120.0,
         };
-        let (_, first) = next_node(&graph, center).unwrap();
+        let (_, first) = crate::diagram::next_mermaid_node(&graph, center).unwrap();
         assert_eq!(first, Position::new(240.0, -120.0).unwrap());
 
         let mut occupied = graph;
@@ -20371,7 +20322,7 @@ mod tests {
             position: first,
             group: None,
         });
-        let (_, second) = next_node(&occupied, center).unwrap();
+        let (_, second) = crate::diagram::next_mermaid_node(&occupied, center).unwrap();
         assert_ne!(second, first);
         assert!(
             f64::from(second.x - first.x).hypot(f64::from(second.y - first.y))

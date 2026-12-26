@@ -124,7 +124,7 @@ impl DiagramStudio {
         }
     }
 
-    pub(in crate::gpui_frontend) fn mermaid_colors_rehost_ready(&self, cx: &App) -> bool {
+    pub(super) fn mermaid_colors_rehost_ready(&self, cx: &App) -> bool {
         self.mermaid_colors.draft.as_ref().is_none_or(|draft| !draft.composing(cx))
     }
 

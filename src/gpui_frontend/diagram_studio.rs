@@ -12,6 +12,7 @@ mod floating;
 mod document_templates;
 mod drawio;
 mod markdown_link;
+mod mermaid_graph;
 mod preview;
 mod source_assistance;
 mod source_colors;
@@ -72,6 +73,7 @@ pub(super) struct DiagramStudio {
     mermaid_import: Option<Rc<()>>,
     suggestion_dispatch: Rc<RefCell<source_assistance::SuggestionDispatch>>,
     mermaid_colors: source_colors::ColorPanel,
+    mermaid_graph: mermaid_graph::GraphPanel,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -202,6 +204,7 @@ impl DiagramStudio {
             mermaid_import: None,
             suggestion_dispatch: Rc::default(),
             mermaid_colors: source_colors::ColorPanel::default(),
+            mermaid_graph: mermaid_graph::GraphPanel::default(),
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -331,6 +334,7 @@ impl DiagramStudio {
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
         self.rebind_mermaid_colors(window, cx);
+        self.rebind_mermaid_node(window, cx);
         self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
@@ -387,6 +391,10 @@ impl DiagramStudio {
             || self.drawio_export.running() || self.mermaid_import.is_some()
     }
 
+    pub(super) fn diagram_editor_rehost_ready(&self, cx: &App) -> bool {
+        self.mermaid_colors_rehost_ready(cx) && self.mermaid_node_rehost_ready(cx)
+    }
+
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.rehost(target, self.input_owner_current(window, cx), cx);
     }
@@ -400,8 +408,8 @@ impl DiagramStudio {
             cx.notify();
             return;
         }
-        if !self.mermaid_colors_rehost_ready(cx) {
-            self.message = Some("Finish editing the color before moving Diagram Studio.".into());
+        if !self.diagram_editor_rehost_ready(cx) {
+            self.message = Some("Finish editing the Mermaid properties before moving Diagram Studio.".into());
             cx.notify();
             return;
         }
@@ -546,6 +554,7 @@ impl DiagramStudio {
         }
         if replaced {
             self.mermaid_colors.clear_document();
+            self.mermaid_graph = mermaid_graph::GraphPanel::default();
             self.drawio_export.retire();
             self.retire_visual_assets(cx);
             self.visual.reset_for_document();
@@ -635,7 +644,7 @@ impl DiagramStudio {
     ) {
         if self.inline_label_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
-            || self.mermaid_color_focused(window, cx)
+            || self.mermaid_color_focused(window, cx) || self.mermaid_node_focused(window, cx)
         {
             return;
         }
@@ -939,6 +948,7 @@ impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_drawio_export(cx);
         self.refresh_mermaid_colors(window, cx);
+        self.reconcile_mermaid_node();
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -1005,6 +1015,7 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
+            .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
@@ -1168,6 +1179,7 @@ impl Render for DiagramStudio {
             .capture_key_down(cx.listener(Self::document_shortcut))
             .child(toolbar)
             .when_some(self.drawio_export_panel(locked, cx), |panel, review| panel.child(review))
+            .when_some(self.mermaid_node_panel(locked, cx), |panel, properties| panel.child(properties))
             .when(self.pending(), |panel| {
                 panel.child(
                     div()

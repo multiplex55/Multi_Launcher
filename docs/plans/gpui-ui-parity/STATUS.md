@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Flowchart node authoring and Gesture Date Arithmetic Copy
+
+Flowchart Add Node and Node Properties and Gesture Date Arithmetic Copy are implemented. Focused verification passed 648/648. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)
+
 ## Retained structural Mermaid preview and Gesture Snippet Edit Open
 
 Retained structural Mermaid preview and named Gesture Snippet Edit Open are implemented. Focused verification passed 445/445. Small-graph scale and native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#retained-structural-mermaid-preview-and-gesture-snippet-edit-open)

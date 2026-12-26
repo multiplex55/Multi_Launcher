@@ -2,7 +2,7 @@
 
 use super::model::{
     DiagramDocument, DiagramEdge, EdgeId, FlowDirection, GraphValidationError, GroupId, NodeId,
-    NodeShape,
+    NodeShape, Position, MAX_DIAGRAM_NODES, MAX_POSITION_ABS,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -832,6 +832,60 @@ fn ensure_scene_bounds(bounds: Option<SceneRect>) -> Result<(), SceneError> {
         });
     }
     Ok(())
+}
+
+pub fn next_mermaid_node(
+    graph: &DiagramDocument,
+    camera_center: ScenePoint,
+) -> Result<(NodeId, Position), String> {
+    if graph.nodes.len() >= MAX_DIAGRAM_NODES {
+        return Err("The Mermaid flowchart has reached the node limit.".into());
+    }
+    let id = (1..=MAX_DIAGRAM_NODES + 1)
+        .find_map(|index| {
+            let candidate = NodeId::new(format!("Node{index}")).ok()?;
+            (!graph.nodes.iter().any(|node| node.id == candidate)
+                && !graph.groups.iter().any(|group| group.id.as_str() == candidate.as_str())).then_some(candidate)
+        })
+        .ok_or_else(|| "Could not allocate a unique node ID.".to_string())?;
+    let positions = graph
+        .nodes
+        .iter()
+        .map(|node| node.position)
+        .collect::<Vec<_>>();
+    let center_x = snap_world(camera_center.x);
+    let center_y = snap_world(camera_center.y);
+    let position = (0_i32..=32)
+        .flat_map(|radius| {
+            (-radius..=radius).flat_map(move |dy| {
+                (-radius..=radius)
+                    .filter_map(move |dx| (dx.abs().max(dy.abs()) == radius).then_some((dx, dy)))
+            })
+        })
+        .find_map(|(dx, dy)| {
+            let x = center_x + dx as f32 * 180.0;
+            let y = center_y + dy as f32 * 180.0;
+            let candidate = Position::new(x, y).ok()?;
+            positions
+                .iter()
+                .all(|position| {
+                    f64::from(position.x - candidate.x).hypot(f64::from(position.y - candidate.y))
+                        >= 120.0
+                })
+                .then_some(candidate)
+        })
+        .ok_or_else(|| {
+            "No separated bounded node position is available near the current view.".to_string()
+        })?;
+    Ok((id, position))
+}
+
+fn snap_world(value: f64) -> f32 {
+    let snapped = (value / 10.0).round() * 10.0;
+    snapped.clamp(
+        -f64::from(MAX_POSITION_ABS),
+        f64::from(MAX_POSITION_ABS),
+    ) as f32
 }
 
 #[cfg(test)]

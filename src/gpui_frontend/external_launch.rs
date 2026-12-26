@@ -58,7 +58,7 @@ fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
 }
 
 fn gesture_copy_rejects_hide_prompt(provider: &str) -> bool {
-    matches!(provider, "calculator" | "unit_convert" | "base_convert" | "text_case")
+    matches!(provider, "calculator" | "unit_convert" | "base_convert" | "text_case" | "date_arithmetic")
 }
 
 fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
@@ -86,6 +86,18 @@ fn checked_timestamp_gesture_copy_with(
     anyhow::ensure!(source == ActivationSource::Gesture
         && super::timestamp_search::classify("timestamp", action).as_deref() == Some(text),
         "Invalid timestamp gesture copy.");
+    checked_copy_payload_with(action, text, current, copy)
+}
+
+fn checked_date_gesture_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(source == ActivationSource::Gesture
+        && matches!(super::date_search::classify("date_arithmetic", action),
+            Some(super::date_search::DateRoute::Copy(ref value)) if value == text),
+        "Invalid Date Arithmetic gesture copy.");
     checked_copy_payload_with(action, text, current, copy)
 }
 
@@ -194,6 +206,7 @@ mod provider_copy_surface_tests {
         assert!(gesture_copy_rejects_hide_prompt("unit_convert"));
         assert!(gesture_copy_rejects_hide_prompt("base_convert"));
         assert!(gesture_copy_rejects_hide_prompt("text_case"));
+        assert!(gesture_copy_rejects_hide_prompt("date_arithmetic"));
         assert!(!gesture_copy_rejects_hide_prompt("emoji"));
         assert!(!gesture_copy_rejects_hide_prompt("timestamp"));
         assert!(!gesture_copy_rejects_hide_prompt("ip"));
@@ -2513,7 +2526,7 @@ fn execute_request(
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
-                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator" | "unit_convert" | "base_convert" | "text_case")
+                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator" | "unit_convert" | "base_convert" | "text_case" | "date_arithmetic")
                     && receipt.matches(&request.query, &request.action))
                 && authority();
             let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
@@ -2552,6 +2565,7 @@ fn execute_request(
                     "unit_convert" => checked_unit_gesture_copy_with(&request.action, source, text, current, copy),
                     "base_convert" => checked_base_gesture_copy_with(&request.action, source, text, current, copy),
                     "text_case" => checked_text_case_gesture_copy_with(&request.action, source, text, current, copy),
+                    "date_arithmetic" => checked_date_gesture_copy_with(&request.action, source, text, current, copy),
                     "calculator" => checked_calculator_gesture_copy_with(&request.action, &request.query, source, text, current, || {
                         let claimed = claim_gesture_copy_without_visibility_request(&guard.visibility, || guard.effect_gate.claim(live));
                         if claimed { history_entered.store(true, Ordering::Release); }
@@ -3626,6 +3640,7 @@ impl RootWindow {
                     "unit_convert" => self.unit_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     "base_convert" => self.base_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     "text_case" => self.text_case_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
+                    "date_arithmetic" => self.date_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     _ => false,
                 },
             None => request.source != ActivationSource::Gesture,
@@ -3766,6 +3781,34 @@ impl RootWindow {
             native, admission: self.restart_admission.clone() };
         self.start_run(action, RunCommand::CheckedProviderCopy {
             provider: "calculator", text: scalar.result, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_date_copy(
+        &mut self, action: Action, text: String, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action)
+            || self.date_gesture_copy_current(&query, &action, self.launcher_results.generation, cx).as_ref() != Some(&text)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        // The receipt binds the published row and generation. Keep its payload
+        // frozen while the stamped writer acquires the clipboard.
+        let authority_receipt = gesture.clone();
+        let authority = Arc::new(move || authority_receipt.current());
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "date_arithmetic", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, ActivationSource::Gesture, None, window, cx);
@@ -7135,6 +7178,47 @@ mod tests {
         let diagnostic = plugin.search("conv 3 km to kg").remove(0);
         assert!(checked_unit_gesture_copy_with(&diagnostic, ActivationSource::Gesture, "error", || true,
             |_, _| panic!("Diagnostics must not acquire a writer")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn date_gesture_copy_claims_only_at_stamped_writer() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin;
+        use std::sync::Mutex;
+        struct Backend { changed: bool, claims: AtomicU64, writes: Mutex<Vec<String>> }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if self.changed { return Ok(false); }
+                self.claims.fetch_add(1, Ordering::AcqRel);
+                if !current() { return Ok(false); }
+                self.writes.lock().unwrap().push(text.to_owned());
+                Ok(true)
+            }
+        }
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5).unwrap().and_hms_opt(12, 0, 0).unwrap();
+        let plugin = DateArithmeticPlugin;
+        let action = plugin.search_with_reference("date today + 1 day", now).remove(0);
+        let diagnostic = plugin.search_with_reference("date invalid input", now).remove(0);
+        for changed in [false, true] {
+            let backend = Backend { changed, claims: AtomicU64::new(0), writes: Mutex::new(Vec::new()) };
+            let gate = EffectGate::default();
+            let invoke = || checked_date_gesture_copy_with(&action, ActivationSource::Gesture, "2026-10-06", || true,
+                |text, current| copy_at_stamped_write_boundary(&backend, text, &|| gate.claim(current)));
+            assert_eq!(invoke().is_ok(), !changed);
+            assert_eq!(gate.is_entered(), !changed);
+            if changed { assert_eq!(backend.claims.load(Ordering::Acquire), 0); }
+            assert!(invoke().is_err());
+            assert_eq!(*backend.writes.lock().unwrap(), if changed { vec![] } else { vec!["2026-10-06".to_owned()] });
+        }
+        for (row, source, text, current) in [(&action, ActivationSource::Click, "2026-10-06", true),
+            (&action, ActivationSource::Gesture, "2026-10-07", true),
+            (&action, ActivationSource::Gesture, "2026-10-06", false),
+            (&diagnostic, ActivationSource::Gesture, "error", true)] {
+            assert!(checked_date_gesture_copy_with(row, source, text, || current,
+                |_, _| panic!("Rejected date must not acquire a writer")).is_err());
+        }
     }
 
     #[::core::prelude::v1::test]

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui_kit::RenderImage;
 use multi_launcher::diagram::{
     DiagramDocument, DiagramFamily, DiagramRenderOutput, DiagramSession, PreviewState, RasterImage,
-    RasterSize, RenderKey, generic_preview_family, render_mermaid_preview_with_options,
+    RasterSize, RenderKey, ScenePoint, generic_preview_family, render_mermaid_preview_with_options,
     render_structural_mermaid_preview,
 };
 
@@ -34,6 +34,7 @@ pub(super) struct RenderedFrame {
     display: Frame,
     rendered: Option<Arc<DiagramRenderOutput>>,
     stale: Option<String>,
+    structural_center: Option<ScenePoint>,
 }
 
 impl Request {
@@ -62,14 +63,17 @@ impl Request {
         match &self.input {
             PreviewInput::Structural { graph, stale } => {
                 let frame = render_structural_mermaid_preview(graph, self.key.size).map_err(|error| error.to_string())?;
-                Ok(RenderedFrame { display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone() })
+                Ok(RenderedFrame {
+                    display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone(),
+                    structural_center: stale.is_none().then_some(frame.mapping.center),
+                })
             }
             PreviewInput::Source(source) => {
                 let output = render_mermaid_preview_with_options(source, self.key.size, self.key.render.options)
                     .map_err(|error| error.to_string())?;
                 let display = display_raster(&output.raster)?;
                 let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
-                Ok(RenderedFrame { display, rendered, stale: None })
+                Ok(RenderedFrame { display, rendered, stale: None, structural_center: None })
             }
         }
     }
@@ -152,6 +156,12 @@ impl Preview {
         let (key, frame) = self.shown.as_ref()?;
         (key == expected && self.wanted.as_ref() == Some(expected) && self.error.is_none())
             .then(|| frame.rendered.clone())
+    }
+
+    pub(super) fn structural_center(&self, expected: &PreviewKey) -> Option<ScenePoint> {
+        let (key, frame) = self.shown.as_ref()?;
+        if key != expected || self.wanted.as_ref() != Some(expected) { return None; }
+        frame.structural_center
     }
 
     pub(super) fn pending(&self) -> bool {

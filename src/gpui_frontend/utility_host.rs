@@ -1731,7 +1731,7 @@ impl HostedUtility for DiagramStudio {
         })
     }
     fn transfer_requires_activation(&self) -> bool { self.opening_origin.is_some() }
-    fn editor_rehost_ready(&self, cx: &App) -> bool { self.mermaid_colors_rehost_ready(cx) }
+    fn editor_rehost_ready(&self, cx: &App) -> bool { self.diagram_editor_rehost_ready(cx) }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.opening_origin.as_ref().is_none_or(|origin| {
             origin.current(cx) && self.popout && self.native.is_some_and(|native| {

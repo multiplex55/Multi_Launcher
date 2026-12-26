@@ -1,5 +1,15 @@
 # Validation log
 
+## Flowchart node authoring and Gesture Date Arithmetic Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::scene) | test(mermaid_graph) | test(gesture_query) | test(date_search) | test(external_launch) | test(clipboard_modify) | test(utility_host)'`
+
+Elevated run `2ab3155e-830d-456e-a97d-2b1e0aaf27c0` passed 648/648, with 11725 skipped, exit 0. Build took 11m43s and tests took 55.738s. Log `gpui-mermaid-nodes-gesture-date-verification.log`.
+
+Node authoring uses exact placement with a fallback. Date Arithmetic Copy uses the frozen relative result. Native, visual and formal acceptance remain pending.
+
+
+
 ## Retained structural Mermaid preview and Gesture Snippet Edit Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::export) | test(diagram::rendering) | test(gesture_query) | test(snippets) | test(snippet_prompt) | test(utility_host)'`

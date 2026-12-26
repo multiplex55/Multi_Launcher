@@ -140,7 +140,7 @@ pub(crate) use rendering::{
 pub use scene::{
     ArrowHead, CubicBezier, DiagramScene, MAX_SCENE_COORDINATE_ABS, PreparedText, PreparedTextLine,
     SceneEdge, SceneError, SceneGroup, SceneMetrics, SceneNode, ScenePoint, SceneRect,
-    SceneTextMetrics, TextHorizontalAlignment, build_scene,
+    SceneTextMetrics, TextHorizontalAlignment, build_scene, next_mermaid_node,
 };
 pub use session::{
     DiagramSession, DiagramSessionError, GraphOperation, MAX_DIAGRAM_HISTORY_BYTES,

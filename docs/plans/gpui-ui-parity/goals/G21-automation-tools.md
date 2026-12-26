@@ -194,3 +194,7 @@ Gesture Text Case Copy uses literal GPUI matching and checked clipboard authorit
 ## Gesture Snippet Edit Open
 
 Named Gesture Snippet Edit Open guards the exact popup commit. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#retained-structural-mermaid-preview-and-gesture-snippet-edit-open)
+
+## Gesture Date Arithmetic Copy
+
+Gesture Date Arithmetic Copy uses the frozen relative result. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)
