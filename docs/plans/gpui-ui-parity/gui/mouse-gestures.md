@@ -78,3 +78,7 @@ Gesture IP Copy uses checked stamped clipboard authority. Native, visual and for
 ## Gesture Clipboard Modify Open
 
 Gesture Clipboard Modify Open uses guarded prompt and cold provisional rollback handling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)
+
+## Gesture Snippets Open
+
+Gesture Open supports the bare Snippets editor. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#two-click-connectors-and-gesture-snippets-open)

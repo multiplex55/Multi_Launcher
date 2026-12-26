@@ -137,6 +137,7 @@ enum FirstRoute {
     ClipboardUndo(multi_launcher::clipboard_modify::clipboard::UndoWitness,
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
+    SnippetsOpen(ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -213,6 +214,46 @@ struct ProviderSettingsWitness { signal: Arc<AtomicU64>, epoch: u64 }
 
 impl ProviderSettingsWitness {
     fn current(&self) -> bool { self.signal.load(Ordering::Acquire) == self.epoch }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureSnippetsOpenReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    action: Action,
+    revision: u64,
+    claim: Arc<AtomicBool>,
+}
+
+impl GestureSnippetsOpenReceipt {
+    pub(super) fn native(&self) -> NativeWindow { self.request.root }
+    pub(super) fn revision(&self) -> u64 { self.revision }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        {
+            gesture_omni_identity_current(
+                self.generation_signal.load(Ordering::Acquire) == self.generation,
+                self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+                self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending(),
+            ) && self.settings.current() && !root.restart_admission.is_fenced()
+                && root.native_window == Some(self.request.root) && root.root_visibility.is_current(self.revision, true)
+                && !root.root_visibility.has_current_visibility_request()
+                && root.query.read(cx).value().as_str() == self.query
+                && root.snippets_gesture_open_current(&self.query, &self.action, self.generation, cx)
+        }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+    // Called while the visibility queue is locked, after checking current().
+    pub(super) fn claim_admitted(&self) -> bool {
+        self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
 }
 
 #[derive(Clone)]
@@ -1003,6 +1044,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::WindowSwitch(authority, settings)));
             }
+            if row.action.action == "snippet:dialog" {
+                if !self.snippets_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) { return None; }
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::SnippetsOpen(settings)));
+            }
             if row.action.action.starts_with("snippet:run:") {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1147,6 +1194,15 @@ impl RootWindow {
         }
         match route {
             FirstRoute::Utility => self.activate_launcher_result(generation, 0, source, origin, window, cx),
+            FirstRoute::SnippetsOpen(settings) => {
+                if !settings.current() || !self.snippets_gesture_open_current(&query, &row.action, generation, cx) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureSnippetsOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, action: row.action,
+                    revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_snippets(receipt, window, cx);
+            }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1324,7 +1380,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

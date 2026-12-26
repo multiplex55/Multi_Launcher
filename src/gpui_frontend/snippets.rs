@@ -211,6 +211,13 @@ pub(super) fn exact_named_index(rows: &[SnippetEntry], expected: &[SnippetEntry]
 }
 
 impl RootWindow {
+    pub(super) fn snippets_gesture_open_current(&self, query: &str, action: &Action, generation: u64, cx: &App) -> bool {
+        if !self.snippets_membership_enabled() || self.plugin_membership_uncertain
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return false; }
+        let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+        gesture_open_row_current(&self.launcher_results, query, &effective, action, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
     pub(super) fn named_snippet_run_current(
         &self, query: &str, action: &Action, generation: u64,
     ) -> Option<(SnippetEntry, snippets::SnippetSearchSnapshot, Arc<snippets::SnippetSearchOwner>)> {
@@ -350,6 +357,29 @@ pub(super) fn current_provider(
         && matches!(parse_action(action), Ok(Command::Storage(multi_launcher::commands::StorageCommand::SnippetDialog)))
 }
 
+fn gesture_open_row_current(results: &LauncherSearchResults, query: &str, effective: &str, action: &Action, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    results.resolve_result(generation, 0, query).is_some_and(|row|
+        matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+            && row.action == *action && current_provider(effective, action, enabled, caps))
+}
+
+struct GestureSnippetsOpen {
+    receipt: gesture_query::GestureSnippetsOpenReceipt,
+    focus: FocusHandle,
+    lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalSnippetsOpen {
+    owner: EntityId,
+    previous: Option<Entity<SnippetsView>>,
+}
+
+fn provisional_restore_current<T: PartialEq>(issued: T, current: Option<T>, popup: bool, retired: bool) -> bool {
+    current == Some(issued) && !popup && retired
+}
+
 pub(super) struct SnippetsView {
     pub open: bool,
     pub(super) root: WeakEntity<RootWindow>,
@@ -366,6 +396,8 @@ pub(super) struct SnippetsView {
     cold_popout: bool,
     pending_named: Option<NamedOpen>,
     cold_origin: Option<ColdOpen>,
+    gesture_open: Option<GestureSnippetsOpen>,
+    provisional_open: Option<ProvisionalSnippetsOpen>,
     path: PathBuf,
     focus: FocusHandle,
     save_focus: FocusHandle,
@@ -416,11 +448,13 @@ impl SnippetsView {
     }
     pub(super) fn has_pending_named(&self) -> bool { self.pending_named.is_some() }
     pub(super) fn has_cold_origin(&self) -> bool { self.cold_origin.is_some() }
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
     pub(super) fn has_pending_host_focus(&self) -> bool { self.post_transition_focus.is_some() }
     pub(super) fn revoke_source(&mut self) {
         if let Some(lease) = &self.activation_source_lease { lease.store(false, Ordering::Release); }
         if let Some(named) = &self.pending_named { named.lease.store(false, Ordering::Release); }
         if let Some(cold) = &self.cold_origin { cold.lease.store(false, Ordering::Release); }
+        if let Some(gesture) = &self.gesture_open { gesture.lease.store(false, Ordering::Release); }
     }
     pub(super) fn named_intent_current(&self, root: &RootWindow, cx: &App) -> bool {
         let named_current = self.pending_named.as_ref().is_none_or(|named| {
@@ -430,16 +464,20 @@ impl SnippetsView {
                 && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "snippets")
                 && search_snapshot_current(&named.owner, &named.snapshot)
         });
-        named_current && self.cold_origin.as_ref().is_none_or(|cold| {
+        named_current && self.gesture_open.as_ref().is_none_or(|gesture| {
+            gesture.receipt.current(root, cx) && self.provisional_open.as_ref().is_none_or(|provisional|
+                root.snippets_view.as_ref().is_some_and(|view| view.entity_id() == provisional.owner))
+        }) && self.cold_origin.as_ref().is_none_or(|cold| {
             root.snippets_search.request_epoch.load(Ordering::Acquire) == cold.epoch
                 && root.launcher_results.generation == cold.generation && root.query.read(cx).value().as_str() == cold.query
         })
     }
     pub(super) fn named_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
         let source = self.pending_named.as_ref().map(|named| (&named.focus, &named.lease))
-            .or_else(|| self.cold_origin.as_ref().map(|cold| (&cold.focus, &cold.lease)));
+            .or_else(|| self.cold_origin.as_ref().map(|cold| (&cold.focus, &cold.lease)))
+            .or_else(|| self.gesture_open.as_ref().map(|gesture| (&gesture.focus, &gesture.lease)));
         source.is_none_or(|(focus, lease)| lease.load(Ordering::Acquire)
-            && !modal && window.is_window_active()
+            && !modal && (self.gesture_open.is_none() || !window.has_active_prompt()) && window.is_window_active()
             && root.external_owner_is_current(Some(focus), window, cx)
             && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)))
             && self.named_intent_current(root, cx)
@@ -525,6 +563,7 @@ impl SnippetsView {
         self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
     }
     pub(super) fn shutdown_host(&mut self, cx: &mut Context<Self>) {
+        if self.provisional_open.is_some() { self.rollback_gesture_open(cx); return; }
         if let Some(child) = self.preview_child.take() { child.update(cx, |child, cx| child.retire(cx)); }
         self.open = false;
         self.owner.retire();
@@ -540,16 +579,44 @@ impl SnippetsView {
         self.preview_scroll_offset = None;
         self.pending_named = None;
         self.cold_origin = None;
+        self.gesture_open = None;
         self.pending_editor_transfer = None;
         self.transition_focus_hint = None;
         self.post_transition_focus = None;
         self.recovery_focus_target = None;
         self.lost_source_recovery_failed = false;
     }
+    fn adopt_provisional_as_docked(&mut self, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.provisional_open.is_none() || !self.is_mounted_in(window.window_handle().window_id(), false) { return; }
+        if self.rehosting { self.replace_mount(window.window_handle(), native, window, cx); }
+        self.provisional_open = None;
+        self.gesture_open = None;
+        self.cold_popout = false;
+        if self.rehosting { self.set_rehosting(false, cx); }
+    }
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(provisional) = self.provisional_open.take() else { return; };
+        self.shutdown_host(cx);
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let current = root.snippets_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount)
+                });
+                if !provisional_restore_current(provisional.owner, root.snippets_view.as_ref().map(|view| view.entity_id()),
+                    root.snippets_popup.is_some(), current) { return; }
+                root.snippets_view = provisional.previous;
+                cx.notify();
+            });
+        }).detach();
+    }
     pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_open.is_some() { return; }
         if self.rehosting { self.focus.focus(window, cx); }
         else if let Some(target) = self.post_transition_focus.take()
             && transfer::focus_target(self, &target, window, cx)
@@ -571,6 +638,12 @@ impl SnippetsView {
     }
     pub(super) fn after_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() && host::HostAuthority::capture(self, window, cx).is_some() {
+            if let Some(gesture) = self.gesture_open.as_ref() {
+                if window.has_active_dialog(cx) || window.has_active_prompt()
+                    || !self.root.upgrade().is_some_and(|root| gesture.receipt.current(root.read(cx), cx)) { return; }
+                self.gesture_open = None;
+                self.provisional_open = None;
+            }
             self.cold_origin = None;
             if let Some(named) = self.pending_named.take() { self.install_named(named, window, cx); }
             else if self.recovery_focus_target.is_none() { self.focus_host(window, cx); }
@@ -593,6 +666,7 @@ impl SnippetsView {
         }
         self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
         self.set_editor_readonly(value, cx);
+        if !value && !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
     }
     fn install_named(&mut self, named: NamedOpen, window: &mut Window, cx: &mut Context<Self>) {
         let valid = self.root.upgrade().is_some_and(|root| {
@@ -690,7 +764,7 @@ impl SnippetsView {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
         let floating_workspace_key = floating_key_for_receipt(&mount);
-        Self { open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, floating_dock_staged: false, admission, cold_popout: false, pending_named: None, cold_origin: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
+        Self { open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, floating_dock_staged: false, admission, cold_popout: false, pending_named: None, cold_origin: None, gesture_open: None, provisional_open: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
             _filter_sub: subscription, selected_tags: Vec::new(), rows: Arc::new(Vec::new()), generation: 0,
             loading: false, diagnostic: None, selected: None, edit: None, removal: None,
             removal_focus: cx.focus_handle(), removal_cancel_focus: cx.focus_handle(), removal_confirm_focus: cx.focus_handle(), instance: 0, pending: false,
@@ -739,6 +813,10 @@ impl SnippetsView {
                     Err(message) => view.diagnostic = Some(message.into()),
                 }
                 if view.cold_popout {
+                    if view.gesture_open.as_ref().is_some_and(|gesture| {
+                        !gesture.lease.load(Ordering::Acquire) || !view.root.upgrade()
+                            .is_some_and(|root| gesture.receipt.current(root.read(cx), cx))
+                    }) { view.rollback_gesture_open(cx); return; }
                     let host = view.host;
                     let receipt = view.mount.clone();
                     let weak = cx.entity().downgrade();
@@ -752,8 +830,16 @@ impl SnippetsView {
                                 {
                                     return;
                                 }
+                                let modal = window.has_active_dialog(cx);
+                                if view.gesture_open.is_some() && !view.root.upgrade().is_some_and(|root|
+                                    view.named_source_current(root.read(cx), window, cx, modal)) {
+                                    view.rollback_gesture_open(cx); return;
+                                }
                                 view.cold_popout = false;
                                 view.request_rehost(true, window, cx);
+                                if !view.rehosting && view.provisional_open.is_some() {
+                                    view.rollback_gesture_open(cx); return;
+                                }
                                 if !view.rehosting {
                                     view.feedback = Some("Could not open Snippets in its window. Try again.".into());
                                     cx.notify();
@@ -828,13 +914,13 @@ impl SnippetsView {
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let gesture = Some(hash_dock::Gesture { source: authority.native, foreground_authorized: true, visibility_revision: revision });
         let receipt = self.mount.clone();
-        self.transition_focus_hint = if self.pending_named.is_none() && self.cold_origin.is_none() {
+        self.transition_focus_hint = if self.pending_named.is_none() && self.cold_origin.is_none() && self.gesture_open.is_none() {
             transfer::capture_focus(self, window, cx).or(Some(transfer::FocusTarget::Workspace))
         } else {
             None
         };
         self.set_rehosting(true, cx);
-        if self.pending_named.is_none() && self.cold_origin.is_none() { self.focus.focus(window, cx); }
+        if self.pending_named.is_none() && self.cold_origin.is_none() && self.gesture_open.is_none() { self.focus.focus(window, cx); }
         let root = self.root.clone();
         cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_snippets_rehost(popout, gesture, receipt, cx)); }).detach();
         cx.notify();
@@ -2475,12 +2561,110 @@ impl RootWindow {
         }).detach();
     }
 
+    #[cfg(windows)]
+    pub(super) fn open_gesture_snippets(&mut self, receipt: gesture_query::GestureSnippetsOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let native = receipt.native();
+        if !receipt.current(self, cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !self.root_visibility.is_current_visible_revision(receipt.revision(), native) { return; }
+        let existing = self.snippets_view.clone();
+        if let Some(popup) = &self.snippets_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let current = view.read(cx);
+            if current.rehosting || current.gesture_open.is_some() || current.pending_named.is_some() || current.cold_origin.is_some()
+                || !current.is_mounted_in(popup.window.window_id(), true) || !checked_hash_popup_visible(target) { return; }
+            let mount = current.mount.clone();
+            let activation = current.activation.clone();
+            let popup_window = popup.window;
+            if self.root_visibility.claim_without_visibility_request(|| receipt.claim_admitted()) != Some(true) { return; }
+            let revision = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            if !activate_for_secondary_window_if(&activation, revision, target, Some(native.identity),
+                &|| mount.is_current() && receipt.current(self, cx)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let current = root.update(cx, |root, cx| receipt.current(root, cx)
+                    && root.snippets_view.as_ref().is_some_and(|live| live.entity_id() == view.entity_id())
+                    && root.snippets_popup.as_ref().is_some_and(|popup| popup.window.window_id() == popup_window.window_id() && popup.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != revision
+                    || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) && !view.rehosting && window.is_window_active()
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && host::HostAuthority::capture(view, window, cx).is_some() {
+                        view.focus_host(window, cx);
+                    }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.open && (!view.is_mounted_in(window.window_handle().window_id(), false)
+                || ((view.rehosting || view.cold_popout || view.pending_named.is_some() || view.cold_origin.is_some())
+                    && view.provisional_open.is_none()) || view.preview_pending || view.preview_child.is_some())
+        }) { return; }
+        let Some(focus) = window.focused(cx) else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| receipt.claim_admitted()) != Some(true) { return; }
+        let was_open = existing.as_ref().is_some_and(|view| view.read(cx).open);
+        let prefers_popout = !was_open && multi_launcher::settings::UtilityToolKey::parse("snippets").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if was_open {
+            let Some(view) = existing else { return; };
+            view.update(cx, |view, cx| {
+                view.adopt_provisional_as_docked(Some(native), window, cx);
+                view.open(Some(native), true, window, cx);
+            });
+            let mount = view.read(cx).mount_receipt();
+            if let Some((key, identity)) = self.sync_snippets_workspace_mount(&mount, cx) {
+                self.raise_floating_workspace_window(key, identity, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        let path = self.app_data_root.path().join(snippets::SNIPPETS_FILE);
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        let view = cx.new(|cx| SnippetsView::new(window, cx, root, Some(native), admission, path));
+        if prefers_popout {
+            let lease = Arc::new(AtomicBool::new(true));
+            let blur = lease.clone();
+            let guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+            view.update(cx, |view, cx| {
+                view.provisional_open = Some(ProvisionalSnippetsOpen { owner: cx.entity().entity_id(), previous: existing });
+                view.gesture_open = Some(GestureSnippetsOpen { receipt, focus, lease, _focus_guard: guard });
+                view.cold_popout = true;
+                view.open(Some(native), false, window, cx);
+            });
+            self.snippets_view = Some(view);
+        } else {
+            view.update(cx, |view, cx| view.open(Some(native), true, window, cx));
+            let mount = view.read(cx).mount_receipt();
+            self.snippets_view = Some(view);
+            if let Some((key, identity)) = self.sync_snippets_workspace_mount(&mount, cx) {
+                self.raise_floating_workspace_window(key, identity, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
             || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("snippets"))
         { return; }
         if self.snippets_popup.is_some() { self.activate_snippets_popup(None, window, cx); return; }
+        if let Some(view) = self.snippets_view.clone() {
+            let native = self.native_window;
+            view.update(cx, |view, cx| view.adopt_provisional_as_docked(native, window, cx));
+        }
         #[cfg(windows)]
         let path = self.app_data_root.path().join(snippets::SNIPPETS_FILE);
         #[cfg(not(windows))]
@@ -2528,6 +2712,40 @@ impl RootWindow {
 mod tests {
     use std::sync::Arc;
     use multi_launcher::plugins::snippets::SnippetEntry;
+    #[test]
+    fn gesture_open_requires_exact_first_bare_snippets_row() {
+        use super::{gesture_open_row_current, LauncherResultOrigin, LauncherSearchResults};
+        use std::collections::{HashMap, HashSet};
+        let action = multi_launcher::plugins::snippets::bare_dialog_opener("cs").unwrap();
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("cs".into(), vec![action.clone(), action.clone()], Default::default(), 10);
+        results.actions[0].origin = LauncherResultOrigin::Provider("snippets".into());
+        results.actions[1].origin = LauncherResultOrigin::Provider("snippets".into());
+        let generation = results.generation;
+        assert!(gesture_open_row_current(&results, "cs", "cs", &action, generation, None, None));
+        assert!(!gesture_open_row_current(&results, "cs", "cs", &action, generation, Some(&HashSet::new()), None));
+        let denied = HashMap::from([("snippets".to_owned(), Vec::new())]);
+        assert!(!gesture_open_row_current(&results, "cs", "cs", &action, generation, None, Some(&denied)));
+        let mut forged = action.clone(); forged.args = Some("forged".into());
+        assert!(!gesture_open_row_current(&results, "cs", "cs", &forged, generation, None, None));
+        results.actions[0].origin = LauncherResultOrigin::Provider("other".into());
+        assert!(!gesture_open_row_current(&results, "cs", "cs", &action, generation, None, None));
+        results.actions.swap(0, 1);
+        assert!(gesture_open_row_current(&results, "cs", "cs", &action, generation, None, None));
+        results.replace_test_actions("cs".into(), vec![action.clone()], Default::default(), 10);
+        assert!(!gesture_open_row_current(&results, "cs", "cs", &action, generation, None, None));
+        for query in ["cs add", "cs edit", "cs add alias text", "cs alias"] {
+            assert!(!gesture_open_row_current(&results, "cs", query, &action, results.generation, None, None));
+        }
+    }
+    #[test]
+    fn gesture_open_rollback_preserves_replaced_or_live_views() {
+        use super::provisional_restore_current;
+        assert!(provisional_restore_current(1, Some(1), false, true));
+        assert!(!provisional_restore_current(1, Some(2), false, true));
+        assert!(!provisional_restore_current(1, Some(1), true, true));
+        assert!(!provisional_restore_current(1, Some(1), false, false));
+    }
     #[test]
     fn rehost_allows_idle_draft_and_rejects_active_operations() {
         assert!(super::rehost_allowed(true, false, false, false));

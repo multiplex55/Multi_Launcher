@@ -375,7 +375,7 @@ impl DiagramStudio {
     }
 
     fn rehost(&mut self, target: bool, authorized: bool, cx: &mut Context<Self>) {
-        if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() || self.inline_label_active() {
+        if !authorized || self.busy() || self.popout == target || self.pending() || self.viewer.is_some() || self.inline_label_active() || self.visual.connector_tool_active() {
             return;
         }
         if self.visual_properties_dirty(cx) {
@@ -615,7 +615,7 @@ impl DiagramStudio {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if self.visual.minimap_active() && key != "escape" {
+        if (self.visual.minimap_active() || self.visual.connector_tool_active()) && key != "escape" {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -631,7 +631,7 @@ impl DiagramStudio {
         {
             self.visual_clipboard_shortcut(visual_canvas::VisualClipboardAction::Delete, window, cx);
         } else if key == "escape" {
-            if self.visual.cancel_minimap() {
+            if self.visual.cancel_connector_tool() || self.visual.cancel_minimap() {
                 window.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -795,7 +795,7 @@ fn run_file_action(
 }
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let locked = self.busy() || self.pending() || self.inline_label_active();
+        let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
             .document

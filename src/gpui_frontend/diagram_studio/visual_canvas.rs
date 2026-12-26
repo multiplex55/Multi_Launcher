@@ -25,6 +25,7 @@ pub(super) struct MinimapDrag {
     pub(super) layout: multi_launcher::diagram::CanvasMinimap,
     pub(super) capture: Rc<Cell<bool>>,
     offset: ScenePoint,
+    unchanged_press: Option<(ScenePoint, ScenePoint)>,
 }
 
 struct EditorMinimap {
@@ -121,13 +122,15 @@ pub(super) fn minimap_layout(projection: &VisualSceneProjection, map: CanvasMapp
 impl MinimapDrag {
     pub(super) fn begin(layout: multi_launcher::diagram::CanvasMinimap, pointer: ScenePoint, center: ScenePoint, capture: Rc<Cell<bool>>) -> Option<Self> {
         let world = layout.screen_to_world(pointer)?;
-        let offset = if layout.viewport.contains_point(pointer) {
+        let unchanged_press = layout.viewport.contains_point(pointer).then_some((pointer, center));
+        let offset = if unchanged_press.is_some() {
             ScenePoint { x: center.x - world.x, y: center.y - world.y }
         } else { ScenePoint::default() };
-        Some(Self { layout, capture, offset })
+        Some(Self { layout, capture, offset, unchanged_press })
     }
     pub(super) fn center_at(&self, pointer: ScenePoint) -> Option<ScenePoint> {
         if !pointer.x.is_finite() || !pointer.y.is_finite() { return None; }
+        if let Some((start, center)) = self.unchanged_press && start == pointer { return Some(center); }
         let frame = self.layout.frame;
         let world = self.layout.screen_to_world(ScenePoint { x: pointer.x.clamp(frame.min.x, frame.max.x),
             y: pointer.y.clamp(frame.min.y, frame.max.y) })?;
@@ -256,6 +259,7 @@ impl DiagramStudio {
 }
 
 pub(super) struct CanvasState {
+    connector_tool: Option<ConnectorTool>,
     frame_target: Option<FrameMembershipRequest>,
     selected: BTreeSet<VisualObjectId>,
     primary: Option<VisualObjectId>,
@@ -275,7 +279,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            frame_target: None, selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
+            connector_tool: None, frame_target: None, selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -748,16 +752,43 @@ fn connector_draft(scene: &VisualScene, selection: &BTreeSet<VisualObjectId>) ->
     let objects: Vec<_> = scene.objects.iter().filter(|object| selection.contains(&object.id)
         && !matches!(object.kind, VisualObjectKind::Connector { .. })).collect();
     if selection.len() != 2 || objects.len() != 2 { return None; }
+    Some(connector_endpoint_draft(
+        VisualConnectorEndpoint { object_id: objects[0].id, anchor: connector_anchor(objects[0], objects[1]) },
+        VisualConnectorEndpoint { object_id: objects[1].id, anchor: connector_anchor(objects[1], objects[0]) },
+    ))
+}
+
+fn connector_endpoint_draft(from: VisualConnectorEndpoint, to: VisualConnectorEndpoint) -> VisualObjectDraft {
     let connector = VisualConnector {
-        from: VisualConnectorEndpoint { object_id: objects[0].id, anchor: connector_anchor(objects[0], objects[1]) },
-        to: VisualConnectorEndpoint { object_id: objects[1].id, anchor: connector_anchor(objects[1], objects[0]) },
+        from, to,
         route: VisualConnectorRoute::Elbow, direction: VisualConnectorDirection::Forward,
         label: String::new(), manual_route: None,
     };
-    Some(VisualObjectDraft {
+    VisualObjectDraft {
         layer_id: DEFAULT_LAYER_ID, transform: VisualTransform::default(), style: VisualStyle::default(),
         kind: VisualObjectKind::Connector { connector },
-    })
+    }
+}
+
+struct ConnectorTool {
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: Option<u64>,
+    mapping: CanvasMapping,
+    press: Option<ScenePoint>,
+    source: Option<VisualConnectorEndpoint>,
+    hover: Option<VisualConnectorEndpoint>,
+    _activation: Subscription,
+}
+
+fn connector_tool_target(scene: &VisualScene, projection: &VisualSceneProjection, map: CanvasMapping, minimap_frame: Option<SceneRect>, screen: ScenePoint) -> Option<VisualConnectorEndpoint> {
+    if !map.contains_screen_point(screen) { return None; }
+    if minimap_frame.is_some_and(|frame| frame.contains_point(screen)) { return None; }
+    connector_target(scene, projection, map, screen)
+}
+
+fn connector_tool_click(press: ScenePoint, release: ScenePoint) -> bool {
+    (press.x - release.x).hypot(press.y - release.y) <= 3.
 }
 
 struct Drag {
@@ -813,8 +844,10 @@ impl CanvasState {
         self.marquee.take().is_some() || minimap
     }
     pub(super) fn minimap_active(&self) -> bool { self.minimap.is_some() || self.marquee.is_some() }
+    pub(super) fn connector_tool_active(&self) -> bool { self.connector_tool.is_some() }
+    pub(super) fn cancel_connector_tool(&mut self) -> bool { self.connector_tool.take().is_some() }
     pub(super) fn template_interaction_blocked(&self) -> bool {
-        self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some() || self.inline.is_some()
+        self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some() || self.inline.is_some() || self.connector_tool_active()
     }
 
     fn set_primary(&mut self, primary: Option<VisualObjectId>) {
@@ -826,6 +859,7 @@ impl CanvasState {
 
     pub(super) fn cancel_edit(&mut self) {
         self.cancel_drag();
+        self.cancel_connector_tool();
         self.properties = None;
         self.frame_target = None;
         self.selected.clear();
@@ -1158,6 +1192,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn settle_visual_properties(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.visual.connector_tool_active() { return false; }
         if self.visual.inline.is_some() {
             self.message = Some("Finish or cancel the inline label first.".into());
             cx.notify();
@@ -1684,11 +1719,63 @@ impl DiagramStudio {
         cx.notify();
     }
 
-    fn visual_connect_selected(&mut self, selection: &BTreeSet<VisualObjectId>, cx: &mut Context<Self>) {
+    fn visual_start_connector(&mut self, selection: &BTreeSet<VisualObjectId>, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity,
+        revision: Option<u64>, mapping: Option<CanvasMapping>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.visual.template_interaction_blocked() || window.has_active_prompt() { return; }
         let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return; };
         if let Some(draft) = connector_draft(scene, selection) {
             self.visual_apply(&[VisualOperation::AddObject(draft)], cx);
+        } else if let Some(mapping) = mapping {
+            let activation = cx.observe_window_activation(window, |studio, window, cx| {
+                if !window.is_window_active() && studio.visual.cancel_connector_tool() { cx.notify(); }
+            });
+            self.visual.connector_tool = Some(ConnectorTool {
+                mount: mount.clone(), identity: identity.clone(), revision, mapping,
+                press: None, source: None, hover: None, _activation: activation,
+            });
+            self.focus.focus(window, cx);
         }
+    }
+
+    fn update_connector_tool(&mut self, map: CanvasMapping, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>,
+        projection: Option<&VisualSceneProjection>, minimap_frame: Option<SceneRect>, screen: ScenePoint, release: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tool) = self.visual.connector_tool.as_ref() else { return false; };
+        if !tool.mount.matches(mount) || tool.identity != *identity || tool.revision != revision { return false; }
+        if window.has_active_prompt() || tool.mapping != map || self.visual.center != map.center || self.visual.zoom != map.zoom
+            || !self.visual_current(&tool.mount, &tool.identity, tool.revision, window, cx)
+        {
+            self.visual.cancel_connector_tool();
+            cx.notify();
+            return true;
+        }
+        let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return true; };
+        let target = projection.and_then(|projection| connector_tool_target(scene, projection, map, minimap_frame, screen));
+        let source = tool.source;
+        let source_valid = source.is_none_or(|source| connector_endpoint_target_exists(scene, source.object_id));
+        let Some(tool) = self.visual.connector_tool.as_mut() else { return true; };
+        if !release {
+            if tool.press.is_some_and(|press| !connector_tool_click(press, screen)) {
+                tool.press = None;
+            }
+            if tool.hover != target {
+                tool.hover = target;
+                cx.notify();
+            }
+            return true;
+        }
+        let Some(press) = tool.press.take() else { return true; };
+        if !connector_tool_click(press, screen) { return true; }
+        let Some(target) = target else { return true; };
+        if let Some(source) = source {
+            self.visual.cancel_connector_tool();
+            if source_valid { self.visual_apply(&[VisualOperation::AddObject(connector_endpoint_draft(source, target))], cx); }
+        } else {
+            tool.source = Some(target);
+        }
+        cx.notify();
+        true
     }
 
     fn visual_group_selected(&mut self, selection: &BTreeSet<VisualObjectId>, cx: &mut Context<Self>) {
@@ -1768,7 +1855,8 @@ impl DiagramStudio {
             }
         }
         let selected = self.visual.selected.clone();
-        let target = self.visual.drag.as_ref().and_then(|drag| drag.endpoint.as_ref()).and_then(|endpoint| endpoint.target);
+        let target = self.visual.drag.as_ref().and_then(|drag| drag.endpoint.as_ref()).and_then(|endpoint| endpoint.target)
+            .or_else(|| self.visual.connector_tool.as_ref().and_then(|tool| tool.hover.or(tool.source)));
         let down_selected = selected.clone();
         let scene = Arc::new(scene);
         let bounds = self.visual.bounds.clone();
@@ -1791,12 +1879,20 @@ impl DiagramStudio {
         let inline_token = self.visual.inline.as_ref().map(|draft| draft.token.clone());
         let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
             let visible = bounds.intersect(&window.content_mask().bounds);
+            let tool_mapping = minimap_mapping(bounds, visible, center, zoom);
+            let projection = painted.as_ref().as_ref().and_then(|scene| project_visual_scene(scene).ok()).map(Arc::new);
+            let minimap = projection.as_deref().and_then(|projection| minimap_layout(projection, tool_mapping));
+            let minimap_frame = minimap.as_ref().map(|layout| layout.frame);
             paint_bounds.set(Some(bounds));
             render_bounds.set(Some((bounds, visible)));
             let resize_view = drag_view.clone();
             let resize_capture = paint_capture.clone();
             window.defer(app, move |_, app| {
                 let _ = resize_view.update(app, |studio, cx| {
+                    if studio.visual.connector_tool.as_ref().is_some_and(|tool| tool.mapping != tool_mapping) {
+                        studio.visual.cancel_connector_tool();
+                        cx.notify();
+                    }
                     if studio.visual.minimap.as_ref().is_some_and(|d| Rc::ptr_eq(&d.drag.capture, &resize_capture) && (d.bounds != bounds || d.visible != visible)) {
                         studio.visual.minimap = None;
                         cx.notify();
@@ -1815,6 +1911,7 @@ impl DiagramStudio {
             let receipt = paint_capture.clone();
             let mount = paint_mount.clone();
             let identity = paint_identity.clone();
+            let move_projection = projection.clone();
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = view.update(cx, |studio, cx| {
@@ -1833,6 +1930,7 @@ impl DiagramStudio {
                             cx.notify();
                             return;
                         }
+                        if studio.update_connector_tool(tool_mapping, &mount, &identity, revision, move_projection.as_deref(), minimap_frame, point(event.position), false, window, cx) { return; }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
                             studio.move_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
                         }
@@ -1843,6 +1941,7 @@ impl DiagramStudio {
             let receipt = paint_capture.clone();
             let mount = paint_mount.clone();
             let identity = paint_identity.clone();
+            let release_projection = projection.clone();
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
                     let _ = view.update(cx, |studio, cx| {
@@ -1864,6 +1963,7 @@ impl DiagramStudio {
                             cx.notify();
                             return;
                         }
+                        if studio.update_connector_tool(tool_mapping, &mount, &identity, revision, release_projection.as_deref(), minimap_frame, point(event.position), true, window, cx) { return; }
                         if let Some(token) = captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision) {
                             studio.finish_visual_drag(&token, event, mapping(bounds, center, zoom), window, cx);
                         }
@@ -1885,6 +1985,12 @@ impl DiagramStudio {
                             cx.notify();
                             return;
                         }
+                        if let Some(tool) = studio.visual.connector_tool.as_mut() {
+                            tool.press = None;
+                            tool.hover = None;
+                            cx.notify();
+                            return;
+                        }
                         if captured_drag_token(studio.visual.drag.as_ref(), &receipt, &mount, &identity, revision).is_some() {
                             studio.visual.cancel_drag();
                             cx.notify();
@@ -1896,14 +2002,12 @@ impl DiagramStudio {
                 let map = mapping(bounds, center, zoom);
                 paint_scene(scene, &selected, target, &images, bounds, map, window, app);
                 if let Some((start, end)) = marquee_paint { paint_marquee(start, end, window); }
-                if let Ok(projection) = project_visual_scene(scene) {
-                    if let Some(layout) = minimap_layout(&projection, minimap_mapping(bounds, visible, center, zoom)) { paint_minimap(&layout, window); }
-                }
+                if let Some(layout) = minimap { paint_minimap(&layout, window); }
             }
         }).w_full().h_full();
         let down_mount = mount.clone();
         let down_identity = identity.clone();
-        let down_bounds = painted_bounds;
+        let down_bounds = painted_bounds.clone();
         let down_scene = scene.clone();
         let surface = div().id("diagram-visual-canvas").aria_label("Visual diagram canvas")
             .flex_1().min_h_0().w_full().child(canvas)
@@ -1913,7 +2017,7 @@ impl DiagramStudio {
                     return;
                 }
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
-                if !studio.settle_visual_properties(cx) { return; }
+                if !studio.visual.connector_tool_active() && !studio.settle_visual_properties(cx) { return; }
                 if !studio.visual_current(&down_mount, &down_identity, revision, window, cx) { return; }
                 let Some((bounds, visible)) = down_bounds.get() else { return; };
                 if capture.get() { return; }
@@ -1922,6 +2026,20 @@ impl DiagramStudio {
                 let Ok(projection) = project_visual_scene(scene) else { return; };
                 let map = mapping(bounds, center, zoom);
                 let screen = point(event.position);
+                if let Some(tool) = studio.visual.connector_tool.as_mut() {
+                    let current = tool.mapping == minimap_mapping(bounds, visible, center, zoom);
+                    if current {
+                        if !minimap_layout(&projection, tool.mapping).is_some_and(|layout| layout.frame.contains_point(screen)) {
+                            tool.press = Some(screen);
+                            return;
+                        }
+                        tool.press = None;
+                        tool.hover = None;
+                    } else {
+                        studio.visual.cancel_connector_tool();
+                        cx.notify();
+                    }
+                }
                 if let Some(layout) = minimap_layout(&projection, minimap_mapping(bounds, visible, center, zoom)).filter(|layout| layout.frame.contains_point(screen)) {
                     if studio.visual.drag.is_some() || studio.visual.minimap.is_some() { return; }
                     let Some(revision) = revision else { return; };
@@ -2260,9 +2378,8 @@ impl DiagramStudio {
                     })));
             }
         }
-        let can_connect = selection.len() == 2;
         for (label, action, enabled) in [
-            ("Connect", 0, can_connect),
+            ("Add connector", 0, true),
             ("Group", 1, selection.len() >= 2),
             ("Ungroup", 2, selection.len() == 1),
             ("Properties", 3, selection.len() == 1),
@@ -2271,13 +2388,17 @@ impl DiagramStudio {
             let mount = mount.clone();
             let identity = identity.clone();
             let selection = selection.clone();
+            let painted_bounds = painted_bounds.clone();
             tools = tools.child(Button::new(label).label(label).disabled(locked || !enabled)
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx)
                         || studio.visual.selected != selection { return; }
                     if !studio.settle_visual_properties(cx) { return; }
                     match action {
-                        0 => studio.visual_connect_selected(&selection, cx),
+                        0 => {
+                            let mapping = painted_bounds.get().map(|(bounds, visible)| minimap_mapping(bounds, visible, center, zoom));
+                            studio.visual_start_connector(&selection, &mount, &identity, revision, mapping, window, cx);
+                        }
                         1 => studio.visual_group_selected(&selection, cx),
                         2 => {
                             if let Some(id) = selection.first().copied() {
@@ -2404,6 +2525,34 @@ mod tests {
         assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&original));
         assert!(document.redo().unwrap());
         assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == id), Some(&replacement));
+    }
+
+    #[::core::prelude::v1::test]
+    fn connector_canvas_click_limits_motion_and_undoes_exact_anchors() {
+        let origin = ScenePoint { x: 0., y: 0. };
+        assert!(connector_tool_click(origin, ScenePoint { x: 3., y: 0. }));
+        assert!(!connector_tool_click(origin, ScenePoint { x: 3., y: 1. }));
+        let (mut document, id) = route_test_document();
+        let scene = document.visual_scene().unwrap();
+        let viewport = SceneRect {
+            min: ScenePoint { x: 0., y: 0. },
+            max: ScenePoint { x: 1000., y: 700. },
+        };
+        let map = CanvasMapping { viewport, clip: viewport, center: origin, zoom: 1. };
+        let projection = project_visual_scene(scene).unwrap();
+        let minimap = minimap_layout(&projection, map).unwrap();
+        assert_eq!(connector_tool_target(scene, &projection, map, Some(minimap.frame), minimap.frame.min), None);
+        assert_eq!(connector_tool_target(scene, &projection, map, Some(minimap.frame), ScenePoint { x: -1., y: 20. }), None);
+        let VisualObjectKind::Connector { connector } = &scene.objects.iter().find(|object| object.id == id).unwrap().kind else { panic!("Expected connector") };
+        let from = VisualConnectorEndpoint { anchor: VisualAnchor::NorthWest, ..connector.from };
+        let to = VisualConnectorEndpoint { anchor: VisualAnchor::SouthEast, ..connector.to };
+        let draft = connector_endpoint_draft(from, to);
+        let new_id = document.apply_visual_transaction(&[VisualOperation::AddObject(draft)]).unwrap().created_objects[0];
+        let scene = document.visual_scene().unwrap();
+        let VisualObjectKind::Connector { connector } = &scene.objects.iter().find(|object| object.id == new_id).unwrap().kind else { panic!("Expected connector") };
+        assert_eq!((connector.from, connector.to), (from, to));
+        assert!(document.undo().unwrap());
+        assert!(!document.visual_scene().unwrap().objects.iter().any(|object| object.id == new_id));
     }
 
     #[::core::prelude::v1::test]
@@ -2712,8 +2861,7 @@ mod tests {
         let inside = ScenePoint { x: (layout.viewport.min.x + layout.viewport.max.x) / 2.,
             y: (layout.viewport.min.y + layout.viewport.max.y) / 2. };
         let editor = MinimapDrag::begin(layout.clone(), inside, center, Rc::new(Cell::new(false))).unwrap();
-        let unchanged = editor.center_at(inside).unwrap();
-        assert!((unchanged.x - center.x).abs() < 1e-8 && (unchanged.y - center.y).abs() < 1e-8);
+        assert_eq!(editor.center_at(inside), Some(center));
         let outside = layout.frame.min;
         assert!(!layout.viewport.contains_point(outside));
         let viewer = MinimapDrag::begin(layout.clone(), outside, center, Rc::new(Cell::new(false))).unwrap();

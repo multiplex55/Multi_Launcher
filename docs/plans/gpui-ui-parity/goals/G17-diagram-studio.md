@@ -157,3 +157,7 @@ Lane orientation is implemented. Native, visual and formal acceptance remain pen
 ## Connector Properties endpoints
 
 Connector Properties supports endpoint editing. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#connector-endpoints-and-gesture-clipboard-modify-open)
+
+## Two-click connectors
+
+Two-click connector authoring uses the canvas interaction owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#two-click-connectors-and-gesture-snippets-open)

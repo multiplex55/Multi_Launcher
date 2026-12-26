@@ -1,5 +1,15 @@
 # Validation log
 
+## Two-click connectors and Gesture Snippets Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippets) | test(snippet_prompt) | test(utility_host) | test(external_launch)'`
+
+First build exited 101 with E0502 at snippets.rs:834. Moving dialog observation before immutable borrows resolved the error. Logs `gpui-two-click-connector-gesture-snippets-open-verification.log` and `gpui-two-click-connector-gesture-snippets-open-reverification.log`.
+
+Elevated run `0220e8c3-d7ef-4996-b51f-e9f524ffd755` passed 508/508, with 11815 skipped, exit 0. Build took 3m40s and tests took 38.736s. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Connector endpoints and Gesture Clipboard Modify Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(clipboard_modify) | test(utility_host) | test(external_launch)'`
