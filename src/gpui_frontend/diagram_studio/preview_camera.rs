@@ -1,5 +1,5 @@
 use super::*;
-use multi_launcher::diagram::{CanvasMapping, DiagramScene, MAX_EXPORT_SIDE, ScenePoint, SceneRect, render_structural_mermaid_view};
+use multi_launcher::diagram::{CanvasMapping, DiagramScene, MAX_EXPORT_SIDE, MERMAID_MOVE_GRID_SPACING, ScenePoint, SceneRect, render_structural_mermaid_view};
 use super::mermaid_graph::{DragFrame, GraphDrag, GraphPress, GraphShortcut, project_graph_drag};
 
 const MIN_ZOOM: f64 = 0.025;
@@ -749,6 +749,14 @@ fn graph_shortcut(key: &str, modifiers: gpui::Modifiers, macos: bool) -> Option<
     match key {
         "delete" | "backspace" if !modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.shift && !modifiers.function => Some(GraphShortcut::Remove),
         "a" if primary_modifier(modifiers, macos) && !modifiers.alt && !modifiers.shift && !modifiers.function => Some(GraphShortcut::SelectAll),
+        "left" | "right" | "up" | "down" if !modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.function => {
+            let step = (MERMAID_MOVE_GRID_SPACING * if modifiers.shift { 4. } else { 1. }) as i32;
+            let (dx, dy) = match key {
+                "left" => (-step, 0), "right" => (step, 0), "up" => (0, -step), "down" => (0, step),
+                _ => return None,
+            };
+            Some(GraphShortcut::Nudge { dx, dy })
+        }
         _ => None,
     }
 }
@@ -801,6 +809,22 @@ mod tests {
         assert_eq!(graph_shortcut("delete", gpui::Modifiers { shift: true, ..none }, false), None);
         assert_eq!(graph_shortcut("a", gpui::Modifiers { alt: true, ..control }, false), None);
         assert_eq!(graph_shortcut("a", gpui::Modifiers { shift: true, ..command }, true), None);
+    }
+
+    #[test]
+    fn graph_nudges_use_world_steps_and_leave_camera_arrows_unclaimed() {
+        let none = gpui::Modifiers::default();
+        let shift = gpui::Modifiers { shift: true, ..none };
+        let control = gpui::Modifiers { control: true, ..none };
+        let command = gpui::Modifiers { platform: true, ..none };
+        for (key, dx, dy) in [("left", -1, 0), ("right", 1, 0), ("up", 0, -1), ("down", 0, 1)] {
+            assert_eq!(graph_shortcut(key, none, false), Some(GraphShortcut::Nudge { dx: dx * 10, dy: dy * 10 }));
+            assert_eq!(graph_shortcut(key, shift, true), Some(GraphShortcut::Nudge { dx: dx * 40, dy: dy * 40 }));
+            assert_eq!(graph_shortcut(key, control, false), None);
+            assert_eq!(graph_shortcut(key, command, true), None);
+            assert_eq!(graph_shortcut(key, gpui::Modifiers { alt: true, ..none }, false), None);
+            assert_eq!(graph_shortcut_route(key, shift, false, GraphCapture { node_drag: true, ..Default::default() }), GraphShortcutRoute::Consume);
+        }
     }
 
     #[test]

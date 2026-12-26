@@ -12,6 +12,27 @@ pub(super) struct GraphPanel {
     selection: GraphSelection,
     selection_token: Rc<()>,
     draft: Option<GraphDraft>,
+    nudge_preview: Option<NudgePreview>,
+}
+
+struct NudgePreview {
+    continuation: NudgeContinuation,
+    receipt: GraphReceipt,
+}
+
+// A keyboard nudge may outpace raster rendering. Only a successful nudge can
+// carry authority forward while this exact structural display remains shown.
+struct NudgeContinuation {
+    display: PreviewKey,
+    lifecycle: u64,
+    revision: u64,
+}
+
+impl NudgeContinuation {
+    fn admits(&self, action: GraphShortcut, display: &PreviewKey, lifecycle: u64, revision: u64) -> bool {
+        matches!(action, GraphShortcut::Nudge { .. }) && self.display == *display
+            && self.lifecycle == lifecycle && self.revision == revision
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,10 +81,26 @@ impl GraphSelection {
             None => None,
         }
     }
+
+    fn positions(&self, graph: &DiagramDocument) -> Vec<NodePosition> {
+        graph.nodes.iter().filter(|node| self.nodes.contains(&node.id))
+            .map(|node| NodePosition { id: node.id.clone(), position: node.position }).collect()
+    }
+
+    fn exists_in(&self, graph: &DiagramDocument) -> bool {
+        self.primary.as_ref().is_none_or(|element| element.exists(graph))
+            && graph.nodes.iter().filter(|node| self.nodes.contains(&node.id)).count() == self.nodes.len()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GraphShortcut { SelectAll, Remove }
+pub(super) enum GraphShortcut { SelectAll, Remove, Nudge { dx: i32, dy: i32 } }
+
+fn node_move_operation(original: &[NodePosition], delta: ScenePoint) -> Result<Option<GraphOperation>, String> {
+    if original.is_empty() { return Ok(None); }
+    let positions = moved_positions(original, delta)?;
+    Ok((positions.as_slice() != original).then_some(GraphOperation::MoveNodes { positions }))
+}
 
 fn screen_bounds(rect: SceneRect, mapping: PaintedMapping) -> SceneRect {
     SceneRect { min: mapping.world_to_screen(rect.min), max: mapping.world_to_screen(rect.max) }
@@ -402,7 +439,7 @@ impl GraphReceipt {
             && !studio.source.read(cx).has_active_composition()
             && studio.document.as_ref().and_then(DiagramDocumentController::session).is_some_and(|session| {
                 session.revision() == self.revision && session.draft() == studio.source.read(cx).value().as_str()
-                    && session.current_graph().is_some()
+                    && session.current_graph().is_some_and(|graph| self.selection.exists_in(graph))
             })
     }
 
@@ -691,7 +728,7 @@ impl DiagramStudio {
         if selected.is_none() || draft.is_some() {
             let mut selection = GraphSelection::default();
             selection.pick(selected, false);
-            self.mermaid_graph = GraphPanel { selection, selection_token: Rc::new(()), draft };
+            self.mermaid_graph = GraphPanel { selection, selection_token: Rc::new(()), draft, nudge_preview: None };
         }
     }
 
@@ -719,7 +756,14 @@ impl DiagramStudio {
     pub(super) fn mermaid_canvas_shortcut(&mut self, action: GraphShortcut, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((revision, _)) = self.native_graph() else { return false; };
         let Some((source, _, _, _)) = self.preview.structural_view() else { return false; };
-        if !canvas_frame_is_current(self.mermaid_preview_key(revision).as_ref(), source) { return false; }
+        let display = source.clone();
+        if !canvas_frame_is_current(self.mermaid_preview_key(revision).as_ref(), &display) {
+            let continuing_nudge = self.mermaid_graph.nudge_preview.as_ref().is_some_and(|preview| {
+                preview.continuation.admits(action, &display, self.preview.lifecycle(), revision)
+                    && preview.receipt.current(self, window, cx)
+            });
+            if !continuing_nudge { return false; }
+        }
         let receipt = self.graph_receipt(revision);
         if !receipt.current(self, window, cx) { return false; }
         match action {
@@ -730,6 +774,7 @@ impl DiagramStudio {
                 }
             }
             GraphShortcut::Remove => self.remove_mermaid_selection(&receipt, window, cx),
+            GraphShortcut::Nudge { dx, dy } => self.nudge_mermaid_selection(&receipt, display, dx, dy, window, cx),
         }
         true
     }
@@ -762,8 +807,7 @@ impl DiagramStudio {
             self.mermaid_graph.selection = next;
         }
         let (revision, graph) = self.native_graph()?;
-        let original: Vec<_> = graph.nodes.iter().filter(|node| self.mermaid_graph.selection.nodes.contains(&node.id))
-            .map(|node| NodePosition { id: node.id.clone(), position: node.position }).collect();
+        let original = self.mermaid_graph.selection.positions(graph);
         if original.is_empty() || !original.iter().any(|node| node.id == id) { return None; }
         let nodes = original.iter().map(|node| node.id.clone()).collect::<Vec<_>>().into();
         cx.notify();
@@ -786,11 +830,9 @@ impl DiagramStudio {
         cx: &mut Context<Self>,
     ) {
         if !self.update_mermaid_node_drag(&mut drag, point, window, cx) { return; }
-        match moved_positions(&drag.original, drag.delta) {
-            Ok(positions) if positions != drag.original => {
-                self.apply_mermaid_graph_transaction(&[GraphOperation::MoveNodes { positions }], None, window, cx);
-            }
-            Ok(_) => {}
+        match node_move_operation(&drag.original, drag.delta) {
+            Ok(Some(operation)) => self.apply_mermaid_graph_transaction(&[operation], None, window, cx),
+            Ok(None) => {}
             Err(error) => { self.message = Some(error); cx.notify(); }
         }
     }
@@ -847,6 +889,30 @@ impl DiagramStudio {
         if !receipt.current(self, window, cx) { return; }
         if let Some(operation) = receipt.selection.removal() {
             self.apply_mermaid_graph_transaction(&[operation], None, window, cx);
+        }
+    }
+
+    fn nudge_mermaid_selection(&mut self, receipt: &GraphReceipt, display: PreviewKey, dx: i32, dy: i32,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !receipt.current(self, window, cx) { return; }
+        let Some((_, graph)) = self.native_graph() else { return; };
+        let original = receipt.selection.positions(graph);
+        match node_move_operation(&original, ScenePoint { x: f64::from(dx), y: f64::from(dy) }) {
+            Ok(Some(operation)) => {
+                self.apply_mermaid_graph_transaction(&[operation], None, window, cx);
+                if let Some((revision, _)) = self.native_graph()
+                    && receipt.revision.checked_add(1) == Some(revision)
+                    && Rc::ptr_eq(&receipt.selection_token, &self.mermaid_graph.selection_token)
+                {
+                    self.mermaid_graph.nudge_preview = Some(NudgePreview {
+                        continuation: NudgeContinuation { display, lifecycle: self.preview.lifecycle(), revision },
+                        receipt: self.graph_receipt(revision),
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => { self.message = Some(error); cx.notify(); }
         }
     }
 
@@ -915,10 +981,95 @@ mod tests {
         DIRECTIONS, DiagramDocumentController, FlowDirection, GraphElement, GraphOperation, MermaidColor,
         NodeShape, NodeValues, default_edge_operation, direction_operation, edge_operations, new_group_operation,
         next_mermaid_node, node_placement_center, graph_hit_test, canvas_frame_is_current, same_canvas_target,
-        project_graph_drag, DragFrame, GraphSelection, PaintedMapping, PreviewKey, gpui, px,
+        project_graph_drag, node_move_operation, DragFrame, GraphSelection, GraphShortcut, NudgeContinuation,
+        PaintedMapping, PreviewKey, gpui, px,
     };
     use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, moved_positions, parse_mermaid};
     use std::sync::Arc;
+
+    #[test]
+    fn mermaid_nudge_uses_graph_order_and_one_atomic_move() {
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nC --> A\nB\n").unwrap();
+        let session = document.session().unwrap();
+        let graph = session.current_graph().unwrap();
+        let mut selection = GraphSelection::all_nodes(graph);
+        let original = selection.positions(graph);
+        assert_eq!(original.iter().map(|node| &node.id).collect::<Vec<_>>(), graph.nodes.iter().map(|node| &node.id).collect::<Vec<_>>());
+        assert!(original.iter().map(|node| node.id.as_str()).collect::<Vec<_>>() != ["A", "B", "C"]);
+        let revision = session.revision();
+        let history = session.undo_depth();
+        let operation = node_move_operation(&original, ScenePoint { x: 40., y: -10. }).unwrap().unwrap();
+        let GraphOperation::MoveNodes { positions } = &operation else { panic!("Expected node move") };
+        for (before, after) in original.iter().zip(positions) {
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.position, Position::new(before.position.x + 40., before.position.y - 10.).unwrap());
+        }
+        assert!(document.apply_transaction(&[operation]).unwrap());
+        assert_eq!(document.session().unwrap().revision(), revision + 1);
+        assert_eq!(document.session().unwrap().undo_depth(), history + 1);
+        assert!(document.undo().unwrap());
+        assert_eq!(selection.positions(document.session().unwrap().current_graph().unwrap()), original);
+        let mut missing = document.session().unwrap().current_graph().unwrap().clone();
+        missing.nodes.pop();
+        assert!(!selection.exists_in(&missing));
+        selection.pick(Some(GraphElement::Edge(document.session().unwrap().current_graph().unwrap().edges[0].id)), false);
+        assert!(node_move_operation(&selection.positions(document.session().unwrap().current_graph().unwrap()), ScenePoint { x: 10., y: 0. }).unwrap().is_none());
+    }
+
+    #[test]
+    fn mermaid_rapid_nudges_continue_from_the_known_display_and_undo_independently() {
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nC --> A\nB\n").unwrap();
+        let session = document.session().unwrap();
+        let graph = session.current_graph().unwrap();
+        let selection = GraphSelection::all_nodes(graph);
+        let original = selection.positions(graph);
+        let revision = session.revision();
+        let depth = session.undo_depth();
+        let display = PreviewKey {
+            render: RenderKey::new(RenderDocumentIdentity::fresh(), revision, RenderOptions::default()),
+            size: RasterSize::new(960, 720).unwrap(),
+        };
+        let action = GraphShortcut::Nudge { dx: 10, dy: 0 };
+        let first = node_move_operation(&original, ScenePoint { x: 10., y: 0. }).unwrap().unwrap();
+        assert!(document.apply_transaction(&[first]).unwrap());
+        let session = document.session().unwrap();
+        let after_first = selection.positions(session.current_graph().unwrap());
+        let continuation = NudgeContinuation { display: display.clone(), lifecycle: 2, revision: session.revision() };
+        assert!(continuation.admits(action, &display, 2, revision + 1));
+        assert!(!continuation.admits(GraphShortcut::Remove, &display, 2, revision + 1));
+        assert!(!continuation.admits(GraphShortcut::SelectAll, &display, 2, revision + 1));
+        assert!(!continuation.admits(action, &display, 3, revision + 1));
+        assert!(!continuation.admits(action, &display, 2, revision + 2));
+        let mut other_display = display.clone();
+        other_display.render.document = RenderDocumentIdentity::fresh();
+        assert!(!continuation.admits(action, &other_display, 2, revision + 1));
+
+        // The displayed raster remains at its original revision for both key events.
+        let second = node_move_operation(&after_first, ScenePoint { x: 10., y: 0. }).unwrap().unwrap();
+        assert!(document.apply_transaction(&[second]).unwrap());
+        let session = document.session().unwrap();
+        assert_eq!(session.revision(), revision + 2);
+        assert_eq!(session.undo_depth(), depth + 2);
+        assert_ne!(selection.positions(session.current_graph().unwrap()), after_first);
+        assert!(!continuation.admits(action, &display, 2, session.revision()));
+        assert!(document.undo().unwrap());
+        assert_eq!(selection.positions(document.session().unwrap().current_graph().unwrap()), after_first);
+        assert!(document.undo().unwrap());
+        assert_eq!(selection.positions(document.session().unwrap().current_graph().unwrap()), original);
+    }
+
+    #[test]
+    fn mermaid_nudge_rejects_the_entire_group_at_the_coordinate_boundary() {
+        let original = [
+            NodePosition { id: NodeId::new("A").unwrap(), position: Position::new(0., 0.).unwrap() },
+            NodePosition { id: NodeId::new("B").unwrap(), position: Position::new(multi_launcher::diagram::MAX_POSITION_ABS, 0.).unwrap() },
+        ];
+        assert!(node_move_operation(&original, ScenePoint { x: 10., y: 0. }).is_err());
+        assert!(node_move_operation(&original, ScenePoint { x: 0., y: 0. }).unwrap().is_none());
+        assert!(node_move_operation(&[], ScenePoint { x: 40., y: 0. }).unwrap().is_none());
+    }
 
     #[test]
     fn mermaid_select_all_and_removal_use_stable_node_edge_and_group_ids() {

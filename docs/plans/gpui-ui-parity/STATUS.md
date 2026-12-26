@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid keyboard nudge and Gesture JSON Utility Open
+
+Mermaid keyboard nudge and grouped Gesture JSON Utility Open are implemented. Focused verification passed 346/346. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)
+
 ## Mermaid Remove Selection/Select All and Gesture Task Manager Open
 
 Mermaid Remove Selection/Select All and Gesture Task Manager Open are implemented. Nextest reports 389/389 passed. The raw process exit code was unavailable after session reset. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-remove-selectionselect-all-and-gesture-task-manager-open)

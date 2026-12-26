@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid keyboard nudge and Gesture JSON Utility Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(json_utility) | test(utility_host)'`
+
+Initial build exited 101 with E0599 at json_utility.rs:463. The strong Entity update returns bool and the invalid unwrap_or was removed. Elevated run `88f27718-8d54-453b-8f4e-1811036936ee` passed 346/346, with 12081 skipped, exit 0. Build took 3m57s and tests took 26.827s. Logs `gpui-mermaid-nudge-gesture-json-verification.log` and `gpui-mermaid-nudge-gesture-json-reverification.log`.
+
+Nudge checks the rapid current graph sequence. No production clipboard effects were performed. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Remove Selection/Select All and Gesture Task Manager Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::session) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(task_manager_search) | test(external_launch) | test(checked_task_manager)'`

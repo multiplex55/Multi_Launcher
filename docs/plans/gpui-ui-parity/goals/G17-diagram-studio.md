@@ -237,3 +237,7 @@ Structural node drag checks the exact drag threshold. Native, visual and formal 
 ## Mermaid Remove Selection/Select All
 
 Mermaid Remove Selection/Select All use the checked selection and undo owner. Native, visual and formal acceptance remain pending. Nextest reports 389/389 passed. [Verification](../VALIDATION_LOG.md#mermaid-remove-selectionselect-all-and-gesture-task-manager-open)
+
+## Mermaid keyboard nudge
+
+Mermaid keyboard nudge uses the current graph sequence. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)

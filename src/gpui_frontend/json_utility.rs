@@ -25,6 +25,137 @@ pub(super) fn provider_is_current(
     .any(|(name, row)| name == "json_utility" && row == action)
 }
 
+fn gesture_json_intent(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<JsonUtilityIntent> {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    let row = results.resolve_result(generation, 0, query)?;
+    if row != *expected || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "json_utility")
+        || !provider_is_current(&effective, &row.action, enabled, caps)
+        || !multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters) { return None; }
+    let Ok(multi_launcher::commands::Command::JsonUtility(JsonUtilityCommand::Open { intent })) =
+        multi_launcher::commands::parse_action(&row.action) else { return None; };
+    Some(intent)
+}
+
+impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn open_gesture_json(&mut self, intent: JsonUtilityIntent, receipt: gesture_query::GestureJsonOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.matches_intent(intent) || !receipt.current(self, cx) || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !self.root_visibility.is_current_visible_revision(self.root_visibility.request_revision.load(Ordering::Acquire), native) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.json_view.clone();
+        if let Some(popup) = &self.json_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || !state.is_mounted_in(popup.window.window_id(), true) || !checked_hash_popup_visible(target) { return; }
+            let mount = state.mount_receipt();
+            let activation = state.activation_revision.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                json_popup_current(view, &mount, target, window, cx)
+            }).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx) || !self.json_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.json_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.json_source_retained(&source, cx)
+                    && root.json_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.json_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
+                    || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if json_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) {
+                        view.reopen(intent, None, point(px(0.0), px(0.0)), window, cx);
+                    }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.gesture_open.is_some() || (view.open && !view.is_mounted_in(window.window_handle().window_id(), false))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        if let Some(view) = existing.as_ref().filter(|view| view.read(cx).open) {
+            let origin = Some(focus).filter(|focus| self.focus_handle.contains(focus, window));
+            let offset = self.root_scroll.offset();
+            view.update(cx, |view, cx| {
+                view.reopen(intent, origin, offset, window, cx);
+                view.open_popout_after_load = false;
+            });
+            panel_stack::promote(&mut self.panel_stack, Panel::JsonUtilityDialog);
+            if let Some(mount) = self.sync_json_workspace_mount(cx) { self.raise_floating_workspace_window(KEY, mount, window, cx); }
+            cx.notify();
+            return;
+        }
+        let popout = !existing.as_ref().is_some_and(|view| view.read(cx).open)
+            && multi_launcher::settings::UtilityToolKey::parse("json-utility").ok().is_some_and(|key|
+                self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        if !popout {
+            self.open_json_utility(intent, Some(focus), window, cx);
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        let visibility = self.root_visibility.clone();
+        let view = cx.new(|cx| JsonWorkspace::new(window, cx, root, source.host, admission, visibility, Some(native), intent,
+            Some(focus), self.root_scroll.offset(), self.search_jump_mode.fresh()));
+        let mount = view.update(cx, |view, cx| {
+            view.open = true;
+            view.rehosting = true;
+            let activation_revision = view.activation_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            view.popout_request = Some(PopoutRequest { activation_revision, intent: PopoutIntent::Explicit { visibility_revision: source.revision } });
+            view.provisional_open = Some(ProvisionalJsonOpen { owner: cx.entity().entity_id(), previous: existing, mount: view.mount.receipt.clone() });
+            view.gesture_open = Some(GestureJsonOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard, intent });
+            view.mount.receipt.clone()
+        });
+        self.json_view = Some(view);
+        panel_stack::promote(&mut self.panel_stack, Panel::JsonUtilityDialog);
+        self.start_hosted_rehost::<JsonWorkspace>(true, None, mount, None, Some(source), cx);
+        drop(permit);
+        cx.notify();
+    }
+    pub(super) fn gesture_json_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<JsonUtilityIntent> {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "json_utility")
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        gesture_json_intent(&self.launcher_results, query, row, generation, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
 #[derive(Default)]
 struct OpenHost(Option<JsonUtilityIntent>);
 impl JsonUtilityCommandHost for OpenHost {
@@ -164,6 +295,37 @@ struct PopoutRequest {
     intent: PopoutIntent,
 }
 
+struct GestureJsonOpen {
+    receipt: gesture_query::GestureJsonOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    intent: JsonUtilityIntent,
+}
+
+struct ProvisionalJsonOpen {
+    owner: EntityId,
+    previous: Option<Entity<JsonWorkspace>>,
+    mount: utility_mount::MountReceipt,
+}
+
+fn json_popup_allowed(mounted: bool, native: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && !modal && !prompt && !menu
+}
+
+fn json_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
+fn json_popup_current(view: &JsonWorkspace, mount: &utility_mount::MountReceipt, target: NativeWindow,
+    window: &mut Window, cx: &mut Context<JsonWorkspace>) -> bool {
+    let contexts = window.context_stack();
+    json_popup_allowed(mount.is_current() && mount.matches(&view.mount.receipt) && !view.rehosting
+        && view.is_mounted_in(window.window_handle().window_id(), true), checked_native_window(window).ok().flatten() == Some(target),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
+}
+
 impl PopoutRequest {
     fn requires_activation(self) -> bool {
         matches!(self.intent, PopoutIntent::Explicit { .. })
@@ -187,6 +349,8 @@ pub(super) struct JsonWorkspace {
     open_popout_after_load: bool,
     activation_revision: Arc<AtomicU64>,
     popout_request: Option<PopoutRequest>,
+    gesture_open: Option<GestureJsonOpen>,
+    provisional_open: Option<ProvisionalJsonOpen>,
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) admission: Arc<RestartAdmission>,
     pub(super) visibility: RootVisibility,
@@ -269,6 +433,8 @@ impl JsonWorkspace {
         self.open && self.popout == popout && self.mount.receipt.is_current() && self.root_window.window_id() == id
     }
     pub(super) fn replace_mount(&mut self, root_window: AnyWindowHandle, native: Option<NativeWindow>, origin: Option<FocusHandle>, offset: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount.receipt));
         let jump_controller = self.mount.jump.controller.fresh();
         let return_focus = origin.or_else(|| self.mount.return_focus.clone());
         let return_scroll = self.mount.return_scroll.unwrap_or(offset);
@@ -279,12 +445,91 @@ impl JsonWorkspace {
         mount.input.update(cx, |input, cx| input.set_value(text, window, cx));
         mount.tree_search.update(cx, |input, cx| input.set_value(query, window, cx));
         self.mount = mount;
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.receipt.clone(); }
     }
     pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool { self.focus.is_focused(window) || self.focus.contains_focused(window, cx) }
     pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_open.is_some() {
+            if self.rehosting { return; }
+            let contexts = window.context_stack();
+            let valid = self.popout && self.is_mounted_in(window.window_handle().window_id(), true)
+                && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                && !context_stack_has_primary(&contexts, "AlertDialog")
+                && self.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                    && current_foreground_identity() == Some(native.identity))
+                && self.root.upgrade().is_some_and(|root| root.update(cx, |root, cx| {
+                    self.gesture_open_current(root, cx) && root.json_source_retained(&self.gesture_open.as_ref().unwrap().source, cx)
+                }));
+            if !valid { self.rollback_gesture_open(cx); return; }
+            let open = self.gesture_open.take().unwrap();
+            self.provisional_open = None;
+            self.start_wake(cx);
+            self.reopen(open.intent, None, point(px(0.0), px(0.0)), window, cx);
+            return;
+        }
         if self.rehosting { self.focus.focus(window, cx); return; }
         if self.tree_mode { self.tree_search.focus_handle(cx).focus(window, cx); }
         else { self.input.focus_handle(cx).focus(window, cx); }
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount.receipt)
+                && root.json_view.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value && !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount.receipt) { return; }
+        let host = self.root_window.window_id();
+        let native = self.native;
+        self.shutdown();
+        let retired = self.mount.receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.json_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount.receipt)
+                });
+                if !json_restore_current(open.owner, root.json_view.as_ref().map(|view| view.entity_id()), owns) { return; }
+                root.json_view = open.previous;
+                panel_stack::retire(&mut root.panel_stack, Panel::JsonUtilityDialog);
+                if root.json_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.json_popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.json_retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.json_retiring.retain(|item| item.window.window_id() != retiring.window.window_id()));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     pub(super) fn finish_dock_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.is_focused(window) && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_editor(window, cx); }
@@ -362,7 +607,7 @@ impl JsonWorkspace {
         let mount = JsonMount::new(window, cx, &mount_owner, root_window, native, return_focus, return_scroll, jump_controller);
         let mut session = JsonEditorState::default();
         session.begin_initialize();
-        Self { open: false, popout: false, rehosting: false, presentation_error: None, geometry_error: None, open_popout_after_load: false, activation_revision: Arc::new(AtomicU64::new(0)), popout_request: None, root, admission, visibility, mount_owner, mount, tree_mode: false, session, intent,
+        Self { open: false, popout: false, rehosting: false, presentation_error: None, geometry_error: None, open_popout_after_load: false, activation_revision: Arc::new(AtomicU64::new(0)), popout_request: None, gesture_open: None, provisional_open: None, root, admission, visibility, mount_owner, mount, tree_mode: false, session, intent,
             epoch: Arc::new(AtomicU64::new(1)), tree_epoch: Arc::new(AtomicU64::new(1)),
             wake: Arc::new(HashWakeSignal::default()), lane: ClipboardLane::default(),
             initial_projection: None, checking: None, transfer: None }
@@ -749,6 +994,8 @@ impl JsonWorkspace {
         self.mount_owner.retire();
         self.transfer = None;
         self.popout_request = None;
+        self.gesture_open = None;
+        self.provisional_open = None;
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.lane.invalidate();
         self.initial_projection = None;
@@ -1081,6 +1328,7 @@ impl RootWindow {
 mod tests {
     use super::{
         ClipboardLane, OpenHost, apply_paste_result, effect_epochs_current, mounted_effect_current, provider_is_current, receipt_current,
+        gesture_json_intent, json_popup_allowed, json_restore_current,
     };
     use multi_launcher::{
         commands::{Command, JsonUtilityCommand, JsonUtilityIntent, parse_action},
@@ -1156,6 +1404,51 @@ mod tests {
         assert!(!receipt_current(true, 5, 4, true));
         assert!(!receipt_current(false, 4, 4, true));
         assert!(!receipt_current(true, 4, 4, false));
+    }
+
+    #[test]
+    fn gesture_json_requires_exact_published_intent_and_current_search() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use std::collections::{HashMap, HashSet};
+        for (query, intent) in [("json", JsonUtilityIntent::General), ("json format", JsonUtilityIntent::Format),
+            ("json pretty", JsonUtilityIntent::Format), ("json minify", JsonUtilityIntent::Minify), ("JSON FORMAT", JsonUtilityIntent::Format)] {
+            let row = LauncherSearchResult { action: JsonUtilityPlugin.search(query).remove(0),
+                origin: LauncherResultOrigin::Provider("json_utility".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 5;
+            results.actions = vec![row.clone(), row.clone()];
+            assert_eq!(gesture_json_intent(&results, query, &row, 5, None, None), Some(intent));
+            assert_eq!(gesture_json_intent(&results, query, &row, 4, None, None), None);
+            assert_eq!(gesture_json_intent(&results, "json extra", &row, 5, None, None), None);
+            assert_eq!(gesture_json_intent(&results, query, &row, 5, Some(&HashSet::new()), None), None);
+            let caps = HashMap::from([("json_utility".into(), Vec::new())]);
+            assert_eq!(gesture_json_intent(&results, query, &row, 5, None, Some(&caps)), None);
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert_eq!(gesture_json_intent(&results, query, &forged, 5, None, None), None);
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert_eq!(gesture_json_intent(&results, query, &forged, 5, None, None), None);
+            forged = row.clone();
+            forged.action.args = Some("payload".into());
+            results.actions[0] = forged.clone();
+            assert_eq!(gesture_json_intent(&results, query, &forged, 5, None, None), None);
+        }
+    }
+
+    #[test]
+    fn gesture_json_popup_and_rollback_require_the_same_unblocked_mount() {
+        assert!(json_popup_allowed(true, true, false, false, false));
+        for flags in [(false, true, false, false, false), (true, false, false, false, false),
+            (true, true, true, false, false), (true, true, false, true, false), (true, true, false, false, true)] {
+            assert!(!json_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4));
+        }
+        assert!(json_restore_current(1, Some(1), true));
+        assert!(!json_restore_current(1, Some(2), true));
+        assert!(!json_restore_current(1, Some(1), false));
+        assert!(!json_restore_current(1, None, true));
     }
 
     #[test]

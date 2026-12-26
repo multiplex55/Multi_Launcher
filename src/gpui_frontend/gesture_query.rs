@@ -138,6 +138,7 @@ enum FirstRoute {
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
     ClipboardHistoryOpen(ProviderSettingsWitness),
+    JsonOpen(multi_launcher::commands::JsonUtilityIntent, ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     SnippetEdit(super::snippets::NamedEditWitness, ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
@@ -614,6 +615,46 @@ impl GestureStopwatchReceipt {
         (entered && self.identity_current()).then(|| GestureTimerSettlement {
             receipt: self.0.clone(), generation: self.0.generation.wrapping_add(1).max(1),
         })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureJsonOpenReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    intent: multi_launcher::commands::JsonUtilityIntent,
+    claim: Arc<AtomicBool>,
+}
+
+impl GestureJsonOpenReceipt {
+    pub(super) fn matches_intent(&self, intent: multi_launcher::commands::JsonUtilityIntent) -> bool { self.intent == intent }
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        {
+            self.identity_current() && !root.restart_admission.is_fenced()
+                && root.native_window == Some(self.request.root) && root.root_visibility.is_current(self.revision, true)
+                && !root.root_visibility.has_current_visibility_request()
+                && root.gesture_json_open_current(&self.query, &self.row, self.generation, cx) == Some(self.intent)
+        }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+    pub(super) fn claim_admitted(&self) -> bool {
+        self.identity_current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 }
 
@@ -1647,6 +1688,12 @@ impl RootWindow {
                     return Some((row, FirstRoute::ClipboardHistoryOpen(settings)));
                 }
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "json_utility") {
+                let intent = self.gesture_json_open_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::JsonOpen(intent, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify") {
                 if let Some(section) = self.clipboard_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) {
                     let signal = self.favorite_effect_settings_epoch.clone();
@@ -1982,6 +2029,16 @@ impl RootWindow {
                     claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.open_gesture_clipboard_history(row, query, receipt, accepted_revision, window, cx);
             }
+            FirstRoute::JsonOpen(intent, settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || self.gesture_json_open_current(&query, &row, generation, cx) != Some(intent) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureJsonOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone(),
+                    revision: accepted_revision, intent, claim: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_json(intent, receipt, window, cx);
+            }
             FirstRoute::ClipboardOpen(section, settings) => {
                 if !settings.current() || self.clipboard_gesture_open_current(&query, &row.action, generation, cx) != Some(section)
                     || self.external_launch.operation_pending() { return; }
@@ -2147,6 +2204,7 @@ impl RootWindow {
             }
             route => {
                 let (command, indexed, association) = match route {
+                    FirstRoute::JsonOpen(..) => return,
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),

@@ -230,3 +230,7 @@ Bare Gesture Clipboard History Open uses guarded native entry. Native, visual an
 ## Gesture Task Manager Open
 
 Gesture Task Manager Open checks capture authority. Native, visual and formal acceptance remain pending. Nextest reports 389/389 passed. [Verification](../VALIDATION_LOG.md#mermaid-remove-selectionselect-all-and-gesture-task-manager-open)
+
+## Gesture JSON Utility Open
+
+Grouped Gesture JSON Utility Open uses checked editor admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)

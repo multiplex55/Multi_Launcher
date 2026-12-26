@@ -345,8 +345,12 @@ impl HostedUtility for JsonWorkspace {
         cx.notify();
     }
     fn transfer_requires_activation(&self) -> bool { self.popout_requires_activation() }
-    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_source_current(root, window, cx, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.popout_activation_current()
+            && self.gesture_open_current(root, cx)
             && root.json_popup.as_ref().is_some_and(|popup| {
                 popup.native == self.native && self.mounted(popup.window.window_id(), true)
             })
@@ -414,8 +418,8 @@ impl HostedUtility for JsonWorkspace {
     fn set_popout(&mut self, value: bool) {
         self.popout = value;
     }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) {
-        self.rehosting = value;
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.set_hosted_rehosting(value, cx);
     }
     fn set_error(&mut self, value: Option<String>) {
         self.presentation_error = value;
@@ -3761,6 +3765,9 @@ impl RootWindow {
     pub(super) fn clipboard_history_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.cold_utility_origin_retained(origin, true, cx)
     }
+    pub(super) fn json_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.cold_utility_origin_retained(origin, true, cx)
+    }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
@@ -4980,10 +4987,10 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, T::KIND == utility_mount::UtilityKind::ClipboardHistory, cx)
+                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json), cx)
                         }).unwrap_or(false));
                 }
-                if displayed && cold_origin.is_some() && T::KIND == utility_mount::UtilityKind::ClipboardHistory {
+                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()
