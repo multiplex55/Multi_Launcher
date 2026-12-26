@@ -13,6 +13,7 @@ mod document_templates;
 mod drawio;
 mod markdown_link;
 mod preview;
+mod source_assistance;
 mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
@@ -68,6 +69,7 @@ pub(super) struct DiagramStudio {
     visual_export: visual_export::VisualExport,
     drawio_export: drawio::ExportWorkflow,
     mermaid_import: Option<Rc<()>>,
+    suggestion_dispatch: Rc<RefCell<source_assistance::SuggestionDispatch>>,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -196,6 +198,7 @@ impl DiagramStudio {
             visual_export: visual_export::VisualExport::new(window, cx),
             drawio_export: drawio::ExportWorkflow::default(),
             mermaid_import: None,
+            suggestion_dispatch: Rc::default(),
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -625,6 +628,10 @@ impl DiagramStudio {
     ) {
         if self.inline_label_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx) {
+            return;
+        }
+        let source = self.source.read(cx);
+        if source.has_active_composition() && source.focus_handle(cx).is_focused(window) {
             return;
         }
         if !self.owns_focus(window, cx) {
@@ -1091,6 +1098,7 @@ impl Render for DiagramStudio {
                     .min_w_0()
                     .min_h_0()
                     .child(Label::new("Source"))
+                    .child(self.source_suggestions(locked, cx))
                     .child(Textarea::new(&self.source).disabled(locked).h_full()),
             );
         }

@@ -185,3 +185,7 @@ Draw.io reviewed import/copy/Open guards exact bytes and cold rollback before ef
 ## Mermaid import and Convert Visual Copy
 
 Mermaid .mmd import and Convert Visual Copy use the shared visual document owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-import-and-convert-visual-copy-and-gesture-calculator-copy)
+
+## Mermaid Suggestions
+
+Mermaid Suggestions use focus handoff and one undo transaction. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)

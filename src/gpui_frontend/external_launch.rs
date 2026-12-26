@@ -58,7 +58,7 @@ fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
 }
 
 fn gesture_copy_rejects_hide_prompt(provider: &str) -> bool {
-    provider == "calculator"
+    matches!(provider, "calculator" | "unit_convert")
 }
 
 fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
@@ -96,6 +96,18 @@ fn checked_ip_gesture_copy_with(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(source == ActivationSource::Gesture
         && super::ip_search::gesture_copy_payload(action) == Some(text), "Invalid IP gesture copy.");
+    checked_copy_payload_with(action, text, current, copy)
+}
+
+fn checked_unit_gesture_copy_with(
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(source == ActivationSource::Gesture
+        && matches!(super::unit_convert_search::classify("unit_convert", action),
+            Some(super::unit_convert_search::UnitRoute::Copy(ref value)) if value == text),
+        "Invalid Unit Convert gesture copy.");
     checked_copy_payload_with(action, text, current, copy)
 }
 
@@ -152,8 +164,9 @@ mod provider_copy_surface_tests {
     }
 
     #[test]
-    fn calculator_gesture_copy_uses_strict_hide_prompt_policy() {
+    fn calculator_and_unit_gesture_copy_use_strict_hide_prompt_policy() {
         assert!(gesture_copy_rejects_hide_prompt("calculator"));
+        assert!(gesture_copy_rejects_hide_prompt("unit_convert"));
         assert!(!gesture_copy_rejects_hide_prompt("timestamp"));
         assert!(!gesture_copy_rejects_hide_prompt("ip"));
     }
@@ -2472,7 +2485,7 @@ fn execute_request(
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
-                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator")
+                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator" | "unit_convert")
                     && receipt.matches(&request.query, &request.action))
                 && authority();
             let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
@@ -2508,6 +2521,7 @@ fn execute_request(
                 match *provider {
                     "timestamp" => checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy),
                     "ip" => checked_ip_gesture_copy_with(&request.action, source, text, current, copy),
+                    "unit_convert" => checked_unit_gesture_copy_with(&request.action, source, text, current, copy),
                     "calculator" => checked_calculator_gesture_copy_with(&request.action, &request.query, source, text, current, || {
                         let claimed = claim_gesture_copy_without_visibility_request(&guard.visibility, || guard.effect_gate.claim(live));
                         if claimed { history_entered.store(true, Ordering::Release); }
@@ -3579,6 +3593,7 @@ impl RootWindow {
                         .is_some_and(|scalar| scalar.result == text)
                         && self.launcher_results.resolve_result(generation, 0, &request.query)
                             .is_some_and(|row| row.action == request.action),
+                    "unit_convert" => self.unit_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     _ => false,
                 },
             None => request.source != ActivationSource::Gesture,
@@ -3613,6 +3628,33 @@ impl RootWindow {
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_unit_copy(
+        &mut self, action: Action, text: String, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action)
+            || self.unit_gesture_copy_current(&query, &action, self.launcher_results.generation, cx).as_ref() != Some(&text)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let source_query = query.clone();
+        let source_action = action.clone();
+        let authority = Arc::new(move || super::unit_convert_search::is_current(&source_query, &source_action, None, None));
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "unit_convert", text, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     #[cfg(windows)]
@@ -6965,6 +7007,47 @@ mod tests {
             assert!(checked_calculator_gesture_copy_with(&action, "= 6 * 7", source, text, || current,
                 || panic!("Rejected history"), |_, _| panic!("Rejected append"), |_, _| panic!("Rejected copy")).is_err());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn unit_gesture_copy_requires_exact_or_approximate_stamped_payload() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use multi_launcher::{plugin::Plugin, plugins::unit_convert::UnitConvertPlugin};
+        struct Backend { changed: bool, writes: AtomicU64, claims: AtomicU64 }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_stamped_acquired_if(&self, _: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if self.changed { return Ok(false); }
+                self.claims.fetch_add(1, Ordering::AcqRel);
+                if !current() { return Ok(false); }
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Ok(true)
+            }
+        }
+        let plugin = UnitConvertPlugin;
+        for (query, text) in [("CONVERT 1 MB to Mb", "8 Mb"), ("conv 1 month to day", "30 day")] {
+            let action = plugin.search(query).remove(0);
+            for changed in [false, true] {
+                let backend = Backend { changed, writes: AtomicU64::new(0), claims: AtomicU64::new(0) };
+                let gate = EffectGate::default();
+                let invoke = || checked_unit_gesture_copy_with(&action, ActivationSource::Gesture, text, || true,
+                    |text, current| copy_at_stamped_write_boundary(&backend, text, &|| gate.claim(current)));
+                assert_eq!(invoke().is_ok(), !changed);
+                if changed { assert_eq!(backend.claims.load(Ordering::Acquire), 0); }
+                assert_eq!(gate.is_entered(), !changed);
+                assert!(invoke().is_err());
+                assert_eq!(backend.writes.load(Ordering::Acquire), if changed { 0 } else { 1 });
+            }
+            for (source, value, current) in [(ActivationSource::Click, text, true),
+                (ActivationSource::Gesture, "forged", true), (ActivationSource::Gesture, text, false)] {
+                assert!(checked_unit_gesture_copy_with(&action, source, value, || current,
+                    |_, _| panic!("Rejected conversion must not acquire a writer")).is_err());
+            }
+        }
+        let diagnostic = plugin.search("conv 3 km to kg").remove(0);
+        assert!(checked_unit_gesture_copy_with(&diagnostic, ActivationSource::Gesture, "error", || true,
+            |_, _| panic!("Diagnostics must not acquire a writer")).is_err());
     }
 
     #[cfg(windows)]

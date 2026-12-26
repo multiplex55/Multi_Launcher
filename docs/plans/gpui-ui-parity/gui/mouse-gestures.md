@@ -106,3 +106,7 @@ Exact scoped Gesture File Search Start uses checked admission. Native, visual an
 ## Gesture Calculator Copy
 
 Gesture Calculator scalar Copy guards the stamped writer and preserves stock history ordering. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-import-and-convert-visual-copy-and-gesture-calculator-copy)
+
+## Gesture Unit Convert Copy
+
+Gesture Unit Convert Copy uses checked stamped writes with a strict prompt guard. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)

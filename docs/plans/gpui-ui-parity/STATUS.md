@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Suggestions and Gesture Unit Convert Copy
+
+Mermaid Suggestions and Gesture Unit Convert Copy are implemented. Focused verification passed 627/627. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-suggestions-and-gesture-unit-convert-copy)
+
 ## Mermaid import and Convert Visual Copy and Gesture Calculator Copy
 
 G17 .mmd import and Convert Visual Copy and P0.18 Gesture Calculator scalar Copy are implemented. Focused verification passed 390/390 and 109/109 after the late prompt correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-import-and-convert-visual-copy-and-gesture-calculator-copy)

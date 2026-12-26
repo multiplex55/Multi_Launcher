@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Suggestions and Gesture Unit Convert Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_assistance) | test(gesture_query) | test(unit_convert_search) | test(external_launch) | test(clipboard_modify)'`
+
+Elevated run `31c4b89c-fd17-4f37-b60b-6d8d0d3b4758` passed 627/627, with 11729 skipped, exit 0. Build took 3m20s and tests took 53.534s. Log `gpui-mermaid-suggestions-gesture-unit-convert-verification.log`.
+
+Suggestions preserve focus handoff and one undo transaction. Unit Convert Copy uses a strict prompt guard and fake clipboard effects. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid import and Convert Visual Copy and Gesture Calculator Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::conversion) | test(diagram::persistence) | test(gesture_query) | test(calculator_search) | test(external_launch) | test(calc_history) | test(actions::calc)' `
