@@ -195,3 +195,7 @@ The shared catalog preserves stock choices and keys. Accepted resets apply immed
 ## Clipboard Modify and Calendar native reset routing
 
 Clipboard Modify and Calendar Event Editor/Details use shared native reset routing with current dynamic child mount and key. Factory sizes are 900 × 640 and 560 × 540 respectively. Other dedicated hosts remain pending. Focused verification passed 12/12. Real native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-and-calendar-native-reset-routing)
+
+## Settings and XML dedicated native reset
+
+Settings and XML reset bind the exact current shell and XML owner. Settings uses creation-time factory height, retains its draft, avoids activation and handles pending drag. Other native owners remain pending. Focused verification passed 37/37. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#settings-and-xml-dedicated-native-reset)

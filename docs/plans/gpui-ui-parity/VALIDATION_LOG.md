@@ -1,5 +1,15 @@
 # Validation log
 
+## Settings and XML dedicated native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(settings_host) | test(xml_host) | test(xml_utility) | test(utility_host) | test(docked_utility_sizes)'`
+
+Elevated run `248dc9bc-3be6-48dc-b665-3d5178f19aa2` passed 37/37, with 2784 skipped, exit 0. Build took 3m51s and tests took 2.006s. Log `gpui-settings-xml-native-size-reset-verification.log`.
+
+Settings and XML reset bind the exact current shell and XML owner. Settings retains its creation-time factory height and draft, avoids activation and handles pending drag. Native, visual and formal acceptance and other native owners remain pending.
+
+
+
 ## Clipboard Modify and Calendar native reset routing
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(utility_host) | test(calendar_child)'`

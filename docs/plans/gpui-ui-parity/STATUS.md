@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Settings and XML dedicated native reset
+
+Settings and XML reset bind the exact current shell and XML owner. Settings uses creation-time factory height, retains its draft, avoids activation and handles pending drag. Focused verification passed 37/37. Native, visual and formal acceptance remain pending. Other native owners remain pending.
+
 ## Clipboard Modify and Calendar native reset routing
 
 Clipboard Modify and Calendar Event Editor/Details use shared native reset routing with current dynamic child mount and key. Factory sizes are 900 × 640 and 560 × 540 respectively. Focused verification passed 12/12. Real native, visual and formal acceptance remain pending. Other dedicated hosts remain pending.
@@ -1049,4 +1053,4 @@ P0.18 Gesture Query ExecuteFirst covers exact rank-zero direct Folder, Bookmark 
 
 G17 template Save As binds the exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership.
 
-P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify) [Verification](VALIDATION_LOG.md#utility-window-sizes-settings) [Verification](VALIDATION_LOG.md#clipboard-modify-and-calendar-native-reset-routing)
+P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify) [Verification](VALIDATION_LOG.md#utility-window-sizes-settings) [Verification](VALIDATION_LOG.md#clipboard-modify-and-calendar-native-reset-routing) [Verification](VALIDATION_LOG.md#settings-and-xml-dedicated-native-reset)

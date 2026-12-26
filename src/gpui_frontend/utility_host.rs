@@ -105,6 +105,13 @@ pub(super) fn default_popup_geometry(
     ).ok()
 }
 
+/// Outer-size metadata for a factory client size at the live window's DPI.
+pub(super) fn reset_factory_outer_size(native: NativeWindow, client: (f32, f32)) -> Option<PreferredWindowSize> {
+    let target = checked_geometry_target(native)?;
+    let metrics = native_window_metrics(target, 1.0).ok().flatten()?;
+    default_popup_geometry(metrics, client).map(|geometry| geometry.size)
+}
+
 pub(super) fn shell_geometry_mount_is_current(
     mounted_in_popup: bool,
     receipt: &utility_mount::MountReceipt,
@@ -131,6 +138,19 @@ pub(super) struct ShellGeometry {
     pending_reset: Option<UtilitySizeRevision>,
 }
 impl ShellGeometry {
+    pub(super) fn take_ready_reset(&mut self) -> Option<UtilitySizeRevision> {
+        take_ready_hosted_reset(&mut self.pending_reset, self._binding.gesture_active())
+    }
+
+    fn prepare_reset(&mut self, revision: UtilitySizeRevision) -> Option<multi_launcher::utility_geometry_binding::NativeGeometrySuppression> {
+        if self._binding.gesture_active() {
+            self.pending_reset = Some(revision);
+            return None;
+        }
+        if self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() { return None; }
+        self._binding.suppress_programmatic()
+    }
+
     pub(super) fn attach(
         native: NativeWindow,
         key: UtilityToolKey,
@@ -207,6 +227,21 @@ struct HostedResetOwner {
     mount: utility_mount::MountReceipt,
     window: AnyWindowHandle,
     native: NativeWindow,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DedicatedResetHost {
+    Settings,
+    Xml,
+}
+
+impl DedicatedResetHost {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Settings => settings_host::UTILITY_KEY,
+            Self::Xml => "xml-toolkit",
+        }
+    }
 }
 
 fn take_ready_hosted_reset(
@@ -3481,6 +3516,17 @@ impl RootWindow {
         revision: UtilitySizeRevision,
         cx: &mut Context<Self>,
     ) {
+        match key.as_str() {
+            settings_host::UTILITY_KEY => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::Settings, revision, cx);
+                return;
+            }
+            "xml-toolkit" => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::Xml, revision, cx);
+                return;
+            }
+            _ => {}
+        }
         // Each route uses the same type that opened the shell. Hosts with
         // dynamic keys or special initial geometry retain their own policy.
         macro_rules! route {
@@ -3514,6 +3560,114 @@ impl RootWindow {
         if matches!(key.as_str(), "calendar-event-editor" | "calendar-event-details") {
             self.schedule_hosted_utility_reset::<super::calendar_view::child::CalendarChild>(key, revision, cx);
         }
+    }
+
+    fn dedicated_reset_owner(&self, kind: DedicatedResetHost, cx: &App) -> Option<HostedResetOwner> {
+        if self.restart_admission.is_fenced() { return None; }
+        match kind {
+            DedicatedResetHost::Settings => {
+                let host = self.settings_host.native_reset_host()?;
+                let receipt = self.settings_editor.shell_receipt()?;
+                if !self.settings_editor.open
+                    || receipt.presentation != settings_editor::SettingsPresentation::Popout
+                    || !receipt.is_current(&self.settings_editor)
+                    || !self.settings_host.native_host_current(&receipt, host.window.window_id())
+                { return None; }
+                Some(HostedResetOwner { mount: receipt.mount().clone(), window: host.window, native: host.native })
+            }
+            DedicatedResetHost::Xml => {
+                let view = self.xml_view.as_ref()?.read(cx);
+                let popup = self.xml_popup.as_ref()?;
+                let mount = view.mount_receipt();
+                if !view.open || !view.popout || view.rehosting || view.admission.is_fenced()
+                    || !mount.is_current() || !view.is_mounted_in(popup.window.window_id(), true)
+                { return None; }
+                Some(HostedResetOwner { mount, window: popup.window, native: popup.native? })
+            }
+        }
+    }
+
+    fn dedicated_reset_geometry_mut(&mut self, kind: DedicatedResetHost) -> Option<&mut ShellGeometry> {
+        match kind {
+            DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
+            DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
+        }
+    }
+
+    fn prepare_dedicated_native_reset(
+        &mut self, kind: DedicatedResetHost, key: UtilityToolKey, revision: UtilitySizeRevision,
+        owner: &HostedResetOwner, cx: &mut Context<Self>,
+    ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression, (f32, f32), (f32, f32))> {
+        let current = self.dedicated_reset_owner(kind, cx)?;
+        if !owner.mount.is_current() || !owner.mount.matches(&current.mount)
+            || owner.window.window_id() != current.window.window_id() || owner.native != current.native
+        { return None; }
+        let (client, minimum) = match kind {
+            DedicatedResetHost::Settings => (
+                self.settings_host.native_reset_host()?.factory_size(),
+                (settings_host::MIN_WIDTH, settings_host::MIN_HEIGHT),
+            ),
+            DedicatedResetHost::Xml => (
+                (xml_utility::DEFAULT_SIZE.width, xml_utility::DEFAULT_SIZE.height),
+                (xml_utility::MIN_SIZE.width, xml_utility::MIN_SIZE.height),
+            ),
+        };
+        let target = checked_geometry_target(owner.native)?;
+        let geometry = self.dedicated_reset_geometry_mut(kind)?;
+        if geometry.key != key || !geometry.receipt.matches(&owner.mount)
+            || !geometry._binding.is_live() || geometry._binding.window_handle() != Some(target.hwnd)
+        { return None; }
+        if !owner.window.update(cx, |_, window, _| {
+            checked_native_window(window).ok().flatten() == Some(owner.native)
+        }).unwrap_or(false) { return None; }
+        let geometry = self.dedicated_reset_geometry_mut(kind)?;
+        if geometry.pending_reset == Some(revision) { geometry.pending_reset = None; }
+        match kind {
+            DedicatedResetHost::Settings => self.drain_settings_native_geometry(cx, false),
+            DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
+        }
+        let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = store.is_current_accepted_native_reset(key, revision);
+        drop(store);
+        if !current { return None; }
+        let suppression = self.dedicated_reset_geometry_mut(kind)?.prepare_reset(revision)?;
+        Some((target, suppression, client, minimum))
+    }
+
+    pub(super) fn schedule_dedicated_native_reset(
+        &mut self, kind: DedicatedResetHost, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) {
+        let Ok(key) = UtilityToolKey::parse(kind.key()) else { return; };
+        let Some(owner) = self.dedicated_reset_owner(kind, cx) else { return; };
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let prepared = root.update(cx, |root, cx| {
+                root.prepare_dedicated_native_reset(kind, key, revision, &owner, cx)
+            }).ok().flatten();
+            let Some((target, suppression, client, minimum)) = prepared else { return; };
+            // Native placement may synchronously dispatch into GPUI.
+            let result = multi_launcher::utility_geometry_binding::reset_native_window_client_size(
+                target, client, minimum, 1.0,
+            );
+            drop(suppression);
+            let _ = root.update(cx, |root, cx| {
+                if root.dedicated_reset_owner(kind, cx).is_none_or(|current| {
+                    !owner.mount.matches(&current.mount) || owner.window.window_id() != current.window.window_id()
+                        || owner.native != current.native
+                }) { return; }
+                if let Err(error) = result {
+                    match kind {
+                        DedicatedResetHost::Settings => {
+                            root.settings_editor.status = Some(format!("Could not reset Settings window size: {error}"));
+                            cx.notify();
+                        }
+                        DedicatedResetHost::Xml => root.set_xml_size_error(
+                            Some(format!("Could not reset XML Toolkit window size: {error}")), cx,
+                        ),
+                    }
+                }
+            });
+        }).detach();
     }
 
     fn hosted_reset_owner<T: HostedUtility>(&self, key: UtilityToolKey, cx: &App) -> Option<HostedResetOwner> {
@@ -3565,14 +3719,9 @@ impl RootWindow {
         drop(store);
         if !current { return None; }
         let geometry = T::popup_mut(self).as_mut()?.geometry.as_mut()?;
-        if geometry._binding.gesture_active() {
-            geometry.pending_reset = Some(revision);
-            return None;
-        }
-        if geometry.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() { return None; }
         // Keep the exact observer installed, with publication suppressed only
         // while the native placement is in progress.
-        Some((target, geometry._binding.suppress_programmatic()?))
+        Some((target, geometry.prepare_reset(revision)?))
     }
 
     fn schedule_hosted_utility_reset<T: HostedUtility>(
@@ -3675,9 +3824,7 @@ impl RootWindow {
             .map(|geometry| geometry.receipt.clone());
         let sample = popup.geometry.as_ref().and_then(ShellGeometry::take);
         let pending_reset = if detach { None } else {
-            popup.geometry.as_mut().and_then(|geometry| {
-                take_ready_hosted_reset(&mut geometry.pending_reset, geometry._binding.gesture_active())
-            })
+            popup.geometry.as_mut().and_then(ShellGeometry::take_ready_reset)
         };
         if detach {
             drop(popup.geometry.take());
@@ -3693,10 +3840,8 @@ impl RootWindow {
             let factory = if store.native_reset_size_is_current(key) {
                 // A move can finish before the accepted reset reaches the HWND.
                 // Record the reset's logical client size with the new position.
-                T::popup(self).and_then(|popup| popup.native).and_then(checked_geometry_target)
-                    .and_then(|target| native_window_metrics(target, 1.0).ok().flatten())
-                    .and_then(|metrics| default_popup_geometry(metrics, T::INITIAL))
-                    .map(|geometry| geometry.size)
+                T::popup(self).and_then(|popup| popup.native)
+                    .and_then(|native| reset_factory_outer_size(native, T::INITIAL))
             } else {
                 store.effective_native_geometry(key).is_none().then_some(factory).flatten()
             };

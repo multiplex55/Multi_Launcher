@@ -9,6 +9,10 @@ pub(super) const MIN_WIDTH: f32 = 460.0;
 pub(super) const MIN_HEIGHT: f32 = 360.0;
 const NATIVE_TITLE: &str = "Multi Launcher Settings";
 
+fn settings_initial_height(available_height: f32) -> f32 {
+    (available_height * 0.5).clamp(MIN_HEIGHT, 720.0)
+}
+
 fn destination_native_window_current(
     target: Target,
     native: NativeWindow,
@@ -282,9 +286,14 @@ pub(super) struct NativeHost {
     pub transition: u64,
     pub liveness: Arc<AtomicBool>,
     pub geometry: Option<utility_host::ShellGeometry>,
+    factory_height: f32,
 }
 
 impl NativeHost {
+    pub(super) fn factory_size(&self) -> (f32, f32) {
+        (DEFAULT_WIDTH, self.factory_height)
+    }
+
     fn current(&self, receipt: &settings_editor::SettingsShellReceipt, window: WindowId) -> bool {
         self.receipt.matches_exact(receipt)
             && self.receipt.mount().is_current()
@@ -614,6 +623,11 @@ impl State {
 
     pub(super) fn native_host_mut(&mut self) -> Option<&mut NativeHost> {
         self.native.as_mut()
+    }
+
+    pub(super) fn native_reset_host(&self) -> Option<&NativeHost> {
+        (self.pending.is_none() && self.recovery.is_none() && self.restart_retirement.is_none())
+            .then_some(self.native.as_ref()).flatten()
     }
 
     pub(super) fn has_native_window(&self) -> bool {
@@ -1702,7 +1716,7 @@ impl RootWindow {
         let sequence = self.hash_geometry_sequence.clone();
         let wake = self.hash_wake_signal.clone();
         let dimensions = window.viewport_size();
-        let initial_height = (dimensions.height.as_f32() * 0.5).clamp(MIN_HEIGHT, 720.0);
+        let initial_height = settings_initial_height(dimensions.height.as_f32());
         let title = NATIVE_TITLE.to_owned();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
@@ -1844,6 +1858,7 @@ impl RootWindow {
                 transition: receipt.generation,
                 liveness: Arc::new(AtomicBool::new(true)),
                 geometry: None,
+                factory_height: initial_height,
             };
             let prepared = root.update(cx, |root, cx| {
                 if !root.settings_transition_source_current(&receipt, source_window, cx)
@@ -2618,31 +2633,42 @@ impl RootWindow {
         cx: &mut Context<Self>,
         detach: bool,
     ) {
-        let (receipt, sample) = {
+        let (receipt, native, client, sample, pending_reset) = {
             let Some(host) = self.settings_host.native_host_mut() else { return; };
             let receipt = host.receipt.clone();
             let sample = host.geometry.as_ref().and_then(utility_host::ShellGeometry::take);
+            let pending_reset = if detach { None } else {
+                host.geometry.as_mut().and_then(utility_host::ShellGeometry::take_ready_reset)
+            };
             if detach {
                 drop(host.geometry.take());
             }
-            (receipt, sample)
+            (receipt, host.native, host.factory_size(), sample, pending_reset)
         };
-        let Some((sample, factory)) = sample else { return; };
         let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return; };
-        let mut store = self.utility_size_store.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory = store.effective_native_geometry(key).is_none().then_some(factory).flatten();
-        let result = store.observe_native_geometry(key, sample, factory);
-        drop(store);
-        match result {
-            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
-            Err(error) => {
-                tracing::warn!(%error, "could not save Settings native geometry");
-                if self.settings_editor.open && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt)) {
-                    self.settings_editor.status = Some(format!("Could not save Settings window geometry: {error}"));
+        if let Some((sample, factory)) = sample {
+            let mut store = self.utility_size_store.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = if store.native_reset_size_is_current(key) {
+                utility_host::reset_factory_outer_size(native, client)
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+            };
+            let result = store.observe_native_geometry(key, sample, factory);
+            drop(store);
+            match result {
+                Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+                Err(error) => {
+                    tracing::warn!(%error, "could not save Settings native geometry");
+                    if self.settings_editor.open && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt)) {
+                        self.settings_editor.status = Some(format!("Could not save Settings window geometry: {error}"));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        if let Some(revision) = pending_reset {
+            self.schedule_dedicated_native_reset(utility_host::DedicatedResetHost::Settings, revision, cx);
         }
     }
 
@@ -2876,6 +2902,15 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn native_settings_factory_height_uses_the_source_viewport_bounds() {
+        use super::{settings_initial_height, DEFAULT_WIDTH, MIN_HEIGHT};
+        assert_eq!(settings_initial_height(500.0), MIN_HEIGHT);
+        assert_eq!(settings_initial_height(1200.0), 600.0);
+        assert_eq!(settings_initial_height(2400.0), 720.0);
+        assert_eq!(DEFAULT_WIDTH, 640.0);
+    }
+
     use super::{
         DeferredMenuEntryDecision, State, Target, deferred_menu_entry_decision,
         fixed_slots, input_slot_contract_matches, InputSlot, settings_file_search,

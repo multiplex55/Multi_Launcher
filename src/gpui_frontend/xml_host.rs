@@ -76,46 +76,53 @@ impl RootWindow {
             .geometry
             .as_ref()
             .map(|geometry| geometry.receipt.clone());
+        let native = popup.native;
         let sample = popup.geometry.as_ref().and_then(ShellGeometry::take);
+        let pending_reset = if detach { None } else {
+            popup.geometry.as_mut().and_then(ShellGeometry::take_ready_reset)
+        };
         if detach {
             if let Some(geometry) = popup.geometry.take() {
                 drop(geometry);
             }
         }
-        let Some((sample, factory)) = sample else {
-            return;
-        };
         let key = UtilityToolKey::parse("xml-toolkit").unwrap();
-        let mut store = self
-            .utility_size_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory = store
-            .effective_native_geometry(key)
-            .is_none()
-            .then_some(factory)
-            .flatten();
-        let result = store.observe_native_geometry(key, sample, factory);
-        drop(store);
-        match result {
-            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
-            Err(error) => {
-                let message = format!("Could not save XML Toolkit window geometry: {error}");
-                tracing::warn!(%message);
-                if let (Some(view), Some(receipt)) = (self.xml_view.as_ref(), receipt) {
-                    let view = view.downgrade();
-                    cx.spawn(async move |_, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            if receipt.is_current() && view.open {
-                                view.geometry_error = Some(message);
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+        if let Some((sample, factory)) = sample {
+            let mut store = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = if store.native_reset_size_is_current(key) {
+                native.and_then(|native| super::utility_host::reset_factory_outer_size(native,
+                    (xml_utility::DEFAULT_SIZE.width, xml_utility::DEFAULT_SIZE.height)))
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+            };
+            let result = store.observe_native_geometry(key, sample, factory);
+            drop(store);
+            match result {
+                Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+                Err(error) => {
+                    let message = format!("Could not save XML Toolkit window geometry: {error}");
+                    tracing::warn!(%message);
+                    if let (Some(view), Some(receipt)) = (self.xml_view.as_ref(), receipt) {
+                        let view = view.downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                if receipt.is_current() && view.open {
+                                    view.geometry_error = Some(message);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        if let Some(revision) = pending_reset {
+            self.schedule_dedicated_native_reset(super::utility_host::DedicatedResetHost::Xml, revision, cx);
         }
     }
     pub(super) fn set_xml_size_error(&mut self, message: Option<String>, cx: &mut Context<Self>) {
