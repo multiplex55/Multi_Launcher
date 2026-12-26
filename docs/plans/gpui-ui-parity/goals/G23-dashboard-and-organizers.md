@@ -261,3 +261,7 @@ Layouts retains typed import choices, autosave and drafts. Export checks destina
 ## Plugin Home Search and chooser
 
 Plugin Home retains allowlisted pure Search projections and an exact filtered installed chooser. Typed Query Set remains the supported delivery. Cold or stateful providers and other effects remain unsupported. Focused verification passed. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)
+
+## Timer/Alarm Guided Gesture Open
+
+Exact bare Timer/Alarm Guided Open uses a strict receipt and requests no scheduling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)

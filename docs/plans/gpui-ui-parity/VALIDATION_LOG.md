@@ -1,5 +1,15 @@
 # Validation log
 
+## Exact Timer/Alarm Guided Gesture Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(timer_view) | test(timer_search) | test(gesture_query) | test(utility_host) | test(plugins::timer)'`
+
+Initial verification passed 103/103. After exact hidden-popup rollback and geometry observer corrections, elevated run `04fa67d7-7807-4cfb-adbc-33e5103b85f7` passed 103/103, with 12397 skipped, exit 0. Build took 2m29s and tests took 6.007s. Log `gpui-gesture-timer-alarm-guided-open-reverification.log`.
+
+Exact bare Timer/Alarm Guided Open uses a strict receipt and opens the existing dialog without scheduling. Native, visual and formal acceptance remain pending.
+
+
+
 ## Explicit Quick Notes reload Gesture
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(note_reload) | test(gesture_query) | test(search_providers)'`

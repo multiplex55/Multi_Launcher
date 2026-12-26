@@ -230,3 +230,7 @@ The four aliases paste, paste open, paste :open and paste:open use exact rank-ze
 ## Quick Notes Gesture reload
 
 Explicit note reload and notes reload use the existing worker and a single epoch. Audit records successful reloads. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)
+
+## Timer/Alarm Guided Gesture Open
+
+Exact bare Timer/Alarm Guided Open uses a strict receipt to open the existing dialog without scheduling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)

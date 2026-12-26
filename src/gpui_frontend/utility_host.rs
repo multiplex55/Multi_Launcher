@@ -3077,6 +3077,39 @@ fn timer_native_fresh_open_source_current(
     }).unwrap_or(false)
 }
 
+fn timer_gesture_fresh_open_source_current(
+    root: &WeakEntity<RootWindow>,
+    gesture: &(super::gesture_query::GestureTimerGuidedReceipt, ColdUtilityOrigin),
+    cx: &mut AsyncApp,
+) -> bool {
+    let (receipt, source) = gesture;
+    let Some(root) = root.upgrade() else { return false; };
+    source.host.update(cx, |_, window, app| {
+        let modal = window.has_active_dialog(app);
+        receipt.source_current(root.read(app), source, window, app, modal)
+    }).unwrap_or(false)
+}
+
+fn timer_gesture_fresh_target_current(
+    view: &super::timer_view::TimerView,
+    window: &mut Window,
+    cx: &mut Context<super::timer_view::TimerView>,
+    source: &super::timer_host::HostReceipt,
+    attempt: u64,
+    popup: AnyWindowHandle,
+    native: NativeWindow,
+    activated: bool,
+) -> bool {
+    let contexts = window.context_stack();
+    window.window_handle().window_id() == popup.window_id()
+        && checked_native_window(window).ok().flatten() == Some(native)
+        && (!activated || (window.is_window_active() && current_foreground_identity() == Some(native.identity)))
+        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+        && !context_stack_has_primary(&contexts, "AlertDialog")
+        && view.native_fresh_open_current(source, attempt, popup.window_id(), native)
+}
+
 fn recover_lost_dock_source<T: HostedUtility>(
     root: &WeakEntity<RootWindow>,
     workspace: &Entity<T>,
@@ -4190,6 +4223,7 @@ impl RootWindow {
         source_native: NativeWindow,
         source_visibility_revision: u64,
         alarm: bool,
+        gesture: Option<(super::gesture_query::GestureTimerGuidedReceipt, ColdUtilityOrigin)>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((source, attempt)) = workspace.update(cx, |view, _| {
@@ -4199,6 +4233,72 @@ impl RootWindow {
         };
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            if let Some(gesture) = gesture.as_ref() {
+                if !timer_native_fresh_open_source_current(
+                    &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
+                ) || !timer_gesture_fresh_open_source_current(&root, gesture, cx)
+                    || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
+                        timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
+                    }).unwrap_or(false) { return; }
+                let Ok(visible) = native_window_is_visible(native) else { return; };
+                if set_native_window_visible(native, true).is_err() { return; }
+                let mut drained = false;
+                let completed = (|| {
+                    if !timer_native_fresh_open_source_current(
+                        &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
+                    ) || !timer_gesture_fresh_open_source_current(&root, gesture, cx)
+                        || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
+                            timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
+                        }).unwrap_or(false)
+                        || activate_native_window(native).is_err()
+                        || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
+                            timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, true)
+                        }).unwrap_or(false) { return false; }
+                    let ready = root.update(cx, |root, cx| {
+                        if !timer_native_fresh_open_current_in_root(root, &workspace, popup, native, &source, attempt, cx)
+                            || !gesture.0.current(root, cx) { return false; }
+                        root.drain_timer_geometry(cx, false);
+                        true
+                    }).unwrap_or(false);
+                    if !ready { return false; }
+                    drained = true;
+                    update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
+                        if !timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, true) { return false; }
+                        view.reset_fresh_form(alarm, window, cx);
+                        true
+                    }).unwrap_or(false)
+                })();
+                if !completed {
+                    // The show belongs to this attempt even if its launcher receipt has expired.
+                    let owned = timer_native_fresh_open_current(&root, &workspace, popup, native, &source, attempt, cx);
+                    if owned && drained {
+                        let _ = root.update(cx, |root, cx| {
+                            // A non-detaching drain leaves the existing observer installed.
+                            // Never replace an observer installed by a newer host operation.
+                            if timer_native_fresh_open_current_in_root(root, &workspace, popup, native, &source, attempt, cx)
+                                && root.timer_popup.as_ref().is_some_and(|popup| popup.geometry.is_none()) {
+                                root.reattach_timer_geometry(cx);
+                            }
+                        });
+                    }
+                    if !visible && timer_native_fresh_open_current(&root, &workspace, popup, native, &source, attempt, cx) {
+                        let _ = set_native_window_visible(native, false);
+                    }
+                    return;
+                }
+                let _ = root.update(cx, |root, cx| {
+                    if root.timer_popup.as_ref().is_some_and(|tracked| {
+                        tracked.window.window_id() == popup.window_id() && tracked.native == Some(native)
+                    }) && root.timer_view.as_ref().is_some_and(|current| current.entity_id() == workspace.entity_id())
+                        && workspace.read(cx).is_mounted_in(popup.window_id(), true)
+                    {
+                        root.reattach_timer_geometry(cx);
+                        root.remember_host_presentation("timer", RememberedPresentation::Popout, cx);
+                        cx.notify();
+                    }
+                });
+                return;
+            }
             if !timer_native_fresh_open_source_current(
                 &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
             ) {

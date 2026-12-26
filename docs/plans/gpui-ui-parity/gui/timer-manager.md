@@ -22,3 +22,7 @@ The [G05 overlay](jump-mode-overlay.md) follows the parent registrations in `src
 ### Sound chooser
 
 The [Sound chooser replay](../VALIDATION_LOG.md#p019-timer-sound-chooser-jump-mode) exercises the shared authoring control in Timer. Its own Jump scope follows the visible rows in `SOUND_NAMES` order. Hint selection moves focus while preserving the checked sound. A separate Enter or Space checks the focused sound and keeps the chooser open. Pointer selection updates the sound and closes the chooser. Escape first cancels active hints, then closes the chooser without discarding the last checked choice. Preview and Start remain separate form actions.
+
+## Timer/Alarm Guided Gesture Open
+
+Exact bare Timer/Alarm Guided Open opens the existing dialog through a strict receipt without scheduling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)

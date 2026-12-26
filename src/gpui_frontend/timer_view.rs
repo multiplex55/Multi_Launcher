@@ -75,7 +75,41 @@ pub(super) fn current_provider(
         .any(|(name, row)| name == "timer" && row == *action)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuidedOpen { Timer, Alarm }
+
+fn guided_open(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> Option<GuidedOpen> {
+    use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters, split_action_filters};
+    let (effective, filters) = split_action_filters(query);
+    let kind = if effective.trim().eq_ignore_ascii_case("timer") { GuidedOpen::Timer }
+        else if effective.trim().eq_ignore_ascii_case("alarm") { GuidedOpen::Alarm }
+        else { return None; };
+    if !action_matches_filters(&ActionFilterMetadata::from_action(action), &filters)
+        || !current_provider(&effective, action, enabled, caps) { return None; }
+    match (kind, parse_action(action).ok()?) {
+        (GuidedOpen::Timer, Command::Timer(multi_launcher::commands::TimerCommand::TimerDialog))
+        | (GuidedOpen::Alarm, Command::Timer(multi_launcher::commands::TimerCommand::AlarmDialog)) => Some(kind),
+        _ => None,
+    }
+}
+
+fn guided_row_current(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<GuidedOpen> {
+    let first = results.resolve_result(generation, 0, query)?;
+    if first != *row || !matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "timer") { return None; }
+    guided_open(query, &first.action, enabled, caps)
+}
+
 impl RootWindow {
+    pub(super) fn gesture_timer_guided_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> Option<GuidedOpen> {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some()
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        guided_row_current(&self.launcher_results, query, row, generation, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
     pub(super) fn gesture_timer_create_current(&self, query: &str, row: &LauncherSearchResult,
         generation: u64, cx: &App) -> Option<multi_launcher::commands::TimerCommand> {
         if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some()
@@ -1906,7 +1940,40 @@ impl RootWindow {
         self.open_timer_checked(alarm, window, cx);
     }
 
+    #[cfg(windows)]
+    pub(super) fn open_gesture_timer_guided(&mut self,
+        receipt: gesture_query::GestureTimerGuidedReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(native), Some(focus)) = (self.native_window, window.focused(cx)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let origin = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus, revision };
+        let modal = window.has_active_dialog(cx);
+        if !receipt.source_current(self, &origin, window, cx, modal) || self.timer_busy.load(Ordering::Acquire) { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(revision, true)
+            && receipt.claim_admitted(&self.root_visibility)) != Some(true) { return; }
+        self.open_timer_with_gesture(receipt.kind() == GuidedOpen::Alarm, Some((receipt, origin)), window, cx);
+    }
+
     pub(super) fn open_timer_checked(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_timer_with_gesture(alarm, None, window, cx)
+    }
+
+    fn open_timer_with_gesture(&mut self, alarm: bool,
+        gesture: Option<(gesture_query::GestureTimerGuidedReceipt, utility_host::ColdUtilityOrigin)>,
+        window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some((receipt, origin)) = gesture.as_ref() {
+            let modal = window.has_active_dialog(cx);
+            if !receipt.source_current(self, origin, window, cx, modal) || self.timer_busy.load(Ordering::Acquire) { return false; }
+            if let Some(view) = self.timer_view.as_ref() {
+                let view = view.read(cx);
+                if view.rehosting || view.recovery_pending() || view.native_close_requested { return false; }
+                if !view.host_popout && view.open && (!view.is_mounted_in(window.window_handle().window_id(), false)
+                    || view.host_native != self.native_window
+                    || !self.floating_workspace.is_mounted(FLOATING_KEY, view.floating_mount_identity())) { return false; }
+                if view.host_popout && view.open && self.timer_popup.is_none() { return false; }
+                if !view.open && self.floating_workspace.mounted_identity(FLOATING_KEY).is_some() { return false; }
+            } else if self.floating_workspace.mounted_identity(FLOATING_KEY).is_some() { return false; }
+        }
         let (rehosting, recovering) = self.timer_view.as_ref().map(|view| {
             let view = view.read(cx);
             (view.rehosting, view.recovery_pending())
@@ -1943,6 +2010,7 @@ impl RootWindow {
                         source_native,
                         host_visibility_revision,
                         alarm,
+                        gesture,
                         cx,
                     );
                 }
@@ -2063,6 +2131,39 @@ mod tests {
     use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn guided_open_requires_exact_filtered_first_stock_row() {
+        use super::{guided_row_current, GuidedOpen, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let enabled = HashSet::from(["timer".to_owned()]);
+        for (word, kind) in [("timer", GuidedOpen::Timer), ("alarm", GuidedOpen::Alarm)] {
+            let action = TimerPlugin.search(word).remove(0);
+            let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("timer".into()),
+                display_label: None, hide_description: false };
+            let query = format!("{word} kind:timer");
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.clone(), vec![row.clone()], Default::default(), 10);
+            let generation = results.generation;
+            assert_eq!(guided_row_current(&results, &query, &row, generation, Some(&enabled), None), Some(kind));
+            assert!(guided_row_current(&results, &query, &row, generation + 1, Some(&enabled), None).is_none());
+            assert!(guided_row_current(&results, &query, &row, generation, Some(&HashSet::new()), None).is_none());
+            let caps = HashMap::from([("timer".to_owned(), vec!["completion_dialog".to_owned()])]);
+            assert!(guided_row_current(&results, &query, &row, generation, Some(&enabled), Some(&caps)).is_none());
+            let mut forged = row.clone();
+            forged.action.label.push('!');
+            results.replace(query.clone(), vec![forged.clone()], Default::default(), 10);
+            assert!(guided_row_current(&results, &query, &forged, results.generation, Some(&enabled), None).is_none());
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.replace(query.clone(), vec![forged.clone(), row.clone()], Default::default(), 10);
+            assert!(guided_row_current(&results, &query, &row, results.generation, Some(&enabled), None).is_none());
+            assert!(guided_row_current(&results, &query, &forged, results.generation, Some(&enabled), None).is_none());
+            for other in [format!("{word} list"), format!("{word} extra"), format!("{word} !kind:timer")] {
+                results.replace(other.clone(), vec![row.clone()], Default::default(), 10);
+                assert!(guided_row_current(&results, &other, &row, results.generation, Some(&enabled), None).is_none());
+            }
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn timer_tick_restarts_after_close_without_duplicate_loops() {

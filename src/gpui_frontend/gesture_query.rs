@@ -160,6 +160,7 @@ enum FirstRoute {
     TodoOpen(super::todo_view::TodoSearchEntry, ProviderSettingsWitness),
     FileSearch(super::file_search::ScopedReceipt, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
+    TimerGuided(super::timer_view::GuidedOpen, ProviderSettingsWitness),
     TimerMutation(super::timer_search::SearchRow, ProviderSettingsWitness),
     Media(multi_launcher::commands::MediaCommand, ProviderSettingsWitness),
     TaskManager(ProviderSettingsWitness),
@@ -609,6 +610,52 @@ impl GestureTimerMutationReceipt {
         (entered && self.0.identity_current()).then(|| GestureTimerSettlement {
             receipt: self.0.clone(), generation: self.0.generation.wrapping_add(1).max(1),
         })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTimerGuidedReceipt {
+    request: Request, turn: invocation::Turn, generation: u64, activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>, activation_signal: Arc<AtomicU64>, settings: ProviderSettingsWitness,
+    query: String, row: LauncherSearchResult, revision: u64, kind: super::timer_view::GuidedOpen,
+    claimed: Arc<AtomicBool>,
+}
+
+impl GestureTimerGuidedReceipt {
+    pub(super) fn kind(&self) -> super::timer_view::GuidedOpen { self.kind }
+
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && root.root_visibility.is_current(self.revision, true)
+            && !root.root_visibility.has_current_visibility_request() && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root)
+            && root.gesture_timer_guided_current(&self.query, &self.row, self.generation, cx) == Some(self.kind) }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+
+    pub(super) fn source_current(&self, root: &RootWindow, source: &utility_host::ColdUtilityOrigin,
+        window: &Window, cx: &App, modal: bool) -> bool {
+        self.current(root, cx) && source.native == self.request.root && source.revision == self.revision
+            && root.root_window.is_some_and(|host| host.window_id() == source.host.window_id())
+            && window.window_handle().window_id() == source.host.window_id()
+            && checked_native_window(window).ok().flatten() == Some(source.native)
+            && current_foreground_identity() == Some(source.native.identity) && window.is_window_active()
+            && !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+            && source.focus.is_focused(window) && root.query.focus_handle(cx).is_focused(window)
+            && root.external_owner_is_current(Some(&source.focus), window, cx)
+    }
+
+    pub(super) fn claim_admitted(&self, visibility: &RootVisibility) -> bool {
+        self.identity_current() && visibility.is_current(self.revision, true)
+            && self.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 }
 
@@ -2199,6 +2246,11 @@ impl RootWindow {
                 return Some((row, FirstRoute::FileSearch(receipt, settings)));
             }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer") {
+                if let Some(kind) = self.gesture_timer_guided_current(&execution.query, &row, self.launcher_results.generation, cx) {
+                    let signal = self.favorite_effect_settings_epoch.clone();
+                    let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                    return Some((row, FirstRoute::TimerGuided(kind, settings)));
+                }
                 let command = self.gesture_timer_create_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
@@ -2581,6 +2633,15 @@ impl RootWindow {
                     admission: self.restart_admission.clone(), revision: accepted_revision, query: query.clone(),
                     action: row.action.clone(), claimed: Arc::new(AtomicBool::new(false)) });
                 self.open_gesture_file_search(scoped.with_gesture(receipt), window, cx);
+            }
+            FirstRoute::TimerGuided(kind, settings) => {
+                if !settings.current() || self.gesture_timer_guided_current(&query, &row, generation, cx) != Some(kind) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureTimerGuidedReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row, revision: accepted_revision,
+                    kind, claimed: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_timer_guided(receipt, window, cx);
             }
             FirstRoute::TimerCreate(command, settings) => {
                 if !settings.current() || self.gesture_timer_create_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
@@ -3061,7 +3122,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::ClipboardHistoryOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::DateStudio(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
-                    | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::TaskManager(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
+                    | FirstRoute::TimerGuided(..) | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::TaskManager(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

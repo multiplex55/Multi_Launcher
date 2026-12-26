@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Exact Timer/Alarm Guided Gesture Open
+
+Exact bare Timer/Alarm Guided Open uses a strict receipt and opens the existing dialog without scheduling. Focused verification passed 103/103 after rollback and geometry corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)
+
 ## Explicit Quick Notes reload Gesture
 
 The note reload and notes reload routes use the existing worker, a single epoch and audit on success. Focused verification passed 66/66. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#explicit-quick-notes-reload-gesture)
