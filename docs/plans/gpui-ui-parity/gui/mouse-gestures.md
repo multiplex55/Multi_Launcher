@@ -222,3 +222,7 @@ Exact Calculation Pad Gesture Open uses retained editor and recovery authority. 
 ## Quick Notes Gesture Open
 
 Exact bare note and notes Gesture Open retains filter and draft through checked cold and warm admission. No write or clipboard effect is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#quick-notes-exact-gesture-open)
+
+## Paste Sequences Gesture Open
+
+The four aliases paste, paste open, paste :open and paste:open use exact rank-zero admission to the retained editor in warm and cold states. No playback or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#passive-paste-sequences-gesture-open)

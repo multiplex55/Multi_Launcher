@@ -143,6 +143,7 @@ enum FirstRoute {
     RegexOpen(ProviderSettingsWitness),
     XmlOpen(ProviderSettingsWitness),
     MarkdownOpen(ProviderSettingsWitness),
+    PasteOpen(ProviderSettingsWitness),
     DiagramOpen(ProviderSettingsWitness),
     MouseSettingsOpen(ProviderSettingsWitness),
     PinboardList(ProviderSettingsWitness),
@@ -693,6 +694,42 @@ impl GestureXmlOpenReceipt {
         { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
             && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
             && root.gesture_xml_open_current(&self.query, &self.row, self.generation, cx) }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+    // The caller holds the visibility queue while claiming.
+    pub(super) fn claim_admitted(&self) -> bool {
+        self.identity_current() && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GesturePasteOpenReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    claim: Arc<AtomicBool>,
+}
+
+impl GesturePasteOpenReceipt {
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+            && root.gesture_paste_open_current(&self.query, &self.row, self.generation, cx) }
         #[cfg(not(windows))]
         { let _ = (root, cx); false }
     }
@@ -2189,6 +2226,13 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::MarkdownOpen(settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "paste_sequence")
+                && row.action.action == "paste:open" {
+                if !self.gesture_paste_open_current(&execution.query, &row, self.launcher_results.generation, cx) { return None; }
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::PasteOpen(settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "diagram_studio") {
                 if !self.gesture_diagram_open_current(&execution.query, &row, self.launcher_results.generation, cx) { return None; }
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -2624,6 +2668,16 @@ impl RootWindow {
                     revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
                 self.open_gesture_xml(receipt, window, cx);
             }
+            FirstRoute::PasteOpen(settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || !self.gesture_paste_open_current(&query, &row, generation, cx) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GesturePasteOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row,
+                    revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_paste(receipt, window, cx);
+            }
             FirstRoute::MarkdownOpen(settings) => {
                 if !settings.current() || self.external_launch.operation_pending()
                     || !self.gesture_markdown_open_current(&query, &row, generation, cx) { return; }
@@ -2854,6 +2908,7 @@ impl RootWindow {
                     FirstRoute::RegexOpen(..) => return,
                     FirstRoute::XmlOpen(..) => return,
                     FirstRoute::MarkdownOpen(..) => return,
+                    FirstRoute::PasteOpen(..) => return,
                     FirstRoute::DiagramOpen(..) => return,
                     FirstRoute::MouseSettingsOpen(..) => return,
                     FirstRoute::PinboardList(..) => return,

@@ -286,3 +286,7 @@ Exact Gesture Password Open avoids generation and copying. Native sidebar focus/
 ## Gesture Convert Panel Open
 
 Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. No explicit conversion or clipboard action is performed. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)
+
+## Passive Paste Sequences Gesture Open
+
+Exact rank-zero Gesture Open supports paste, paste open, paste :open and paste:open. Retained warm and cold admission avoids playback and clipboard actions. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#passive-paste-sequences-gesture-open)

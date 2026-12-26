@@ -1,5 +1,15 @@
 # Validation log
 
+## Passive Paste Sequences Gesture Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(paste_sequence) | test(gesture_query) | test(search_providers) | test(utility_host)'`
+
+Initial verification passed 241/241. Review corrected hidden popup show, scope and revision cleanup. Elevated run `5fb9aab2-920d-4970-a5e8-fcdd90688e94` passed 242/242, with 12255 skipped, exit 0. Build took 2m56s and tests took 18.482s. Log `gpui-gesture-paste-sequences-open-reverification.log`.
+
+Exact rank-zero paste, paste open, paste :open and paste:open admit the retained editor in warm and cold states. No playback or clipboard action was requested. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Quick Notes exact Gesture Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(quick_notes) | test(gesture_query) | test(utility_host) | test(search_providers)'`

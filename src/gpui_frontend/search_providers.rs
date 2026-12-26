@@ -1073,7 +1073,7 @@ fn named_paste_catalog_keeps_explicit_open_aliases_non_executable() {
     let row = &rows[0];
     assert_eq!(super::paste_sequences::named_id("paste daily", row), Some(id));
     assert!(providers.paste_sequence_row_current("paste daily", row, None, None));
-    for alias in ["paste open", "paste:open"] {
+    for alias in ["paste open", "paste:open", "paste :open"] {
         assert_eq!(providers.paste_sequences.search(alias), [multi_launcher::plugins::paste_sequence::open_action()]);
         assert!(!providers.paste_sequence_row_current(alias, row, None, None));
     }

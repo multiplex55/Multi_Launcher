@@ -74,3 +74,7 @@ Main Jump controls and saved rows check scope, geometry, current IDs, revision a
 ## Checked membership
 
 Enabled changes reserve the existing playback route owner and check settings and route acknowledgement. Definite failure restores the prior state, while uncertainty fences authority. Re-enable adopts a fresh saved catalog. Stock omitted controls remain omitted. No real hook was exercised. [Verification](../VALIDATION_LOG.md#paste-sequences-membership-and-gesture-omni-launch)
+
+## Gesture Open
+
+Exact rank-zero Gesture Open admits the retained editor in warm and cold states through the stock paste aliases. No playback or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#passive-paste-sequences-gesture-open)

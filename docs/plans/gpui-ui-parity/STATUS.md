@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Passive Paste Sequences Gesture Open
+
+Exact rank-zero Paste Sequences Gesture Open supports paste, paste open, paste :open and paste:open. Retained warm and cold admission avoids playback and clipboard actions. Focused verification passed 242/242. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#passive-paste-sequences-gesture-open)
+
 ## Quick Notes exact Gesture Open
 
 Exact bare note and notes Gesture Open retains filter and draft. Source review covers checked cold and warm admission without write or clipboard effects. Focused verification passed 121/121 after corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#quick-notes-exact-gesture-open)

@@ -28,7 +28,8 @@ pub(super) fn opener(query: &str) -> Option<Action> {
     let query = query.trim();
     let rest = strip_prefix_ci(query, "paste")?;
     if !rest.is_empty()
-        && !(rest.starts_with(char::is_whitespace) && rest.trim().eq_ignore_ascii_case("open"))
+        && !(rest.starts_with(char::is_whitespace)
+            && (rest.trim().eq_ignore_ascii_case("open") || rest.trim().eq_ignore_ascii_case(":open")))
         && !rest.eq_ignore_ascii_case(":open")
     {
         return None;
@@ -42,9 +43,10 @@ pub(super) fn current_provider(
     enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
     enabled.is_none_or(|plugins| plugins.contains(PROVIDER))
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, PROVIDER)
-        && (named_id(query, action).is_some() || (opener(query).as_ref() == Some(action)
+        && (named_id(query, action).is_some() || (opener(&effective).as_ref() == Some(action)
         && matches!(
             parse_action(action),
             Ok(Command::PasteSequence(
@@ -65,9 +67,7 @@ pub(super) fn explicit_open_alias(query: &str) -> bool {
     !query.trim().eq_ignore_ascii_case("paste") && opener(query).is_some()
 }
 
-#[cfg(test)]
 pub(super) struct OpenPlugin;
-#[cfg(test)]
 impl multi_launcher::plugin::Plugin for OpenPlugin {
     fn name(&self) -> &str {
         PROVIDER
@@ -92,6 +92,44 @@ impl multi_launcher::plugin::Plugin for OpenPlugin {
             args: None,
         }]
     }
+}
+
+fn gesture_paste_open_row_current(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    results.resolve_result(generation, 0, query).is_some_and(|first| first == *row
+        && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == PROVIDER)
+        && current_provider(query, &first.action, enabled, caps)
+        && opener(&effective).as_ref() == Some(&first.action)
+        && super::search_providers::search_routed([&OpenPlugin as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
+            .iter().any(|(provider, action)| provider == PROVIDER && action == &first.action))
+}
+
+fn gesture_paste_source_current(root: &RootWindow, source: &utility_host::ColdUtilityOrigin, lease: &AtomicBool,
+    window: &Window, cx: &App, modal: bool) -> bool {
+    !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+        && lease.load(Ordering::Acquire) && source.host.window_id() == window.window_handle().window_id()
+        && root.root_window.is_some_and(|host| host.window_id() == source.host.window_id())
+        && root.native_window == Some(source.native) && checked_native_window(window).ok().flatten() == Some(source.native)
+        && current_foreground_identity() == Some(source.native.identity)
+        && json_utility::native_host_current(&root.root_visibility, source.revision, Some(source.native), false)
+        && window.is_window_active() && source.focus.is_focused(window)
+        && root.external_owner_is_current(Some(&source.focus), window, cx)
+}
+
+fn gesture_paste_popup_current(view: &PasteSequencesView, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut App) -> bool {
+    let contexts = window.context_stack();
+    (view.open || view.suspended) && view.popout && !view.rehosting && !view.busy() && !view.draft_blocked()
+        && view.mount.is_current() && view.mount.matches(mount) && view.host.window_id() == window.window_handle().window_id()
+        && view.native == Some(native) && checked_native_window(window).ok().flatten() == Some(native)
+        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+        && !context_stack_has_primary(&contexts, "AlertDialog")
+}
+
+fn gesture_paste_popup_attempt_current(issued: u64, current: u64, prior: (bool, bool), live: (bool, bool)) -> bool {
+    issued == current && prior == live
 }
 
 enum StepEditor {
@@ -270,6 +308,16 @@ impl DraftEditor {
     }
 }
 
+struct GesturePasteOpen {
+    receipt: gesture_query::GesturePasteOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    owner: EntityId,
+    mount: utility_mount::MountReceipt,
+    previous: Option<Entity<PasteSequencesView>>,
+}
+
 pub(super) struct PasteSequencesView {
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) host: AnyWindowHandle,
@@ -291,6 +339,8 @@ pub(super) struct PasteSequencesView {
     last_editor_focus: Option<FocusHandle>,
     editor_host: WindowId,
     transfer: Option<transfer::Transfer>,
+    gesture_open: Option<GesturePasteOpen>,
+    popup_activation_revision: u64,
     invocation: Option<SequenceInvocationContext>,
     snapshot: Option<SequenceSnapshot>,
     draft: DraftEditor,
@@ -313,6 +363,63 @@ pub(super) struct PasteSequencesView {
 }
 
 impl PasteSequencesView {
+    fn begin_popup_activation(&mut self) -> u64 {
+        self.popup_activation_revision = self.popup_activation_revision.wrapping_add(1).max(1);
+        self.popup_activation_revision
+    }
+
+    fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount)
+            && root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+            && open.receipt.current(root, cx))
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            gesture_paste_source_current(root, &open.source, &open.focus_lease, window, cx, modal)
+        })
+    }
+
+    pub(super) fn gesture_transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|_| {
+            self.rehosting && !self.busy() && !self.rehost_blocked() && self.native.is_some_and(|native| {
+                root.paste_sequences_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id()
+                    && popup.native == Some(native)) && current_foreground_identity() == Some(native.identity)
+            })
+        })
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) || self.popout || self.transfer.is_some() { return; }
+        let mount = floating_workspace::MountIdentity {
+            generation: self.mount.generation(), session_epoch: self.mount.owner_identity(),
+        };
+        self.open = false;
+        self.owner.retire();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == open.owner && !view.read(cx).open)
+                    && root.floating_workspace.mounted_identity(FLOATING_KEY).is_none_or(|current| current == mount) {
+                    root.floating_workspace.unmount(FLOATING_KEY);
+                    root.paste_sequences = open.previous;
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn set_rehosting_with_gesture(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value && self.gesture_open.is_some() {
+            if self.popout { self.gesture_open = None; }
+            else { self.rollback_gesture_open(cx); }
+        }
+        cx.notify();
+    }
+
     /// Reveal a saved directory destination without replacing an unsaved draft.
     pub(super) fn reveal_directory_sequence(
         &mut self,
@@ -368,6 +475,8 @@ impl PasteSequencesView {
             last_editor_focus: None,
             editor_host: window.window_handle().window_id(),
             transfer: None,
+            gesture_open: None,
+            popup_activation_revision: 0,
             invocation,
             snapshot,
             pending_write: None,
@@ -426,7 +535,10 @@ impl PasteSequencesView {
         self.jump_scope = None;
         self.jump_draft = None;
         self.jump_focus.borrow_mut().clear();
+        let carry_gesture = self.transfer.is_some() && self.gesture_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         self.mount = self.owner.attach();
+        if carry_gesture && let Some(open) = self.gesture_open.as_mut() { open.mount = self.mount.clone(); }
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
@@ -1008,6 +1120,26 @@ impl RootWindow {
         self.reveal_paste_sequences_popup_for(None, cx);
     }
 
+    fn paste_popup_attempt_current(&self, view: &Entity<PasteSequencesView>, handle: AnyWindowHandle,
+        mount: &utility_mount::MountReceipt, target: NativeWindow, attempt: u64, prior: (bool, bool), cx: &App) -> bool {
+        self.paste_sequences.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+            && self.paste_sequences_popup.as_ref().is_some_and(|popup|
+                popup.window.window_id() == handle.window_id() && popup.native == Some(target))
+            && mount.is_current() && {
+                let view = view.read(cx);
+                view.mount.matches(mount) && view.host.window_id() == handle.window_id() && view.native == Some(target)
+                    && view.popout && !view.rehosting
+                    && gesture_paste_popup_attempt_current(attempt, view.popup_activation_revision, prior, (view.open, view.suspended))
+            }
+    }
+
+    fn restore_hidden_paste_popup(&self, view: &Entity<PasteSequencesView>, handle: AnyWindowHandle,
+        mount: &utility_mount::MountReceipt, target: NativeWindow, attempt: u64, prior: (bool, bool), cx: &App) {
+        if self.paste_popup_attempt_current(view, handle, mount, target, attempt, prior, cx) {
+            let _ = set_native_window_visible(target, false);
+        }
+    }
+
     fn reveal_paste_sequences_popup_for(&mut self, named: Option<Arc<()>>, cx: &mut Context<Self>) {
         let (Some(popup), Some(view), Some(root_native)) = (
             &self.paste_sequences_popup,
@@ -1029,6 +1161,7 @@ impl RootWindow {
             if let Some(token) = &named { self.refuse_named_token(token, "The launcher is closing.", cx); }
             return;
         };
+        view.update(cx, |view, _| view.begin_popup_activation());
         let handle = popup.window;
         let view = view.clone();
         let mount = view.read(cx).receipt();
@@ -1089,6 +1222,181 @@ impl RootWindow {
         .detach();
     }
 
+    pub(super) fn gesture_paste_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        self.playback_shortcut_owner_current() && !self.plugin_membership_uncertain
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == PROVIDER)
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_paste_open_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_paste(&mut self, receipt: gesture_query::GesturePasteOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let modal = window.has_active_dialog(cx);
+        let initial_lease = Arc::new(AtomicBool::new(true));
+        if !receipt.current(self, cx) || !self.query.focus_handle(cx).is_focused(window)
+            || !gesture_paste_source_current(self, &source, &initial_lease, window, cx, modal) { return; }
+        let existing = self.paste_sequences.clone();
+        if let Some(popup) = &self.paste_sequences_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let handle = popup.window;
+            let state = view.read(cx);
+            if state.rehosting || state.gesture_open.is_some() || (!state.open && !state.suspended) { return; }
+            let mount = state.mount.clone();
+            let prior = (state.open, state.suspended);
+            let Ok(was_visible) = native_window_is_visible(target) else { return; };
+            let target_current = update_kit_window_content(handle, &view, cx, |view, window, cx|
+                gesture_paste_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
+            let modal = window.has_active_dialog(cx);
+            if !target_current || !receipt.current(self, cx)
+                || !gesture_paste_source_current(self, &source, &initial_lease, window, cx, modal)
+                || !self.paste_sequences.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                || !self.paste_sequences_popup.as_ref().is_some_and(|popup| popup.window.window_id() == handle.window_id() && popup.native == Some(target))
+            { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let attempt = view.update(cx, |view, _| view.begin_popup_activation());
+            let shown = was_visible || set_native_window_visible(target, true).is_ok();
+            let target_current = shown && update_kit_window_content(handle, &view, cx, |view, window, cx|
+                gesture_paste_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
+            let modal = window.has_active_dialog(cx);
+            if !target_current || !receipt.current(self, cx)
+                || !self.paste_popup_attempt_current(&view, handle, &mount, target, attempt, prior, cx)
+                || !gesture_paste_source_current(self, &source, &initial_lease, window, cx, modal) {
+                if !was_visible { self.restore_hidden_paste_popup(&view, handle, &mount, target, attempt, prior, cx); }
+                return;
+            }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                self.paste_popup_attempt_current(&view, handle, &mount, target, attempt, prior, app)
+                    && receipt.current(self, app) && native_window_is_visible(target) == Ok(true)
+                    && gesture_paste_source_current(self, &source, &initial_lease, source_window, app, false)) {
+                if !was_visible { self.restore_hidden_paste_popup(&view, handle, &mount, target, attempt, prior, cx); }
+                return;
+            }
+            let root = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx)
+                    && root.paste_popup_attempt_current(&view, handle, &mount, target, attempt, prior, cx))
+                    .unwrap_or(false);
+                let settled = current && current_foreground_identity() == Some(target.identity)
+                    && update_kit_window_content(handle, &view, cx, |view, window, cx| {
+                    if gesture_paste_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) {
+                        view.suspended = false;
+                        view.open = true;
+                        if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                }).unwrap_or(false);
+                if !settled && !was_visible {
+                    let _ = root.update(cx, |root, cx| root.restore_hidden_paste_popup(&view, handle, &mount, target, attempt, prior, cx));
+                }
+            }).detach();
+            return;
+        }
+        if let Some(view) = existing.as_ref() {
+            let state = view.read(cx);
+            if state.busy() || state.rehosting || state.gesture_open.is_some() || state.draft_blocked() { return; }
+            if state.open || state.suspended {
+                if state.popout || !state.mount.is_current() || state.host.window_id() != window.window_handle().window_id() { return; }
+                let Some(permit) = self.restart_admission.admit() else { return; };
+                if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                    && receipt.claim_admitted()) != Some(true) { return; }
+                view.update(cx, |view, cx| { view.suspended = false; view.open = true; cx.notify(); });
+                self.raise_paste_sequences_workspace(window, cx);
+                view.update(cx, |view, cx| view.focus_host(window, cx));
+                drop(permit);
+                cx.notify();
+                return;
+            }
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        let previous_mount = existing.as_ref().map(|view| view.read(cx).mount.clone());
+        let path = self.app_data_root.path().join(PASTE_SEQUENCES_FILE);
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        cx.spawn_in(window, async move |root, cx| {
+            let loaded = cx.background_executor().spawn(async move {
+                SequenceStore::new(path).load().map_err(|error| error.to_string())
+            }).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let modal = window.has_active_dialog(cx);
+                let previous_current = match (root.paste_sequences.as_ref(), existing.as_ref(), previous_mount.as_ref()) {
+                    (None, None, None) => true,
+                    (Some(current), Some(previous), Some(mount)) if current.entity_id() == previous.entity_id() => {
+                        let view = current.read(cx);
+                        !view.open && !view.suspended && !view.busy() && !view.rehosting && view.mount.matches(mount)
+                    }
+                    _ => false,
+                };
+                if !previous_current || !receipt.current(root, cx)
+                    || !gesture_paste_source_current(root, &source, &lease, window, cx, modal) { return; }
+                let weak = cx.weak_entity();
+                let admission = root.restart_admission.clone();
+                let jump = root.search_jump_mode.fresh();
+                // Passive Open never captures clipboard contents or a playback destination.
+                let view = cx.new(|cx| PasteSequencesView::new(weak, admission, Some(native), None, loaded, jump, window, cx));
+                root.paste_sequences = Some(view.clone());
+                let popout = UtilityToolKey::parse(TOOL).ok().is_some_and(|key|
+                    root.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+                if !popout {
+                    root.raise_paste_sequences_workspace(window, cx);
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                    cx.notify();
+                    return;
+                }
+                let mount = view.update(cx, |view, cx| {
+                    view.gesture_open = Some(GesturePasteOpen { receipt, source: source.clone(), focus_lease: lease,
+                        _focus_guard: focus_guard, owner: cx.entity().entity_id(), mount: view.mount.clone(), previous: existing });
+                    view.mount.clone()
+                });
+                let root_weak = cx.weak_entity();
+                cx.spawn(async move |_, cx| {
+                    let _ = root_weak.update(cx, |root, cx| {
+                        if !mount.is_current() || !mount.matches(&view.read(cx).mount) || view.read(cx).rehosting { return; }
+                        let current = root.paste_sequences_popup.is_none()
+                            && root.paste_sequences.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                            && source.host.update(cx, |_, window, app| {
+                                let modal = window.has_active_dialog(app);
+                                let view = view.read(app);
+                                !view.busy() && !view.draft_blocked() && view.mounted(source.host.window_id(), false)
+                                    && view.gesture_open.is_some() && view.gesture_source_current(root, window, app, modal)
+                            }).unwrap_or(false);
+                        if current {
+                            view.update(cx, |view, cx| { view.rehosting = true; cx.notify(); });
+                            root.start_hosted_rehost::<PasteSequencesView>(true, None, mount.clone(), None, Some(source), cx);
+                        }
+                        view.update(cx, |view, cx| {
+                            if mount.is_current() && mount.matches(&view.mount) && !view.popout && (!current || !view.rehosting) {
+                                view.rehosting = false;
+                                view.rollback_gesture_open(cx);
+                            }
+                        });
+                    });
+                }).detach();
+                cx.notify();
+            });
+            drop(permit);
+        }).detach();
+    }
+
     pub(super) fn open_paste_sequences(
         &mut self,
         source: ActivationSource,
@@ -1099,6 +1407,16 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if !self.playback_shortcut_owner_current() { return; }
+        if let Some(view) = self.paste_sequences.clone() {
+            let (provisional, transferring) = {
+                let view = view.read(cx);
+                (view.gesture_open.is_some(), view.rehosting || view.transfer.is_some() || view.popout)
+            };
+            if provisional {
+                if transferring { return; }
+                view.update(cx, |view, cx| view.rollback_gesture_open(cx));
+            }
+        }
         if let Some(view) = self.paste_sequences.clone().filter(|view| view.read(cx).suspended) {
             view.update(cx, |view, cx| {
                 view.suspended = false;
@@ -2137,7 +2455,7 @@ mod tests {
         };
         let disabled = HashSet::new();
         let capabilities = HashMap::from([(PROVIDER.to_owned(), Vec::new())]);
-        for query in ["paste", " PASTE Open ", "paste:open"] {
+        for query in ["paste", " PASTE Open ", "paste:open", "paste :open"] {
             let action = opener(query).unwrap();
             assert!(current_provider(query, &action, None, None));
             assert_eq!(
@@ -2159,6 +2477,46 @@ mod tests {
         for query in ["paste Beta", "paste:run:2", "pasteopen"] {
             assert!(opener(query).is_none());
             assert!(search(query, None, None).is_empty());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_paste_popup_rollback_requires_the_same_activation_and_presentation() {
+        use super::gesture_paste_popup_attempt_current;
+        assert!(gesture_paste_popup_attempt_current(4, 4, (false, true), (false, true)));
+        assert!(!gesture_paste_popup_attempt_current(4, 5, (false, true), (false, true)));
+        assert!(!gesture_paste_popup_attempt_current(4, 4, (false, true), (true, false)));
+        assert!(!gesture_paste_popup_attempt_current(4, 4, (true, false), (false, true)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_paste_open_requires_exact_first_filtered_stock_row() {
+        use super::{gesture_paste_open_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults, PROVIDER};
+        use std::collections::{HashMap, HashSet};
+        for query in ["paste", " PASTE Open ", "paste:open", "paste :open", "kind:paste paste"] {
+            let row = LauncherSearchResult { action: multi_launcher::plugins::paste_sequence::open_action(),
+                origin: LauncherResultOrigin::Provider(PROVIDER.into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_paste_open_row_current(&results, query, &row, 7, None, None));
+            assert!(!gesture_paste_open_row_current(&results, query, &row, 6, None, None));
+            assert!(!gesture_paste_open_row_current(&results, "paste daily", &row, 7, None, None));
+            assert!(!gesture_paste_open_row_current(&results, query, &row, 7, Some(&HashSet::new()), None));
+            let caps = HashMap::from([(PROVIDER.to_owned(), Vec::new())]);
+            assert!(!gesture_paste_open_row_current(&results, query, &row, 7, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_paste_open_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_paste_open_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.action.action = "paste:run:2".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_paste_open_row_current(&results, query, &forged, 7, None, None));
         }
     }
 
