@@ -3,7 +3,7 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::NoteGraph;
-pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 900., height: 760. };
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 880., height: 620. };
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize { width: 360., height: 300. };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize { width: 2400., height: 1600. };
 use multi_launcher::graph::note_graph::{
@@ -1261,7 +1261,10 @@ impl RootWindow {
             if view.read(cx).request == request {
                 if !view.read(cx).open { view.update(cx, |view, cx| { view.reopen(window); cx.notify(); }); }
                 let mount = view.read(cx).floating_mount_identity();
-                if !self.floating_workspace.is_mounted(KEY, mount) { self.floating_workspace.mount(KEY, mount); }
+                if !self.floating_workspace.is_mounted(KEY, mount) {
+                    self.floating_workspace.mount(KEY, mount);
+                    self.seed_attached_utility_size(KEY, cx);
+                }
                 self.raise_floating_workspace_window(KEY, mount, window, cx);
                 cx.notify();
                 return;
@@ -1274,6 +1277,7 @@ impl RootWindow {
             });
             let mount = view.read(cx).floating_mount_identity();
             self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
             self.raise_floating_workspace_window(KEY, mount, window, cx);
             cx.notify();
             return;
@@ -1284,6 +1288,7 @@ impl RootWindow {
         let mount = view.read(cx).floating_mount_identity();
         self.note_graph_view = Some(view);
         self.floating_workspace.mount(KEY, mount);
+        self.seed_attached_utility_size(KEY, cx);
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
     }
@@ -1331,9 +1336,27 @@ impl RootWindow {
     }
 }
 
+fn fit_graph_frame(
+    requested: floating_workspace::FloatingRect,
+    client: AppliedWindowSize,
+    body: AppliedWindowSize,
+) -> floating_workspace::FittedFloatingRect {
+    // Stock margins are relative to the full client. The body already excludes launcher chrome.
+    let capped = floating_workspace::FloatingRect {
+        width: requested.width.min((client.width - 48.).max(320.)),
+        height: requested.height.min((client.height - 96.).max(240.)),
+        ..requested
+    };
+    floating_workspace::FittedFloatingRect {
+        requested,
+        fitted: floating_workspace::fit_rect(capped, body),
+    }
+}
+
 pub(super) fn render_frame(
     root: &mut RootWindow,
     cx: &mut Context<RootWindow>,
+    client: AppliedWindowSize,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
@@ -1347,9 +1370,11 @@ pub(super) fn render_frame(
         return None;
     }
     let (_, _, preferred) = root.floating_workspace_size_policy(key, cx)?;
-    let fitted =
-        root.floating_workspace
-            .fitted_rect(key, preferred, root.floating_move_viewport(key))?;
+    let body_viewport = root.floating_move_viewport(key);
+    let requested = root.floating_workspace.fitted_rect(key, preferred, body_viewport)?.requested;
+    let fitted = fit_graph_frame(requested, client, body_viewport);
+    // Move clamps the visible frame to the body. Resize starts from the saved request.
+    let move_frame = floating_workspace::FittedFloatingRect { requested: fitted.fitted, ..fitted };
     let movement = root
         .floating_workspace
         .reserve_capture(key, mount, PointerKind::Move)?;
@@ -1385,7 +1410,7 @@ pub(super) fn render_frame(
         }))
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(floating_workspace::pointer_region(
-            title_drag, movement, fitted, cx,
+            title_drag, movement, move_frame, cx,
         ))
         .child(
             Button::new("note-graph-frame-close")
@@ -1482,6 +1507,28 @@ pub(super) fn render_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn graph_fit_caps_against_client_once_and_keeps_requested_geometry() {
+        let requested = floating_workspace::FloatingRect { x: 90., y: 120., width: 1100., height: 900. };
+        for ((cw, ch), (bw, bh), expected) in [
+            ((1000., 800.), (980., 750.), (952., 704.)),
+            ((1000., 800.), (900., 680.), (900., 680.)),
+            ((340., 300.), (330., 250.), (320., 240.)),
+            ((300., 220.), (280., 180.), (280., 180.)),
+            ((1500., 1100.), (1400., 1000.), (1100., 900.)),
+        ] {
+            let frame = fit_graph_frame(
+                requested,
+                AppliedWindowSize { width: cw, height: ch },
+                AppliedWindowSize { width: bw, height: bh },
+            );
+            assert_eq!(frame.requested, requested);
+            let rect = frame.fitted;
+            assert_eq!((rect.width, rect.height), expected);
+            assert!(rect.x + rect.width <= bw && rect.y + rect.height <= bh);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn plain_graph_command_is_the_same_default_request_as_absent_arguments() {

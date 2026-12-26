@@ -1583,8 +1583,9 @@ impl RootWindow {
 
         self.screenshot_editor_sequence = id;
         self.screenshot_editors.insert(id, editor);
-        self.floating_workspace
-            .mount(FloatingWindowKey::ScreenshotEditor(id), mount);
+        let key = FloatingWindowKey::ScreenshotEditor(id);
+        self.floating_workspace.mount(key, mount);
+        self.seed_attached_utility_size(key, cx);
         panel_stack::ensure(&mut self.panel_stack, Panel::ScreenshotEditor);
         cx.notify();
         Ok(())
@@ -3032,6 +3033,33 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screenshot_size_seed_keeps_existing_edits_and_resize_capture_independent() {
+        use super::{AppliedWindowSize, DEFAULT_SIZE, FloatingWindowKey, PointerKind, PreferredWindowSize, floating_workspace::FloatingWorkspace};
+        let mut workspace = FloatingWorkspace::default();
+        let first = FloatingWindowKey::ScreenshotEditor(1);
+        let next = FloatingWindowKey::ScreenshotEditor(2);
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let saved = PreferredWindowSize { width: 800., height: 540. };
+        let manual = PreferredWindowSize { width: 912., height: 645. };
+        workspace.mount(first, mount);
+        workspace.seed_preferred_size(first, saved);
+        workspace.set_preferred_size(first, manual);
+        let grip = workspace.reserve_capture(first, mount, PointerKind::Resize).unwrap();
+        let viewport = AppliedWindowSize { width: 1516., height: 937. };
+        let frame = workspace.fitted_rect(first, DEFAULT_SIZE, viewport).unwrap();
+        assert_eq!((frame.requested.width, frame.requested.height), (manual.width, manual.height));
+        assert!(workspace.begin_capture(grip, 0., 0., frame));
+        workspace.mount(next, MountIdentity { generation: 2, session_epoch: 2 });
+        workspace.seed_preferred_size(next, saved);
+        assert_eq!(workspace.preferred_size(first, DEFAULT_SIZE), manual);
+        assert_eq!(workspace.preferred_size(next, DEFAULT_SIZE), saved);
+        assert!(workspace.capture_is_current(grip));
+        workspace.retire(first);
+        assert!(!workspace.capture_is_current(grip));
+        assert_eq!(workspace.preferred_size(next, DEFAULT_SIZE), saved);
+    }
+
     #[test]
     fn screenshot_palette_shortcuts_match_stock_colors_and_thickness() {
         use super::{screenshot_palette_shortcut, ScreenshotPaletteShortcut};

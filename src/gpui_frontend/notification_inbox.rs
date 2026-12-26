@@ -20,8 +20,8 @@ pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 640.,
 };
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 320.,
-    height: 220.,
+    width: 420.,
+    height: 320.,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 2400.,
@@ -508,7 +508,10 @@ impl RootWindow {
             self.notification_inbox_view = Some(view);
             mount
         };
-        self.floating_workspace.mount(KEY, mount);
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
+        }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         if self.floating_workspace.focused_window() != Some(KEY) {
             return Err("The Notification Inbox could not be focused in the launcher.".into());

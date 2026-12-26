@@ -15,12 +15,12 @@ pub(super) const WAIT: &str =
     "Finish the Image Crop selection, picker or save before closing Multi Launcher.";
 pub(super) const SCREENSHOT_BUSY: &str = "A screenshot crop is already active.";
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 960.0,
+    width: 860.0,
     height: 680.0,
 };
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 440.0,
-    height: 360.0,
+    width: 560.0,
+    height: 480.0,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 1920.0,
@@ -658,6 +658,7 @@ impl RootWindow {
         crop.focus.focus(window, cx);
         self.image_crop = Some(crop);
         self.floating_workspace.mount(KEY, mount);
+        self.seed_attached_utility_size(KEY, cx);
         panel_stack::ensure(&mut self.panel_stack, Panel::CropDialog);
     }
 

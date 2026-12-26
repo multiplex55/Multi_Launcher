@@ -25,6 +25,16 @@ pub(super) fn committed_reset(
 pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
     let key = match window {
         screen_recorder::KEY => "screen-recording",
+        explorer_tabs::KEY => "explorer-tabs",
+        hotfolder::KEY => "hotfolder-manager",
+        notification_inbox::KEY => "notification-inbox",
+        todo_list::KEY => "todos",
+        note_graph::KEY => "note-graph",
+        pinboard_list::KEY => "screenshot-pin-list",
+        ocr_results::KEY => "ocr-result",
+        image_crop::KEY => "image-crop-editor",
+        password_generator::KEY => "password-generator",
+        FloatingWindowKey::ScreenshotEditor(_) => "screenshot-editor",
         FloatingWindowKey::TempfileCreate => "create-tempfile",
         FloatingWindowKey::TempfileAlias => "tempfile-alias",
         favorites::KEY => "favorites",
@@ -78,6 +88,21 @@ fn attached_key(window: FloatingWindowKey, picker: Option<utility_host::MacroChi
     }
 }
 
+fn seed_attached_preference(
+    workspace: &mut floating_workspace::FloatingWorkspace,
+    window: FloatingWindowKey,
+    preference: UtilitySizePreference,
+    min: PreferredWindowSize,
+    max: PreferredWindowSize,
+) {
+    if let UtilitySizePreference::Preferred(size) = preference {
+        workspace.seed_preferred_size(window, PreferredWindowSize {
+            width: size.width.clamp(min.width, max.width),
+            height: size.height.clamp(min.height, max.height),
+        });
+    }
+}
+
 impl RootWindow {
     pub(super) fn attached_size_key(&self, window: FloatingWindowKey) -> Option<UtilityToolKey> {
         attached_key(window, self.mkmacro_picker_size_kind)
@@ -92,12 +117,7 @@ impl RootWindow {
             store.track_key(key);
             store.preference(key)
         };
-        if let UtilitySizePreference::Preferred(size) = preference {
-            self.floating_workspace.seed_preferred_size(window, PreferredWindowSize {
-                width: size.width.clamp(min.width, max.width),
-                height: size.height.clamp(min.height, max.height),
-            });
-        }
+        seed_attached_preference(&mut self.floating_workspace, window, preference, min, max);
     }
 
     pub(super) fn seed_macro_child_size(&mut self, window: FloatingWindowKey, kind: utility_host::MacroChildKind) {
@@ -310,6 +330,40 @@ mod tests {
         check_attached_reset(screen_recorder::KEY, TempfileCreate, "screen-recording", screen_recorder::DEFAULT_SIZE);
         check_attached_reset(TempfileCreate, TempfileAlias, "create-tempfile", tempfile_view::DEFAULT_SIZE);
         check_attached_reset(TempfileAlias, screen_recorder::KEY, "tempfile-alias", tempfile_floating::ALIAS_DEFAULT_SIZE);
+    }
+
+    #[::core::prelude::v1::test]
+    fn attached_manager_sizes_match_stock_recipes() {
+        assert_eq!(hotfolder::MIN_SIZE, PreferredWindowSize { width: 680., height: 420. });
+        assert_eq!(notification_inbox::MIN_SIZE, PreferredWindowSize { width: 420., height: 320. });
+        assert_eq!(note_graph::DEFAULT_SIZE, PreferredWindowSize { width: 880., height: 620. });
+    }
+
+    #[::core::prelude::v1::test]
+    fn manager_sizes_seed_within_policy_and_reset_independently() {
+        use floating_workspace::{FloatingWorkspace, MountIdentity};
+        assert_eq!(attached_key(todo_view::FLOATING_KEY, None), None);
+        for (target, name, factory, min, max) in [
+            (explorer_tabs::KEY, "explorer-tabs", explorer_tabs::DEFAULT_SIZE, explorer_tabs::MIN_SIZE, explorer_tabs::MAX_SIZE),
+            (hotfolder::KEY, "hotfolder-manager", hotfolder::DEFAULT_SIZE, hotfolder::MIN_SIZE, hotfolder::MAX_SIZE),
+            (notification_inbox::KEY, "notification-inbox", notification_inbox::DEFAULT_SIZE, notification_inbox::MIN_SIZE, notification_inbox::MAX_SIZE),
+            (todo_list::KEY, "todos", todo_list::DEFAULT_SIZE, todo_list::MIN_SIZE, todo_list::MAX_SIZE),
+            (note_graph::KEY, "note-graph", note_graph::DEFAULT_SIZE, note_graph::MIN_SIZE, note_graph::MAX_SIZE),
+            (pinboard_list::KEY, "screenshot-pin-list", pinboard_list::DEFAULT_SIZE, pinboard_list::MIN_SIZE, pinboard_list::MAX_SIZE),
+            (ocr_results::KEY, "ocr-result", ocr_results::DEFAULT_SIZE, ocr_results::MIN_SIZE, ocr_results::MAX_SIZE),
+            (image_crop::KEY, "image-crop-editor", image_crop::DEFAULT_SIZE, image_crop::MIN_SIZE, image_crop::MAX_SIZE),
+            (password_generator::KEY, "password-generator", password_generator::DEFAULT_SIZE, password_generator::MIN_SIZE, password_generator::MAX_SIZE),
+            (FloatingWindowKey::ScreenshotEditor(42), "screenshot-editor", screenshot_editor::DEFAULT_SIZE, screenshot_editor::MIN_SIZE, screenshot_editor::MAX_SIZE),
+        ] {
+            let mut workspace = FloatingWorkspace::default();
+            workspace.mount(target, MountIdentity { generation: 1, session_epoch: 3 });
+            let saved = PreferredWindowSize { width: min.width - 1., height: max.height + 1. };
+            seed_attached_preference(&mut workspace, target, UtilitySizePreference::Preferred(saved), min, max);
+            seed_attached_preference(&mut workspace, target, UtilitySizePreference::Preferred(factory), min, max);
+            assert_eq!(workspace.preferred_size(target, factory),
+                PreferredWindowSize { width: min.width, height: max.height });
+            check_attached_reset(target, screen_recorder::KEY, name, factory);
+        }
     }
 
     fn check_attached_reset(

@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Attached utility sizing and Macro Windows replay
+
+On `feat/gpui-ui-parity` after verified GitLab parent `aebd10d17`, ten attached utilities use shared size preferences and live reset handling. Focused verification passed 139/139 after review corrections. Continue attached sizing for Brightness, Volume, CPU Usage, Data and Recovery and QR Generator. Group the next stable build and Windows replay with those changes. [Verification](VALIDATION_LOG.md#g06-attached-utility-sizing)
+
+Paired Windows replay verified Macro Manager, Text Action Editor and Step Search opening sizes. GPUI retained the Action Editor draft through Dock and Step Search geometry and query through reopen. Catalog sizing differs and stock native content was inconclusive. Remaining prompts, pickers, Recording Review, Annotation, native resets and full visual acceptance stay open. [Macro replay](VALIDATION_LOG.md#g06-macro-child-windows-sizing-replay)
+
 ## Print layout and attached utility sizing
 
 On `feat/gpui-ui-parity` after verified GitLab parent `7025b6daf`, Export / Print keeps numeric values visible at minimum size and fits the page to the measured preview area. Screen Recorder Setup, Create Temp File and Temporary File Alias use shared attached size preferences and reset handling. Focused verification passed 91/91. Windows replay verified paired opening sizes, GPUI resize persistence for Setup and Create, and minimum-size Print with a margin edit retained through Dock. [Verification](VALIDATION_LOG.md#g06-print-layout-and-attached-utility-sizing)

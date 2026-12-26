@@ -631,6 +631,7 @@ impl RootWindow {
             let mount = view.read(cx).mount;
             self.todo_list_view = Some(view);
             self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
             mount
         };
         self.raise_floating_workspace_window(KEY, mount, window, cx);

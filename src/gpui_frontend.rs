@@ -6774,7 +6774,6 @@ impl RootWindow {
             view.is_current(view.mount).then_some(view.mount)
         });
         let mount = if let Some(mount) = current_mount {
-            self.floating_workspace.mount(pinboard_list::KEY, mount);
             mount
         } else {
             let pinboard = self.pinboard.clone();
@@ -6782,9 +6781,12 @@ impl RootWindow {
             let view = cx.new(|cx| pinboard_list::PinboardListView::new(owner, pinboard, cx));
             let mount = view.read(cx).mount;
             self.pinboard_list_view = Some(view);
-            self.floating_workspace.mount(pinboard_list::KEY, mount);
             mount
         };
+        if !self.floating_workspace.is_mounted(pinboard_list::KEY, mount) {
+            self.floating_workspace.mount(pinboard_list::KEY, mount);
+            self.seed_attached_utility_size(pinboard_list::KEY, cx);
+        }
         self.raise_floating_workspace_window(pinboard_list::KEY, mount, window, cx);
         if self.floating_workspace.focused_window() != Some(pinboard_list::KEY) {
             return Err("The Screenshot Pins list could not be focused in the launcher.".into());
@@ -19793,10 +19795,11 @@ impl Render for RootWindow {
         }
         self.reconcile_ocr_source(cx);
         let viewport = window.viewport_size();
-        self.floating_workspace.set_client_viewport(AppliedWindowSize {
+        let client_viewport = AppliedWindowSize {
             width: viewport.width.as_f32(),
             height: viewport.height.as_f32(),
-        });
+        };
+        self.floating_workspace.set_client_viewport(client_viewport);
         self.sync_settings_dashboard_handoff(window, cx);
         self.apply_pending_help_filter_sync(window, cx);
         self.retire_stale_action_sheet(window, cx);
@@ -20491,7 +20494,7 @@ impl Render for RootWindow {
         let mut floating_mkmacro_find = self.render_mkmacro_step_search(cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
-        let mut floating_note_graph_frame = note_graph::render_frame(self, cx, metrics, palette);
+        let mut floating_note_graph_frame = note_graph::render_frame(self, cx, client_viewport, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
         let mut floating_calendar_frame = calendar_view::render_frame(self, cx, metrics, palette);
         let mut floating_calendar_child = calendar_view::child::render_frame(self, cx, metrics, palette);

@@ -26,8 +26,8 @@ pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 580.,
 };
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 390.,
-    height: 300.,
+    width: 400.,
+    height: 360.,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 3840.,
@@ -327,8 +327,11 @@ impl RootWindow {
         let Some(mount) = view.read(cx).mount() else {
             return;
         };
-        self.floating_workspace
-            .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace
+                .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+            self.seed_attached_utility_size(KEY, cx);
+        }
         self.floating_workspace.raise(KEY);
         view.update(cx, |view, cx| view.focus_generate(window, cx));
         cx.notify();

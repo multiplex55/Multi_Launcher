@@ -189,6 +189,7 @@ impl RootWindow {
                 feedback: None,
             });
             self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
         } else if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
             return;
         }

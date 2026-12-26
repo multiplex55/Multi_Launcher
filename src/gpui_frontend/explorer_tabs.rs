@@ -1617,6 +1617,7 @@ impl RootWindow {
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
             self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();

@@ -16,8 +16,8 @@ use multi_launcher::{
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::HotFolder;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 320.,
-    height: 240.,
+    width: 680.,
+    height: 420.,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 2400.,
@@ -1865,6 +1865,7 @@ impl RootWindow {
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
             self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
