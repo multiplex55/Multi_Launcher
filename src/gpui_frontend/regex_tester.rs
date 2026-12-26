@@ -406,6 +406,27 @@ pub(super) fn provider_is_current(
     .iter()
     .any(|(name, row)| name == "regex_tester" && row == action)
 }
+
+fn gesture_regex_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "regex_tester")
+        && row.action.args.is_none() && row.action.action == "regex:open"
+        && provider_is_current(&effective, &row.action, enabled, caps)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+impl RootWindow {
+    pub(super) fn gesture_regex_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "regex_tester")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_regex_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
 fn standalone_close_key(
     popout: bool,
     child_free: bool,
@@ -547,6 +568,8 @@ pub(super) struct RegexWorkspace {
     mount_owner: utility_mount::MountOwner,
     pub(super) mount: RegexMount,
     transfer: Option<transfer::RegexTransfer>,
+    gesture_open: Option<GestureRegexOpen>,
+    provisional_open: Option<ProvisionalRegexOpen>,
     editor_focus: EditorFocus,
     pub(super) cases_expanded: bool,
     pub(super) cases_error: Option<String>,
@@ -554,6 +577,37 @@ pub(super) struct RegexWorkspace {
     generation: u64,
     pub(super) activation_revision: Arc<AtomicU64>,
     pumping: bool,
+}
+
+struct GestureRegexOpen {
+    receipt: gesture_query::GestureRegexOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalRegexOpen {
+    owner: EntityId,
+    retained: bool,
+    mount: utility_mount::MountReceipt,
+}
+
+fn regex_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
+fn regex_gesture_popup_allowed(mounted: bool, native: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && !modal && !prompt && !menu
+}
+
+fn regex_gesture_popup_current(view: &RegexWorkspace, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<RegexWorkspace>) -> bool {
+    let contexts = window.context_stack();
+    regex_gesture_popup_allowed(mount.is_current() && mount.matches(&view.mount.receipt) && !view.rehosting
+        && !view.clipboard_pending && !view.presets.blocks_host() && view.is_mounted_in(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(native),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
 }
 impl std::ops::Deref for RegexWorkspace {
     type Target = RegexMount;
@@ -909,6 +963,8 @@ impl RegexWorkspace {
             mount_owner,
             mount,
             transfer: None,
+            gesture_open: None,
+            provisional_open: None,
             editor_focus: EditorFocus::Pattern,
             cases_expanded: true,
             cases_error: None,
@@ -925,7 +981,10 @@ impl RegexWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount.receipt));
         if self.restore_source_mount(host) {
+            if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.receipt.clone(); }
             return;
         }
         let jump_controller = self.mount.jump.core.controller.fresh();
@@ -953,6 +1012,7 @@ impl RegexWorkspace {
         } else {
             previous_owner.retire();
         }
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.receipt.clone(); }
         super::regex_cases::sync_editors(self, window, cx);
     }
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
@@ -983,6 +1043,26 @@ impl RegexWorkspace {
         self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
     }
     pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_open.is_some() {
+            if self.rehosting { return; }
+            let contexts = window.context_stack();
+            let valid = self.popout && self.is_mounted_in(window.window_handle().window_id(), true)
+                && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                && !context_stack_has_primary(&contexts, "AlertDialog")
+                && self.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                    && current_foreground_identity() == Some(native.identity))
+                && self.root.upgrade().is_some_and(|root| root.update(cx, |root, cx| {
+                    self.gesture_open_current(root, cx) && root.regex_source_retained(&self.gesture_open.as_ref().unwrap().source, cx)
+                }));
+            if !valid { self.rollback_gesture_open(cx); return; }
+            let open = self.gesture_open.take().unwrap();
+            self.provisional_open = None;
+            // Run the stock reopen policy only after the native destination owns the mount.
+            self.open = false;
+            self.reopen(window, cx, open.source.focus);
+            return;
+        }
         if self.rehosting {
             self.focus.focus(window, cx);
         } else if self.presets.has_confirmation() {
@@ -990,6 +1070,66 @@ impl RegexWorkspace {
         } else {
             self.restore_editor_focus(window, cx);
         }
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount.receipt)
+                && root.regex_view.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value && !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount.receipt) { return; }
+        let host = self.mount.window.window_id();
+        let native = self.mount.native;
+        self.rehosting = false;
+        self.shutdown();
+        let retired = self.mount.receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.regex_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount.receipt)
+                });
+                if !regex_gesture_restore_current(open.owner, root.regex_view.as_ref().map(|view| view.entity_id()), owns) { return; }
+                if !open.retained { root.regex_view = None; }
+                panel_stack::retire(&mut root.panel_stack, Panel::RegexTesterDialog);
+                if root.regex_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.regex_popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.regex_retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.regex_retiring.retain(|item| item.window.window_id() != retiring.window.window_id()));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn restore_editor_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = match self.editor_focus {
@@ -1146,6 +1286,8 @@ impl RegexWorkspace {
         self.mount.jump.core.controller.retire();
         self.presets.cancel_confirmation();
         self.open = false;
+        self.gesture_open = None;
+        self.provisional_open = None;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.mount_owner.retire();
         self.abandon_transfer();
@@ -1908,6 +2050,122 @@ impl RegexWorkspace {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn open_gesture_regex(&mut self, receipt: gesture_query::GestureRegexOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.current(self, cx) || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.regex_view.clone();
+        if let Some(popup) = &self.regex_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || state.clipboard_pending || state.presets.blocks_host() || !state.is_mounted_in(popup.window.window_id(), true)
+                || !checked_hash_popup_visible(target) { return; }
+            let mount = state.mount_receipt();
+            let activation = state.activation_revision.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                regex_gesture_popup_current(view, &mount, target, window, cx)
+            }).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx) || !self.regex_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.regex_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.regex_source_retained(&source, cx)
+                    && root.regex_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.regex_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
+                    || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if regex_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { view.focus_editor(window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.gesture_open.is_some() || view.clipboard_pending || view.presets.blocks_host()
+                || (view.open && !view.is_mounted_in(window.window_handle().window_id(), false))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        let fresh = existing.as_ref().is_none_or(|view| !view.read(cx).open);
+        if !fresh {
+            let view = existing.unwrap();
+            view.update(cx, |view, cx| view.focus_editor(window, cx));
+            self.raise_attached_regex(&view, window, cx);
+            panel_stack::promote(&mut self.panel_stack, Panel::RegexTesterDialog);
+            cx.notify();
+            return;
+        }
+        let popout = multi_launcher::settings::UtilityToolKey::parse("regex-tester").ok()
+            .and_then(|key| self.utility_presentations.preference(key)).unwrap_or(RememberedPresentation::Popout)
+            == RememberedPresentation::Popout;
+        let Some(root_window) = self.root_window else { return; };
+        let retained = existing.is_some();
+        let view = if let Some(view) = existing { view } else {
+            let root = cx.entity().downgrade();
+            let admission = self.restart_admission.clone();
+            let visibility = self.root_visibility.clone();
+            let history_path = Some(self.app_data_root.path().join("regex_history.json"));
+            cx.new(|cx| RegexWorkspace::new(window, cx, root, admission, visibility, history_path,
+                root_window, Some(native), self.search_jump_mode.fresh()))
+        };
+        view.update(cx, |view, cx| {
+            if retained { view.replace_mount(root_window, Some(native), window, cx); }
+            view.popout = false;
+            if !popout { view.reopen(window, cx, focus.clone()); return; }
+            view.open = true;
+            view.rehosting = true;
+            view.rehost_requires_activation = true;
+            view.activation_revision.fetch_add(1, Ordering::AcqRel);
+        });
+        self.regex_view = Some(view.clone());
+        panel_stack::promote(&mut self.panel_stack, Panel::RegexTesterDialog);
+        if !popout {
+            self.raise_attached_regex(&view, window, cx);
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |view, cx| {
+            view.provisional_open = Some(ProvisionalRegexOpen { owner: cx.entity().entity_id(), retained, mount: view.mount.receipt.clone() });
+            view.gesture_open = Some(GestureRegexOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            view.mount.receipt.clone()
+        });
+        self.start_hosted_rehost::<RegexWorkspace>(true, None, mount, None, Some(source), cx);
+        drop(permit);
+        cx.notify();
+    }
+
     pub(super) fn mount_pinned_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.regex_view.is_some() {
             return;
@@ -2064,6 +2322,53 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gesture_regex_requires_exact_first_stock_row_and_routed_membership() {
+        use super::{gesture_regex_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::regex_tester::RegexTesterPlugin;
+        use std::collections::{HashMap, HashSet};
+        for query in ["regex", "REGEX", "  ReGeX\t", "kind:regex regex"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: RegexTesterPlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("regex_tester".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_regex_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_regex_row_current(&results, query, &row, 2, None, None));
+            assert!(!gesture_regex_row_current(&results, "regex extra", &row, 3, None, None));
+            assert!(!gesture_regex_row_current(&results, query, &row, 3, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("regex_tester".into(), Vec::new())]);
+            assert!(!gesture_regex_row_current(&results, query, &row, 3, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_regex_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_regex_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.action.action = "regex:replace".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_regex_row_current(&results, query, &forged, 3, None, None));
+        }
+    }
+
+    #[test]
+    fn gesture_regex_popup_and_rollback_require_current_unblocked_mount() {
+        use super::{regex_gesture_popup_allowed, regex_gesture_restore_current};
+        assert!(regex_gesture_popup_allowed(true, true, false, false, false));
+        for flags in [(false, true, false, false, false), (true, false, false, false, false),
+            (true, true, true, false, false), (true, true, false, true, false), (true, true, false, false, true)] {
+            assert!(!regex_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4));
+        }
+        assert!(regex_gesture_restore_current(1, Some(1), true));
+        assert!(!regex_gesture_restore_current(1, Some(2), true));
+        assert!(!regex_gesture_restore_current(1, Some(1), false));
+    }
+
     #[::core::prelude::v1::test]
     fn oversized_pattern_preview_and_editor_respect_byte_limit() {
         let exact = "éé";

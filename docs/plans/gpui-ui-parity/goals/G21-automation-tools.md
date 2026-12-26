@@ -238,3 +238,7 @@ Grouped Gesture JSON Utility Open uses checked editor admission. Native, visual 
 ## Gesture Diff Open
 
 Gesture Diff Open uses checked editor admission. Native, visual and formal acceptance remain pending, including child IME/capture and deferred auto compare. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)
+
+## Gesture Regex Tester Open
+
+Gesture Regex Tester Open uses checked editor admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)

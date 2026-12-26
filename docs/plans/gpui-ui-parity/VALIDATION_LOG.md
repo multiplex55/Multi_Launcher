@@ -1,5 +1,15 @@
 # Validation log
 
+## Legacy Mermaid Preview recovery and Gesture Regex Tester Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(preview_recovery) | test(diagram::codec) | test(diagram::session) | test(gesture_query) | test(regex_tester) | test(utility_host)'`
+
+Initial build exited 101 due to unqualified test attribute recursion at preview_recovery.rs:117. Run `9730609d-c2df-4b11-8997-6fca4e4d7b62` passed 528/529, exit 100, build 3m56s, tests 42.684s. The invalid fixture at :168 was corrected to use real codec states. Final elevated run `fe3f2ca6-2f1e-4b24-95da-a9523d07eb7e` passed 529/529, with 11910 skipped, exit 0. Build took 1m34s and tests took 46.446s. Logs `gpui-mermaid-preview-recovery-gesture-regex-verification.log`, `gpui-mermaid-preview-recovery-gesture-regex-reverification.log` and `gpui-mermaid-preview-recovery-gesture-regex-final-verification.log`.
+
+Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Templates and Gesture Diff Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(document_templates) | test(diagram::document) | test(gesture_query) | test(diff_view) | test(utility_host)'`

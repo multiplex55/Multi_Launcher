@@ -15,6 +15,7 @@ mod markdown_link;
 mod mermaid_graph;
 mod preview;
 mod preview_camera;
+mod preview_recovery;
 mod source_assistance;
 mod source_colors;
 mod viewer;
@@ -1025,6 +1026,7 @@ impl Render for DiagramStudio {
             .gap_1()
             .child(file)
             .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
+            .when_some(self.mermaid_preview_recovery_control(locked, cx), |row, control| row.child(control))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))

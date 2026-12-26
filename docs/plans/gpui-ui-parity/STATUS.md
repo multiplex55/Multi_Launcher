@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Legacy Mermaid Preview recovery and Gesture Regex Tester Open
+
+Legacy Mermaid Preview recovery and Gesture Regex Tester Open are implemented. Focused verification passed 529/529 after fixture correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)
+
 ## Mermaid Templates and Gesture Diff Open
 
 Mermaid Templates and Gesture Diff Open are implemented. Focused verification passed 358/358. Child IME/capture and deferred auto compare remain pending native, visual and formal acceptance. [Verification](VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)

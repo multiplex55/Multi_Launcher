@@ -180,3 +180,7 @@ Mermaid keyboard nudge uses the current graph sequence. Native, visual and forma
 ## Mermaid Templates
 
 Mermaid Templates use the shared document owner. Native, visual and formal acceptance remain pending, including child IME/capture and deferred auto compare. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)
+
+## Legacy Mermaid Preview recovery
+
+Legacy Mermaid Preview recovery uses the checked codec state. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#legacy-mermaid-preview-recovery-and-gesture-regex-tester-open)
