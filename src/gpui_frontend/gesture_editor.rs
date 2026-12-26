@@ -218,7 +218,7 @@ fn editable_query(binding: &multi_launcher::mouse_gestures::db::BindingEntry) ->
     binding.kind.uses_query()
 }
 
-const QUERY_EXECUTE_SCOPE: &str = "Runs the first result if it opens Hash Generator or Command Help, or is a saved local executable.";
+const QUERY_EXECUTE_SCOPE: &str = "Runs the first result when its action supports gesture execution. Otherwise, the search stays open.";
 
 fn token_row_current<T: PartialEq>(selected: Option<usize>, index: usize, basis: Option<&T>, stored: Option<&T>) -> bool {
     selected == Some(index) && basis.is_some() && basis == stored
