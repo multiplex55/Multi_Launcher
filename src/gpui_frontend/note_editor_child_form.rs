@@ -92,6 +92,36 @@ struct FormWindow {
     popout: bool,
 }
 
+#[derive(Clone)]
+struct FormResetParent {
+    editor: gpui::EntityId,
+    mount: utility_mount::MountReceipt,
+    presentation: u64,
+    window: WindowId,
+    native: NativeWindow,
+}
+
+impl FormResetParent {
+    fn matches_current(&self, current: &Self) -> bool {
+        self.editor == current.editor && self.mount.is_current() && self.mount.matches(&current.mount)
+            && self.presentation == current.presentation && self.window == current.window && self.native == current.native
+    }
+}
+
+#[derive(Clone)]
+struct FormResetOwner {
+    parent: FormResetParent,
+    window: FormWindow,
+    observer: utility_mount::MountReceipt,
+}
+
+impl FormResetOwner {
+    fn matches_current(&self, current: &Self) -> bool {
+        self.parent.matches_current(&current.parent) && self.window == current.window
+            && self.observer.is_current() && self.observer.matches(&current.observer)
+    }
+}
+
 struct FormDock {
     _owner: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
@@ -161,7 +191,11 @@ impl ChildNativeGeometry {
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory = factory.filter(|_| store.effective_native_geometry(key).is_none());
+        let factory = if store.native_reset_size_is_current(key) {
+            utility_host::reset_factory_outer_size(expected.native, (DEFAULT_SIZE.width, DEFAULT_SIZE.height))
+        } else {
+            factory.filter(|_| store.effective_native_geometry(key).is_none())
+        };
         match store.observe_native_geometry(key, sample, factory) {
             Ok(revision) => revision.is_some(),
             Err(error) => {
@@ -2323,20 +2357,128 @@ impl RootWindow {
         }
     }
 
-    pub(in crate::gpui_frontend) fn drain_note_form_geometry(&self, cx: &mut Context<Self>) {
-        let mut pending = false;
-        for host in self
-            .note_editors
-            .editors
-            .values()
-            .flat_map(|editor| editor.read(cx).child_forms.iter())
-        {
-            if let Some(geometry) = &host.geometry {
-                pending |= geometry.drain(host.window);
+    fn note_form_reset_owner(
+        &self, editor_id: gpui::EntityId, kind: ChildKind, cx: &App,
+    ) -> Option<FormResetOwner> {
+        if self.restart_admission.is_fenced() { return None; }
+        let editor = self.note_editors.editors.values().find(|editor| editor.entity_id() == editor_id)?;
+        let note = editor.read(cx);
+        let native = note.native?;
+        if !note.open || !note.mount.is_current() || note.transition_pending || note.admission.is_fenced()
+            || !native_window_is_valid(native)
+        { return None; }
+        let parent_current = match note.presentation {
+            note_editor_host::Presentation::Docked => {
+                self.root_window == Some(note.host) && self.native_window == Some(native)
+                    && self.floating_workspace.is_mounted(note.floating_key, note.floating_mount)
             }
+            note_editor_host::Presentation::Popout => note.host_receipt().is_some_and(|host| {
+                note.native_host_liveness.as_ref().is_some_and(|(issued, live)| *issued == host && live.load(Ordering::Acquire))
+                    && self.inherited_note_host_current(note_editor_host::InheritedSource { key: host.key, native, host }, cx)
+            }),
+        };
+        if !parent_current { return None; }
+        let host = note.child_forms.get(kind)?;
+        let form = host.view.read(cx);
+        let geometry = host.geometry.as_ref()?;
+        let key = kind.geometry_key()?;
+        if !host.window.popout || host.dock.is_some() || host.window.kind != kind || host.window.form != host.view.entity_id()
+            || form.kind != kind || !form.popout || form.rehosting || form.generation != host.window.generation
+            || form.editor.upgrade().is_none_or(|parent| parent.entity_id() != editor_id)
+            || !form.basis.mount.is_current() || !form.basis.mount.matches(&note.mount)
+            || geometry.window != host.window || !native_window_is_valid(host.window.native)
+            || !geometry.observer.reset_owner_current(key, host.window.native, &geometry.observer.receipt)
+        { return None; }
+        Some(FormResetOwner {
+            parent: FormResetParent { editor: editor_id, mount: note.mount.clone(), presentation: note.presentation_epoch,
+                window: note.host.window_id(), native },
+            window: host.window, observer: geometry.observer.receipt.clone(),
+        })
+    }
+
+    fn with_note_form_reset_geometry<R>(
+        &self, owner: &FormResetOwner, cx: &mut Context<Self>, f: impl FnOnce(&mut utility_host::ShellGeometry) -> R,
+    ) -> Option<R> {
+        let editor = self.note_editors.editors.values().find(|editor| editor.entity_id() == owner.parent.editor)?.clone();
+        editor.update(cx, |note, _| {
+            let host = note.child_forms.slot(owner.window.kind).as_mut()?;
+            let geometry = host.geometry.as_mut()?;
+            if host.window != owner.window || geometry.window != owner.window
+                || !geometry.observer.receipt.matches(&owner.observer) || !owner.observer.is_current()
+            { return None; }
+            Some(f(&mut geometry.observer))
+        })
+    }
+
+    fn prepare_note_form_native_reset(
+        &mut self, owner: &FormResetOwner, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression)> {
+        let current = self.note_form_reset_owner(owner.parent.editor, owner.window.kind, cx)?;
+        if !owner.matches_current(&current) { return None; }
+        let target = checked_geometry_target(owner.window.native)?;
+        if !owner.window.handle.update(cx, |_, window, _| {
+            checked_native_window(window).ok().flatten() == Some(owner.window.native)
+        }).unwrap_or(false) { return None; }
+        self.with_note_form_reset_geometry(owner, cx, |geometry| geometry.clear_pending_reset(revision))?;
+        // All forms sharing this key can contribute a newer native size.
+        self.drain_note_form_geometry(cx);
+        let current = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current_accepted_native_reset(key, revision);
+        if !current { return None; }
+        let suppression = self.with_note_form_reset_geometry(owner, cx, |geometry| geometry.prepare_reset(revision))??;
+        Some((target, suppression))
+    }
+
+    fn schedule_note_form_reset_owner(
+        &mut self, owner: FormResetOwner, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) {
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let prepared = root.update(cx, |root, cx| root.prepare_note_form_native_reset(&owner, key, revision, cx)).ok().flatten();
+            let Some((target, suppression)) = prepared else { return; };
+            let result = multi_launcher::utility_geometry_binding::reset_native_window_client_size(
+                target, (DEFAULT_SIZE.width, DEFAULT_SIZE.height), (MIN_SIZE.width, MIN_SIZE.height), 1.0,
+            );
+            drop(suppression);
+            if let Err(error) = result {
+                tracing::warn!(%error, form = owner.window.kind.title(), "Could not reset Note Editor form window size");
+            }
+        }).detach();
+    }
+
+    pub(in crate::gpui_frontend) fn schedule_note_form_native_reset(
+        &mut self, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = ChildKind::ALL.into_iter().find(|kind| kind.geometry_key() == Some(key)) else { return; };
+        let owners = self.note_editors.editors.values()
+            .filter_map(|editor| self.note_form_reset_owner(editor.entity_id(), kind, cx)).collect::<Vec<_>>();
+        for owner in owners { self.schedule_note_form_reset_owner(owner, key, revision, cx); }
+    }
+
+    pub(in crate::gpui_frontend) fn drain_note_form_geometry(&mut self, cx: &mut Context<Self>) {
+        let mut pending = false;
+        let mut resets = Vec::new();
+        let editors = self.note_editors.editors.values().cloned().collect::<Vec<_>>();
+        for editor in editors {
+            let id = editor.entity_id();
+            editor.update(cx, |note, _| {
+                for kind in ChildKind::ALL {
+                    let Some(host) = note.child_forms.slot(kind).as_mut() else { continue; };
+                    let Some(geometry) = host.geometry.as_mut() else { continue; };
+                    pending |= geometry.drain(host.window);
+                    if form_geometry_mount_current(geometry.window == host.window, host.window.popout, &geometry.observer.receipt)
+                        && let Some(revision) = geometry.observer.take_ready_reset()
+                    { resets.push((id, kind, revision)); }
+                }
+            });
         }
         if pending {
             self.start_utility_size_ack_poll(cx);
+        }
+        for (id, kind, revision) in resets {
+            if let (Some(owner), Some(key)) = (self.note_form_reset_owner(id, kind, cx), kind.geometry_key()) {
+                self.schedule_note_form_reset_owner(owner, key, revision, cx);
+            }
         }
     }
 
@@ -2970,5 +3112,31 @@ mod tests {
         assert!(!form_geometry_mount_current(true, false, &current));
         owner.retire();
         assert!(!form_geometry_mount_current(true, true, &current));
+    }
+
+    #[::core::prelude::v1::test]
+    fn form_reset_parent_requires_exact_editor_mount_presentation_and_native_host() {
+        use super::FormResetParent;
+        use crate::gpui_frontend::{ForegroundIdentity, NativeWindow};
+        let owner = MountOwner::default();
+        let parent = FormResetParent {
+            editor: EntityId::from(7), mount: owner.attach(), presentation: 3,
+            window: WindowId::from(4),
+            native: NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } },
+        };
+        assert!(parent.matches_current(&parent));
+        assert!(!parent.matches_current(&FormResetParent { editor: EntityId::from(8), ..parent.clone() }));
+        assert!(!parent.matches_current(&FormResetParent { presentation: 4, ..parent.clone() }));
+        assert!(!parent.matches_current(&FormResetParent { window: WindowId::from(5), ..parent.clone() }));
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 9, process_id: 2, thread_id: 3 } };
+        assert!(!parent.matches_current(&FormResetParent { native, ..parent.clone() }));
+        let observer_owner = MountOwner::default();
+        let observer = observer_owner.attach();
+        assert!(form_geometry_mount_current(true, true, &observer));
+        let replacement = owner.attach();
+        assert!(!parent.matches_current(&FormResetParent { mount: replacement, ..parent.clone() }));
+        assert!(form_geometry_mount_current(true, true, &observer));
+        observer_owner.retire();
+        assert!(!form_geometry_mount_current(true, true, &observer));
     }
 }

@@ -143,7 +143,17 @@ impl ShellGeometry {
         take_ready_hosted_reset(&mut self.pending_reset, self._binding.gesture_active())
     }
 
-    fn prepare_reset(&mut self, revision: UtilitySizeRevision) -> Option<multi_launcher::utility_geometry_binding::NativeGeometrySuppression> {
+    pub(super) fn reset_owner_current(&self, key: UtilityToolKey, native: NativeWindow, mount: &utility_mount::MountReceipt) -> bool {
+        let Some(target) = checked_geometry_target(native) else { return false; };
+        self.key == key && self.native == native && self.receipt.is_current() && self.receipt.matches(mount)
+            && self._binding.is_live() && self._binding.window_handle() == Some(target.hwnd)
+    }
+
+    pub(super) fn clear_pending_reset(&mut self, revision: UtilitySizeRevision) {
+        if self.pending_reset == Some(revision) { self.pending_reset = None; }
+    }
+
+    pub(super) fn prepare_reset(&mut self, revision: UtilitySizeRevision) -> Option<multi_launcher::utility_geometry_binding::NativeGeometrySuppression> {
         if self._binding.gesture_active() {
             self.pending_reset = Some(revision);
             return None;
@@ -3632,6 +3642,10 @@ impl RootWindow {
         revision: UtilitySizeRevision,
         cx: &mut Context<Self>,
     ) {
+        if super::note_editor::child_form::ChildKind::ALL.into_iter().any(|kind| kind.geometry_key() == Some(key)) {
+            self.schedule_note_form_native_reset(key, revision, cx);
+            return;
+        }
         match key.as_str() {
             settings_host::UTILITY_KEY => {
                 self.schedule_dedicated_native_reset(DedicatedResetHost::Settings, revision, cx);

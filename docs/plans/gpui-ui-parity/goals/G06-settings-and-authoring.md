@@ -211,3 +211,7 @@ File Preview reset binds the exact parent, child, current load and host receipt.
 ## Gesture Bind Action and Settings window picker live reset
 
 Gesture Bind Action and the Gesture Settings window picker bind exact lease/epoch, parent and current native host. Reset uses existing factory and minimum sizes, preserves form and focus, and retains unchanged drag through root wake. No live GPUI geometry owner was found for gesture-ignore-window-picker. Separate ignore picker and other native owners remain pending. Focused verification passed 48/48. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#gesture-bind-action-and-settings-window-picker-live-reset)
+
+## Note Editor child forms live native reset
+
+Three exact child kinds bind multi-instance parent, form and observer authority. Siblings drain before shared size resets. Factory size is 460 × 460 with minimum 320 × 220. Draft and focus remain intact. Focused verification passed 138/138. Native, visual and formal acceptance and other owners remain pending. [Verification](../VALIDATION_LOG.md#note-editor-child-forms-live-native-reset)

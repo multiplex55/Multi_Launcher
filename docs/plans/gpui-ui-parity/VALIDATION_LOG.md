@@ -1,5 +1,15 @@
 # Validation log
 
+## Note Editor child forms live native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(note_editor_child_form) | test(note_editor) | test(utility_host)'`
+
+Elevated run `d13d6e2f-f13c-41b4-9ed9-cc78aa155547` passed 138/138, with 2687 skipped, exit 0. Build took 4m06s and tests took 7.335s. Log `gpui-note-form-native-size-reset-verification.log`.
+
+Three exact child kinds bind multi-instance parent, form and observer authority. Siblings drain before shared size resets. Factory size is 460 × 460 with minimum 320 × 220. Draft and focus remain intact. PID28184 still holds the stable executable. Native, visual and formal acceptance and other owners remain pending.
+
+
+
 ## Gesture Bind Action and Settings window picker live reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gesture_editor) | test(gesture_settings) | test(utility_host)'`
