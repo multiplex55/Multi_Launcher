@@ -187,3 +187,7 @@ P0.14 controls the exact installed Missing provider through the checked writer. 
 ## Diagram Studio Enabled
 
 Diagram Studio Enabled retains the dirty Settings draft. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-camera-shortcuts-and-diagram-studio-enabled)
+
+## Utility Window Sizes
+
+The shared catalog preserves stock choices and keys. Accepted resets apply immediately and Settings retains stock Retry. Live matched docks and the generic opt-in native path use the catalog. Custom native owners remain pending. Active-drag completion is a no-op after reset. Position-only native reset preserves size, and newer native resize supersedes older work. The initial scoped run passed 244/245. The corrected Notes scroll index passed its exact 1/1 rerun. Specialized native owners and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#utility-window-sizes-settings)

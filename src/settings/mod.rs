@@ -49,7 +49,7 @@ pub use store::{
 pub use utility_dialog_sizes::{
     AppliedWindowSize, NativeWindowGeometry, ObservedWindowSize, PreferredWindowSize,
     SavedWindowPosition, UtilityDialogSizes, UtilitySizeAcknowledgement, UtilitySizePreference,
-    UtilitySizeRevision, UtilityToolKey,
+    UtilitySizeRevision, UtilityToolKey, UtilitySizeChoice, UTILITY_SIZE_CHOICES, ADDITIONAL_UTILITY_SIZE_CHOICES,
 };
 pub use utility_presentations::{RememberedPresentation, UtilityPresentations};
 

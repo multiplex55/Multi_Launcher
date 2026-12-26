@@ -718,6 +718,28 @@ impl FloatingWorkspace {
             .is_some_and(|index| self.windows[index].preferred_size.is_some())
     }
 
+    pub fn window_keys(&self) -> impl Iterator<Item = FloatingWindowKey> + '_ {
+        self.windows.iter().map(|window| window.key)
+    }
+
+    /// Drop only this window's size overrides and any resize belonging to its
+    /// current mount. Keep placement, stacking, focus, and move gestures intact.
+    pub fn reset_preferred_size(&mut self, key: FloatingWindowKey) -> bool {
+        let Some(index) = self.window_index(key) else { return false; };
+        let mount = self.windows[index].mount;
+        let changed = self.windows[index].preferred_size.take().is_some();
+        let automatic = self.windows[index].automatic_size.take().is_some();
+        let matches_resize = |capture: PointerCapturePayload| {
+            capture.window == key && capture.kind == PointerKind::Resize
+                && mount.is_none_or(|mount| capture.mount == mount)
+        };
+        let active = self.pointer_capture.is_some_and(|capture| matches_resize(capture.payload));
+        if active { self.pointer_capture = None; }
+        let previous = self.reserved_captures.len();
+        self.reserved_captures.retain(|capture| !matches_resize(*capture));
+        changed || automatic || active || previous != self.reserved_captures.len()
+    }
+
     pub fn preferred_size(
         &self,
         key: FloatingWindowKey,
@@ -1180,6 +1202,49 @@ mod tests {
             generation,
             session_epoch: 12,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_preferred_size_preserves_neighbors_placement_and_move_capture() {
+        let target = FloatingWindowKey::FileSearch;
+        let neighbor = FloatingWindowKey::JsonUtility;
+        let fallback = PreferredWindowSize { width: 760.0, height: 560.0 };
+        let saved = PreferredWindowSize { width: 900.0, height: 700.0 };
+        let viewport = AppliedWindowSize { width: 1516.0, height: 906.0 };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(target, mount(1));
+        workspace.mount(neighbor, mount(2));
+        workspace.set_preferred_size(target, saved);
+        workspace.set_preferred_size(neighbor, saved);
+        let target_index = workspace.window_index(target).unwrap();
+        workspace.windows[target_index].automatic_size = Some(saved);
+        let original = workspace.fitted_rect(target, fallback, viewport).unwrap().requested;
+        let neighbor_frame = workspace.fitted_rect(neighbor, fallback, viewport).unwrap();
+        let movement = workspace.reserve_capture(neighbor, mount(2), PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(movement, 0.0, 0.0, neighbor_frame));
+        let focus = workspace.focused_window();
+
+        assert!(workspace.reset_preferred_size(target));
+        assert_eq!(workspace.preferred_size(target, fallback), fallback);
+        assert_eq!(workspace.preferred_size(neighbor, fallback), saved);
+        assert!(workspace.windows[target_index].automatic_size.is_none());
+        let reset = workspace.fitted_rect(target, fallback, viewport).unwrap().requested;
+        assert_eq!((reset.x, reset.y), (original.x, original.y));
+        assert_eq!(workspace.focused_window(), focus);
+        assert!(workspace.capture_is_current(movement));
+        assert!(workspace.finish_capture(movement));
+
+        let target_frame = workspace.fitted_rect(target, fallback, viewport).unwrap();
+        let resize = workspace.reserve_capture(target, mount(1), PointerKind::Resize).unwrap();
+        assert!(workspace.begin_capture(resize, 0.0, 0.0, target_frame));
+        assert!(workspace.reset_preferred_size(target));
+        assert!(!workspace.capture_is_current(resize));
+        assert!(!workspace.begin_capture(resize, 0.0, 0.0, target_frame));
+        workspace.set_preferred_size(target, saved);
+        workspace.unmount(target);
+        assert!(workspace.reset_preferred_size(target));
+        workspace.mount(target, mount(3));
+        assert_eq!(workspace.preferred_size(target, fallback), fallback);
     }
 
     #[test]

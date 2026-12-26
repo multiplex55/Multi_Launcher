@@ -107,6 +107,7 @@ mod downloads_triage;
 mod favorites;
 mod favorite_search;
 mod floating_workspace;
+mod docked_utility_sizes;
 mod hash_jump;
 mod hash_progress;
 mod hash_layout;
@@ -10238,13 +10239,48 @@ impl RootWindow {
         }
     }
 
+    fn native_committed_reset(
+        accepted: &multi_launcher::utility_size::UtilitySizeAcceptedAcknowledgement,
+        status: &multi_launcher::utility_size::UtilitySizeStatus,
+        native_reset_is_current: bool,
+    ) -> Option<multi_launcher::settings::UtilitySizeRevision> {
+        let ack = accepted.acknowledgement;
+        accepted.explicitly_reset.filter(|reset| {
+            *reset <= ack.revision
+                && status.acknowledged_revision == Some(ack.revision)
+                && status.preference == ack.preference
+                && matches!(ack.preference, multi_launcher::settings::UtilitySizePreference::Reset
+                    | multi_launcher::settings::UtilitySizePreference::Preferred(_))
+                && status.pending_revision.is_none()
+                && status.failure.is_none()
+                && native_reset_is_current
+        })
+    }
+
     fn poll_utility_size_writer(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut committed_dock_resets = Vec::new();
+        let mut committed_native_resets = Vec::new();
         let (pending, poll_error, write_failure, acknowledged, json_failure, json_acknowledged, xml_failure, xml_acknowledged, regex_failure, regex_acknowledged, clipboard_failure, clipboard_acknowledged, modify_failure, modify_acknowledged, snippets_failure, snippets_acknowledged, search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged, zip_failure, zip_acknowledged, operations_failure, operations_acknowledged) = {
             let mut store = self
                 .utility_size_store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let poll = store.poll();
+            if let Ok(poll) = &poll {
+                for accepted in &poll.accepted {
+                    let ack = accepted.acknowledgement;
+                    let status = store.status(ack.key);
+                    if docked_utility_sizes::committed_reset(accepted, &status) {
+                        committed_dock_resets.push((ack.key, ack.revision));
+                    }
+                    let native_reset_is_current = accepted.explicitly_reset.is_some_and(|reset| {
+                        store.is_current_accepted_native_reset(ack.key, reset)
+                    });
+                    if let Some(reset) = Self::native_committed_reset(accepted, &status, native_reset_is_current) {
+                        committed_native_resets.push((ack.key, reset));
+                    }
+                }
+            }
             let poll_error = poll.as_ref().err().cloned();
             let acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| ack.acknowledgement.key == self.hash_tool_key));
             let json_key = UtilityToolKey::parse("json-utility").ok();
@@ -10314,6 +10350,13 @@ impl RootWindow {
                 operations_failure, operations_acknowledged,
             )
         };
+        // The store lock is released before touching any live window owner.
+        for (key, revision) in committed_dock_resets {
+            self.apply_docked_utility_reset(key, revision, cx);
+        }
+        for (key, revision) in committed_native_resets {
+            self.apply_hosted_utility_reset(key, revision, cx);
+        }
         if let Some(error) = poll_error {
             self.set_hash_size_write_error(
                 Some(format!(
@@ -10401,7 +10444,13 @@ impl RootWindow {
                 cx.background_executor()
                     .timer(Duration::from_millis(35))
                     .await;
-                let pending = root.update(cx, |root, cx| root.poll_utility_size_writer(cx));
+                let pending = root.update(cx, |root, cx| {
+                    let pending = root.poll_utility_size_writer(cx);
+                    if root.settings_editor.open {
+                        cx.notify();
+                    }
+                    pending
+                });
                 match pending {
                     Ok(true) => {}
                     _ => break,
@@ -27889,6 +27938,57 @@ pub(crate) fn run_foundation_window(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn native_reset_keeps_its_revision_across_a_later_dock_size() {
+        use super::RootWindow;
+        use multi_launcher::settings::{
+            NativeWindowGeometry, PreferredWindowSize, SavedWindowPosition, UtilitySizeAcknowledgement, UtilitySizePreference,
+            UtilitySizeRevision, UtilityToolKey,
+        };
+        use multi_launcher::utility_size::{UtilitySizeAcceptedAcknowledgement, UtilitySizeStatus};
+
+        let reset = UtilitySizeRevision(7);
+        let latest = UtilitySizeRevision(8);
+        let preferred = UtilitySizePreference::Preferred(PreferredWindowSize { width: 800.0, height: 600.0 });
+        let mut accepted = UtilitySizeAcceptedAcknowledgement {
+            acknowledgement: UtilitySizeAcknowledgement {
+                key: UtilityToolKey::parse("file-search").unwrap(),
+                revision: latest,
+                preference: preferred,
+                native_geometry: None,
+                affects_size: true,
+            },
+            locally_resized: true,
+            explicitly_reset: Some(reset),
+        };
+        let mut status = UtilitySizeStatus {
+            preference: preferred,
+            acknowledged_revision: Some(latest),
+            pending_revision: None,
+            failure: None,
+        };
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), Some(reset));
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, false), None);
+        // A position-only native observation can accompany the reset.
+        accepted.acknowledgement.native_geometry = Some(NativeWindowGeometry::new(
+            SavedWindowPosition::new(40.0, 60.0).unwrap(),
+            PreferredWindowSize { width: 640.0, height: 480.0 },
+            1.0,
+        ).unwrap());
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), Some(reset));
+        status.pending_revision = Some(UtilitySizeRevision(9));
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), None);
+        status.pending_revision = None;
+        status.failure = Some((latest, "failed".into()));
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), None);
+        status.failure = None;
+        status.acknowledged_revision = Some(UtilitySizeRevision(9));
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), None);
+        status.acknowledged_revision = Some(latest);
+        accepted.explicitly_reset = None;
+        assert_eq!(RootWindow::native_committed_reset(&accepted, &status, true), None);
+    }
+
     #[test]
     fn qr_search_activation_requires_exact_current_row_and_search_admission() {
         use super::{

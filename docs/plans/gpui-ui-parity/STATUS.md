@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Utility Window Sizes Settings
+
+The shared catalog preserves stock choices and keys. Settings apply accepted resets immediately and retain stock Retry. Live matched docks and the generic opt-in native path use the catalog. Custom native owners remain pending. Active-drag completion is a no-op after reset. Position-only native reset preserves size, and newer native resize supersedes older work. The initial scoped run passed 244/245. The corrected Notes scroll index passed its exact 1/1 rerun. Specialized native owners and native, visual and formal acceptance remain pending.
+
 ## Visual camera shortcuts and Diagram Studio Enabled
 
 G17 camera shortcuts apply to the focused Visual editor and Viewer canvases. P0.14 Diagram Studio Enabled retains the dirty Settings draft. Focused verification passed 432/432. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-camera-shortcuts-and-diagram-studio-enabled)
@@ -1041,4 +1045,4 @@ P0.18 Gesture Query ExecuteFirst covers exact rank-zero direct Folder, Bookmark 
 
 G17 template Save As binds the exact mode, mount, source and dirty draft, including linked state and active pointer and IME ownership.
 
-P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify)
+P0.18/P0.07 Gesture Clipboard Modify admits complete ad hoc, named template and saved pipeline executions through the shared stamped writer. The original Gesture receipt guards one-shot admission and terminal presentation. Prior Undo survives a rejected write. Focused verification passed 622/622 using fakes. Native PID28184 remains active. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-authoring-templates-and-gesture-clipboard-modify) [Verification](VALIDATION_LOG.md#utility-window-sizes-settings)

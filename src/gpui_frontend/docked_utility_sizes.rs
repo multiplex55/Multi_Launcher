@@ -1,0 +1,182 @@
+//! The dock owners whose completed resizes use the utility-size store.
+
+use super::*;
+use floating_workspace::FloatingWindowKey;
+use multi_launcher::settings::{UtilitySizePreference, UtilitySizeRevision};
+use multi_launcher::utility_size::{UtilitySizeAcceptedAcknowledgement, UtilitySizeStatus};
+
+/// A reset can be followed by a newer mutation before its acknowledgement is
+/// delivered. Only a currently committed reset may discard dock geometry.
+pub(super) fn committed_reset(
+    accepted: &UtilitySizeAcceptedAcknowledgement,
+    status: &UtilitySizeStatus,
+) -> bool {
+    let ack = accepted.acknowledgement;
+    accepted.explicitly_reset.is_some_and(|reset| reset <= ack.revision)
+        && ack.preference == UtilitySizePreference::Reset
+        && status.preference == UtilitySizePreference::Reset
+        && status.acknowledged_revision == Some(ack.revision)
+        && status.pending_revision.is_none()
+        && status.failure.is_none()
+}
+
+/// Keep this mapping aligned with the dock resize save dispatch. Note forms
+/// have an instance key and are resolved by their current form owner.
+pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
+    let key = match window {
+        favorites::KEY => "favorites",
+        hotkey_directory::FLOATING_KEY => "hotkey-directory",
+        paste_sequences::FLOATING_KEY => "paste-sequences",
+        file_search::FLOATING_KEY => "file-search",
+        folder_size::FLOATING_KEY => "folder-size",
+        markdown_studio::FLOATING_KEY => "markdown-studio",
+        diagram_studio::FLOATING_KEY => "diagram-studio",
+        diagram_studio::VIEWER_KEY => "diagram-viewer",
+        file_lock::FLOATING_KEY => "file-lock",
+        duplicate_finder::FLOATING_KEY => "duplicate-finder",
+        #[cfg(windows)]
+        zip_extractor::FLOATING_KEY => "zip-extractor",
+        mkmacro::FLOATING_KEY => "mkmacro",
+        mkmacro::recording_review::FLOATING_KEY => "mkmacro-recording-review",
+        legacy_macros::KEY => "legacy-macros",
+        json_utility::KEY => "json-utility",
+        xml_utility::KEY => "xml-toolkit",
+        regex_tester::floating::KEY => "regex-tester",
+        mkmacro::CATALOG_KEY => "mkmacro-action-catalog",
+        mkmacro::EDITOR_KEY => "mkmacro-action-editor",
+        file_search_preview::FLOATING_KEY => "file-preview",
+        FloatingWindowKey::MultiManager => "multi-manager",
+        FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
+        _ => return None,
+    };
+    UtilityToolKey::parse(key).ok()
+}
+
+impl RootWindow {
+    pub(super) fn apply_docked_utility_reset(
+        &mut self,
+        key: UtilityToolKey,
+        revision: UtilitySizeRevision,
+        cx: &mut Context<Self>,
+    ) {
+        if key == self.hash_tool_key {
+            self.hash_docked_preferred_size = HASH_DOCK_FACTORY_SIZE;
+            if self.hash_window.mode() == Some(HashPresentationMode::Docked)
+                && let Some(generation) = self.hash_window.mount_generation()
+                && self.hash_mount_generation.load(Ordering::Acquire) == generation
+            {
+                let epoch = self.hash_session.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).epoch();
+                self.cancel_docked_hash_resize_for_mount(generation, epoch);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.clear_note_form_pending_size_for_reset(key, revision);
+        let windows = self.floating_workspace.window_keys().collect::<Vec<_>>();
+        let mut changed = false;
+        for window in windows {
+            let owner_key = match window {
+                FloatingWindowKey::NoteForm(id) => self.form_host_by_id(id, cx)
+                    .and_then(|host| host.geometry_key()),
+                _ => utility_key(window),
+            };
+            if owner_key == Some(key) {
+                changed |= self.floating_workspace.reset_preferred_size(window);
+            }
+        }
+        if changed { cx.notify(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use multi_launcher::settings::UtilitySizeAcknowledgement;
+
+    #[::core::prelude::v1::test]
+    fn only_current_committed_explicit_reset_changes_dock_geometry() {
+        let key = UtilityToolKey::parse("file-search").unwrap();
+        let revision = UtilitySizeRevision(7);
+        let mut accepted = UtilitySizeAcceptedAcknowledgement {
+            acknowledgement: UtilitySizeAcknowledgement {
+                key,
+                revision,
+                preference: UtilitySizePreference::Reset,
+                native_geometry: None,
+                affects_size: true,
+            },
+            locally_resized: false,
+            explicitly_reset: Some(revision),
+        };
+        let mut status = UtilitySizeStatus {
+            preference: UtilitySizePreference::Reset,
+            acknowledged_revision: Some(revision),
+            pending_revision: None,
+            failure: None,
+        };
+        assert!(committed_reset(&accepted, &status));
+        accepted.explicitly_reset = None;
+        assert!(!committed_reset(&accepted, &status));
+        accepted.explicitly_reset = Some(revision);
+        status.pending_revision = Some(UtilitySizeRevision(8));
+        assert!(!committed_reset(&accepted, &status));
+        status.pending_revision = None;
+        status.acknowledged_revision = Some(UtilitySizeRevision(8));
+        assert!(!committed_reset(&accepted, &status));
+        status.acknowledged_revision = Some(revision);
+        status.failure = Some((revision, "failed".into()));
+        assert!(!committed_reset(&accepted, &status));
+        status.failure = None;
+        status.preference = UtilitySizePreference::Missing;
+        assert!(!committed_reset(&accepted, &status));
+        status.preference = UtilitySizePreference::Reset;
+        accepted.acknowledgement.preference = UtilitySizePreference::Preferred(
+            PreferredWindowSize { width: 800.0, height: 600.0 },
+        );
+        assert!(!committed_reset(&accepted, &status));
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_only_acknowledgement_preserves_unsuperseded_dock_reset() {
+        use multi_launcher::settings::{NativeWindowGeometry, SavedWindowPosition};
+        let reset = UtilitySizeRevision(7);
+        let latest = UtilitySizeRevision(8);
+        let mut accepted = UtilitySizeAcceptedAcknowledgement {
+            acknowledgement: UtilitySizeAcknowledgement {
+                key: UtilityToolKey::parse("file-search").unwrap(),
+                revision: latest,
+                preference: UtilitySizePreference::Reset,
+                native_geometry: Some(NativeWindowGeometry::new(
+                    SavedWindowPosition::new(40.0, 60.0).unwrap(),
+                    PreferredWindowSize { width: 640.0, height: 480.0 },
+                    1.0,
+                ).unwrap()),
+                affects_size: false,
+            },
+            locally_resized: false,
+            explicitly_reset: Some(reset),
+        };
+        let mut status = UtilitySizeStatus {
+            preference: UtilitySizePreference::Reset,
+            acknowledged_revision: Some(latest),
+            pending_revision: None,
+            failure: None,
+        };
+        assert!(committed_reset(&accepted, &status));
+        let preferred = UtilitySizePreference::Preferred(PreferredWindowSize { width: 800.0, height: 600.0 });
+        accepted.acknowledgement.preference = preferred;
+        status.preference = preferred;
+        assert!(!committed_reset(&accepted, &status));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dock_mapping_keeps_distinct_owners_and_rejects_unregistered_windows() {
+        assert_eq!(utility_key(file_search::FLOATING_KEY), UtilityToolKey::parse("file-search").ok());
+        assert_eq!(utility_key(file_search_preview::FLOATING_KEY), UtilityToolKey::parse("file-preview").ok());
+        assert_eq!(utility_key(diagram_studio::FLOATING_KEY), UtilityToolKey::parse("diagram-studio").ok());
+        assert_eq!(utility_key(diagram_studio::VIEWER_KEY), UtilityToolKey::parse("diagram-viewer").ok());
+        assert_eq!(utility_key(FloatingWindowKey::Settings), None);
+    }
+}

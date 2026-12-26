@@ -197,6 +197,7 @@ pub struct UtilitySizeStore {
     local_resize_revisions: HashMap<UtilityToolKey, UtilitySizeRevision>,
     reset_revisions: HashMap<UtilityToolKey, UtilitySizeRevision>,
     accepted_reset_revisions: HashMap<UtilityToolKey, UtilitySizeRevision>,
+    native_reset_sequences: HashMap<UtilityToolKey, (UtilitySizeRevision, u64)>,
     native_geometry_intents: HashMap<UtilityToolKey, NativeGeometryIntent>,
     known_keys: HashSet<UtilityToolKey>,
     reported_failures: HashMap<UtilityToolKey, UtilitySizeRevision>,
@@ -217,6 +218,7 @@ impl UtilitySizeStore {
             local_resize_revisions: HashMap::new(),
             reset_revisions: HashMap::new(),
             accepted_reset_revisions: HashMap::new(),
+            native_reset_sequences: HashMap::new(),
             native_geometry_intents: HashMap::new(),
             known_keys: HashSet::new(),
             reported_failures: HashMap::new(),
@@ -257,6 +259,26 @@ impl UtilitySizeStore {
 
     pub fn accepted_reset_revision(&self, key: UtilityToolKey) -> Option<UtilitySizeRevision> {
         self.accepted_reset_revisions.get(&key).copied()
+    }
+
+    /// A position-only observation can follow a reset without superseding its
+    /// native size. A later native resize or reset revokes that authority.
+    pub fn is_current_accepted_native_reset(&self, key: UtilityToolKey, revision: UtilitySizeRevision) -> bool {
+        self.accepted_reset_revision(key) == Some(revision)
+            && !self.reset_revisions.contains_key(&key)
+            && self.native_reset_size_is_current(key)
+            && self.native_reset_sequences.get(&key).is_some_and(|(reset, _)| *reset == revision)
+    }
+
+    /// Whether an unacknowledged or accepted reset still owns the native size.
+    /// Used to supply factory size metadata for a subsequent position-only move.
+    pub fn native_reset_size_is_current(&self, key: UtilityToolKey) -> bool {
+        let Some((_, reset_sequence)) = self.native_reset_sequences.get(&key) else { return false; };
+        match self.native_geometry_intents.get(&key) {
+            Some(NativeGeometryIntent::Reset { .. }) => true,
+            Some(NativeGeometryIntent::Geometry { size_sequence, .. }) => size_sequence <= reset_sequence,
+            None => false,
+        }
     }
 
     pub fn has_local_resize(&self, key: UtilityToolKey) -> bool {
@@ -302,9 +324,20 @@ impl UtilitySizeStore {
             .unwrap_or_else(|| {
                 NativeGeometryIntent::from_committed(self.committed.native_geometry(key))
             });
-        let Some(next) = current.followed_by(observation, factory_size) else {
+        let Some(mut next) = current.followed_by(observation, factory_size) else {
             return Ok(None);
         };
+        // While the reset still owns size, a move to another DPI must use
+        // the factory size at that DPI instead of scaling the previous rect.
+        if self.native_reset_size_is_current(key)
+            && let Some((_, reset_sequence)) = self.native_reset_sequences.get(&key)
+            && let NativeGeometryIntent::Geometry { geometry, size_sequence, .. } = &mut next
+            && *size_sequence <= *reset_sequence
+            && let Some(factory_size) = factory_size
+        {
+            *geometry = NativeWindowGeometry::new(geometry.position, factory_size, geometry.scale_factor)
+                .map_err(|error| error.to_string())?;
+        }
         let Some(geometry) = next.geometry() else {
             return Ok(None);
         };
@@ -323,6 +356,7 @@ impl UtilitySizeStore {
         self.known_keys.insert(key);
         let revision = self.queue_mutation(key, UtilitySizeMutation::Reset)?;
         self.reset_revisions.insert(key, revision);
+        self.native_reset_sequences.insert(key, (revision, native_sequence));
         self.native_geometry_intents.insert(
             key,
             NativeGeometryIntent::Reset {
@@ -509,6 +543,60 @@ mod tests {
 
     fn path_string(path: &std::path::Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn native_reset_survives_dock_size_and_position_but_not_a_native_resize() {
+        fn wait_for_revision(store: &mut UtilitySizeStore, key: UtilityToolKey, revision: UtilitySizeRevision) -> UtilitySizePoll {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let poll = store.poll().unwrap();
+                if store.acknowledged_revision(key) == Some(revision) { return poll; }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {revision:?}");
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let path = path_string(&path);
+        Settings::default().save(&path).unwrap();
+        let workers = SettingsSaveWorkerRegistry::default();
+        let key = UtilityToolKey::parse("diagram-studio").unwrap();
+        let mut store = UtilitySizeStore::new(path, workers.clone(), UtilityDialogSizes::default());
+        let reset = store.reset(key, 10).unwrap();
+        assert!(!store.is_current_accepted_native_reset(key, reset));
+        store.set_preferred_size(key, PreferredWindowSize::new(800.0, 600.0).unwrap()).unwrap();
+        let moved = PhysicalWindowRect { left: -800, top: 40, right: 200, bottom: 740 };
+        let factory = PreferredWindowSize::new(1192.0, 806.0).unwrap();
+        let moved_revision = store.observe_native_geometry(key, UtilityNativeGeometrySample {
+            position: moved, position_scale: 1.0, position_sequence: 11,
+            size: None, size_sequence: None,
+        }, Some(factory)).unwrap().unwrap();
+        assert_eq!(store.effective_native_geometry(key).unwrap().size, factory);
+        let poll = wait_for_revision(&mut store, key, moved_revision);
+        assert!(poll.accepted.iter().any(|ack| ack.explicitly_reset == Some(reset)));
+        assert!(store.is_current_accepted_native_reset(key, reset));
+        assert!(matches!(store.status(key).preference, UtilitySizePreference::Preferred(_)));
+
+        let factory_at_new_dpi = PreferredWindowSize::new(1188.0, 802.0).unwrap();
+        store.observe_native_geometry(key, UtilityNativeGeometrySample {
+            position: moved, position_scale: 1.5, position_sequence: 12,
+            size: None, size_sequence: None,
+        }, Some(factory_at_new_dpi)).unwrap();
+        assert_eq!(store.effective_native_geometry(key).unwrap().size, factory_at_new_dpi);
+        assert!(store.is_current_accepted_native_reset(key, reset));
+
+        store.observe_native_geometry(key, UtilityNativeGeometrySample {
+            position: moved, position_scale: 1.5, position_sequence: 13,
+            size: Some(moved), size_sequence: Some(13),
+        }, Some(factory)).unwrap();
+        assert!(!store.is_current_accepted_native_reset(key, reset));
+        let next_reset = store.reset(key, 14).unwrap();
+        assert!(!store.is_current_accepted_native_reset(key, reset));
+        assert!(!store.is_current_accepted_native_reset(key, next_reset));
+        wait_for_revision(&mut store, key, next_reset);
+        assert!(store.is_current_accepted_native_reset(key, next_reset));
+        workers.join_all();
     }
 
     #[test]

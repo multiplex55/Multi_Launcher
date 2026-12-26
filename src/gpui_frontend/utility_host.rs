@@ -5,7 +5,9 @@ use super::markdown_studio::{FLOATING_KEY as STUDIO_FLOATING_KEY, Studio};
 use super::diagram_studio::{FLOATING_KEY as DIAGRAM_FLOATING_KEY, DiagramStudio};
 use super::utility_mount::UtilityPopup;
 use super::*;
-use multi_launcher::settings::{RememberedPresentation, SavedWindowPosition, UtilityToolKey};
+use multi_launcher::settings::{
+    RememberedPresentation, SavedWindowPosition, UtilitySizeRevision, UtilityToolKey,
+};
 
 pub(super) enum InheritedOrigin {
     FileSearch(super::file_search_handoff::FileSearchOrigin),
@@ -126,6 +128,7 @@ pub(super) struct ShellGeometry {
     slot: NativeGeometrySlot,
     _binding: NativeGeometryBinding,
     factory_size: Option<PreferredWindowSize>,
+    pending_reset: Option<UtilitySizeRevision>,
 }
 impl ShellGeometry {
     pub(super) fn attach(
@@ -170,6 +173,7 @@ impl ShellGeometry {
             slot,
             _binding: binding,
             factory_size,
+            pending_reset: None,
         })
     }
     pub(super) fn take(
@@ -196,6 +200,20 @@ impl ShellGeometry {
             self.factory_size,
         ))
     }
+}
+
+#[derive(Clone)]
+struct HostedResetOwner {
+    mount: utility_mount::MountReceipt,
+    window: AnyWindowHandle,
+    native: NativeWindow,
+}
+
+fn take_ready_hosted_reset(
+    pending: &mut Option<UtilitySizeRevision>,
+    gesture_active: bool,
+) -> Option<UtilitySizeRevision> {
+    if gesture_active { None } else { pending.take() }
 }
 
 #[derive(Clone)]
@@ -3455,6 +3473,129 @@ pub(super) async fn retire_failed_utility_candidate(
 }
 
 impl RootWindow {
+    /// Apply an acknowledged reset to the exact currently mounted generic
+    /// popout. Call this after releasing the utility-size store lock.
+    pub(super) fn apply_hosted_utility_reset(
+        &mut self,
+        key: UtilityToolKey,
+        revision: UtilitySizeRevision,
+        cx: &mut Context<Self>,
+    ) {
+        // Each route uses the same type that opened the shell. Hosts with
+        // dynamic keys or special initial geometry retain their own policy.
+        macro_rules! route {
+            ($($ty:ty),+ $(,)?) => {$({
+                if key.as_str() == <$ty as HostedUtility>::KEY {
+                    self.schedule_hosted_utility_reset::<$ty>(key, revision, cx);
+                    return;
+                }
+            })+};
+        }
+        route!(
+            DiagramStudio, super::diagram_studio::Viewer, Studio,
+            JsonWorkspace, super::regex_tester::RegexWorkspace,
+            super::clipboard_history::ClipboardHistory, super::snippets::SnippetsView,
+            DirectoryView, super::paste_sequences::PasteSequencesView,
+            super::mkmacro::Manager, super::mkmacro::recording_review::Pane,
+            super::file_search::FileSearchView, super::batch_rename::BatchRenameView,
+            super::search_replace::SearchReplaceView, super::folder_size::FolderSizeView,
+            super::file_lock::FileLockView, super::todo_view::TodoView,
+            super::duplicate_finder::DuplicateFinderView, super::quick_notes::QuickNotesView,
+            super::timer_view::TimerView, super::calendar_view::CalendarView,
+            super::diff_view::DiffView, super::date_time_studio::BetweenPresenter,
+            super::image_compare::CompareView, super::mouse_settings::Panel,
+            super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
+            super::gesture_editor::GestureEditor, dashboard_editor::Editor,
+            super::gesture_settings::GestureSettingsEditor, super::plugin_editor::PluginEditorView,
+        );
+        #[cfg(windows)]
+        route!(super::zip_extractor::ZipExtractorView, file_operations_center::FileOperationsCenterView);
+    }
+
+    fn hosted_reset_owner<T: HostedUtility>(&self, key: UtilityToolKey, cx: &App) -> Option<HostedResetOwner> {
+        if self.restart_admission.is_fenced() { return None; }
+        let view = T::workspace(self)?;
+        let view = view.read(cx);
+        let popup = T::popup(self)?;
+        let mount = view.receipt();
+        if !view.open() || !view.popout() || view.rehosting() || view.fenced()
+            || view.tool_key() != key.as_str() || !mount.is_current()
+            || !view.mounted(popup.window.window_id(), true)
+        { return None; }
+        Some(HostedResetOwner { mount, window: popup.window, native: popup.native? })
+    }
+
+    fn hosted_reset_owner_current<T: HostedUtility>(
+        &self, key: UtilityToolKey, owner: &HostedResetOwner, cx: &App,
+    ) -> bool {
+        owner.mount.is_current() && self.hosted_reset_owner::<T>(key, cx).is_some_and(|current| {
+            owner.mount.matches(&current.mount)
+                && owner.window.window_id() == current.window.window_id()
+                && owner.native == current.native
+        })
+    }
+
+    fn prepare_hosted_utility_reset<T: HostedUtility>(
+        &mut self, key: UtilityToolKey, revision: UtilitySizeRevision,
+        owner: &HostedResetOwner, cx: &mut Context<Self>,
+    ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression)> {
+        if !self.hosted_reset_owner_current::<T>(key, owner, cx) { return None; }
+        let popup = T::popup(self)?;
+        let geometry = popup.geometry.as_ref()?;
+        let target = checked_geometry_target(owner.native)?;
+        if geometry.key != key || !geometry.receipt.matches(&owner.mount)
+            || !geometry._binding.is_live()
+            || geometry._binding.window_handle() != Some(target.hwnd)
+        { return None; }
+        if !owner.window.update(cx, |_, window, _| {
+            checked_native_window(window).ok().flatten() == Some(owner.native)
+        }).unwrap_or(false) { return None; }
+
+        let geometry = T::popup_mut(self).as_mut()?.geometry.as_mut()?;
+        if geometry.pending_reset == Some(revision) { geometry.pending_reset = None; }
+        // Consume completed gestures before testing size provenance. A move
+        // preserves the reset size, while a later resize supersedes it.
+        self.drain_host_geometry::<T>(cx, false);
+        let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = store.is_current_accepted_native_reset(key, revision);
+        drop(store);
+        if !current { return None; }
+        let geometry = T::popup_mut(self).as_mut()?.geometry.as_mut()?;
+        if geometry._binding.gesture_active() {
+            geometry.pending_reset = Some(revision);
+            return None;
+        }
+        if geometry.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() { return None; }
+        // Keep the exact observer installed, with publication suppressed only
+        // while the native placement is in progress.
+        Some((target, geometry._binding.suppress_programmatic()?))
+    }
+
+    fn schedule_hosted_utility_reset<T: HostedUtility>(
+        &mut self, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.hosted_reset_owner::<T>(key, cx) else { return; };
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let target = root.update(cx, |root, cx| {
+                root.prepare_hosted_utility_reset::<T>(key, revision, &owner, cx)
+            }).ok().flatten();
+            let Some((target, suppression)) = target else { return; };
+            // SetWindowPos can synchronously dispatch back into GPUI. Keep it
+            // outside every App, Window, and entity borrow on this UI thread.
+            let result = multi_launcher::utility_geometry_binding::reset_native_window_client_size(
+                target, T::INITIAL, T::MINIMUM, 1.0,
+            );
+            drop(suppression);
+            let _ = root.update(cx, |root, cx| {
+                if !root.hosted_reset_owner_current::<T>(key, &owner, cx) { return; }
+                if let Err(error) = result {
+                    T::size_error(root, Some(format!("Could not reset {} window size: {error}", T::TITLE)), cx);
+                }
+            });
+        }).detach();
+    }
+
     fn reattach_clipboard_geometry(&mut self, cx: &mut Context<Self>) { self.reattach_host_geometry::<super::clipboard_history::ClipboardHistory>(cx); }
     fn reattach_json_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<JsonWorkspace>(cx);
@@ -3529,45 +3670,59 @@ impl RootWindow {
             .as_ref()
             .map(|geometry| geometry.receipt.clone());
         let sample = popup.geometry.as_ref().and_then(ShellGeometry::take);
+        let pending_reset = if detach { None } else {
+            popup.geometry.as_mut().and_then(|geometry| {
+                take_ready_hosted_reset(&mut geometry.pending_reset, geometry._binding.gesture_active())
+            })
+        };
         if detach {
             drop(popup.geometry.take());
         }
-        let Some((sample, factory)) = sample else {
-            return;
-        };
         let Ok(key) = UtilityToolKey::parse(tool_key) else {
             return;
         };
-        let mut store = self
-            .utility_size_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory = store
-            .effective_native_geometry(key)
-            .is_none()
-            .then_some(factory)
-            .flatten();
-        let result = store.observe_native_geometry(key, sample, factory);
-        drop(store);
-        match result {
-            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
-            Err(error) => {
-                let message = format!("Could not save {} window geometry: {error}", T::TITLE);
-                tracing::warn!(%message);
-                if let (Some(view), Some(receipt)) = (T::workspace(self), receipt) {
-                    let view = view.downgrade();
-                    cx.spawn(async move |_, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            if receipt.is_current() && view.open() {
-                                view.set_geometry_error(Some(message));
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+        if let Some((sample, factory)) = sample {
+            let mut store = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = if store.native_reset_size_is_current(key) {
+                // A move can finish before the accepted reset reaches the HWND.
+                // Record the reset's logical client size with the new position.
+                T::popup(self).and_then(|popup| popup.native).and_then(checked_geometry_target)
+                    .and_then(|target| native_window_metrics(target, 1.0).ok().flatten())
+                    .and_then(|metrics| default_popup_geometry(metrics, T::INITIAL))
+                    .map(|geometry| geometry.size)
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
+            };
+            let result = store.observe_native_geometry(key, sample, factory);
+            drop(store);
+            match result {
+                Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+                Err(error) => {
+                    let message = format!("Could not save {} window geometry: {error}", T::TITLE);
+                    tracing::warn!(%message);
+                    if let (Some(view), Some(receipt)) = (T::workspace(self), receipt) {
+                        let view = view.downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                if receipt.is_current() && view.open() {
+                                    view.set_geometry_error(Some(message));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        // A native end notification also arrives for an unchanged gesture.
+        // Taking the request here prevents repeated wakes from scheduling it twice.
+        if let Some(revision) = pending_reset {
+            self.schedule_hosted_utility_reset::<T>(key, revision, cx);
         }
     }
     pub(super) fn set_clipboard_size_error(&mut self, message: Option<String>, cx: &mut Context<Self>) { if let Some(view) = self.clipboard_history.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); } }
@@ -5553,6 +5708,17 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn deferred_native_reset_waits_for_gesture_end_and_is_taken_once() {
+        use super::{take_ready_hosted_reset, UtilitySizeRevision};
+        let revision = UtilitySizeRevision(7);
+        let mut pending = Some(revision);
+        assert_eq!(take_ready_hosted_reset(&mut pending, true), None);
+        assert_eq!(pending, Some(revision));
+        assert_eq!(take_ready_hosted_reset(&mut pending, false), Some(revision));
+        assert_eq!(take_ready_hosted_reset(&mut pending, false), None);
+    }
+
     #[test]
     fn gesture_reveal_rejects_prompt_menu_or_replaced_source_native() {
         use super::reveal_source_window_current as current;

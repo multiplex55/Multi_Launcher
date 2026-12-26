@@ -3,7 +3,7 @@
 //! The owner keeps the bounded completion slot after the HWND binding retires,
 //! so a completed `WM_EXITSIZEMOVE` remains readable through `WM_NCDESTROY`.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::settings::{NativeWindowGeometry, PreferredWindowSize, UtilityToolKey};
@@ -152,6 +152,61 @@ pub fn native_window_metrics(
     }
 }
 
+/// Resize a live utility's client area on its owning UI thread, without
+/// activation or changing its z-order. The current monitor and position own
+/// the placement, subject to the monitor's work area.
+pub fn reset_native_window_client_size(
+    target: CheckedNativeWindow,
+    client: (f32, f32),
+    minimum: (f32, f32),
+    zoom_factor: f32,
+) -> Result<Option<NativeWindowMetrics>, String> {
+    #[cfg(windows)]
+    {
+        native::reset_client_size(target, client, minimum, zoom_factor).map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, client, minimum, zoom_factor);
+        Ok(None)
+    }
+}
+
+fn reset_client_rect(
+    metrics: NativeWindowMetrics,
+    client: (f32, f32),
+    minimum: (f32, f32),
+    work_area: NativeWindowRect,
+) -> Option<NativeWindowRect> {
+    fn physical(value: f32, scale: f32) -> Option<i32> {
+        let value = f64::from(value) * f64::from(scale);
+        (value.is_finite() && value >= 1.0 && value <= f64::from(i32::MAX))
+            .then(|| value.round() as i32)
+    }
+    if !metrics.outer.is_valid() || metrics.client_width <= 0 || metrics.client_height <= 0 {
+        return None;
+    }
+    let scale = metrics.scale_factor;
+    if !scale.is_finite() || scale <= 0.0
+        || [client.0, client.1, minimum.0, minimum.1].into_iter().any(|v| !v.is_finite() || v <= 0.0)
+    { return None; }
+    let chrome_width = metrics.outer.width().checked_sub(metrics.client_width)?.max(0);
+    let chrome_height = metrics.outer.height().checked_sub(metrics.client_height)?.max(0);
+    let minimum_outer = (
+        physical(minimum.0, scale)?.checked_add(chrome_width)?,
+        physical(minimum.1, scale)?.checked_add(chrome_height)?,
+    );
+    let width = physical(client.0, scale)?.checked_add(chrome_width)?;
+    let height = physical(client.1, scale)?.checked_add(chrome_height)?;
+    let desired = NativeWindowRect {
+        left: metrics.outer.left,
+        top: metrics.outer.top,
+        right: metrics.outer.left.checked_add(width)?,
+        bottom: metrics.outer.top.checked_add(height)?,
+    };
+    clamp_outer_rect_to_work_area(desired, work_area, minimum_outer)
+}
+
 /// Restore saved physical outer geometry on the HWND's owning UI thread. The
 /// first placement selects the destination monitor; only then are its actual
 /// DPI and window chrome measured for the final work-area-constrained rect.
@@ -206,6 +261,18 @@ pub fn clamp_outer_rect_to_work_area(
 pub struct NativeGeometryBinding {
     #[cfg(windows)]
     inner: Option<native::SubclassBinding>,
+}
+
+/// Keeps programmatic placement out of the native user-gesture observer.
+/// The guard may outlive the binding if the window retires during placement.
+pub struct NativeGeometrySuppression {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for NativeGeometrySuppression {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
 }
 
 impl NativeGeometryBinding {
@@ -297,10 +364,34 @@ impl NativeGeometryBinding {
         }
     }
 
-    pub(crate) fn window_handle(&self) -> Option<usize> {
+    pub fn window_handle(&self) -> Option<usize> {
         #[cfg(windows)]
         {
             self.inner.as_ref().and_then(native::window_handle)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// An in-progress native move or resize must finish before a reset can
+    /// retire this observer.
+    pub fn gesture_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.as_ref().is_some_and(native::gesture_active)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn suppress_programmatic(&self) -> Option<NativeGeometrySuppression> {
+        #[cfg(windows)]
+        {
+            self.inner.as_ref().and_then(native::suppress_programmatic)
         }
         #[cfg(not(windows))]
         {
@@ -331,8 +422,9 @@ impl Drop for NativeGeometryBinding {
 mod native {
     use super::{
         CheckedNativeWindow, NativeGeometryGesture, NativeGeometrySlot, NativeGeometryStamp,
+        NativeGeometrySuppression,
         NativeWindowGeometry, NativeWindowMetrics, NativeWindowRect, clamp_outer_rect_to_work_area,
-        merge_gesture,
+        merge_gesture, reset_client_rect,
     };
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -368,6 +460,7 @@ mod native {
         slot: NativeGeometrySlot,
         sequence: Arc<AtomicU64>,
         gesture_start: Mutex<Option<GestureStart>>,
+        programmatic: Arc<AtomicBool>,
         zoom_factor_bits: AtomicU32,
         maximum_client_size: Mutex<Option<(u32, u32)>>,
         raw_reference_released: AtomicBool,
@@ -582,7 +675,27 @@ mod native {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )
         }
-        .map_err(|error| format!("Windows rejected the Hash Generator placement: {error}"))
+        .map_err(|error| format!("Windows rejected the utility window placement: {error}"))
+    }
+
+    pub(super) fn reset_client_size(
+        target: CheckedNativeWindow,
+        client: (f32, f32),
+        minimum: (f32, f32),
+        zoom_factor: f32,
+    ) -> Result<NativeWindowMetrics, String> {
+        let hwnd = checked_hwnd(target)?;
+        if unsafe { IsIconic(hwnd) }.as_bool() || unsafe { IsZoomed(hwnd) }.as_bool() {
+            return Err("the utility window must be in its normal state to reset its size".into());
+        }
+        let metrics = window_metrics(target, zoom_factor)?;
+        let work_area = nearest_work_area(metrics.outer)?;
+        let rect = reset_client_rect(metrics, client, minimum, work_area)
+            .ok_or_else(|| "the utility reset size is outside the native desktop range".to_owned())?;
+        if rect != metrics.outer {
+            set_outer_rect(hwnd, rect)?;
+        }
+        window_metrics(target, zoom_factor)
     }
 
     fn scaled_dimension(value: f32, scale: f32) -> Result<i32, String> {
@@ -706,7 +819,7 @@ mod native {
                 return result;
             }
             WM_ENTERSIZEMOVE => {
-                let start = rect(hwnd).and_then(|rect| {
+                let start = (!data.programmatic.load(Ordering::Acquire)).then(|| rect(hwnd)).flatten().and_then(|rect| {
                     scale(hwnd, data.zoom_factor()).map(|scale| GestureStart {
                         rect,
                         scale,
@@ -735,7 +848,8 @@ mod native {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                if let (Some(start), Some(end), Some(end_scale)) =
+                if !data.programmatic.load(Ordering::Acquire)
+                    && let (Some(start), Some(end), Some(end_scale)) =
                     (start, rect(hwnd), scale(hwnd, data.zoom_factor()))
                     && (start.rect != end || start.scale.to_bits() != end_scale.to_bits())
                 {
@@ -743,14 +857,16 @@ mod native {
                         .sequence
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
+                    let resized = start.resized
+                        && (start.rect.width() != end.width() || start.rect.height() != end.height());
                     let observation = NativeGeometryGesture {
                         tool_key: data.tool_key,
                         stamp: data.stamp,
                         position: end,
                         position_scale: end_scale,
                         position_sequence: sequence,
-                        size: start.resized.then_some(end),
-                        size_sequence: start.resized.then_some(sequence),
+                        size: resized.then_some(end),
+                        size_sequence: resized.then_some(sequence),
                     };
                     {
                         let mut slot = data
@@ -759,8 +875,10 @@ mod native {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *slot = Some(merge_gesture(slot.take(), observation));
                     }
-                    (data.wake)(hwnd.0 as usize);
                 }
+                // A reset may have been deferred while this gesture was live,
+                // including when the window ended at its original bounds.
+                (data.wake)(hwnd.0 as usize);
             }
             WM_NCDESTROY => {
                 if unsafe { GetPropW(hwnd, BINDING_PROPERTY_NAME) }.0 as usize == reference_data {
@@ -802,6 +920,7 @@ mod native {
             slot,
             sequence,
             gesture_start: Mutex::new(None),
+            programmatic: Arc::new(AtomicBool::new(false)),
             zoom_factor_bits: AtomicU32::new(zoom_factor.to_bits()),
             maximum_client_size: Mutex::new(None),
             raw_reference_released: AtomicBool::new(false),
@@ -854,6 +973,17 @@ mod native {
         Some(binding.hwnd)
     }
 
+    pub(super) fn gesture_active(binding: &SubclassBinding) -> bool {
+        binding.data.gesture_start.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+
+    pub(super) fn suppress_programmatic(binding: &SubclassBinding) -> Option<NativeGeometrySuppression> {
+        if !binding_is_live(binding) || gesture_active(binding) { return None; }
+        binding.data.programmatic.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(NativeGeometrySuppression { active: Arc::clone(&binding.data.programmatic) })
+    }
+
     pub(super) fn binding_is_live(binding: &SubclassBinding) -> bool {
         if binding.data.raw_reference_released.load(Ordering::Acquire) {
             return false;
@@ -895,6 +1025,38 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_uses_logical_client_size_and_current_chrome_at_window_dpi() {
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect { left: -1600, top: 100, right: -700, bottom: 800 },
+            client_width: 888,
+            client_height: 654,
+            scale_factor: 1.5,
+        };
+        let work = NativeWindowRect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(reset_client_rect(metrics, (800.0, 500.0), (400.0, 300.0), work),
+            Some(NativeWindowRect { left: -1600, top: 100, right: -388, bottom: 896 }));
+        // A larger window moves only as far as necessary to fit the work area.
+        assert_eq!(reset_client_rect(metrics, (1200.0, 900.0), (400.0, 300.0), work),
+            Some(NativeWindowRect { left: -1812, top: 0, right: 0, bottom: 1080 }));
+        // A smaller requested size still respects the logical minimum.
+        assert_eq!(reset_client_rect(metrics, (100.0, 100.0), (400.0, 300.0), work),
+            Some(NativeWindowRect { left: -1600, top: 100, right: -988, bottom: 596 }));
+        assert!(reset_client_rect(metrics, (f32::NAN, 500.0), (400.0, 300.0), work).is_none());
+        assert!(reset_client_rect(NativeWindowMetrics { scale_factor: 0.0, ..metrics },
+            (800.0, 500.0), (400.0, 300.0), work).is_none());
+    }
+
+    #[test]
+    fn programmatic_suppression_releases_when_the_scope_ends() {
+        let active = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = NativeGeometrySuppression { active: Arc::clone(&active) };
+            assert!(active.load(Ordering::Acquire));
+        }
+        assert!(!active.load(Ordering::Acquire));
+    }
 
     fn gesture(
         stamp: NativeGeometryStamp,

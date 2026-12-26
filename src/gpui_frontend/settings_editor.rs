@@ -338,6 +338,10 @@ pub(super) struct SettingsEditorState {
     disclosure: SettingsDisclosure,
     section_focus: Option<[FocusHandle; MainSection::ORDER.len()]>,
     playback_reveal: Option<PlaybackSectionReveal>,
+    utility_size_selected: Option<UtilityToolKey>,
+    utility_size_picker_open: bool,
+    utility_size_revision: u64,
+    utility_size_error: Option<(UtilityToolKey, String)>,
 }
 
 #[derive(Clone)]
@@ -397,6 +401,10 @@ impl SettingsEditorState {
         self.disclosure = SettingsDisclosure::default();
         self.section_focus = None;
         self.playback_reveal = None;
+        self.utility_size_selected = None;
+        self.utility_size_picker_open = false;
+        self.utility_size_revision = 0;
+        self.utility_size_error = None;
     }
 
     pub(super) fn reveal_section(&mut self, section: MainSection) -> bool {
@@ -801,8 +809,30 @@ impl RootWindow {
             });
             GestureSection { root: cx.weak_entity(), origin, small_text_size: metrics.small_text_size }
         });
+        let utility_sizes = (visible && self.settings_section_present(MainSection::LauncherWindow))
+            .then(|| {
+                let key = self.settings_editor.utility_size_selected
+                    .or_else(|| UtilityToolKey::parse("action-sheet").ok())?;
+                let shell = self.settings_editor.shell_receipt()?;
+                let status = self.utility_size_store.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
+                Some(UtilitySizesSection {
+                    root: cx.weak_entity(),
+                    origin: UtilitySizesOrigin {
+                        shell, mount, key,
+                        disclosure: self.settings_editor.disclosure_revision(),
+                        visibility: self.root_visibility.request_revision.load(Ordering::Acquire),
+                        revision: self.settings_editor.utility_size_revision,
+                    },
+                    picker_open: self.settings_editor.utility_size_picker_open,
+                    status,
+                    error: self.settings_editor.utility_size_error.as_ref()
+                        .filter(|(error_key, _)| *error_key == key).map(|(_, message)| message.clone()),
+                })
+            }).flatten();
         Some(SettingsEditorPanel {
             gestures,
+            utility_sizes,
             root: cx.entity().downgrade(),
             mount,
             navigation: visible.then(|| self.settings_navigation.clone()).flatten(),
@@ -964,6 +994,7 @@ impl RenderOnce for GestureSection {
 pub(super) struct SettingsEditorPanel {
     gestures: Option<GestureSection>,
     mouse: Option<MouseSection>,
+    utility_sizes: Option<UtilitySizesSection>,
     pub root: WeakEntity<RootWindow>,
     pub mount: floating_workspace::MountIdentity,
     pub navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
@@ -1002,6 +1033,180 @@ pub(super) struct SettingsEditorPanel {
 fn disclosure_action_current(root: &RootWindow, mount: floating_workspace::MountIdentity, window: &mut Window, cx: &mut App) -> bool {
     root.settings_editor.is_current(mount) && !window.has_active_dialog(cx)
         && !root.restart_admission.is_fenced() && root.settings_interaction_current(window, cx)
+}
+
+fn utility_size_choices() -> impl Iterator<Item = &'static multi_launcher::settings::UtilitySizeChoice> {
+    multi_launcher::settings::UTILITY_SIZE_CHOICES.iter()
+        .chain(multi_launcher::settings::ADDITIONAL_UTILITY_SIZE_CHOICES.iter())
+}
+
+#[derive(Clone)]
+struct UtilitySizesOrigin {
+    shell: SettingsShellReceipt,
+    mount: floating_workspace::MountIdentity,
+    key: UtilityToolKey,
+    disclosure: u64,
+    visibility: u64,
+    revision: u64,
+}
+
+impl UtilitySizesOrigin {
+    fn current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        #[cfg(windows)]
+        if root.root_visibility.has_current_visibility_request() { return false; }
+        root.settings_editor.is_current(self.mount)
+            && self.shell.is_current(&root.settings_editor)
+            && root.settings_editor.host.matches(&self.shell)
+            && root.settings_editor.disclosure_revision() == self.disclosure
+            && root.settings_editor.section_expanded(MainSection::LauncherWindow)
+            && root.settings_section_present(MainSection::LauncherWindow)
+            && root.settings_editor.utility_size_revision == self.revision
+            && root.settings_editor.utility_size_selected
+                .or_else(|| UtilityToolKey::parse("action-sheet").ok()) == Some(self.key)
+            && !root.settings_host.transition_pending()
+            && !root.settings_host.recovery_pending()
+            && root.root_visibility.is_current(self.visibility, true)
+            && !window.has_active_prompt()
+            && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            && disclosure_action_current(root, self.mount, window, cx)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UtilitySizesAction {
+    TogglePicker,
+    Select(UtilityToolKey),
+    Reset,
+    Retry,
+}
+
+fn utility_size_actions(status: &multi_launcher::utility_size::UtilitySizeStatus) -> (bool, bool) {
+    let available = status.pending_revision.is_none()
+        && !matches!(status.preference, multi_launcher::settings::UtilitySizePreference::Unsupported);
+    (available, available && status.failure.is_some())
+}
+
+impl RootWindow {
+    fn utility_sizes_action(
+        &mut self,
+        origin: &UtilitySizesOrigin,
+        action: UtilitySizesAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !origin.current(self, window, cx) { return; }
+        match action {
+            UtilitySizesAction::TogglePicker => {
+                self.settings_editor.utility_size_picker_open = !self.settings_editor.utility_size_picker_open;
+                self.settings_editor.utility_size_revision = self.settings_editor.utility_size_revision.wrapping_add(1);
+            }
+            UtilitySizesAction::Select(key) => {
+                if !self.settings_editor.utility_size_picker_open { return; }
+                self.settings_editor.utility_size_selected = Some(key);
+                self.settings_editor.utility_size_picker_open = false;
+                self.settings_editor.utility_size_revision = self.settings_editor.utility_size_revision.wrapping_add(1);
+                self.settings_editor.utility_size_error = None;
+            }
+            UtilitySizesAction::Reset | UtilitySizesAction::Retry => {
+                let Some(_permit) = self.restart_admission.admit() else { return; };
+                let result = {
+                    let mut store = self.utility_size_store.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (reset, retry) = utility_size_actions(&store.status(origin.key));
+                    match action {
+                        UtilitySizesAction::Reset if reset => {
+                            let sequence = self.hash_geometry_sequence.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                            store.reset(origin.key, sequence).map(|_| ())
+                        }
+                        UtilitySizesAction::Retry if retry => store.retry_failed(),
+                        _ => return,
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        self.settings_editor.utility_size_error = None;
+                        self.start_utility_size_ack_poll(cx);
+                    }
+                    Err(error) => self.settings_editor.utility_size_error = Some((origin.key, error)),
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[derive(IntoElement)]
+struct UtilitySizesSection {
+    root: WeakEntity<RootWindow>,
+    origin: UtilitySizesOrigin,
+    picker_open: bool,
+    status: multi_launcher::utility_size::UtilitySizeStatus,
+    error: Option<String>,
+}
+
+impl UtilitySizesSection {
+    fn button(&self, id: &'static str, label: impl Into<SharedString>, action: UtilitySizesAction, enabled: bool) -> Button {
+        let root = self.root.clone();
+        let origin = self.origin.clone();
+        Button::new(id).small().label(label).disabled(!enabled).on_click(move |_, window, app| {
+            if let Some(root) = root.upgrade() {
+                let _ = root.update(app, |root, cx| root.utility_sizes_action(&origin, action, window, cx));
+            }
+        })
+    }
+}
+
+impl RenderOnce for UtilitySizesSection {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        use multi_launcher::settings::UtilitySizePreference;
+        let label = utility_size_choices().find(|choice| choice.key == self.origin.key.as_str())
+            .map_or("Select a utility", |choice| choice.label);
+        let native_restore_only = utility_size_choices().find(|choice| choice.key == self.origin.key.as_str())
+            .is_some_and(|choice| choice.native_restore_only);
+        let (can_reset, can_retry) = utility_size_actions(&self.status);
+        let description = match self.status.preference {
+            UtilitySizePreference::Missing => "Default size: using this window's default.".to_owned(),
+            UtilitySizePreference::Reset => "Default size: reset to this window's default.".to_owned(),
+            UtilitySizePreference::Preferred(size) => format!("Saved size: {:.0} × {:.0} points.", size.width, size.height),
+            UtilitySizePreference::Unsupported => "Saved size data is unsupported. This preference cannot be changed safely.".to_owned(),
+        };
+        let mut section = div().flex().flex_col().items_start().gap_2()
+            .child(Label::new("Utility window sizes"))
+            .child(self.button("settings-utility-size-picker", label, UtilitySizesAction::TogglePicker, true));
+        if self.picker_open {
+            let options = utility_size_choices().enumerate().filter_map(|(index, choice)| {
+                let key = UtilityToolKey::parse(choice.key).ok()?;
+                let root = self.root.clone();
+                let origin = self.origin.clone();
+                Some(Button::new(("settings-utility-size-choice", index)).small().label(choice.label)
+                    .on_click(move |_, window, app| {
+                        if let Some(root) = root.upgrade() {
+                            let _ = root.update(app, |root, cx| root.utility_sizes_action(&origin, UtilitySizesAction::Select(key), window, cx));
+                        }
+                    }))
+            });
+            section = section.child(div().id("settings-utility-size-choices").flex().flex_col()
+                .items_start().max_h(px(220.0)).overflow_y_scroll().children(options));
+        }
+        section = section.child(Label::new(description));
+        if native_restore_only {
+            section = section.child(Label::new("In-app dialogs remember resizing. Separate windows support restore and reset only."));
+        }
+        if self.status.pending_revision.is_some() {
+            section = section.child(Label::new("Saving utility window size…"));
+        }
+        if let Some((_, error)) = &self.status.failure {
+            section = section.child(Label::new(format!("Could not save this size: {error}")));
+        }
+        if let Some(error) = &self.error {
+            section = section.child(Label::new(format!("Could not update this size: {error}")));
+        }
+        section = section.child(self.button("settings-utility-size-reset", "Reset size to default", UtilitySizesAction::Reset, can_reset));
+        if self.status.failure.is_some() {
+            section = section.child(self.button("settings-utility-size-retry", "Retry saving", UtilitySizesAction::Retry, can_retry));
+        }
+        section
+    }
 }
 
 fn settings_wheel_consumed(delta: ScrollDelta, line_height: Pixels, offset: Pixels, maximum: Pixels) -> bool {
@@ -1086,6 +1291,7 @@ impl RenderOnce for SettingsEditorPanel {
             settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
         });
         let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
+        let utility_sizes = self.utility_sizes;
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
@@ -1093,6 +1299,7 @@ impl RenderOnce for SettingsEditorPanel {
                 div().flex().flex_col().gap_2()
                     .when_some(self.theme, |panel, theme| panel.child(theme))
                     .child(launcher)
+                    .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
                     .into_any_element()
             }),
             projection(settings_search::Projection::Search),
@@ -1846,6 +2053,28 @@ mod tests {
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
     use gpui_kit::{EntityId, WindowId};
 
+    #[::core::prelude::v1::test]
+    fn utility_size_controls_respect_pending_failure_and_unsupported_data() {
+        use multi_launcher::settings::{UtilitySizePreference, UtilitySizeRevision};
+        use multi_launcher::utility_size::UtilitySizeStatus;
+        use super::utility_size_actions;
+
+        let mut status = UtilitySizeStatus {
+            preference: UtilitySizePreference::Missing,
+            acknowledged_revision: None,
+            pending_revision: None,
+            failure: None,
+        };
+        assert_eq!(utility_size_actions(&status), (true, false));
+        status.failure = Some((UtilitySizeRevision(1), "write failed".into()));
+        assert_eq!(utility_size_actions(&status), (true, true));
+        status.pending_revision = Some(UtilitySizeRevision(2));
+        assert_eq!(utility_size_actions(&status), (false, false));
+        status.pending_revision = None;
+        status.preference = UtilitySizePreference::Unsupported;
+        assert_eq!(utility_size_actions(&status), (false, false));
+    }
+
     #[test]
     fn gesture_section_projects_installed_membership_independently_of_runtime_recognition() {
         use super::{InstalledLauncherProviders, gesture_section_present};
@@ -1860,7 +2089,7 @@ mod tests {
         let without = |section| section != MainSection::MouseGestures;
         assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
         assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
-        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(14));
+        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(15));
     }
 
     #[test]

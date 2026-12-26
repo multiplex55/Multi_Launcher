@@ -2171,20 +2171,15 @@ impl SettingsSaveWorkerRegistry {
             return Ok(());
         }
         bind_utility_settings_path(&mut state, &settings_path)?;
-        if state.utility_sizes_worker_active {
-            for (key, mutation) in std::mem::take(&mut state.utility_sizes_failed) {
-                state.utility_sizes_pending.entry(key).or_insert(mutation);
-                if state.utility_sizes_latest_revision.get(&key) == Some(&mutation.revision) {
-                    state.utility_sizes_errors.remove(&key);
-                }
-            }
-            return Ok(());
-        }
-        for (key, mutation) in std::mem::take(&mut state.utility_sizes_failed) {
+        let failed = std::mem::take(&mut state.utility_sizes_failed);
+        for (key, mutation) in failed {
             state.utility_sizes_pending.entry(key).or_insert(mutation);
             if state.utility_sizes_latest_revision.get(&key) == Some(&mutation.revision) {
                 state.utility_sizes_errors.remove(&key);
             }
+        }
+        if state.utility_sizes_worker_active {
+            return Ok(());
         }
         if state.utility_sizes_pending.is_empty() {
             return Ok(());
@@ -5697,6 +5692,46 @@ mod tests {
                 .contains("failed to persist launcher preferences during settings-save shutdown")
         );
         assert!(receipt.ensure_clean().is_err());
+    }
+
+    #[test]
+    fn utility_dialog_sizes_retry_all_retained_failures() {
+        use crate::settings::utility_dialog_sizes::{
+            PreferredWindowSize, UtilitySizeMutation, UtilityToolKey,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+        let workers = SettingsSaveWorkerRegistry::default();
+        let first = UtilityToolKey::parse("diff").unwrap();
+        let second = UtilityToolKey::parse("file-preview").unwrap();
+        let wait_for_writer = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while workers.utility_size_writer_active() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(!workers.utility_size_writer_active());
+        };
+        for key in [first, second] {
+            workers.queue_utility_size_mutation(
+                path_text.clone(), key,
+                UtilitySizeMutation::Set(PreferredWindowSize::new(720.0, 480.0).unwrap()),
+            ).unwrap();
+            wait_for_writer();
+            assert!(workers.utility_size_write_failure(key).is_some());
+        }
+        std::fs::remove_dir(&path).unwrap();
+        Settings::default().save(&path_text).unwrap();
+        workers.retry_utility_size_mutations(path_text.clone()).unwrap();
+        wait_for_writer();
+
+        assert!(workers.utility_size_write_failure(first).is_none());
+        assert!(workers.utility_size_write_failure(second).is_none());
+        let saved = Settings::load(&path_text).unwrap();
+        assert_eq!(saved.utility_dialog_sizes.preferred(first), Some(PreferredWindowSize::new(720.0, 480.0).unwrap()));
+        assert_eq!(saved.utility_dialog_sizes.preferred(second), Some(PreferredWindowSize::new(720.0, 480.0).unwrap()));
     }
 
     #[test]

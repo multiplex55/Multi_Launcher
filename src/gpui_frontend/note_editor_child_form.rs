@@ -213,6 +213,10 @@ impl FormHost {
         FloatingWindowKey::NoteForm(self.view.entity_id())
     }
 
+    pub(in crate::gpui_frontend) fn geometry_key(&self) -> Option<UtilityToolKey> {
+        self.window.kind.geometry_key()
+    }
+
     pub(in crate::gpui_frontend) fn attached_mount(&self) -> Option<MountIdentity> {
         (!self.window.popout).then_some(MountIdentity {
             generation: self.window.generation,
@@ -2251,6 +2255,21 @@ fn table_dimension_drag(position: Point<Pixels>, value: usize) -> NumberDrag {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn clear_note_form_pending_size_for_reset(
+        &mut self,
+        key: UtilityToolKey,
+        revision: UtilitySizeRevision,
+    ) {
+        for kind in ChildKind::ALL {
+            if kind.geometry_key() == Some(key)
+                && self.note_form_pending_size[kind.index()]
+                    .is_some_and(|pending| pending.revision <= revision)
+            {
+                self.note_form_pending_size[kind.index()] = None;
+            }
+        }
+    }
+
     fn form_attached_preference(&self, kind: ChildKind) -> PreferredWindowSize {
         let Some(key) = kind.geometry_key() else {
             return DEFAULT_SIZE;

@@ -1,5 +1,14 @@
 # Validation log
 
+## Utility Window Sizes Settings
+
+Initial elevated run `eb7d9bf9-f46c-4d0f-9b48-6ed07be10b63` passed 244/245, with 12277 skipped, exit 100. Build took 25m49s and tests took 16.950s. The Notes scroll index assertion was stale after adding the Settings section. The assertion was corrected. The exact assertion rerun passed 1/1, with 2819 skipped, exit 0. UUID `22bb14bb-2a97-45ae-8ee0-c02c485b823e`, build 3m00s, tests 0.234s. Log `gpui-utility-window-sizes-reset-reverification.log`. The full selection was not rerun.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gesture_section_projects_installed_membership_independently_of_runtime_recognition)'`
+The shared catalog covers registered docks and the generic opt-in native path. Accepted resets apply immediately and Settings retains stock Retry. Active-drag completion is a no-op after reset. Position-only native reset preserves size, and newer native resize supersedes older work. Specialized native owners and native, visual and formal acceptance remain pending.
+
+
+
 ## Visual camera shortcuts and Diagram Studio Enabled
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(plugin_membership) | test(plugin_editor) | test(search_providers)'`
