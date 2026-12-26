@@ -258,3 +258,7 @@ Exact Gesture Date Studio Open uses checked admission. Native, visual and formal
 ## Markdown cold Gesture Pop Out
 
 Cold Gesture Pop Out lease repair covers the matrix and rollback model. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)
+
+## Deferred Gesture Pop Out
+
+JSON, Diff and Regex cold Gesture Pop Out lease repair passed focused verification. Writer-acquisition revocation/popup and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)

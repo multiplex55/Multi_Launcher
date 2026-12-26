@@ -15212,7 +15212,7 @@ fn diagram_menu_target(scope: Option<&super::jump_mode::ui::JumpModeScope>, ui: 
     diagram_panel_target(scope, ui, response, id, label, super::jump_mode::TargetKind::Button, order);
 }
 
-const HELP_COLOR_EXAMPLE: &str = "%%{init: {\"theme\":\"dark\",\"themeVariables\":{\"primaryColor\":\"#234567\"}}}%%\nflowchart TD\nA[\"Start\"] --> B[\"Finish\"]\nstyle A fill:#123456,stroke:#abcdef,color:#ffffff\n";
+const HELP_COLOR_EXAMPLE: &str = crate::diagram::HELP_COLOR_EXAMPLE;
 
 fn studio_help_menu(
     ui: &mut egui::Ui, enabled: bool, pending: &mut Option<PendingMutation>,

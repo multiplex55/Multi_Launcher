@@ -265,3 +265,7 @@ Source Tab replaces the selection with the stock pinned tab. Shift+Tab removes i
 ## Mermaid Show preview
 
 Mermaid Show preview uses the shared preview owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)
+
+## Mermaid Help Copy/Open
+
+Canonical Mermaid Help Copy/Open passed focused verification. Full Help prose/display and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)

@@ -3,6 +3,9 @@
 use super::rendering::{DiagramFamily, generic_preview_family};
 use super::session::{DiagramSession, DiagramSessionError, PreviewState};
 
+/// Canonical color example shown and copied by Diagram Studio Help.
+pub const HELP_COLOR_EXAMPLE: &str = "%%{init: {\"theme\":\"dark\",\"themeVariables\":{\"primaryColor\":\"#234567\"}}}%%\nflowchart TD\nA[\"Start\"] --> B[\"Finish\"]\nstyle A fill:#123456,stroke:#abcdef,color:#ffffff\n";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagramTemplate {
     Linear,

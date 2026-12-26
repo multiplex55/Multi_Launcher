@@ -1138,6 +1138,7 @@ impl Render for DiagramStudio {
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.help_examples_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(
                     Button::new("diagram-use-in-markdown")

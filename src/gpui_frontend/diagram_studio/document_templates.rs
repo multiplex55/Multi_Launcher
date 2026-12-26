@@ -1,12 +1,55 @@
 //! Template selection uses the same document transition owner as New and Open.
 use super::*;
-use multi_launcher::diagram::{DiagramTemplate, MermaidStyle, MermaidTheme, VisualAuthoringTemplate};
+use super::super::{external_launch, json_utility};
+use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
+use multi_launcher::diagram::{DiagramTemplate, MermaidStyle, MermaidTheme, VisualAuthoringTemplate, HELP_COLOR_EXAMPLE};
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Mermaid(DiagramTemplate, Option<MermaidTheme>),
     Visual(VisualAuthoringTemplate),
     Preset(Option<MermaidTheme>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpExample {
+    Color,
+    Template(DiagramTemplate),
+}
+
+impl HelpExample {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Color => HELP_COLOR_EXAMPLE,
+            Self::Template(template) => template.source(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpChoice {
+    Copy(HelpExample),
+    Open(DiagramTemplate),
+}
+
+fn help_choices() -> Vec<(String, HelpChoice)> {
+    let mut choices = vec![("Copy color example".into(), HelpChoice::Copy(HelpExample::Color))];
+    for template in DiagramTemplate::ALL {
+        choices.push((format!("Copy {} example", template.name()), HelpChoice::Copy(HelpExample::Template(template))));
+        choices.push((format!("Open {} example", template.name()), HelpChoice::Open(template)));
+    }
+    choices
+}
+
+fn copy_help_example(backend: &dyn ClipboardBackend, example: HelpExample, current: &dyn Fn() -> bool) -> Result<(), String> {
+    external_launch::copy_if_current(backend, example.source(), current)
+}
+
+fn open_help_example(document: &mut DiagramDocumentController, template: DiagramTemplate, preset: Option<MermaidTheme>)
+    -> Result<TransitionOutcome, DiagramDocumentError>
+{
+    document.request_template_with_style(template, template_style(preset))
 }
 
 const PRESETS: [(Option<MermaidTheme>, &str); 5] = [
@@ -120,9 +163,21 @@ impl DiagramStudio {
             source: (kind == DiagramAuthoringKind::Mermaid).then(|| Rc::<str>::from(self.source.read(cx).value().as_str())) })
     }
 
+    fn menu_action_current(&self, receipt: &MenuReceipt, window: &mut Window, cx: &mut App) -> bool {
+        receipt.current(self, cx) && window.window_handle().window_id() == receipt.host
+            && self.input_owner_current(window, cx) && !window.has_active_prompt()
+    }
+
+    fn finish_template_transition(&mut self, result: Result<TransitionOutcome, DiagramDocumentError>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(TransitionOutcome::Applied) => self.install_document(true, window, cx),
+            Ok(_) => { self.publish_viewer(cx); cx.notify(); }
+            Err(error) => { self.message = Some(error.to_string()); cx.notify(); }
+        }
+    }
+
     fn apply_template_choice(&mut self, receipt: &MenuReceipt, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        if !receipt.current(self, cx) || window.window_handle().window_id() != receipt.host
-            || !self.input_owner_current(window, cx) || window.has_active_prompt() { return; }
+        if !self.menu_action_current(receipt, window, cx) { return; }
         if let Choice::Preset(preset) = choice {
             if receipt.kind == DiagramAuthoringKind::Mermaid {
                 self.template_preset = preset;
@@ -140,11 +195,58 @@ impl DiagramStudio {
             Choice::Visual(template) if receipt.kind == DiagramAuthoringKind::Visual => document.request_visual_template(template),
             _ => return,
         };
-        match result {
-            Ok(TransitionOutcome::Applied) => self.install_document(true, window, cx),
-            Ok(_) => { self.publish_viewer(cx); cx.notify(); }
-            Err(error) => { self.message = Some(error.to_string()); cx.notify(); }
+        self.finish_template_transition(result, window, cx);
+    }
+
+    fn apply_help_choice(&mut self, receipt: &MenuReceipt, choice: HelpChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.menu_action_current(receipt, window, cx) { return; }
+        match choice {
+            HelpChoice::Copy(example) => {
+                let (Some(native), Some(root)) = (self.native, self.root.upgrade()) else { return; };
+                let visibility = root.read(cx).root_visibility.clone();
+                let revision = visibility.request_revision.load(Ordering::Acquire);
+                let mount = self.mount.clone();
+                let admission = self.admission.clone();
+                let popout = self.popout;
+                let current = || mount.is_current() && !admission.is_fenced()
+                    && visibility.request_revision.load(Ordering::Acquire) == revision
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&visibility, revision, Some(native), popout);
+                let result = copy_help_example(&ArboardClipboardBackend, example, &current);
+                if !current() { return; }
+                self.message = Some(match result { Ok(()) => "Example copied.".into(), Err(error) => error });
+                cx.notify();
+            }
+            HelpChoice::Open(template) => {
+                if !self.settle_visual_properties(cx) { return; }
+                let Some(document) = self.document.as_mut() else { return; };
+                let result = open_help_example(document, template, receipt.preset);
+                self.finish_template_transition(result, window, cx);
+            }
         }
+    }
+
+    pub(super) fn help_examples_menu(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let receipt = self.template_receipt(cx);
+        let owner = cx.weak_entity();
+        Button::new("diagram-studio-help").label("Help examples").disabled(locked || receipt.is_none())
+            .dropdown_menu(move |mut menu, _, _| {
+                if let Some(receipt) = &receipt {
+                    menu = menu.item(PopupMenuItem::label("Examples"));
+                    for (label, choice) in help_choices() {
+                        let receipt = receipt.clone();
+                        let owner = owner.clone();
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                            let receipt = receipt.clone();
+                            let owner = owner.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = owner.update(app, |studio, cx| studio.apply_help_choice(&receipt, choice, window, cx));
+                            });
+                        }));
+                    }
+                }
+                menu
+            })
     }
 
     pub(super) fn template_menu(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -178,7 +280,69 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use multi_launcher::clipboard_modify::clipboard::ClipboardError;
     use multi_launcher::diagram::{DiagramSourceCopy, DiagramSourceCopyOrigin};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct HelpClipboard(Mutex<String>);
+
+    impl ClipboardBackend for HelpClipboard {
+        fn read_text(&self) -> Result<String, ClipboardError> { Ok(self.0.lock().unwrap().clone()) }
+        fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+            *self.0.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+        fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+            self.write_text_if(text, current)
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn help_copies_each_unstyled_canonical_example_and_rejects_revocation() {
+        let clipboard = HelpClipboard::default();
+        let choices = help_choices();
+        assert_eq!(choices.len(), 1 + 2 * DiagramTemplate::ALL.len());
+        assert_eq!(choices[0].1, HelpChoice::Copy(HelpExample::Color));
+        copy_help_example(&clipboard, HelpExample::Color, &|| true).unwrap();
+        assert_eq!(clipboard.read_text().unwrap(), HELP_COLOR_EXAMPLE);
+        assert!(multi_launcher::diagram::parse_mermaid(HELP_COLOR_EXAMPLE).is_ok());
+        for (index, template) in DiagramTemplate::ALL.into_iter().enumerate() {
+            assert_eq!(choices[1 + 2 * index].1, HelpChoice::Copy(HelpExample::Template(template)));
+            assert_eq!(choices[2 + 2 * index].1, HelpChoice::Open(template));
+            copy_help_example(&clipboard, HelpExample::Template(template), &|| true).unwrap();
+            assert_eq!(clipboard.read_text().unwrap(), template.source());
+        }
+        let prior = clipboard.read_text().unwrap();
+        assert!(copy_help_example(&clipboard, HelpExample::Color, &|| false).is_err());
+        assert_eq!(clipboard.read_text().unwrap(), prior);
+    }
+
+    #[::core::prelude::v1::test]
+    fn help_open_uses_the_captured_preset_and_dirty_decision_from_either_kind() {
+        let mut document = DiagramDocumentController::new();
+        document.request_visual_template(VisualAuthoringTemplate::Architecture).unwrap();
+        assert_eq!(document.authoring_kind(), Some(DiagramAuthoringKind::Visual));
+        assert!(document.is_dirty());
+        assert_eq!(open_help_example(&mut document, DiagramTemplate::Decision, Some(MermaidTheme::Dark)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.authoring_kind(), Some(DiagramAuthoringKind::Visual));
+        assert_eq!(open_help_example(&mut document, DiagramTemplate::Decision, Some(MermaidTheme::Dark)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Discard).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(document.authoring_kind(), Some(DiagramAuthoringKind::Mermaid));
+        assert_eq!(multi_launcher::diagram::mermaid_source_style(document.session().unwrap().draft()).unwrap().theme, Some(MermaidTheme::Dark));
+
+        let edited = "flowchart TD\nA --> B\n";
+        document.replace_source(edited).unwrap();
+        assert_eq!(open_help_example(&mut document, DiagramTemplate::Sequence, Some(MermaidTheme::Forest)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.session().unwrap().draft(), edited);
+        assert_eq!(open_help_example(&mut document, DiagramTemplate::Sequence, Some(MermaidTheme::Forest)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Discard).unwrap(), TransitionOutcome::Applied);
+        let source = document.session().unwrap().draft();
+        assert_eq!(multi_launcher::diagram::mermaid_source_style(source).unwrap().theme, Some(MermaidTheme::Forest));
+        assert!(source.contains("sequenceDiagram"));
+    }
 
     #[::core::prelude::v1::test]
     fn template_admission_and_late_choice_share_composition_and_capture_guards() {

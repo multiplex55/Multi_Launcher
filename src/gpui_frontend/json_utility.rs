@@ -142,10 +142,36 @@ impl RootWindow {
             view.gesture_open = Some(GestureJsonOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard, intent });
             view.mount.receipt.clone()
         });
-        self.json_view = Some(view);
+        self.json_view = Some(view.clone());
         panel_stack::promote(&mut self.panel_stack, Panel::JsonUtilityDialog);
-        self.start_hosted_rehost::<JsonWorkspace>(true, None, mount, None, Some(source), cx);
-        drop(permit);
+        // The caller still leases the root Window. The cold host rechecks that
+        // window through its handle, so defer until the caller releases it.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.json_popup.is_none()
+                    && root.json_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let state = view.read(app);
+                        state.rehosting && state.is_mounted_in(source.host.window_id(), false) && state.mount.native == Some(source.native)
+                            && mount.matches(&state.mount.receipt)
+                            && state.provisional_open.as_ref().is_some_and(|open| open.owner == view.entity_id() && open.mount.matches(&mount))
+                            && state.gesture_open.is_some() && state.gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<JsonWorkspace>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount.receipt) && !view.popout
+                        && view.provisional_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !view.rehosting) {
+                        view.rehosting = false;
+                        view.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
         cx.notify();
     }
     pub(super) fn gesture_json_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<JsonUtilityIntent> {

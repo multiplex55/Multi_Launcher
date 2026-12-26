@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Help Copy/Open and deferred Gesture Pop Out
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::templates) | test(json_utility) | test(diff_view) | test(regex_tester) | test(gesture_query) | test(utility_host)'`
+
+Elevated run `7ac4b6ce-831f-4968-8654-4df77af83656` passed 610/610, with 11856 skipped, exit 0. Build took 12m22s and tests took 45.905s. Log `gpui-mermaid-help-gesture-cold-popout-verification.log`.
+
+PID28184 still holds the stable executable. Full Help prose/display, writer-acquisition revocation/popup and native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Show preview and Markdown cold Gesture Pop Out
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(markdown_studio) | test(gesture_query) | test(utility_host)'`

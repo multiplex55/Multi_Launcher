@@ -2518,9 +2518,35 @@ impl RootWindow {
             view.gesture_open = Some(GestureDiffOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard, payload });
             view.receipt.clone()
         });
-        self.diff_view = Some(view);
-        self.start_hosted_rehost::<DiffView>(true, None, mount, None, Some(source), cx);
-        drop(permit);
+        self.diff_view = Some(view.clone());
+        // The caller still leases the root Window. Recheck the cold source
+        // through its handle only after that lease ends.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.diff_host.popup.is_none() && !root.diff_host.blocks_close()
+                    && root.diff_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let state = view.read(app);
+                        state.rehosting && state.is_mounted_in(source.host.window_id(), false) && state.native == Some(source.native)
+                            && mount.matches(&state.receipt)
+                            && state.provisional_open.as_ref().is_some_and(|open| open.owner == view.entity_id() && open.mount.matches(&mount))
+                            && state.gesture_open.is_some() && state.transfer_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<DiffView>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.receipt) && !view.popout
+                        && view.provisional_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !view.rehosting) {
+                        view.rehosting = false;
+                        view.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
         cx.notify();
     }
 

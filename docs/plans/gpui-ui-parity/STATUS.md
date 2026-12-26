@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Help Copy/Open and deferred Gesture Pop Out
+
+Canonical Mermaid Help Copy/Open and JSON, Diff and Regex deferred cold Gesture Pop Out passed focused verification 610/610. Full Help prose/display, writer-acquisition revocation/popup and native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-help-copyopen-and-deferred-gesture-pop-out)
+
 ## Mermaid Show preview and Markdown cold Gesture Pop Out
 
 G17 Mermaid Show preview and G21 Markdown cold Gesture Pop Out lease repair are implemented. The matrix and rollback model cover the repair. Focused verification passed 409/409. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)
