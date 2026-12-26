@@ -1,5 +1,7 @@
 //! Per-note native host ownership and checked presentation receipts.
 use super::*;
+#[path = "note_editor_geometry.rs"]
+mod geometry;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Presentation {
@@ -177,6 +179,7 @@ pub(super) fn positive_dock_ack_current(
 }
 
 pub(super) struct NativeHost {
+    pub geometry: Option<geometry::NativeGeometry>,
     pub window: AnyWindowHandle,
     pub native: NativeWindow,
     pub view: Entity<NoteEditorNativeWindow>,

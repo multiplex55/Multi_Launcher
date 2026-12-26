@@ -1186,7 +1186,10 @@ impl RenderOnce for UtilitySizesSection {
                     }))
             });
             section = section.child(div().id("settings-utility-size-choices").flex().flex_col()
-                .items_start().max_h(px(220.0)).overflow_y_scroll().children(options));
+                .items_start().max_h(px(220.0)).overflow_y_scroll()
+                // GPUI scrolls this list before bubbling the same wheel event to Settings.
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .children(options));
         }
         section = section.child(Label::new(description));
         if native_restore_only {

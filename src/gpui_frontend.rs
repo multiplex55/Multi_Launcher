@@ -8716,11 +8716,11 @@ impl RootWindow {
                     .preferred_size(key, quick_notes::FLOATING_DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::NoteEditor(_) => {
-                let editor = self.note_editors.editor_by_window_key(key, cx)?;
+                self.note_editors.editor_by_window_key(key, cx)?;
                 Some((
                     note_editor::FLOATING_MIN_SIZE,
                     note_editor::FLOATING_MAX_SIZE,
-                    editor.read(cx).preferred_size(),
+                    self.note_editor_factory_size(),
                 ))
             }
             floating_workspace::FloatingWindowKey::CalculationPad => Some((
@@ -9345,8 +9345,8 @@ impl RootWindow {
                     self.save_multi_manager_attached_size(key, preferred, cx),
                 floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, preferred, cx),
                 _ => {
-                    if let Some(tool) = docked_utility_sizes::calculation_pad_child_key(key) {
-                        self.save_calculation_pad_child_attached_size(tool, preferred, cx);
+                    if let Some(tool) = docked_utility_sizes::utility_key(key) {
+                        self.save_attached_utility_size(tool, preferred, cx);
                     }
                 }
             }
@@ -9441,8 +9441,8 @@ impl RootWindow {
                             self.save_multi_manager_attached_size(key, size, cx),
                         floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, size, cx),
                         _ => {
-                            if let Some(tool) = docked_utility_sizes::calculation_pad_child_key(key) {
-                                self.save_calculation_pad_child_attached_size(tool, size, cx);
+                            if let Some(tool) = docked_utility_sizes::utility_key(key) {
+                                self.save_attached_utility_size(tool, size, cx);
                             }
                         }
                     }
@@ -10810,6 +10810,7 @@ impl RootWindow {
             return Err(format!("Cannot restart because {error}. Close and rerun Multi Launcher."));
         }
         self.drain_hash_native_geometry(cx, false);
+        self.drain_note_editor_geometry(cx, false);
         self.drain_note_image_geometry(cx);
         self.drain_note_form_geometry(cx);
         self.drain_settings_native_geometry(cx, false);
@@ -11757,6 +11758,7 @@ impl RootWindow {
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         drop(gesture_reservation);
         self.drain_hash_native_geometry(cx, true);
+        self.drain_note_editor_geometry(cx, true);
         self.drain_settings_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
@@ -19513,6 +19515,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
+        self.drain_note_editor_geometry(cx, true);
         self.drain_note_image_geometry(cx);
         self.drain_note_form_geometry(cx);
         let mut print_windows = self.note_editors.take_print_preview_windows(cx);
@@ -24357,6 +24360,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_timer_geometry(cx, true);
                     root.drain_gesture_children_geometry(cx, true);
                     root.drain_calculation_pad_children_geometry(cx, true);
+                    root.drain_note_editor_geometry(cx, true);
                     root.drain_gesture_geometry(cx, true);
                     root.drain_gesture_settings_geometry(cx, true);
                     root.drain_plugin_editor_geometry(cx, true);
@@ -25660,6 +25664,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_timer_geometry(cx, true);
                         root.drain_gesture_children_geometry(cx, true);
                         root.drain_calculation_pad_children_geometry(cx, true);
+                        root.drain_note_editor_geometry(cx, true);
                         root.drain_gesture_geometry(cx, true);
                         root.drain_gesture_settings_geometry(cx, true);
                         root.drain_plugin_editor_geometry(cx, true);
@@ -25681,6 +25686,7 @@ pub(crate) fn run_foundation_window(
                 let _ = cx.update(|cx| {
                     let live_window = hash_root_view.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, false);
+                        root.drain_note_editor_geometry(cx, false);
                         root.drain_note_image_geometry(cx);
                         root.drain_note_form_geometry(cx);
                         root.drain_settings_native_geometry(cx, false);

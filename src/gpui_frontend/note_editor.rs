@@ -1216,7 +1216,6 @@ pub(super) struct NoteEditor {
     print_preview: Option<note_print::PreviewHost>,
     child_forms: child_form::FormHosts,
     images_as_links: bool,
-    native_initial_size: (f32, f32),
     save_on_close: bool,
     always_overwrite: bool,
     confirm_discard: bool,
@@ -1675,9 +1674,8 @@ impl NoteEditor {
         self.presentation
     }
 
-    pub(super) fn preferred_size(&self) -> PreferredWindowSize {
-        let (width, height) = self.native_initial_size;
-        PreferredWindowSize { width, height }
+    pub(super) fn native_geometry_current(&self, host: note_editor_host::HostReceipt) -> bool {
+        self.open && self.mount.is_current() && !self.transition_pending && self.host_receipt() == Some(host)
     }
 
     pub(super) fn host_window(&self) -> AnyWindowHandle { self.host }
@@ -2515,7 +2513,6 @@ impl NoteEditor {
         floating_mount: floating_workspace::MountIdentity,
         save_reservations: SaveReservationRegistry,
         notes_wake: Arc<HashWakeSignal>,
-        native_initial_size: (f32, f32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2636,7 +2633,6 @@ impl NoteEditor {
             print_preview: None,
             child_forms: child_form::FormHosts::default(),
             images_as_links,
-            native_initial_size,
             save_on_close,
             always_overwrite,
             confirm_discard,
@@ -3655,7 +3651,7 @@ impl NoteEditor {
             root.floating_workspace.retire(key);
             if let floating_workspace::FloatingWindowKey::NoteEditor(window_key) = key
                 && let Some(receipt) = root.note_native_hosts.get(window_key).map(|host| host.receipt)
-                && let Some(host) = root.note_native_hosts.remove_current(window_key, receipt)
+                && let Some(host) = root.retire_note_editor_host(receipt, cx)
             {
                 host.view.update(cx, |host, _| host.set_editor(None));
                 let retiring = note_editor_host::RetiringWindow {
@@ -4391,7 +4387,7 @@ impl AttachedFrame {
             return None;
         }
         let viewport = root.floating_workspace.client_viewport_for(*key)?;
-        let mut content_size = editor.preferred_size();
+        let mut content_size = root.note_editor_factory_size();
         if !collapsed && !root.floating_workspace.has_explicit_size(*key) {
             let available_width = (viewport.width - 32.0).max(content_size.width);
             let aliases_width = editor.details_aliases_width(available_width - 18.0, window, cx);
@@ -5635,6 +5631,7 @@ impl RootWindow {
             let task_owner = owner.clone();
             let _ = owner.update(app, move |root, cx| {
                 if !root.note_native_hosts.mark_lost(receipt.key, receipt, closed, native) { return; }
+                root.detach_note_editor_geometry(receipt, cx);
                 if !root.note_retiring_windows.iter().any(|retiring| {
                     retiring.window.window_id() == closed && retiring.native == native
                 }) {
@@ -5682,7 +5679,7 @@ impl RootWindow {
                         let Some(editor) = root.note_editors.editor_by_window_key(
                             floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
                         ) else {
-                            if let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) {
+                            if let Some(retired) = root.retire_note_editor_host(receipt, cx) {
                                 retired.view.update(cx, |host, _| host.set_editor(None));
                             }
                             root.note_retiring_windows.retain(|retiring| {
@@ -5700,7 +5697,7 @@ impl RootWindow {
                                 && view.presentation() == note_editor_host::Presentation::Popout
                         };
                         if !source_editor_current {
-                            if let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) {
+                            if let Some(retired) = root.retire_note_editor_host(receipt, cx) {
                                 retired.view.update(cx, |host, _| host.set_editor(None));
                             }
                             root.note_retiring_windows.retain(|retiring| {
@@ -5717,7 +5714,7 @@ impl RootWindow {
                         });
                         match transition {
                             Ok(transition) => {
-                                let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) else {
+                                let Some(retired) = root.retire_note_editor_host(receipt, cx) else {
                                     return None;
                                 };
                                 retired.view.update(cx, |host, _| host.set_editor(None));
@@ -5797,10 +5794,7 @@ impl RootWindow {
                             });
                             return None;
                         }
-                        root.floating_workspace.mount(
-                            floating_workspace::FloatingWindowKey::NoteEditor(receipt.key),
-                            mount,
-                        );
+                        root.mount_note_editor_with_size(receipt.key, mount, None);
                         root.note_retiring_windows.retain(|retiring| retiring.window.window_id() != closed);
                         if let Some(tool_key) = multi_launcher::settings::UtilityToolKey::parse("note-editor").ok() {
                             let _ = root.utility_presentations.remember(tool_key, multi_launcher::settings::RememberedPresentation::Docked);
@@ -6127,13 +6121,13 @@ impl RootWindow {
                                     cx,
                                 )
                             }).map_err(|error| format!("The Note Editor Dock window changed before the host switch: {error}"))??;
-                            let Some(old_host) = root.note_native_hosts.remove_current(key, host_receipt) else {
+                            let Some(old_host) = root.retire_note_editor_host(host_receipt, cx) else {
                                 return Err("The Note Editor native host changed during the accepted Dock switch.".to_owned());
                             };
-                            root.floating_workspace.mount_docked_note(
+                            root.mount_note_editor_with_size(
                                 key,
                                 floating_mount,
-                                editor_for_task.read(cx).details.is_visible(),
+                                Some(editor_for_task.read(cx).details.is_visible()),
                             );
                             root.note_retiring_windows.push(note_editor_host::RetiringWindow {
                                 window: old_host.window,
@@ -6212,8 +6206,9 @@ impl RootWindow {
                     self.cancel_note_rehost_with_native_parent(&editor, receipt, inherited_source, native_parent.as_ref(), native_parent_owner, "The Note Editor source changed before its popout could be prepared.", cx);
                     return;
                 }
-                let note_size = editor.read(cx).preferred_size();
-                let minimum_client = (200, 150);
+                let note_size = self.note_editor_factory_size();
+                let minimum_client = (FLOATING_MIN_SIZE.width as i32, FLOATING_MIN_SIZE.height as i32);
+                let sizes = Arc::clone(&self.utility_size_store);
                 let title = format!("Note editor #{}", key.0);
                 cx.notify();
                 cx.spawn(async move |_, cx| {
@@ -6370,7 +6365,9 @@ impl RootWindow {
                             .ok_or("The Note Editor popout has no checked geometry target.")?;
                         let metrics = native_window_metrics(target, 1.0)?
                             .ok_or("The Note Editor popout has no checked window dimensions.")?;
-                        let initial = utility_host::default_popup_geometry(metrics, (note_size.width, note_size.height))
+                        let saved = note_tool_key.and_then(|tool| sizes.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner).effective_native_geometry(tool));
+                        let initial = saved.or_else(|| utility_host::default_popup_geometry(metrics, (note_size.width, note_size.height)))
                             .ok_or("The Note Editor popout has invalid initial dimensions.")?;
                         restore_native_window_geometry(target, Some(initial), minimum_client, 1.0)?;
                         Ok(())
@@ -6540,6 +6537,7 @@ impl RootWindow {
                             native: candidate_native,
                             view: candidate_view.clone(),
                             receipt: host_receipt,
+                            geometry: root.attach_note_editor_geometry(candidate_native),
                             liveness: Arc::clone(&host_liveness),
                             _window_closed_subscription: root.observe_note_native_host_close(
                                 candidate_window,
@@ -7048,7 +7046,7 @@ impl RootWindow {
         let floating_mount = self.note_editors.allocate_mount();
         let save_reservations = self.note_editors.save_reservation_registry();
         if native_parent.is_none() {
-            self.floating_workspace.mount(floating_key, floating_mount);
+            self.mount_note_editor_with_size(window_key, floating_mount, None);
         }
         let owner = cx.entity().downgrade();
         let settings = self.search_catalog.note_settings.clone();
@@ -7063,7 +7061,6 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
         let notes_wake = self.search_catalog.providers.notes_wake.clone();
-        let native_initial_size = note_defaults.panel_size;
         let font_size = self.note_font_size.clone();
         let backlink_todos = self.todo_owner.clone();
         let note_ui_state_path = multi_launcher::note_ui_state::path_for_settings(std::path::Path::new(&self.settings_path));
@@ -7088,7 +7085,6 @@ impl RootWindow {
             floating_mount,
             save_reservations,
             notes_wake,
-            native_initial_size,
             window,
             cx,
         ));

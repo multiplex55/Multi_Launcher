@@ -1211,7 +1211,6 @@ impl NoteEditor {
         };
         let key = host.key();
         let parent_key = self.floating_key;
-        let parent_size = self.preferred_size();
         let root = self.root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| {
@@ -1230,7 +1229,7 @@ impl NoteEditor {
                     .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
                 let note = root
                     .floating_workspace
-                    .fitted_rect(parent_key, parent_size, viewport)
+                    .fitted_rect(parent_key, root.note_editor_factory_size(), viewport)
                     .map(|geometry| geometry.fitted);
                 let initial = initial_form_position(kind, note, viewport.height);
                 root.floating_workspace

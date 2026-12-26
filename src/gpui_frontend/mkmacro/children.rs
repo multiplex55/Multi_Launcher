@@ -39,10 +39,11 @@ pub(in crate::gpui_frontend) fn dimensions(
     PreferredWindowSize,
     PreferredWindowSize,
 ) {
+    use utility_host::HostedUtility as _;
     let (width, height) = if key == CATALOG_KEY {
-        (520., 620.)
+        NativeChild::<false>::INITIAL
     } else {
-        (640., 720.)
+        NativeChild::<true>::INITIAL
     };
     (
         PreferredWindowSize {
@@ -1129,6 +1130,26 @@ impl Pane {
         if let Some(review) = &self.review {
             review.deliver(self, action, window, cx);
             return;
+        }
+        if self.popout && let Some(native) = self.native_host {
+            // Apply and Close can retire the mount before the native close
+            // observer runs. Drain first, keeping the observer if validation fails.
+            let root = self.root.clone();
+            let mount = self.mount.clone();
+            let catalog = self.receipt.catalog();
+            window.defer(cx, move |window, app| {
+                if !mount.is_current() || checked_native_window(window) != Ok(Some(native)) {
+                    return;
+                }
+                let _ = root.update(app, |root, cx| {
+                    let id = window.window_handle().window_id();
+                    if catalog {
+                        root.drain_mkmacro_action_geometry::<false>(&mount, id, native, cx);
+                    } else {
+                        root.drain_mkmacro_action_geometry::<true>(&mount, id, native, cx);
+                    }
+                });
+            });
         }
         let Some(manager) = self.manager.upgrade() else { return; };
         let dispatch_epoch = manager.read(cx).child_dispatch_epoch.clone();

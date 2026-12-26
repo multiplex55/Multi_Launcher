@@ -1346,7 +1346,7 @@ impl HostedUtility for super::mkmacro::children::NativeChild<$editor> {
     const KEY: &'static str = Self::TOOL;
     const TITLE: &'static str = Self::DISPLAY_TITLE;
     const INITIAL: (f32, f32) = if $editor { (640., 720.) } else { (520., 580.) };
-    const MINIMUM: (f32, f32) = (300., 240.);
+    const MINIMUM: (f32, f32) = if $editor { (320., 260.) } else { (320., 220.) };
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.mkmacro_children.$lane.view.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.mkmacro_children.$lane.popup.as_ref() }
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.mkmacro_children.$lane.popup }
@@ -3299,7 +3299,7 @@ fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
 }
 
 // Native reveal bypasses GPUI's deferred placement of a hidden window.
-fn initial_native_popup_geometry<T: HostedUtility>(
+pub(super) fn initial_native_popup_geometry<T: HostedUtility>(
     saved: Option<NativeWindowGeometry>,
     metrics: impl FnOnce() -> Option<NativeWindowMetrics>,
 ) -> Option<NativeWindowGeometry> {
@@ -3781,6 +3781,10 @@ impl RootWindow {
             self.schedule_hash_native_reset(revision, cx);
             return;
         }
+        if key.as_str() == "note-editor" {
+            self.schedule_note_editor_native_reset(key, revision, cx);
+            return;
+        }
         if key.as_str() == "image-viewer" {
             self.schedule_note_image_native_reset(key, revision, cx);
             return;
@@ -3837,6 +3841,7 @@ impl RootWindow {
             super::clipboard_modify_view::ClipboardModifyView, super::snippets::SnippetsView,
             DirectoryView, super::paste_sequences::PasteSequencesView,
             super::mkmacro::Manager, super::mkmacro::recording_review::Pane,
+            super::mkmacro::children::NativeChild<false>, super::mkmacro::children::NativeChild<true>,
             super::file_search::FileSearchView, super::batch_rename::BatchRenameView,
             super::search_replace::SearchReplaceView, super::folder_size::FolderSizeView,
             super::file_lock::FileLockView, super::todo_view::TodoView,
@@ -4753,6 +4758,16 @@ impl RootWindow {
     pub(super) fn drain_mkmacro_child_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<false>>(cx, detach);
         self.drain_host_geometry::<super::mkmacro::children::NativeChild<true>>(cx, detach);
+    }
+    pub(super) fn drain_mkmacro_action_geometry<const EDITOR: bool>(
+        &mut self, mount: &utility_mount::MountReceipt, id: WindowId, native: NativeWindow, cx: &mut Context<Self>,
+    ) where super::mkmacro::children::NativeChild<EDITOR>: HostedUtility {
+        use super::mkmacro::children::NativeChild;
+        let Ok(key) = UtilityToolKey::parse(NativeChild::<EDITOR>::TOOL) else { return; };
+        let Some(owner) = self.hosted_reset_owner::<NativeChild<EDITOR>>(key, cx) else { return; };
+        if reset_shell_is_current(mount, &owner.mount, id, owner.window.window_id(), native, owner.native) {
+            self.drain_host_geometry::<NativeChild<EDITOR>>(cx, false);
+        }
     }
     pub(super) fn drain_mkmacro_recording_review_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::mkmacro::recording_review::Pane>(cx, detach);
@@ -6522,6 +6537,23 @@ mod tests {
             initial_native_popup_geometry::<T>(Some(saved), || unreachable!()),
             Some(saved)
         );
+    }
+
+    #[test]
+    fn mkmacro_child_popups_use_distinct_registered_keys_and_restore_saved_bounds() {
+        use super::super::mkmacro::children::NativeChild;
+        use super::{HostedUtility, UtilityToolKey};
+        type Catalog = NativeChild<false>;
+        type Editor = NativeChild<true>;
+        assert_eq!(<Catalog as HostedUtility>::KEY, "mkmacro-action-catalog");
+        assert_eq!(<Editor as HostedUtility>::KEY, "mkmacro-action-editor");
+        for key in [Catalog::TOOL, Editor::TOOL] {
+            assert!(UtilityToolKey::parse(key).is_ok());
+        }
+        assert_eq!(Catalog::MINIMUM, (320., 220.));
+        assert_eq!(Editor::MINIMUM, (320., 260.));
+        assert_file_popup_geometry::<Catalog>((522., 612.), (692., 220.));
+        assert_file_popup_geometry::<Editor>((642., 752.), (632., 150.));
     }
 
     #[test]

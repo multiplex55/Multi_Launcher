@@ -2,6 +2,7 @@
 use super::*;
 use multi_launcher::mkmacro::{RecordingReviewSession, RecordingReviewView, ReviewStepId};
 use recording_review::Pane as Review;
+use utility_host::HostedUtility as _;
 use utility_mount::MountReceipt;
 #[cfg(test)]
 use utility_mount::MountOwner;
@@ -183,19 +184,44 @@ impl Host {
 
     pub(in crate::gpui_frontend::mkmacro) fn retire(self, app: &mut App) {
         let root = self.child.read(app).root.clone();
-        let child = self.child.entity_id();
-        self.child.update(app, |pane, cx| pane.retire(cx));
+        let child = self.child;
+        // Parent replacement and shutdown can run inside a RootWindow update.
+        // Fence input now, but keep the native receipt live for its final sample.
+        let retiring = child.update(app, |pane, cx| {
+            if pane.popout && let Some(native) = pane.native_host {
+                pane.set_rehosting(true, cx);
+                Some((pane.receipt(), pane.host.window_id(), native))
+            } else {
+                pane.retire(cx);
+                None
+            }
+        });
         app.defer(move |app| {
             let _ = root.update(app, |root, cx| {
+                let lane = &root.mkmacro_children.editor;
+                if let Some((mount, id, native)) = &retiring
+                    && let (Some(view), Some(popup)) = (&lane.view, &lane.popup)
+                    && let Some(shell) = &popup.geometry
+                    && popup.window.window_id() == *id && popup.native == Some(*native)
+                    && shell.native == *native
+                    && view.read(cx).pane.entity_id() == child.entity_id()
+                    && view.read(cx).host.window_id() == *id
+                    && retirement_mount_current(mount, &view.read(cx).receipt, &shell.receipt)
+                {
+                    root.drain_host_geometry::<NativeChild<true>>(cx, true);
+                }
                 let lane = &mut root.mkmacro_children.editor;
                 if lane.popup.is_none() && lane.view.as_ref().is_some_and(|view| {
-                    view.read(cx).pane.entity_id() == child
+                    view.read(cx).pane.entity_id() == child.entity_id()
                 }) {
                     lane.view = None;
                     root.floating_workspace.unmount(EDITOR_KEY);
                 }
                 cx.notify();
             });
+            if retiring.is_some() {
+                child.update(app, |pane, cx| pane.retire(cx));
+            }
         });
     }
 
@@ -229,10 +255,19 @@ impl Host {
         let root = review.root.clone();
         let manager = review.manager.clone();
         let title = format!("Action Editor — {serial}");
-        let (minimum, _, initial) = dimensions(EDITOR_KEY);
+        let key = UtilityToolKey::parse(NativeChild::<true>::TOOL)
+            .map_err(|_| "Missing Action Editor size key.")?;
+        let saved = {
+            let mut store = launcher.read(cx).utility_size_store.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.effective_native_geometry(key)
+        };
+        let initial = NativeChild::<true>::INITIAL;
+        let minimum = NativeChild::<true>::MINIMUM;
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(initial.width), px(initial.height)), cx)),
-            window_min_size: Some(size(px(minimum.width), px(minimum.height))),
+            window_bounds: Some(WindowBounds::centered(size(px(initial.0), px(initial.1)), cx)),
+            window_min_size: Some(size(px(minimum.0), px(minimum.1))),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             show: false,
             focus: false,
@@ -263,11 +298,11 @@ impl Host {
         let prepared = window.update(cx, |_, window, app| {
             let native = checked_native_window(window)?.ok_or("Missing Action Editor window.")?;
             let target = checked_geometry_target(native).ok_or("Missing Action Editor geometry.")?;
-            let geometry = native_window_metrics(target, 1.)?
-                .and_then(|metrics| utility_host::default_popup_geometry(metrics, (initial.width, initial.height)))
-                .ok_or("Could not measure the Action Editor.")?;
+            let geometry = utility_host::initial_native_popup_geometry::<NativeChild<true>>(saved, || {
+                native_window_metrics(target, 1.).ok().flatten()
+            }).ok_or("Could not measure the Action Editor.")?;
             restore_native_window_geometry(target, Some(geometry),
-                (minimum.width as i32, minimum.height as i32), 1.)?;
+                (minimum.0 as i32, minimum.1 as i32), 1.)?;
             if !offer.parent_mount.is_current() || !native_window_is_valid(parent_native)
                 || current_foreground_identity() != Some(parent_native.identity)
             {
@@ -292,8 +327,8 @@ impl Host {
         let closed = cx.on_window_closed(move |app, closed| {
             if closed != id { return; }
             let _ = root.update(app, |root, cx| {
-                let lane = &mut root.mkmacro_children.editor;
-                if lane.popup.as_ref().is_none_or(|popup| popup.window.window_id() != id)
+                let lane = &root.mkmacro_children.editor;
+                if lane.popup.as_ref().is_none_or(|popup| popup.window.window_id() != id || popup.native != Some(native))
                     || lane.view.as_ref().is_none_or(|view| {
                         let view = view.read(cx);
                         view.pane.entity_id() != entity || view.host.window_id() != id
@@ -301,6 +336,8 @@ impl Host {
                 {
                     return;
                 }
+                root.drain_host_geometry::<NativeChild<true>>(cx, true);
+                let lane = &mut root.mkmacro_children.editor;
                 lane.popup = None;
                 if let Some(view) = lane.view.take() {
                     let pane = view.read(cx).pane.clone();
@@ -310,16 +347,27 @@ impl Host {
             });
         });
         launcher.update(cx, |root, cx| {
+            // Review is still borrowed and has not published its editor. Report
+            // observer errors directly to this pane instead of looking up Review.
+            let geometry = match utility_host::ShellGeometry::attach(
+                native, key, child.read(cx).receipt(), root.hash_geometry_sequence.clone(), root.hash_wake_signal.clone(),
+            ) {
+                Ok(geometry) => Some(geometry),
+                Err(error) => {
+                    child.update(cx, |pane, cx| pane.set_host_error(
+                        Some(format!("Could not observe Action Editor window geometry: {error}")), cx,
+                    ));
+                    None
+                }
+            };
             let lane = &mut root.mkmacro_children.editor;
             lane.view = Some(cx.new(|cx| NativeChild::<true>::new(child.clone(), review.admission.clone(), cx)));
             lane.popup = Some(utility_mount::UtilityPopup {
-                window, native: Some(native), _subscription: closed, geometry: None,
+                window, native: Some(native), _subscription: closed, geometry,
             });
             cx.notify();
         });
-        let prefers_dock = UtilityToolKey::parse(NativeChild::<true>::TOOL).ok().is_some_and(|key| {
-            launcher.read(cx).utility_presentations.preference(key) == Some(RememberedPresentation::Docked)
-        });
+        let prefers_dock = launcher.read(cx).utility_presentations.preference(key) == Some(RememberedPresentation::Docked);
         if prefers_dock {
             // The native origin stays available if the launcher cannot be revealed.
             let weak = child.downgrade();
@@ -336,6 +384,10 @@ impl Host {
         }
         Ok(Self { offer, child, parent_window, parent_native })
     }
+}
+
+fn retirement_mount_current(child: &MountReceipt, view: &MountReceipt, observer: &MountReceipt) -> bool {
+    child.is_current() && child.matches(view) && child.matches(observer)
 }
 
 fn delivery_current(shown: &MountReceipt, current: &MountReceipt, moving: bool) -> bool {
@@ -427,6 +479,21 @@ mod tests {
         assert!(review.assign_epoch(epoch));
         review.select(ReviewStepId(2), false, false);
         review
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_review_editor_retirement_only_drains_the_live_child_and_observer() {
+        let owner = MountOwner::default();
+        let child = owner.attach();
+        let sibling = MountOwner::default().attach();
+        assert!(retirement_mount_current(&child, &child, &child));
+        assert!(!retirement_mount_current(&child, &sibling, &child));
+        assert!(!retirement_mount_current(&child, &child, &sibling));
+        let replacement = owner.attach();
+        assert!(!retirement_mount_current(&child, &child, &child));
+        assert!(!retirement_mount_current(&replacement, &replacement, &child));
+        owner.retire();
+        assert!(!retirement_mount_current(&replacement, &replacement, &replacement));
     }
 
     #[::core::prelude::v1::test]

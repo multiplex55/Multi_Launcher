@@ -47,6 +47,7 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         file_search_preview::FLOATING_KEY => "file-preview",
         FloatingWindowKey::MultiManager => "multi-manager",
         FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
+        FloatingWindowKey::NoteEditor(_) => "note-editor",
         _ => return calculation_pad_child_key(window),
     };
     UtilityToolKey::parse(key).ok()
@@ -74,7 +75,7 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn save_calculation_pad_child_attached_size(
+    pub(super) fn save_attached_utility_size(
         &mut self,
         key: UtilityToolKey,
         size: PreferredWindowSize,

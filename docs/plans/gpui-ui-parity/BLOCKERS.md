@@ -2,13 +2,13 @@
 
 ### Calendar and MkMacro window readback
 
-PID 28184 remained at the exact stable executable path under elevated read-only inspection. Ownership remains unknown and the process was preserved. No native rebuild or replay ran. Calendar editor and recurrence interaction, MkMacro window picker interaction and visual acceptance remain pending. Establish an available stable executable slot for native verification. [Validation receipt](VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions)
+PID 28184 previously held the stable executable. Its ownership was unknown at that inspection and the process was preserved. A later elevated inspection found the slot free, and a fresh stable build supported paired Reference replay. Calendar editor and recurrence interaction, MkMacro window picker interaction and visual acceptance remain pending. [Calendar and MkMacro receipt](VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions) · [Stable rebuild and replay](VALIDATION_LOG.md#g06-calculation-pad-reference-windows-sizing-replay)
 
 Independent implementation can continue. The current Windows environment leaves the following acceptance checks open.
 
 | Gate | Observed limitation | Capability needed |
 | --- | --- | --- |
-| G11 File Operations native queue smoke | Stable fast-dev build failed with OS error 5 while PID 28184 held the exact executable. Its ownership was unknown and it was preserved. [Build receipt](VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) | Establish ownership of the running instance, then produce a fresh stable build and replay the queue on disposable data. |
+| G11 File Operations native queue smoke | Stable fast-dev build failed with OS error 5 while PID 28184 held the exact executable. Its ownership was unknown and it was preserved. [Build receipt](VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) | The stable slot was available for the later Reference replay. Replay the queue on disposable data with a current stable candidate. |
 | P0 activation and focus | Paired preflight could not confirm foreground handoff or first keystroke. Stock capture reported an outside-monitor crop twice and the witness occluded GPUI. [Preflight](VALIDATION_LOG.md#paired-activation-preflight-2026-12-19) | An unobstructed launcher and foreground witness with a working capture path for paired immediate typing, repeat invocation, minimized, virtual desktop and plugin-focus replay. |
 | P0.05 Explorer drag and drop | The controller rejects the drag when its destination hits the launcher HWND, including when the destination is within the captured Explorer bounds. No OLE drop was delivered. [Replay](VALIDATION_LOG.md#p005-windows-explorer-overlap-replay) | A physical Explorer-to-launcher drag with a disposable file. |
 | P0.12 Numpad | The controller replay established List/Grid navigation with its injected keypad form. Hardware behavior with Num Lock on and off remains unverified. [Replay](VALIDATION_LOG.md#g05-gpui-keypad-native-checkpoint) | A hardware keypad in both Num Lock states. |
