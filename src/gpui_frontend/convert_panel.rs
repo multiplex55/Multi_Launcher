@@ -72,6 +72,40 @@ pub(super) fn current_activation(
     provider == "convert_panel" && current_row(query, &result.action, enabled, capabilities)
 }
 
+fn gesture_convert_panel_row_current(
+    results: &LauncherSearchResults,
+    query: &str,
+    expected: &LauncherSearchResult,
+    generation: u64,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    // The stock panel accepts the entire case-insensitive prefix family, including suffixes.
+    (multi_launcher::common::strip_prefix_ci(effective.trim(), "convert").is_some()
+        || multi_launcher::common::strip_prefix_ci(effective.trim(), "conv").is_some())
+        && results.resolve_result(generation, 0, query).is_some_and(|row| {
+            row == *expected
+                && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "convert_panel")
+                && row.action.action == "convert:panel"
+                && row.action.args.is_none()
+                && current_row(query, &row.action, enabled, caps)
+                && multi_launcher::common::query::action_matches_filters(
+                    &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action),
+                    &filters,
+                )
+        })
+}
+
+fn gesture_convert_dock_matches(
+    view: Option<MountIdentity>,
+    dock: Option<MountIdentity>,
+    owner_current: bool,
+    host_current: bool,
+) -> bool {
+    owner_current && dock.is_none_or(|mount| view == Some(mount) && host_current)
+}
+
 fn mount_identity(receipt: &MountReceipt) -> MountIdentity {
     MountIdentity {
         generation: receipt.generation(),
@@ -625,6 +659,80 @@ impl Render for ConvertPanel {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_convert_panel_current(
+        &self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App,
+    ) -> bool {
+        !self.plugin_membership_uncertain
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "convert_panel")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_convert_panel_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    fn gesture_convert_panel_dock_current(&self, host: WindowId, owner: EntityId, cx: &App) -> bool {
+        let (mount, owner_current, host_current) = self.convert_panel.as_ref().map_or(
+            (None, true, true),
+            |view| {
+                let panel = view.read(cx);
+                (panel.mount(),
+                    panel.root.upgrade().is_some_and(|root| root.entity_id() == owner),
+                    panel.editors.as_ref().is_some_and(|editors| editors.host == host))
+            },
+        );
+        gesture_convert_dock_matches(mount, self.floating_workspace.mounted_identity(KEY), owner_current, host_current)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_convert_panel(
+        &mut self, receipt: gesture_query::GestureConvertPanelReceipt,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let owner = cx.entity().entity_id();
+        let host = window.window_handle().window_id();
+        if !receipt.current(self, cx) || !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|root| root.window_id() != host)
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack())
+            || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !self.gesture_convert_panel_dock_current(host, owner, cx) { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        let claimed = self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+            receipt.claim_admitted(&self.root_visibility))).flatten();
+        if claimed != Some(true) { return; }
+        // An unmounted retained panel can have editors bound to an earlier host.
+        // Rebind those editors through the same session only when no dock competes.
+        if self.floating_workspace.mounted_identity(KEY).is_none()
+            && let Some(view) = self.convert_panel.as_ref()
+            && view.read(cx).editors.as_ref().is_some_and(|editors| editors.receipt.is_current() && editors.host != host)
+        {
+            view.update(cx, |panel, cx| panel.close(cx));
+        }
+        self.open_convert_panel(window, cx);
+        let Some(view) = self.convert_panel.clone() else { return; };
+        let Some(mount) = view.read(cx).mount() else { return; };
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let Some(root) = root.upgrade() else { return; };
+            if !receipt.current(root.read(app), app) || !window.is_window_active()
+                || window.has_active_dialog(app) || window.has_active_prompt()
+                || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) { return; }
+            let root = root.read(app);
+            if !root.gesture_convert_panel_dock_current(host, owner, app)
+                || !root.convert_panel.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                || !root.floating_workspace.is_mounted(KEY, mount) { return; }
+            if root.floating_workspace.focused_window() != Some(KEY) || !view.read(app).owns_focus(window, app) {
+                tracing::debug!("Gesture Convert Panel focus did not settle");
+            }
+        });
+    }
+
     pub(super) fn open_convert_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self
@@ -919,6 +1027,64 @@ mod tests {
     };
     use multi_launcher::convert_panel::BaseUnit;
     use multi_launcher::unit_conversion::Unit;
+
+    #[::core::prelude::v1::test]
+    fn gesture_convert_requires_exact_published_panel_and_stock_filters() {
+        use super::{gesture_convert_panel_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults, ConvertPanelPlugin};
+        use multi_launcher::plugin::Plugin as _;
+        use std::collections::{HashMap, HashSet};
+
+        let row = LauncherSearchResult {
+            action: ConvertPanelPlugin.search("conv").remove(0),
+            origin: LauncherResultOrigin::Provider("convert_panel".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        for query in ["conv", "  CoNvErT  ", "convanything", "convert 10 km to mi", "kind:convert conv extra"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions = vec![row.clone()];
+            assert!(gesture_convert_panel_row_current(&results, query, &row, 7, None, None));
+            assert!(!gesture_convert_panel_row_current(&results, query, &row, 6, None, None));
+            assert!(!gesture_convert_panel_row_current(&results, query, &row, 7, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("convert_panel".into(), Vec::new())]);
+            assert!(!gesture_convert_panel_row_current(&results, query, &row, 7, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_convert_panel_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_convert_panel_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Provider("unit_convert".into());
+            results.actions = vec![forged.clone(), row.clone()];
+            assert!(!gesture_convert_panel_row_current(&results, query, &forged, 7, None, None));
+            assert!(!gesture_convert_panel_row_current(&results, query, &row, 7, None, None));
+        }
+        for query in ["other", "conv !id:convert:panel", "conv kind:unrelated"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions.push(row.clone());
+            assert!(!gesture_convert_panel_row_current(&results, query, &row, 7, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_convert_allows_retained_session_only_without_a_competing_dock() {
+        use super::{gesture_convert_dock_matches, MountIdentity};
+        let retained = MountIdentity { generation: 1, session_epoch: 3 };
+        let other = MountIdentity { generation: 2, session_epoch: 3 };
+        assert!(gesture_convert_dock_matches(None, None, true, false));
+        assert!(gesture_convert_dock_matches(Some(retained), None, true, false));
+        assert!(gesture_convert_dock_matches(Some(retained), Some(retained), true, true));
+        assert!(!gesture_convert_dock_matches(Some(retained), Some(other), true, true));
+        assert!(!gesture_convert_dock_matches(Some(retained), Some(retained), true, false));
+        assert!(!gesture_convert_dock_matches(None, Some(retained), true, true));
+        assert!(!gesture_convert_dock_matches(Some(retained), None, false, false));
+    }
 
     #[test]
     fn convert_panel_menu_choice_survives_rerender_and_dismisses_once_for_the_opening_revision() {

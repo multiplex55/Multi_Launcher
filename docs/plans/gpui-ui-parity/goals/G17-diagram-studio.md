@@ -289,3 +289,7 @@ Structure lists retain stale rows. Stale rows remain visible and disabled. Nativ
 ## Visual Properties sidebar
 
 Visual Properties retains the right sidebar and ratio. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)
+
+## Visual Canvas height
+
+Visual Canvas height retains range, layout and scroll. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)

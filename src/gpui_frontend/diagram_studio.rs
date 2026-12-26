@@ -27,6 +27,7 @@ mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
 mod visual_export;
+mod visual_height;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, VIEWER_KEY, VIEWER_SIZE, render_current_frame,
 };
@@ -179,6 +180,7 @@ pub(super) struct DiagramStudio {
     inspector_split: source_split_view::SplitView,
     visual_split: source_split_view::SplitView,
     visual_inspector: source_split::VisualInspectorVisibility,
+    visual_height: visual_height::VisualHeight,
     recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -322,6 +324,7 @@ impl DiagramStudio {
             inspector_split: source_split_view::SplitView::inspector(),
             visual_split: source_split_view::SplitView::visual(),
             visual_inspector: source_split::VisualInspectorVisibility::default(),
+            visual_height: visual_height::VisualHeight::default(),
             recents,
             open: true,
             popout: false,
@@ -436,6 +439,7 @@ impl DiagramStudio {
         cx: &mut Context<Self>,
     ) {
         self.reset_source_split(window, cx);
+        self.retire_visual_height();
         let owns_provisional = self.rehosting && self.provisional_open.as_ref()
             .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         let input = self.source.read(cx);
@@ -1393,6 +1397,7 @@ impl Render for DiagramStudio {
         let inspector_enabled = is_mermaid && !self.mode.is_source() && self.preview.structural_view().is_some();
         let inspector_layout = self.split_layout(source_split::SplitSpec::InspectorCanvas, inspector_enabled, window, cx);
         let inspector_frame = source_split_view::Frame::default();
+        self.bind_visual_height(window, cx);
         let visual_layout = self.split_layout(source_split::SplitSpec::VisualProperties,
             visual_document.is_some() && self.visual_inspector.is_open(), window, cx);
         let visual_frame = source_split_view::Frame::default();

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual Canvas height and Gesture Convert Panel Open
+
+Visual Canvas height retains range, layout and scroll. Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. This scope performs no explicit conversion or clipboard action. Focused verification passed 417/417. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)
+
 ## Visual Properties sidebar and Gesture Password Open
 
 Visual Properties retains the sidebar on the right and its ratio. Exact Gesture Password Open avoids generation or copying. Focused verification passed 405/405. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)

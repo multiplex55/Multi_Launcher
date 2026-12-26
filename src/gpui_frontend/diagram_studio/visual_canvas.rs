@@ -2302,6 +2302,7 @@ impl DiagramStudio {
             }));
         let surface = surface.relative().when_some(self.inline_label_view(cx), |surface, label| surface.child(label));
         let mut tools = div().flex().flex_wrap().gap_1();
+        tools = tools.when_some(self.visual_height_control(locked, cx), |tools, control| tools.child(control));
         let inspector = VisualInspectorReceipt { mount: mount.clone(), host: self.host.window_id(), native: self.native,
             identity: identity.clone(), revision, visibility: self.visual_inspector };
         tools = tools.child(Button::new("diagram-visual-toggle-properties")
@@ -2621,7 +2622,7 @@ impl DiagramStudio {
                 .overflow_scroll().child(div().min_w(px(240.)).flex().flex_col().gap_1().child(Label::new("Properties"))
                     .when_some(self.visual_properties_view(locked, cx), |view, properties| view.child(properties))
                     .when(self.visual.properties.is_none(), |view| view.child(Label::new("Select an object and choose Properties."))));
-            let mut body = div().relative().flex().flex_1().min_h_0().min_w_0();
+            let mut body = div().relative().flex().w_full().h(px(self.visual_body_height())).flex_shrink_0().min_w_0();
             match split_layout {
                 super::source_split::Layout::Wide(panes) => {
                     let canvas = div().flex().flex_col().min_h_0().min_w_0().w(px(panes.source)).h_full().flex_shrink_0().child(surface);
@@ -2638,9 +2639,10 @@ impl DiagramStudio {
             let panes = match split_layout { super::source_split::Layout::Wide(panes) => Some(panes), super::source_split::Layout::Stacked => None };
             body.child(self.split_measurement(super::source_split::SplitSpec::VisualProperties, panes, frame, cx))
         } else {
-            div().relative().flex().flex_1().min_h_0().min_w_0().child(surface)
+            div().relative().flex().w_full().h(px(self.visual_body_height())).flex_shrink_0().min_w_0().child(surface)
         };
-        div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools).child(body)
+        div().flex().flex_col().flex_1().min_h_0().min_w_0().child(tools.flex_shrink_0())
+            .child(self.visual_height_slot(body, cx))
     }
 }
 

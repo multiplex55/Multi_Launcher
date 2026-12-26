@@ -1,5 +1,15 @@
 # Validation log
 
+## Visual Canvas height and Gesture Convert Panel Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(convert_panel) | test(gesture_query) | test(search_providers)'`
+
+Elevated run `dfdf7486-5a84-4025-85d3-98041e406c7c` passed 417/417, with 12073 skipped, exit 0. Build took 3m54s and tests took 36.826s. Log `gpui-visual-canvas-height-gesture-convert-verification.log`.
+
+Canvas height retains range, layout and scroll. Convert Panel Open uses stock raw-prefix rank-zero behavior without explicit conversion or clipboard action. PID28184 still holds the stable executable. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending.
+
+
+
 ## Visual Properties sidebar and Gesture Password Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(password_generator) | test(gesture_query) | test(search_providers)'`

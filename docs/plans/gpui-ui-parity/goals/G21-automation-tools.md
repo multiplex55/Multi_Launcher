@@ -282,3 +282,7 @@ Exact Gesture Pinboard List uses checked admission. Native exact row click/focus
 ## Gesture Password Open
 
 Exact Gesture Password Open avoids generation and copying. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)
+
+## Gesture Convert Panel Open
+
+Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. No explicit conversion or clipboard action is performed. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)
