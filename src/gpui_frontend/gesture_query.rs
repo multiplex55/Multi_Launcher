@@ -141,6 +141,7 @@ enum FirstRoute {
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
     CalendarOpen(super::calendar_view::OpenAuthority, ProviderSettingsWitness),
     TodoOpen(super::todo_view::TodoSearchEntry, ProviderSettingsWitness),
+    FileSearch(super::file_search::ScopedReceipt, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
@@ -218,6 +219,47 @@ struct ProviderSettingsWitness { signal: Arc<AtomicU64>, epoch: u64 }
 
 impl ProviderSettingsWitness {
     fn current(&self) -> bool { self.signal.load(Ordering::Acquire) == self.epoch }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureFileSearchReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    visibility: RootVisibility,
+    admission: Arc<RestartAdmission>,
+    revision: u64,
+    query: String,
+    action: Action,
+    claimed: Arc<AtomicBool>,
+}
+
+impl GestureFileSearchReceipt {
+    pub(super) fn current(&self) -> bool {
+        #[cfg(windows)]
+        { gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current() && !self.admission.is_fenced()
+            && self.visibility.is_current(self.revision, true) && !self.visibility.has_current_visibility_request() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub(super) fn claim(&self) -> bool {
+        claim_calendar_open(&self.claimed, self.current())
+    }
+
+    pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.current() && root.native_window == Some(self.request.root)
+            && root.query.read(cx).value().as_str() == self.query
+            && root.launcher_results.resolve_result(self.generation, 0, &self.query).is_some_and(|row|
+                row.action == self.action && root.gesture_file_search_current(&self.query, &row, self.generation, cx).is_some())
+    }
 }
 
 #[derive(Clone)]
@@ -1269,6 +1311,11 @@ impl RootWindow {
             self.window_search.defer_gesture(execution, &query, self.launcher_results.generation);
             return;
         }
+        if !terminal && super::file_search::typed_query(&execution.query) {
+            let query = execution.query.clone();
+            self.file_search_probe.defer_gesture(execution, &query, self.launcher_results.generation);
+            return;
+        }
         // Wait only for the already-admitted local/cached IP sample. The public
         // network refresh can update Search later and never reexecutes this request.
         let query = execution.query.clone();
@@ -1279,6 +1326,12 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") {
+                let receipt = self.gesture_file_search_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::FileSearch(receipt, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer") {
                 let command = self.gesture_timer_create_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1512,6 +1565,18 @@ impl RootWindow {
                     revision: accepted_revision, entry: entry.clone(), claimed: Arc::new(AtomicBool::new(false)) });
                 self.present_gesture_todo(entry, receipt, window, cx);
             }
+            FirstRoute::FileSearch(scoped, settings) => {
+                if !settings.current() { return; }
+                let Some(current) = self.gesture_file_search_current(&query, &row, generation, cx) else { return; };
+                if !scoped.same_scope(&current) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(GestureFileSearchReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), visibility: self.root_visibility.clone(),
+                    admission: self.restart_admission.clone(), revision: accepted_revision, query: query.clone(),
+                    action: row.action.clone(), claimed: Arc::new(AtomicBool::new(false)) });
+                self.open_gesture_file_search(scoped.with_gesture(receipt), window, cx);
+            }
             FirstRoute::TimerCreate(command, settings) => {
                 if !settings.current() || self.gesture_timer_create_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
                 let activation_epoch = self.claim_search_command_epoch();
@@ -1697,7 +1762,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

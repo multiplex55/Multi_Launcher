@@ -4,7 +4,7 @@ use super::codec::{DiagramFileDocument, DiagramFileDocumentRef};
 use super::layout::{DiagramLayoutError, layout_positions};
 use super::persistence::{
     DiagramDocumentStore, DiagramPersistenceError, LoadedDiagramDocument, MermaidFile,
-    MermaidImportError,
+    MermaidImportError, PublishedDrawioFile,
 };
 use super::session::{DiagramSession, DiagramSessionError, GraphOperation};
 use super::templates::{DiagramTemplate, DiagramTemplateError};
@@ -22,6 +22,7 @@ pub enum PendingDiagramTransition {
     New,
     NewVisual,
     Open(PathBuf),
+    OpenReviewedCopy(PublishedDrawioFile),
     ImportMermaid(MermaidFile),
     CopySource(DiagramSourceCopy),
     ApplyTemplate { template: DiagramTemplate, style: Option<super::style::MermaidStyle> },
@@ -577,10 +578,26 @@ impl DiagramDocumentController {
     ) -> Result<TransitionOutcome, DiagramDocumentError> {
         let path = path.as_ref().to_path_buf();
         let requested = PendingDiagramTransition::Open(path.clone());
+        self.request_open_current(path, requested, None)
+    }
+
+    /// Open the exact Visual copy accepted by a reviewed Draw.io publication.
+    pub fn request_open_reviewed_copy(&mut self, copy: PublishedDrawioFile) -> Result<TransitionOutcome, DiagramDocumentError> {
+        let path = copy.path().to_path_buf();
+        let digest = copy.digest();
+        self.request_open_current(path, PendingDiagramTransition::OpenReviewedCopy(copy), Some(digest))
+    }
+
+    fn request_open_current(
+        &mut self,
+        path: PathBuf,
+        requested: PendingDiagramTransition,
+        digest: Option<[u8; 32]>,
+    ) -> Result<TransitionOutcome, DiagramDocumentError> {
         if let Some(outcome) = self.repeat_or_reject_pending(&requested)? {
             return Ok(outcome);
         }
-        let loaded = self.store.open(&path)?;
+        let loaded = self.store.open_with_expected_digest(&path, digest)?;
         if self.is_dirty() {
             self.pending = Some(requested);
             return Ok(TransitionOutcome::DecisionRequired);
@@ -760,6 +777,11 @@ impl DiagramDocumentController {
                 // target changed, disappeared, or became invalid meanwhile.
                 let loaded = self.store.open(&path)?;
                 self.active = Some(ActiveDocument::loaded(loaded, path));
+            }
+            PendingDiagramTransition::OpenReviewedCopy(copy) => {
+                let path = copy.path();
+                let loaded = self.store.open_with_expected_digest(path, Some(copy.digest()))?;
+                self.active = Some(ActiveDocument::loaded(loaded, path.to_path_buf()));
             }
             PendingDiagramTransition::ImportMermaid(file) => {
                 let source = self.store.read_mermaid(&file)?;

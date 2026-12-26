@@ -4,7 +4,7 @@ use super::markdown_studio::fence::{Links, Origin};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::diagram::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, RasterSize,
-    RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
+    PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
 };
 use preview::{Preview, PreviewKey, Request};
 
@@ -685,6 +685,10 @@ impl DiagramStudio {
     }
 
     fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_action_with_reviewed_copy(action, None, window, cx);
+    }
+
+    fn file_action_with_reviewed_copy(&mut self, action: FileAction, selected: Option<PublishedDrawioFile>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.input_owner_current(window, cx) || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
             return;
         }
@@ -701,10 +705,10 @@ impl DiagramStudio {
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let host = self.host;
-        let choose = matches!(
+        let choose = selected.is_none() && (matches!(
             action,
             FileAction::Open | FileAction::SaveAs | FileAction::ResolveSaveAs
-        ) || action == FileAction::Save && document.path().is_none();
+        ) || action == FileAction::Save && document.path().is_none());
         let picker = choose.then(|| {
             let mut picker = rfd::FileDialog::new()
                 .set_parent(&*window)
@@ -725,7 +729,11 @@ impl DiagramStudio {
             let _permit = permit;
             let valid = || worker_mount.is_current() && native_window_is_valid(native);
             let outcome = if valid() {
-                run_file_action(&mut document, action, picker, native, valid)
+                if let Some(copy) = selected {
+                    document.request_open_reviewed_copy(copy)
+                } else {
+                    run_file_action(&mut document, action, picker, native, valid)
+                }
             } else {
                 Ok(TransitionOutcome::Cancelled)
             };
@@ -806,7 +814,7 @@ fn run_file_action(
 }
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.retire_stale_drawio_export();
+        self.retire_stale_drawio_export(cx);
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -871,7 +879,7 @@ impl Render for DiagramStudio {
             .gap_1()
             .child(file)
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
-            .when(visual_document.is_some(), |row| row.child(self.drawio_export_control(locked, cx)))
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(

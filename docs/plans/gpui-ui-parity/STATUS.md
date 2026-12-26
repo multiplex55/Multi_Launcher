@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Draw.io reviewed import and Gesture File Search Start
+
+Draw.io reviewed import/copy/Open and exact scoped Gesture File Search Start are implemented. Focused verification passed 875/875 after correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#drawio-reviewed-import-and-gesture-file-search-start)
+
 ## Draw.io export review and Gesture Todo edit Open
 
 Draw.io export review/publish and Gesture Todo edit Open are implemented. Focused verification passed 331/331 after corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)

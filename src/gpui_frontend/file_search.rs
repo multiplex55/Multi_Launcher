@@ -327,6 +327,22 @@ struct PopupPreviewReturn {
     baseline: Option<FocusHandle>,
 }
 
+struct GestureColdFileSearch {
+    owner: EntityId,
+    previous: Option<Entity<FileSearchView>>,
+    receipt: ScopedReceipt,
+    origin: utility_host::ColdUtilityOrigin,
+    source: utility_mount::MountReceipt,
+}
+
+fn gesture_cold_commit_allowed(source: bool, destination: bool, owned: bool, current: bool) -> bool {
+    source && destination && owned && current
+}
+
+fn gesture_cold_rollback_allowed<T: PartialEq>(issued: T, current: Option<T>, closed: bool, same_mount: bool, popup: bool) -> bool {
+    current == Some(issued) && closed && same_mount && !popup
+}
+
 struct PreviewDockStage {
     host: utility_mount::MountReceipt,
     action: utility_mount::MountReceipt,
@@ -363,6 +379,7 @@ pub(super) struct FileSearchView {
     pub(super) geometry_error: Option<String>,
     pub(super) activation_revision: Arc<AtomicU64>,
     pending_popup_typed: Option<(ScopedReceipt, utility_mount::MountReceipt, Arc<AtomicBool>, Arc<AtomicBool>)>,
+    gesture_cold: Option<GestureColdFileSearch>,
     mount_owner: utility_mount::MountOwner,
     mount_receipt: utility_mount::MountReceipt,
     host: AnyWindowHandle,
@@ -431,6 +448,8 @@ pub(super) struct FileSearchView {
 }
 
 impl FileSearchView {
+    pub(super) fn has_gesture_cold(&self) -> bool { self.gesture_cold.is_some() }
+
     pub(super) fn apply_configuration(&mut self, settings: FileSearchSettings, cx: &mut Context<Self>) {
         self.cancel_search(cx);
         self.coordinator.reconfigure_from_settings(settings.clone());
@@ -494,7 +513,7 @@ impl FileSearchView {
             open: true,
             owner: cx.entity_id(),
             popout: false, rehosting: false, presentation_error: None, host_rehost_error: None, manual_rehost: false, manual_destination_focus: None, geometry_error: None,
-            activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, mount_owner, mount_receipt, host, native,
+            activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, gesture_cold: None, mount_owner, mount_receipt, host, native,
             outer_scroll: ScrollHandle::new(),
             collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             root,
@@ -647,6 +666,7 @@ impl FileSearchView {
     }
 
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_cold.is_some() { return; }
         if self.manual_arrival_owns_initial_focus() { return; }
         if self.mount_receipt.is_current() && self.host.window_id() == window.window_handle().window_id() {
             if !self.popout && self.collapsed {
@@ -678,6 +698,7 @@ impl FileSearchView {
     }
 
     pub(super) fn settle_host_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_cold.is_some() { return; }
         // The shown native shell requests interim focus before after_popout;
         // likewise the launcher can reapply its docked top-pane focus.
         if self.manual_arrival_owns_initial_focus() { return; }
@@ -751,6 +772,7 @@ impl FileSearchView {
         self.set_directory_readonly(value, cx);
         self.set_request_filter_inputs_readonly(value, cx);
         if !value {
+            if !self.popout && self.gesture_cold.is_some() { self.rollback_gesture_cold(cx); }
             self.refresh_global_roots(cx);
             if let Some(child) = self.preview.clone() {
                 let mount = self.mount_receipt.clone();
@@ -764,6 +786,90 @@ impl FileSearchView {
                 child.update(cx, |child, cx| { child.bind_parent(mount, focus); cx.notify(); });
             }
         }
+    }
+
+    pub(super) fn gesture_transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_cold.as_ref().is_none_or(|open| !modal && !window.has_active_prompt()
+            && window.is_window_active() && window.window_handle().window_id() == open.origin.host.window_id()
+            && checked_native_window(window).ok().flatten() == Some(open.origin.native)
+            && current_foreground_identity() == Some(open.origin.native.identity)
+            && !root.root_menu_or_dialog_open(&window.context_stack())
+            && window.focused(cx).as_ref() == Some(&open.origin.focus)
+            && root.file_search_typed_receipt_current(&open.receipt, cx))
+    }
+
+    pub(super) fn gesture_transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_cold.as_ref().is_none_or(|open| self.popout && self.rehosting && self.mount_receipt.is_current()
+            && root.file_search.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+            && root.file_search_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+            && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && root.file_search_typed_receipt_current(&open.receipt, cx))
+    }
+
+    fn rollback_gesture_cold(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_cold.take() else { return; };
+        self.shutdown(cx);
+        let retired = self.mount_receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let (current, closed, same_mount) = root.file_search.as_ref().map(|view| {
+                    let state = view.read(cx);
+                    (Some(view.entity_id()), !state.open, !retired.is_current() && state.mount_receipt.matches(&retired))
+                }).unwrap_or((None, false, false));
+                if gesture_cold_rollback_allowed(open.owner, current, closed, same_mount, root.file_search_popup.is_some()) {
+                    root.file_search = open.previous;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn begin_gesture_transfer(&self, source: &utility_mount::MountReceipt) -> Result<Option<u64>, String> {
+        let Some(open) = self.gesture_cold.as_ref() else { return Ok(None); };
+        if !source.is_current() || !open.source.matches(source) || !self.mount_receipt.matches(source) {
+            return Err("The File Search gesture source changed.".into());
+        }
+        Ok(Some(1))
+    }
+
+    pub(super) fn commit_gesture_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt, native: Option<NativeWindow>, window: &mut Window,
+        cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(open) = self.gesture_cold.as_ref() else { return Err("The File Search gesture was superseded.".into()); };
+        let modal = window.has_active_dialog(cx);
+        let destination_current = !modal && !window.has_active_prompt() && window.is_window_active()
+            && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            && self.popout && self.rehosting && self.is_mounted_in(window.window_handle().window_id(), true)
+            && native.is_some_and(|native| self.native == Some(native)
+                && checked_native_window(window).ok().flatten() == Some(native)
+                && current_foreground_identity() == Some(native.identity));
+        let owned = ticket == Some(1) && open.source.matches(source)
+            && destination.is_current() && destination.matches(&self.mount_receipt);
+        let Some(root) = self.root.upgrade() else { return Err("The launcher is unavailable.".into()); };
+        let source_current = open.origin.host.update(cx, |_, source_window, app| {
+            let modal = source_window.has_active_dialog(app);
+            let root = root.read(app);
+            !modal && !source_window.has_active_prompt()
+                && root.root_window == Some(open.origin.host) && root.native_window == Some(open.origin.native)
+                && checked_native_window(source_window).ok().flatten() == Some(open.origin.native)
+                && source_window.focused(app).as_ref() == Some(&open.origin.focus)
+                && root.external_owner_is_current(Some(&open.origin.focus), source_window, app)
+                && !root.root_menu_or_dialog_open(&source_window.context_stack())
+        }).unwrap_or(false);
+        let root_current = {
+            let root = root.read(cx);
+            root.file_search.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+                && root.file_search_popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+                && root.file_search_typed_receipt_current(&open.receipt, cx)
+        };
+        if !gesture_cold_commit_allowed(source_current, destination_current, owned, root_current) {
+            return Err("The File Search gesture source or destination changed.".into());
+        }
+        let receipt = open.receipt.clone();
+        if !self.start_typed(receipt, window, cx) { return Err("The File Search gesture could not start.".into()); }
+        self.gesture_cold = None;
+        Ok(())
     }
     pub(super) fn host_effect_pending(&self, cx: &App) -> bool {
         self.form.picker_pending || self.pending_launch.is_some() || self.export_state.pending || self.preview_host_pending
@@ -2174,6 +2280,7 @@ impl FileSearchView {
     fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !typed_file_entry_available(self.form.picker_pending, self.rehosting && receipt.radial_current.is_some(), receipt.current()) { return false; }
         let radial_current = receipt.radial_current.clone();
+        let gesture = receipt.gesture.clone();
         let (draft, canonical_root) = match receipt.intent {
             TypedIntent::Mode(kind) => {
                 if self.kind != kind {
@@ -2190,22 +2297,40 @@ impl FileSearchView {
             self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return false;
         };
         if !self.metadata_allows_search(source.kind, cx) { return false; }
+        if gesture.as_ref().is_some_and(|gesture| !gesture.claim()) { return false; }
         self.open = true;
         self.collapsed = false;
         self.kind = source.kind;
         self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
         self.term.focus_handle(cx).focus(window, cx);
         self.refresh_global_roots(cx);
-        self.start_source_checked(source, None, radial_current, cx)
+        self.start_source_checked(source, None, radial_current, gesture, cx)
+    }
+
+    fn start_gesture_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let modal = window.has_active_dialog(cx);
+        if modal || window.has_active_prompt() || !window.is_window_active() || self.rehosting
+            || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || self.native.is_none_or(|native| checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity)) { return false; }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let current = root.read(cx);
+        if !current.file_search.as_ref().is_some_and(|view| view.entity_id() == self.owner)
+            || current.root_menu_or_dialog_open(&window.context_stack())
+            || !current.file_search_typed_receipt_current(&receipt, cx) { return false; }
+        self.start_typed(receipt, window, cx)
     }
 
     fn start_source(&mut self, source: SearchSource, row_owner: Option<search_source::RowSearchOwner>, cx: &mut Context<Self>) {
-        self.start_source_checked(source, row_owner, None, cx);
+        self.start_source_checked(source, row_owner, None, None, cx);
     }
 
     fn start_source_checked(&mut self, source: SearchSource, row_owner: Option<search_source::RowSearchOwner>,
-        radial_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>, cx: &mut Context<Self>) -> bool {
+        radial_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        gesture: Option<Arc<super::gesture_query::GestureFileSearchReceipt>>, cx: &mut Context<Self>) -> bool {
         if !radial_current.as_ref().is_none_or(|current| current()) { return false; }
+        if gesture.as_ref().is_some_and(|gesture| !gesture.current()) { return false; }
+        let gesture_host = gesture.as_ref().map(|_| (self.mount_receipt.clone(), self.host, self.native));
         let Some(permit) = self.admission.admit() else {
             self.status = "Application is closing.".into();
             cx.notify();
@@ -2270,6 +2395,27 @@ impl FileSearchView {
                         return false;
                     }
                     this.validating = false;
+                    if let Some(gesture) = &gesture {
+                        let modal = window.has_active_dialog(cx);
+                        let owner_current = this.root.upgrade().is_some_and(|root| {
+                            let root = root.read(cx);
+                            gesture.root_current(root, cx)
+                                && root.file_search_host_current(this, window.window_handle().window_id())
+                                && !root.root_menu_or_dialog_open(&window.context_stack())
+                        });
+                        let host_current = gesture_host.as_ref().is_some_and(|(mount, host, native)| {
+                            mount.is_current() && mount.matches(&this.mount_receipt)
+                                && !this.rehosting
+                                && this.host.window_id() == host.window_id() && this.native == *native
+                                && window.window_handle().window_id() == host.window_id()
+                                && native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                                    && current_foreground_identity() == Some(native.identity))
+                        });
+                        if !owner_current || !host_current || modal || window.has_active_prompt() || !window.is_window_active() {
+                            cx.notify();
+                            return false;
+                        }
+                    }
                     if !radial_current.as_ref().is_none_or(|current| current()) {
                         this.status = "The radial File Search request expired.".into();
                         cx.notify();
@@ -3034,6 +3180,7 @@ pub(super) struct ScopedReceipt {
     generation: u64,
     intent: TypedIntent,
     radial_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    gesture: Option<Arc<super::gesture_query::GestureFileSearchReceipt>>,
 }
 
 #[derive(Clone)]
@@ -3081,6 +3228,8 @@ pub(super) struct ProbeOwner {
     revision: u64,
     identity: Arc<()>,
     published: Option<ProbeIdentity>,
+    #[cfg(windows)]
+    gesture: Option<(ProbeIdentity, super::gesture_query::PendingExecution)>,
 }
 
 impl ScopedReceipt {
@@ -3106,7 +3255,27 @@ impl ScopedReceipt {
         self
     }
 
-    fn current(&self) -> bool { self.radial_current.as_ref().is_none_or(|current| current()) }
+    fn current(&self) -> bool {
+        self.radial_current.as_ref().is_none_or(|current| current())
+            && self.gesture.as_ref().is_none_or(|gesture| gesture.current())
+    }
+
+    pub(super) fn with_gesture(mut self, gesture: Arc<super::gesture_query::GestureFileSearchReceipt>) -> Self {
+        self.gesture = Some(gesture);
+        self
+    }
+
+    pub(super) fn gesture_scoped(&self) -> bool {
+        matches!(&self.intent, TypedIntent::Start { draft, canonical_root: Some(_) } if draft.root.is_some())
+            && self.typed_intent_matches() && self.matches(&self.query, &self.action)
+    }
+
+    pub(super) fn same_scope(&self, other: &Self) -> bool {
+        self.query == other.query && self.generation == other.generation && self.action == other.action
+            && matches!((&self.intent, &other.intent),
+                (TypedIntent::Start { draft: a, canonical_root: x }, TypedIntent::Start { draft: b, canonical_root: y }) if a == b && x == y)
+            && self.gesture_scoped() && other.gesture_scoped()
+    }
 }
 
 pub(super) fn checked_file_search_receipt(
@@ -3135,10 +3304,31 @@ fn typed_file_entry_available(picker_pending: bool, rehosting: bool, current: bo
 pub(super) fn project_radial_typed_search(query: &str) -> Option<ScopedReceipt> {
     let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
     let (action, intent) = classify_typed_search(&filtered)?;
-    Some(ScopedReceipt { query: query.to_owned(), action, generation: 0, intent, radial_current: None })
+    Some(ScopedReceipt { query: query.to_owned(), action, generation: 0, intent, radial_current: None, gesture: None })
 }
 
 impl ProbeOwner {
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&mut self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64) {
+        if let Some(request) = self.quick_tool_request(query, generation) {
+            self.gesture = Some((request, execution));
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_gesture(&mut self, request: &ProbeIdentity) -> Option<super::gesture_query::PendingExecution> {
+        if !self.gesture.as_ref().is_some_and(|(owned, _)| owned == request) { return None; }
+        self.gesture.take().map(|(_, execution)| execution)
+    }
+
+    pub(super) fn gesture_receipt(&self, generation: u64, query: &str, row: &LauncherSearchResult,
+        plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>, fenced: bool) -> Option<ScopedReceipt> {
+        let published = self.published.as_ref()?;
+        if !self.identity_current(published) || !published.matches_publication(query, published.provisional, generation)
+            || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") { return None; }
+        self.receipt(generation, query, &row.action, plugins, caps, fenced).filter(ScopedReceipt::gesture_scoped)
+    }
+
     fn identity_for(&self, request: &ProbeRequest) -> ProbeIdentity {
         ProbeIdentity { query: request.query.clone(), provisional: request.generation,
             revision: request.revision, owner: self.identity.clone() }
@@ -3176,6 +3366,8 @@ impl ProbeOwner {
         self.pending = None;
         self.receipt = None;
         self.published = None;
+        #[cfg(windows)]
+        { self.gesture = None; }
     }
 
     pub(super) fn receipt(&self, generation: u64, query: &str, action: &Action,
@@ -3305,8 +3497,24 @@ impl RootWindow {
         if let Some(sample) = sample { self.record_file_preview_geometry(sample, cx); }
     }
 
-    fn file_search_typed_receipt_current(&self, typed: &ScopedReceipt, cx: &App) -> bool {
+    pub(super) fn gesture_file_search_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> Option<ScopedReceipt> {
+        if self.plugin_membership_uncertain || !self.file_search_membership_enabled()
+            || self.plugin_editor.as_ref().is_some_and(|editor| editor.read(cx).pending)
+            || self.launcher_results.resolve_result(generation, 0, query).as_ref() != Some(row)
+        { return None; }
+        self.file_search_probe.gesture_receipt(generation, query, row, self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(), self.restart_admission.is_fenced())
+    }
+
+    pub(super) fn file_search_typed_receipt_current(&self, typed: &ScopedReceipt, cx: &App) -> bool {
         if !self.file_search_membership_enabled() { return false; }
+        if typed.gesture.is_some() {
+            let Some(row) = self.launcher_results.resolve_result(typed.generation, 0, &typed.query) else { return false; };
+            return typed.current() && self.query.read(cx).value().as_str() == typed.query
+                && self.gesture_file_search_current(&typed.query, &row, typed.generation, cx)
+                    .is_some_and(|current| typed.same_scope(&current));
+        }
         if typed.radial_current.is_some() {
             return typed.current() && typed.matches(&typed.query, &typed.action)
                 && !self.restart_admission.is_fenced()
@@ -3425,6 +3633,8 @@ impl RootWindow {
 
     pub(super) fn start_file_search_probe(&mut self, query: String, other: Vec<(String, Action)>, scroll: bool, cx: &mut Context<Self>) {
         if !self.file_search_membership_enabled() { return; }
+        #[cfg(windows)]
+        { self.file_search_probe.gesture = None; }
         self.publish_launcher_provider_results(query.clone(), other.clone(), scroll, cx);
         self.file_search_probe.pending = Some(ProbeRequest {
             query, generation: self.launcher_results.generation, revision: self.file_search_probe.revision, other,
@@ -3458,6 +3668,8 @@ impl RootWindow {
             let result = task.await;
             let accepted = root.update(cx, |root, cx| {
                 if !root.file_search_probe.finish_active(&identity) { return None; }
+                #[cfg(windows)]
+                let gesture = root.file_search_probe.take_gesture(&identity);
                 let current = root.file_search_probe.identity_current(&identity)
                     && root.launcher_results.generation == request.generation
                     && root.launcher_results.query == request.query
@@ -3477,9 +3689,13 @@ impl RootWindow {
                         rows.insert(index, ("file_search".into(), action.clone()));
                         root.publish_launcher_provider_results(request.query.clone(), rows, false, cx);
                         root.file_search_probe.receipt = Some(ScopedReceipt {
-                            query: request.query.clone(), action, generation: root.launcher_results.generation, intent, radial_current: None,
+                            query: request.query.clone(), action, generation: root.launcher_results.generation, intent, radial_current: None, gesture: None,
                         });
                         root.file_search_probe.published = Some(identity.clone());
+                        #[cfg(windows)]
+                        if let Some(execution) = gesture {
+                            root.schedule_gesture_query_execution(execution, true, cx);
+                        }
                         claimed = root.claim_quick_tool_file_publication(identity.clone(), &request.query, request.generation, provisional_unselected, cx);
                         cx.notify();
                     } else { root.retire_dashboard_file_quick_tool(); }
@@ -3517,6 +3733,65 @@ impl RootWindow {
 
     pub(super) fn open_typed_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
         self.open_typed_file_search_checked(receipt, window, cx);
+    }
+
+    pub(super) fn open_gesture_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let modal = window.has_active_dialog(cx);
+        let Some(native) = self.native_window else { return; };
+        if receipt.gesture.is_none() || !self.file_search_typed_receipt_current(&receipt, cx)
+            || self.root_window != Some(window.window_handle()) || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+            || modal || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        if self.file_search_popup.is_some() {
+            let Some(authority) = receipt.gesture.clone() else { return; };
+            let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || authority.current());
+            let source = receipt.clone();
+            let _ = self.reveal_hosted_popup_if_with_guard::<FileSearchView>(window, cx, true, Some(guard),
+                move |root, cx| root.file_search_typed_receipt_current(&source, cx),
+                move |view, window, cx| { view.start_gesture_typed(receipt, window, cx); });
+            return;
+        }
+        if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).form.picker_pending) { return; }
+        let was_open = self.file_search.as_ref().is_some_and(|view| view.read(cx).open);
+        if !was_open && self.file_search_prefers_popout() {
+            let Some(focus) = window.focused(cx) else { return; };
+            let previous = self.file_search.take();
+            let origin = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus,
+                revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+            let root = cx.entity().downgrade();
+            let admission = self.restart_admission.clone();
+            let settings = self.file_search_settings.clone();
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, Some(native)));
+            view.update(cx, |view, cx| {
+                view.gesture_cold = Some(GestureColdFileSearch { owner: cx.entity().entity_id(), previous, receipt,
+                    origin: origin.clone(), source: view.mount_receipt.clone() });
+                view.set_host_rehosting(true, cx);
+            });
+            self.file_search = Some(view.clone());
+            let source = view.read(cx).mount_receipt.clone();
+            cx.spawn(async move |root, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    root.start_hosted_rehost::<FileSearchView>(true, None, source, None, Some(origin), cx);
+                    view.update(cx, |view, cx| {
+                        if !view.rehosting && !view.popout { view.rollback_gesture_cold(cx); }
+                    });
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
+        let view = if let Some(view) = &self.file_search { view.clone() } else {
+            let root = cx.entity().downgrade(); let admission = self.restart_admission.clone();
+            let settings = self.file_search_settings.clone();
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, Some(native)));
+            self.file_search = Some(view.clone()); view
+        };
+        let started = view.update(cx, |view, cx| {
+            if !view.open { view.popout = false; view.replace_mount(window.window_handle(), Some(native), window, cx); view.open = true; }
+            view.start_gesture_typed(receipt, window, cx)
+        });
+        if started { self.raise_file_search_workspace(window, cx); cx.notify(); }
     }
 
     pub(super) fn open_radial_file_search(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
@@ -3569,6 +3844,57 @@ mod typed_tests {
     use super::{ProbeOwner, ProbeRequest, ScopedReceipt, TypedIntent, validated_root_matches};
     use multi_launcher::file_search::request::RootScope;
     use std::{collections::HashSet, path::PathBuf};
+
+    #[test]
+    fn gesture_cold_commit_and_rollback_require_exact_live_hosts() {
+        use super::{gesture_cold_commit_allowed as commit, gesture_cold_rollback_allowed as rollback};
+        assert!(commit(true, true, true, true));
+        assert!(!commit(false, true, true, true)); // Source focus, native identity or prompt changed.
+        assert!(!commit(true, false, true, true)); // Destination inactive or modal.
+        assert!(!commit(true, true, false, true)); // Mount or transfer ticket changed.
+        assert!(!commit(true, true, true, false)); // Original gesture or row expired.
+        assert!(rollback(1, Some(1), true, true, false));
+        assert!(!rollback(1, Some(2), true, true, false));
+        assert!(!rollback(1, Some(1), false, true, false));
+        assert!(!rollback(1, Some(1), true, false, false));
+        assert!(!rollback(1, Some(1), true, true, true));
+    }
+
+    #[test]
+    fn gesture_file_search_requires_exact_published_scoped_start() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult};
+        use multi_launcher::file_search::{model::SearchKind, query::SearchRequestDraft};
+        let query = r#"fs content "café needle" "C:\Owned Corpus""#;
+        let draft = SearchRequestDraft { kind: SearchKind::Content, root: Some(PathBuf::from(r"C:\Owned Corpus")), search_text: "café needle".into() };
+        let action = multi_launcher::plugins::file_search::start_action(draft.clone());
+        let row = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Provider("file_search".into()),
+            display_label: None, hide_description: false };
+        let mut owner = ProbeOwner::default();
+        owner.receipt = Some(ScopedReceipt { query: query.into(), action, generation: 7,
+            intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) },
+            radial_current: None, gesture: None });
+        assert!(owner.gesture_receipt(7, query, &row, None, None, false).is_none());
+        owner.published = Some(super::ProbeIdentity { query: query.into(), provisional: 6, revision: 0, owner: owner.identity.clone() });
+        let scoped = owner.gesture_receipt(7, query, &row, None, None, false).unwrap();
+        assert!(scoped.same_scope(&scoped.clone()));
+        assert!(owner.gesture_receipt(8, query, &row, None, None, false).is_none());
+        assert!(owner.gesture_receipt(7, "fs content other", &row, None, None, false).is_none());
+        assert!(owner.gesture_receipt(7, query, &row, Some(&HashSet::new()), None, false).is_none());
+        assert!(owner.gesture_receipt(7, query, &row, None, None, true).is_none());
+        let mut forged = row.clone(); forged.origin = LauncherResultOrigin::Saved;
+        assert!(owner.gesture_receipt(7, query, &forged, None, None, false).is_none());
+        forged = row.clone(); forged.action.desc.push('!');
+        assert!(owner.gesture_receipt(7, query, &forged, None, None, false).is_none());
+        let mut changed = scoped.clone();
+        changed.intent = TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("other")) };
+        assert!(!scoped.same_scope(&changed));
+        for query in ["fs content", "fs content owned-unscoped-term"] {
+            let receipt = super::project_radial_typed_search(query).unwrap();
+            assert!(!receipt.gesture_scoped());
+        }
+        owner.retire();
+        assert!(owner.gesture_receipt(7, query, &row, None, None, false).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn checked_designer_and_radial_file_bindings_require_exact_action_and_live_authority() {
@@ -3786,7 +4112,7 @@ mod typed_tests {
         let action = multi_launcher::plugins::file_search::start_action(draft.clone());
         let mut owner = ProbeOwner::default();
         owner.receipt = Some(ScopedReceipt { query: query.into(), action: action.clone(), generation: 7,
-            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None });
+            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None, gesture: None });
         assert!(owner.receipt(6, query, &action, None, None, false).is_none());
         let mut forged = action.clone();
         forged.desc.push('!');
@@ -3809,7 +4135,7 @@ mod typed_tests {
             let query = format!(r#"fs {alias} "café needle" "C:\Owned Corpus""#);
             let mut owner = ProbeOwner::default();
             owner.receipt = Some(ScopedReceipt { query: query.clone(), action: action.clone(), generation: 7,
-                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None });
+                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) }, radial_current: None, gesture: None });
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(8, &query, &action, None, None, false).is_none());

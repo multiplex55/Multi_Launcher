@@ -177,3 +177,7 @@ Rendered Mermaid SVG and PNG export uses the exact accepted renderer. Native, vi
 ## Draw.io export review
 
 Draw.io export supports review and publish. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)
+
+## Draw.io reviewed import
+
+Draw.io reviewed import/copy/Open guards exact bytes and cold rollback before effect. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-reviewed-import-and-gesture-file-search-start)

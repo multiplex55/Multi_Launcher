@@ -1,5 +1,15 @@
 # Validation log
 
+## Drawio reviewed import and Gesture File Search Start
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(drawio) | test(diagram::document) | test(diagram::persistence) | test(gesture_query) | test(file_search) | test(utility_host)'`
+
+Run `5385fdfc-7739-478a-8e29-c0e5e7fd85c8` passed 873/874, with 11471 skipped, exit 100. Build took 23m45s and tests took 71.771s. A valid page-name note was wrongly blocked. The correction adds an unsupported-case seam. Run `2d1444b8-76dc-44a5-bfad-eb3ef0d92ab3` passed 875/875, with 11471 skipped, exit 0. Build took 3m47s and tests took 70.823s. Logs `gpui-drawio-import-gesture-file-search-verification.log` and `gpui-drawio-import-gesture-file-search-reverification.log`.
+
+Reviewed Open guards exact bytes and cold rollback before effect. Native, visual and formal acceptance remain pending.
+
+
+
 ## Drawio export review and Gesture Todo edit Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(drawio) | test(diagram::persistence) | test(gesture_query) | test(todo_view) | test(todo_links) | test(utility_host)'`

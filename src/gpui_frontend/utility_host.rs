@@ -1364,6 +1364,21 @@ impl HostedUtility for super::file_search::FileSearchView {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_transfer_source_current(root, window, cx, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_transfer_commit_current(root, cx)
+    }
+    fn transfer_requires_activation(&self) -> bool { self.has_gesture_cold() }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_gesture_transfer(source)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt, _: bool, native: Option<NativeWindow>,
+        window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_gesture_transfer(ticket, source, destination, native, window, cx)
+    }
     fn close_blocked(&self, cx: &App) -> bool { self.host_effect_pending(cx) }
     fn activation_lost(&mut self, _: &mut Context<Self>) { self.retire_explorer(); }
     fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.wake_pending_popup(window, cx); }
@@ -3753,6 +3768,15 @@ impl RootWindow {
         origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
         apply: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> bool {
+        self.reveal_hosted_popup_if_with_guard::<T>(window, cx, strict_gesture, None, origin_current, apply)
+    }
+
+    pub(super) fn reveal_hosted_popup_if_with_guard<T: HostedUtility>(
+        &mut self, window: &mut Window, cx: &mut Context<Self>, strict_gesture: bool,
+        effect_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
+        apply: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> bool {
         let (Some(popup), Some(view), Some(source)) = (T::popup(self), T::workspace(self), self.native_window) else { return false; };
         let Some(native) = popup.native else { return false; };
         if view.read(cx).rehosting() || !view.read(cx).mounted(popup.window.window_id(), true)
@@ -3770,7 +3794,8 @@ impl RootWindow {
             }).unwrap_or(false);
             if !current || current_foreground_identity() != Some(source.identity) { return; }
             let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
-                worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false));
+                worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false)
+                    && effect_guard.as_ref().is_none_or(|current| current()));
             if !accepted || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(native.identity)
                 || !mount.is_current() || !json_utility::native_host_current(&visibility, revision, Some(source), false) { return; }
             let current = root.update(cx, |root, cx| T::popup(root).is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))

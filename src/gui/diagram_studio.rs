@@ -7494,6 +7494,7 @@ impl DiagramStudioDialog {
             PendingDiagramTransition::New => "starting a new Mermaid document".to_owned(),
             PendingDiagramTransition::NewVisual => "starting a new visual document".to_owned(),
             PendingDiagramTransition::Open(path) => format!("opening {}", path.display()),
+            PendingDiagramTransition::OpenReviewedCopy(copy) => format!("opening {}", copy.path().display()),
             PendingDiagramTransition::ImportMermaid(file) => format!("importing {}", file.path().display()),
             PendingDiagramTransition::CopySource(_) => "copying Mermaid source from Markdown".to_owned(),
             PendingDiagramTransition::ApplyTemplate { template, .. } => format!("using the {} template", template.name()),

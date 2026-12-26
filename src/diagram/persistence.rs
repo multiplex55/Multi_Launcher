@@ -528,8 +528,19 @@ impl DiagramDocumentStore {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<LoadedDiagramDocument, DiagramPersistenceError> {
-        let path = path.as_ref();
+        self.open_with_expected_digest(path.as_ref(), None)
+    }
+
+    pub(super) fn open_with_expected_digest(
+        &self,
+        path: &Path,
+        expected: Option<[u8; 32]>,
+    ) -> Result<LoadedDiagramDocument, DiagramPersistenceError> {
         let bytes = read_required(path)?;
+        let disk_digest = digest(&bytes);
+        if expected.is_some_and(|expected| disk_digest != expected) {
+            return Err(DiagramPersistenceError::DiskConflict { path: path.to_path_buf(), kind: DiskConflictKind::Changed });
+        }
         let document =
             decode_document(&bytes).map_err(|source| DiagramPersistenceError::Codec {
                 operation: "decode",
@@ -538,7 +549,7 @@ impl DiagramDocumentStore {
             })?;
         Ok(LoadedDiagramDocument {
             document,
-            disk_digest: digest(&bytes),
+            disk_digest,
         })
     }
 
@@ -627,14 +638,18 @@ pub(crate) fn publish_visual_document_copy(
     document: &VisualDiagramDocument,
 ) -> Result<[u8; 32], DiagramPersistenceError> {
     ensure_mld_extension(path)?;
-    let bytes = encode_document(DiagramFileDocumentRef::Visual(document)).map_err(|source| {
+    let bytes = encode_visual_copy(path, document)?;
+    publish_unoccupied_bytes(path, &bytes)
+}
+
+fn encode_visual_copy(path: &Path, document: &VisualDiagramDocument) -> Result<Vec<u8>, DiagramPersistenceError> {
+    encode_document(DiagramFileDocumentRef::Visual(document)).map_err(|source| {
         DiagramPersistenceError::Codec {
             operation: "encode",
             path: path.to_path_buf(),
             source,
         }
-    })?;
-    publish_unoccupied_bytes(path, &bytes)
+    })
 }
 
 #[derive(Debug)]
@@ -710,6 +725,60 @@ pub(crate) fn read_drawio_xml_source(path: &Path) -> Result<Vec<u8>, DrawioFileE
         })
 }
 
+/// Identity of the selected input and what its path resolved to at review.
+pub struct DrawioImportSource {
+    selected: PathBuf,
+    resolved: PathBuf,
+}
+
+impl DrawioImportSource {
+    pub fn read(path: &Path) -> Result<(Self, Vec<u8>), String> {
+        let resolve = || fs::canonicalize(path).map_err(|error| format!("Could not resolve {}: {error}", path.display()));
+        let resolved = resolve()?;
+        let bytes = read_drawio_xml_source(path).map_err(|error| error.to_string())?;
+        if resolve()? != resolved {
+            return Err("The selected draw.io source changed while being read.".into());
+        }
+        Ok((Self { selected: path.to_path_buf(), resolved }, bytes))
+    }
+
+    pub fn path(&self) -> &Path { &self.selected }
+
+    pub fn check_copy_destination(&self, path: &Path, native: Option<&Path>) -> Result<(), String> {
+        for protected in native.into_iter().chain([self.selected.as_path(), self.resolved.as_path()]) {
+            if same_export_destination(protected, path).map_err(|error| error.to_string())? {
+                return Err(format!("The copy destination aliases a protected Diagram file: {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct DrawioCopyDestination {
+    path: PathBuf,
+    parent: ResolvedExportParent,
+}
+
+impl DrawioCopyDestination {
+    pub fn prepare(path: &Path, source: &DrawioImportSource, native: Option<&Path>) -> Result<Self, String> {
+        let mut path = path.to_path_buf();
+        if !has_extension(&path, "mld") { path.set_extension("mld"); }
+        source.check_copy_destination(&path, native)?;
+        let parent = resolve_export_parent(&path).map_err(|error| error.to_string())?;
+        ensure_unoccupied_at(&parent.destination, &path).map_err(|error| error.to_string())?;
+        Ok(Self { path, parent })
+    }
+
+    pub fn stage_if_current(self, document: &VisualDiagramDocument, current: impl FnOnce() -> bool) -> Result<Option<StagedDrawioExport>, String> {
+        let bytes = encode_visual_copy(&self.path, document).map_err(|error| error.to_string())?;
+        if !current() { return Ok(None); }
+        let parent = self.parent;
+        let file = stage_unoccupied_file(parent.destination, self.path, Some((parent.requested_parent, parent.resolved_parent)), &bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(StagedDrawioExport { file }))
+    }
+}
+
 /// Publish already-reviewed draw.io bytes without replacing an existing file.
 pub(crate) fn publish_drawio_export(
     path: &Path,
@@ -782,13 +851,26 @@ pub struct StagedDrawioExport {
     file: StagedUnoccupiedFile,
 }
 
+/// Path and exact bytes accepted at atomic publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedDrawioFile {
+    path: PathBuf,
+    digest: [u8; 32],
+}
+
+impl PublishedDrawioFile {
+    pub fn path(&self) -> &Path { &self.path }
+
+    pub(super) fn digest(&self) -> [u8; 32] { self.digest }
+}
+
 impl StagedDrawioExport {
     pub fn path(&self) -> &Path { self.file.destination() }
 
-    pub fn publish(self) -> Result<PathBuf, String> {
+    pub fn publish(self) -> Result<PublishedDrawioFile, String> {
         let path = self.file.destination().to_path_buf();
-        self.file.publish().map_err(|error| DrawioFileError::Persistence(error).to_string())?;
-        Ok(path)
+        let digest = self.file.publish().map_err(|error| DrawioFileError::Persistence(error).to_string())?;
+        Ok(PublishedDrawioFile { path, digest })
     }
 }
 
@@ -1038,6 +1120,70 @@ mod tests {
         DiagramDocumentController, DiagramSession, MAX_DRAWIO_XML_BYTES, VisualDiagramDocument,
     };
     use std::fs;
+
+    #[test]
+    fn reviewed_drawio_import_copy_preserves_source_and_opens_through_dirty_transition() {
+        use super::{DrawioCopyDestination, DrawioImportSource};
+        use crate::diagram::{DiagramAuthoringKind, TransitionDecision, TransitionOutcome, export_drawio_xml, import_drawio_xml};
+        let folder = tempfile::tempdir().unwrap();
+        let selected = folder.path().join("source.drawio");
+        let native = folder.path().join("active.mld");
+        let copy = folder.path().join("copy.mld");
+        let payload = export_drawio_xml(&VisualDiagramDocument::new()).unwrap().bytes;
+        fs::write(&selected, &payload).unwrap();
+        fs::write(&native, b"active bytes").unwrap();
+        let (source, bytes) = DrawioImportSource::read(&selected).unwrap();
+        assert!(source.check_copy_destination(&selected, Some(&native)).is_err());
+        assert!(DrawioCopyDestination::prepare(&native, &source, Some(&native)).is_err());
+        let candidate = import_drawio_xml(&bytes).unwrap().document;
+
+        let late = folder.path().join("late.mld");
+        let staged = DrawioCopyDestination::prepare(&late, &source, Some(&native)).unwrap()
+            .stage_if_current(&candidate, || true).unwrap().unwrap();
+        fs::write(&late, b"occupied").unwrap();
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&late).unwrap(), b"occupied");
+        let staged = DrawioCopyDestination::prepare(&copy, &source, Some(&native)).unwrap()
+            .stage_if_current(&candidate, || true).unwrap().unwrap();
+        assert!(!copy.exists());
+        let receipt = staged.publish().unwrap();
+        assert_eq!(receipt.path(), copy);
+        assert_eq!(fs::read(&selected).unwrap(), payload);
+        assert_eq!(fs::read(&native).unwrap(), b"active bytes");
+
+        let mut controller = DiagramDocumentController::new();
+        let origin = folder.path().join("origin.mld");
+        controller.save_as(&origin).unwrap();
+        let draft = "flowchart TD\nA --> B\n";
+        controller.replace_source(draft).unwrap();
+        assert_eq!(controller.request_open_reviewed_copy(receipt.clone()).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(controller.authoring_kind(), Some(DiagramAuthoringKind::Mermaid));
+        assert_eq!(controller.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+
+        let reviewed_bytes = fs::read(&copy).unwrap();
+        assert_eq!(controller.request_open_reviewed_copy(receipt.clone()).unwrap(), TransitionOutcome::DecisionRequired);
+        fs::write(&copy, b"replacement after Open").unwrap();
+        for decision in [TransitionDecision::Discard, TransitionDecision::Save] {
+            assert!(matches!(controller.resolve_pending(decision),
+                Err(crate::diagram::DiagramDocumentError::Persistence(DiagramPersistenceError::DiskConflict {
+                    kind: DiskConflictKind::Changed, ..
+                }))));
+            assert_eq!(controller.path(), Some(origin.as_path()));
+            assert_eq!(controller.session().unwrap().draft(), draft);
+        }
+        assert_eq!(controller.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+        assert!(matches!(controller.request_open_reviewed_copy(receipt.clone()),
+            Err(crate::diagram::DiagramDocumentError::Persistence(DiagramPersistenceError::DiskConflict {
+                kind: DiskConflictKind::Changed, ..
+            }))));
+        assert_eq!(controller.path(), Some(origin.as_path()));
+        fs::write(&copy, reviewed_bytes).unwrap();
+        controller.replace_source("flowchart TD\nA --> C\n").unwrap();
+        assert_eq!(controller.request_open_reviewed_copy(receipt).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(controller.resolve_pending(TransitionDecision::Discard).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(controller.authoring_kind(), Some(DiagramAuthoringKind::Visual));
+        assert_eq!(controller.path(), Some(copy.as_path()));
+    }
 
     #[test]
     fn reviewed_drawio_export_rejects_reports_and_late_collision() {

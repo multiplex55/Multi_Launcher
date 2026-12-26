@@ -98,3 +98,7 @@ Bare Gesture Calendar Open guards the prompt and shared lock. Native, visual and
 ## Gesture Todo edit Open
 
 Gesture Todo edit Open uses the checked editor route. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)
+
+## Gesture File Search Start
+
+Exact scoped Gesture File Search Start uses checked admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-reviewed-import-and-gesture-file-search-start)

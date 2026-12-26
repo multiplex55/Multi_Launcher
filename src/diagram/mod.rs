@@ -121,7 +121,7 @@ pub(crate) use persistence::{
     DrawioFileError, duplicate_saved_document, publish_drawio_export, publish_visual_document_copy,
     read_drawio_xml_source,
 };
-pub use persistence::{DrawioExportDestination, StagedDrawioExport};
+pub use persistence::{DrawioCopyDestination, DrawioExportDestination, DrawioImportSource, PublishedDrawioFile, StagedDrawioExport};
 pub(crate) use recents::RecentDiagramIndex;
 pub use rendering::{
     DiagramFamily, DiagramRenderError, DiagramRenderOutput, RasterImage, RasterSize,

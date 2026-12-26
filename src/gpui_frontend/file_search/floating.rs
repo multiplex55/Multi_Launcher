@@ -34,7 +34,7 @@ impl FileSearchView {
     }
 
     fn floating_mount_identity(&self) -> Option<MountIdentity> {
-        (self.open && !self.popout && self.mount_receipt.is_current())
+        (self.open && !self.popout && self.gesture_cold.is_none() && self.mount_receipt.is_current())
             .then(|| identity(&self.mount_receipt))
     }
 
