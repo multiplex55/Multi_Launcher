@@ -1,5 +1,15 @@
 # Validation log
 
+## Diagram Structure lists and Gesture Pinboard List
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(pinboard_list) | test(gesture_query) | test(search_providers)'`
+
+Elevated run `2792c666-3bf7-4970-8e65-c9b4f7be2381` passed 384/384, with 12098 skipped, exit 0. Build took 4m13s and tests took 29.819s. Log `gpui-mermaid-structure-gesture-pinboard-list-verification.log`.
+
+Stale Structure rows remain visible and disabled. Pinboard List uses checked admission without capture or clipboard effects. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending.
+
+
+
 ## Structural Mermaid Inspector/Canvas split and Gesture Mouse Settings Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(mouse_settings) | test(gesture_query) | test(search_providers) | test(utility_host)'`

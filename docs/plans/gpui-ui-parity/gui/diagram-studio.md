@@ -216,3 +216,7 @@ Source/Preview splitter follows stock outer geometry and ratio. Native pointer r
 ## Structural Mermaid Inspector/Canvas split
 
 The structural-only split retains independent ratio and scroll and a 300px stacked canvas. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)
+
+## Diagram Structure lists
+
+Structure lists retain stale rows. Stale rows remain visible and disabled. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)

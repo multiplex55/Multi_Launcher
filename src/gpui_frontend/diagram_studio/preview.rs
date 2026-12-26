@@ -35,6 +35,8 @@ pub(super) struct RenderedFrame {
     rendered: Option<Arc<DiagramRenderOutput>>,
     stale: Option<String>,
     structural: Option<(Arc<DiagramScene>, CanvasMapping)>,
+    // The list must describe the same graph that produced the displayed frame.
+    structural_graph: Option<DiagramDocument>,
 }
 
 impl Request {
@@ -66,6 +68,7 @@ impl Request {
                 Ok(RenderedFrame {
                     display: display_raster(&frame.raster)?, rendered: None, stale: stale.clone(),
                     structural: Some((frame.scene, frame.mapping)),
+                    structural_graph: Some(graph.clone()),
                 })
             }
             PreviewInput::Source(source) => {
@@ -73,7 +76,7 @@ impl Request {
                     .map_err(|error| error.to_string())?;
                 let display = display_raster(&output.raster)?;
                 let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
-                Ok(RenderedFrame { display, rendered, stale: None, structural: None })
+                Ok(RenderedFrame { display, rendered, stale: None, structural: None, structural_graph: None })
             }
         }
     }
@@ -171,6 +174,10 @@ impl Preview {
         let (key, frame) = self.shown.as_ref()?;
         let (scene, mapping) = frame.structural.as_ref()?;
         Some((key, &frame.display, scene, *mapping))
+    }
+
+    pub(super) fn structural_graph(&self) -> Option<&DiagramDocument> {
+        self.shown.as_ref()?.1.structural_graph.as_ref()
     }
 
     pub(super) fn lifecycle(&self) -> u64 { self.lifecycle }
@@ -323,5 +330,29 @@ mod tests {
         assert!(reopened.error().is_some());
         assert!(reopened.accepted_image(&stale_key).is_none());
         assert_eq!(frame.image.as_bytes(0).unwrap(), moved.as_bytes(0).unwrap());
+    }
+
+    #[::core::prelude::v1::test]
+    fn structure_list_graph_tracks_the_displayed_frame_while_a_new_render_is_pending() {
+        let identity = RenderDocumentIdentity::fresh();
+        let mut session = DiagramSession::new();
+        session.replace_source("flowchart TD\nA[\"First\"] --> B\n").unwrap();
+        let first = session.current_graph().unwrap().clone();
+        let mut preview = Preview::default();
+        preview.request(Request::from_session(request(&identity, session.revision()).key, &session).unwrap());
+        let running = preview.start().unwrap();
+        let result = running.render();
+        preview.complete(running.key, result);
+        assert_eq!(preview.structural_graph(), Some(&first));
+
+        session.replace_source("flowchart TD\nC[\"Second\"] --> D\n").unwrap();
+        let second = session.current_graph().unwrap().clone();
+        assert_ne!(first, second);
+        preview.request(Request::from_session(request(&identity, session.revision()).key, &session).unwrap());
+        assert_eq!(preview.structural_graph(), Some(&first));
+        let running = preview.start().unwrap();
+        let result = running.render();
+        preview.complete(running.key, result);
+        assert_eq!(preview.structural_graph(), Some(&second));
     }
 }

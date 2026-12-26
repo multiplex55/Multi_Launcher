@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Diagram Structure lists and Gesture Pinboard List
+
+Diagram Structure lists and exact Gesture Pinboard List passed focused verification 384/384. Stale rows remain visible and disabled. No capture or clipboard effects were performed. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)
+
 ## Structural Mermaid Inspector/Canvas and Gesture Mouse Settings Open
 
 The Inspector/Canvas split applies to structural Mermaid only, with independent ratio and scroll and a 300px stacked canvas. Exact two-alias Mouse Settings Gesture Open retains the mouse draft and section. Focused verification passed 418/418. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)

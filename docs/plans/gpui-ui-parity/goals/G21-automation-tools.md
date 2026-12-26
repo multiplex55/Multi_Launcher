@@ -274,3 +274,7 @@ Exact Diagram Studio Gesture Open preserves the distinct Viewer origin. Native p
 ## Gesture Mouse Settings Open
 
 Exact two-alias Mouse Settings Open retains the mouse draft and section. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)
+
+## Gesture Pinboard List
+
+Exact Gesture Pinboard List uses checked admission. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)

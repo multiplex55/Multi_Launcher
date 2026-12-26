@@ -6,6 +6,76 @@ use multi_launcher::diagram::{
 };
 use std::collections::BTreeSet;
 use super::preview_camera::{NodeDragAnchor, PaintedMapping};
+use gpui_kit::base::Selectable as _;
+use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StructureKind { Nodes, Edges, Groups }
+
+impl StructureKind {
+    const ALL: [Self; 3] = [Self::Nodes, Self::Edges, Self::Groups];
+
+    fn title(self) -> &'static str {
+        match self { Self::Nodes => "Nodes", Self::Edges => "Edges", Self::Groups => "Groups" }
+    }
+
+    fn count(self, graph: &DiagramDocument) -> usize {
+        match self { Self::Nodes => graph.nodes.len(), Self::Edges => graph.edges.len(), Self::Groups => graph.groups.len() }
+    }
+
+    fn rows(self, graph: &DiagramDocument) -> Vec<(GraphElement, String)> {
+        match self {
+            Self::Nodes => graph.nodes.iter().map(|node| (GraphElement::Node(node.id.clone()),
+                format!("{}  {}", node.id, node.label.replace('\n', " ")))).collect(),
+            Self::Edges => graph.edges.iter().map(|edge| (GraphElement::Edge(edge.id),
+                format!("{} → {}  {}", edge.from, edge.to, edge.label.as_deref().unwrap_or("(unlabeled)")))).collect(),
+            Self::Groups => graph.groups.iter().map(|group| (GraphElement::Group(group.id.clone()),
+                format!("{}  {}", group.id, group.label))).collect(),
+        }
+    }
+}
+
+/// Stock collapsing headers retain their state for each title/count combination.
+#[derive(Default)]
+pub(super) struct StructureLists {
+    expanded: BTreeSet<(StructureKind, usize)>,
+}
+
+impl StructureLists {
+    fn open(&self, kind: StructureKind, count: usize) -> bool { self.expanded.contains(&(kind, count)) }
+
+    fn toggle(&mut self, kind: StructureKind, count: usize) {
+        if !self.expanded.remove(&(kind, count)) { self.expanded.insert((kind, count)); }
+    }
+}
+
+#[derive(Clone)]
+struct StructureDisplayReceipt {
+    mount: utility_mount::MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    identity: RenderDocumentIdentity,
+    mode: ViewMode,
+    key: PreviewKey,
+    lifecycle: u64,
+    graph: Option<GraphReceipt>,
+}
+
+impl StructureDisplayReceipt {
+    fn current(&self, studio: &DiagramStudio, window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
+        self.mount.is_current() && self.mount.matches(&studio.mount) && self.host == studio.host.window_id()
+            && self.host == window.window_handle().window_id() && self.native == studio.native
+            && self.identity == studio.identity && self.mode == studio.mode && !studio.mode.is_source()
+            && studio.preview.lifecycle() == self.lifecycle
+            && studio.preview.structural_view().is_some_and(|(key, _, _, _)| *key == self.key)
+            && !studio.busy() && !studio.pending() && !studio.source_split_active()
+            && !studio.editor_camera.structural_capture_active() && !studio.inline_label_active()
+            && !studio.visual.connector_tool_active() && !studio.visual.template_interaction_blocked()
+            && !window.has_active_prompt() && studio.input_owner_current(window, cx)
+            && !studio.source.read(cx).has_active_composition()
+            && studio.mermaid_graph_rehost_ready(cx) && studio.mermaid_colors_rehost_ready(cx)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct GraphPanel {
@@ -459,6 +529,70 @@ enum GraphChoice {
 }
 
 impl DiagramStudio {
+    pub(super) fn mermaid_structure_panel(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
+        let mut panel = div().flex().flex_col().gap_1().min_w_0()
+            .child(Label::new("Structure"))
+            .child(Label::new("Click list entries or nodes to inspect them.").whitespace_normal());
+        let (Some((key, _, _, _)), Some(graph)) = (self.preview.structural_view(), self.preview.structural_graph()) else {
+            return panel.child(Label::new("No valid graph preview."));
+        };
+        let current = self.native_graph().filter(|(revision, _)| {
+            canvas_frame_is_current(self.mermaid_preview_key(*revision).as_ref(), key)
+        }).map(|(revision, _)| self.graph_receipt(revision));
+        let receipt = StructureDisplayReceipt {
+            mount: self.mount.clone(), host: self.host.window_id(), native: self.native, identity: self.identity.clone(),
+            mode: self.mode, key: key.clone(), lifecycle: self.preview.lifecycle(), graph: current,
+        };
+        let blocked = locked || self.source.read(cx).has_active_composition() || !self.mermaid_graph_rehost_ready(cx)
+            || !self.mermaid_colors_rehost_ready(cx) || self.source_split_active() || self.editor_camera.structural_capture_active();
+        for kind in StructureKind::ALL {
+            let count = kind.count(graph);
+            let open = self.structure_lists.open(kind, count);
+            let header = receipt.clone();
+            let title = format!("{} ({count})", kind.title());
+            panel = panel.child(Button::new(format!("diagram-mermaid-structure-{kind:?}-{count}"))
+                .small().ghost().label(format!("{} {title}", if open { "▾" } else { "▸" }))
+                .accessibility_label(format!("{} {title}", if open { "Collapse" } else { "Expand" }))
+                .disabled(blocked).on_click(cx.listener(move |studio, _, window, cx| {
+                    if !header.current(studio, window, cx) { return; }
+                    studio.structure_lists.toggle(kind, count);
+                    cx.notify();
+                })));
+            if !open { continue; }
+            for (element, label) in kind.rows(graph) {
+                let selected = match &element {
+                    GraphElement::Node(id) => self.mermaid_graph.selection.nodes.contains(id),
+                    _ => self.mermaid_graph.selection.primary.as_ref() == Some(&element),
+                };
+                let row = receipt.clone();
+                let id = format!("diagram-mermaid-structure-row-{}", element.label());
+                let accessible = format!("{} · {label}", element.label());
+                panel = panel.child(Button::new(id).small().ghost().label(label).accessibility_label(accessible)
+                    .selected(selected).disabled(blocked || receipt.graph.is_none())
+                    .on_click(cx.listener(move |studio, event: &gpui::ClickEvent, window, cx| {
+                        let modifiers = event.modifiers();
+                        let extend = modifiers.shift || if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control };
+                        studio.pick_mermaid_structure(&row, element.clone(), extend, window, cx);
+                    })));
+            }
+        }
+        panel
+    }
+
+    fn pick_mermaid_structure(&mut self, receipt: &StructureDisplayReceipt, element: GraphElement, extend: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !receipt.current(self, window, cx) { return; }
+        let Some(graph_receipt) = &receipt.graph else { return; };
+        if !graph_receipt.current(self, window, cx)
+            || !canvas_frame_is_current(self.mermaid_preview_key(graph_receipt.revision).as_ref(), &receipt.key)
+            || !self.native_graph().is_some_and(|(_, graph)| element.exists(graph))
+        { return; }
+        let mut next = self.mermaid_graph.selection.clone();
+        next.pick(Some(element), extend);
+        self.set_mermaid_selection(next, window, cx);
+    }
+
     pub(super) fn graph_receipt(&self, revision: u64) -> GraphReceipt {
         GraphReceipt {
             mount: self.mount.clone(), native: self.native, host: self.host.window_id(),
@@ -982,10 +1116,64 @@ mod tests {
         NodeShape, NodeValues, default_edge_operation, direction_operation, edge_operations, new_group_operation,
         next_mermaid_node, node_placement_center, graph_hit_test, canvas_frame_is_current, same_canvas_target,
         project_graph_drag, node_move_operation, DragFrame, GraphSelection, GraphShortcut, NudgeContinuation,
-        PaintedMapping, PreviewKey, gpui, px,
+        PaintedMapping, PreviewKey, StructureKind, StructureLists, gpui, px,
     };
     use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, moved_positions, parse_mermaid};
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn structure_rows_keep_graph_order_ids_and_stock_labels() {
+        let mut graph = parse_mermaid("flowchart TD\nsubgraph G[\"Group\"]\nB --> A\nB --> A\nend\nC\n").unwrap();
+        graph.nodes[0].label = "first\nsecond".into();
+        graph.edges[1].label = Some("route".into());
+        let nodes = StructureKind::Nodes.rows(&graph);
+        assert_eq!(nodes[0], (GraphElement::Node(graph.nodes[0].id.clone()),
+            format!("{}  first second", graph.nodes[0].id)));
+        assert_eq!(nodes.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            graph.nodes.iter().map(|node| GraphElement::Node(node.id.clone())).collect::<Vec<_>>());
+        let edges = StructureKind::Edges.rows(&graph);
+        assert_ne!(edges[0].0, edges[1].0);
+        assert_eq!(edges[0], (GraphElement::Edge(graph.edges[0].id),
+            format!("{} → {}  (unlabeled)", graph.edges[0].from, graph.edges[0].to)));
+        assert_eq!(edges[1], (GraphElement::Edge(graph.edges[1].id),
+            format!("{} → {}  route", graph.edges[1].from, graph.edges[1].to)));
+        assert_eq!(StructureKind::Groups.rows(&graph)[0], (GraphElement::Group(graph.groups[0].id.clone()),
+            format!("{}  {}", graph.groups[0].id, graph.groups[0].label)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn structure_headers_keep_independent_count_keyed_state() {
+        let mut lists = StructureLists::default();
+        assert!(!lists.open(StructureKind::Nodes, 2));
+        lists.toggle(StructureKind::Nodes, 2);
+        assert!(lists.open(StructureKind::Nodes, 2));
+        assert!(!lists.open(StructureKind::Nodes, 3));
+        assert!(!lists.open(StructureKind::Edges, 2));
+        lists.toggle(StructureKind::Edges, 2);
+        lists.toggle(StructureKind::Nodes, 2);
+        assert!(!lists.open(StructureKind::Nodes, 2));
+        assert!(lists.open(StructureKind::Edges, 2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn structure_picks_toggle_nodes_and_clear_them_for_exact_edges_and_groups() {
+        let graph = parse_mermaid("flowchart TD\nsubgraph G[\"Group\"]\nB --> A\nB --> A\nend\n").unwrap();
+        let mut selection = GraphSelection::default();
+        let first = GraphElement::Node(graph.nodes[0].id.clone());
+        let second = GraphElement::Node(graph.nodes[1].id.clone());
+        selection.pick(Some(first.clone()), false);
+        selection.pick(Some(second.clone()), true);
+        assert_eq!(selection.nodes.len(), 2);
+        selection.pick(Some(second), true);
+        assert_eq!(selection.primary, Some(first));
+        assert_eq!(selection.nodes.len(), 1);
+        selection.pick(Some(GraphElement::Edge(graph.edges[1].id)), true);
+        assert!(selection.nodes.is_empty());
+        assert_eq!(selection.primary, Some(GraphElement::Edge(graph.edges[1].id)));
+        selection.pick(Some(GraphElement::Group(graph.groups[0].id.clone())), true);
+        assert!(selection.nodes.is_empty());
+        assert_eq!(selection.primary, Some(GraphElement::Group(graph.groups[0].id.clone())));
+    }
 
     #[test]
     fn mermaid_nudge_uses_graph_order_and_one_atomic_move() {

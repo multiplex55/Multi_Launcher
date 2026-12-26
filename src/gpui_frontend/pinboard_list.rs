@@ -24,6 +24,81 @@ const EMPTY_MESSAGE: &str = "No screenshot pins are open.";
 const KEYBOARD_HINT: &str =
     "Tab or Shift+Tab moves between controls; Space or Enter activates a focused control.";
 
+fn gesture_pinboard_list_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    effective.eq_ignore_ascii_case("pinboard list")
+        && results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+            && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "pinboard")
+            && row.action.action == "pinboard:list" && row.action.args.is_none()
+            && current_provider(&effective, &row.action, enabled, caps)
+            && multi_launcher::common::query::action_matches_filters(
+                &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+fn gesture_pinboard_dock_matches(view: Option<MountIdentity>, dock: Option<MountIdentity>, owner_current: bool) -> bool {
+    view == dock && owner_current
+}
+
+impl RootWindow {
+    pub(super) fn gesture_pinboard_list_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "pinboard")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_pinboard_list_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_pinboard_list(&mut self, receipt: gesture_query::GesturePinboardListReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.current(self, cx) || !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+
+        // A live list must own the exact dock mount. A retired list may be
+        // replaced by the ordinary opener only when its dock is unmounted.
+        let existing = self.pinboard_list_view.as_ref().filter(|view| {
+            let state = view.read(cx);
+            state.is_current(state.mount)
+        });
+        let mount = existing.map(|view| view.read(cx).mount);
+        let owner_current = existing.is_none_or(|view| {
+            let state = view.read(cx);
+            state.pinboard.entity_id() == self.pinboard.entity_id()
+                && state.owner.upgrade().is_some_and(|owner| owner.entity_id() == cx.entity().entity_id())
+        });
+        if !gesture_pinboard_dock_matches(mount, self.floating_workspace.mounted_identity(KEY), owner_current) { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        let claimed = self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+            receipt.claim_admitted(&self.root_visibility))).flatten();
+        if claimed != Some(true) { return; }
+        if let Err(error) = self.open_pinboard_list(window, cx) {
+            tracing::debug!(%error, "Gesture Screenshot Pins list could not be opened");
+            return;
+        }
+        let Some(view) = self.pinboard_list_view.clone() else { return; };
+        let mount = view.read(cx).mount;
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let Some(root) = root.upgrade() else { return; };
+            if !receipt.current(root.read(app), app) || !window.is_window_active() || window.has_active_dialog(app)
+                || window.has_active_prompt() || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) { return; }
+            let root = root.read(app);
+            if !root.pinboard_list_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                || !root.floating_workspace_mount_is_current(KEY, mount, app) { return; }
+            let focused = root.floating_workspace.focused_window() == Some(KEY) && view.read(app).owns_focus(window, app);
+            if !focused { tracing::debug!("Gesture Screenshot Pins list focus did not settle"); }
+        });
+    }
+}
+
 /// Accept only installed actions emitted by the stock `pinboard` provider
 /// for this current query and capability profile.
 pub(super) fn current_provider(
@@ -544,4 +619,61 @@ pub(super) fn handle_escape(
         close_attached(root, view, mount, window, cx);
     }
     true
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn gesture_pinboard_list_requires_exact_stock_rank_zero_and_capability() {
+        for query in ["pinboard list", "  Pinboard  List\t", "kind:pinboard pinboard list"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: StaticPinboard.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("pinboard".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_pinboard_list_row_current(&results, query, &row, 7, None, None));
+            assert!(!gesture_pinboard_list_row_current(&results, query, &row, 6, None, None));
+            assert!(!gesture_pinboard_list_row_current(&results, query, &row, 7, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("pinboard".into(), Vec::new())]);
+            assert!(!gesture_pinboard_list_row_current(&results, query, &row, 7, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_pinboard_list_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_pinboard_list_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_pinboard_list_row_current(&results, query, &forged, 7, None, None));
+            results.actions = vec![forged, row.clone()];
+            assert!(!gesture_pinboard_list_row_current(&results, query, &row, 7, None, None));
+        }
+        let row = LauncherSearchResult { action: StaticPinboard.search("pinboard list").remove(0),
+            origin: LauncherResultOrigin::Provider("pinboard".into()), display_label: None, hide_description: false };
+        for query in ["pinboard", "pinboard capture", "pinboard live", "pinboard list now", "!kind:pinboard pinboard list"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions.push(row.clone());
+            assert!(!gesture_pinboard_list_row_current(&results, query, &row, 7, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_pinboard_requires_matching_dock_and_owner() {
+        let first = MountIdentity { generation: 1, session_epoch: 2 };
+        let second = MountIdentity { generation: 2, session_epoch: 2 };
+        assert!(gesture_pinboard_dock_matches(None, None, true));
+        assert!(gesture_pinboard_dock_matches(Some(first), Some(first), true));
+        assert!(!gesture_pinboard_dock_matches(Some(first), Some(second), true));
+        assert!(!gesture_pinboard_dock_matches(Some(first), None, true));
+        assert!(!gesture_pinboard_dock_matches(None, Some(first), true));
+        assert!(!gesture_pinboard_dock_matches(Some(first), Some(first), false));
+    }
 }

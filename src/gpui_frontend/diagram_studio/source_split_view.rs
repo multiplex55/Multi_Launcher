@@ -203,9 +203,7 @@ impl DiagramStudio {
     {
         let panes = match layout { Layout::Wide(panes) => Some(panes), Layout::Stacked => None };
         let mut inspector = div().id("diagram-mermaid-inspector").flex().flex_col().gap_1().min_w_0()
-            .overflow_y_scroll().child(Label::new("Structure"))
-            .child(Label::new("Click a node, edge, or group on the canvas to inspect it.").whitespace_normal())
-            .when(self.native_graph().is_none(), |panel| panel.child(Label::new("No valid graph preview.")))
+            .overflow_y_scroll().child(self.mermaid_structure_panel(locked, cx))
             .child(Label::new("Properties"));
         if let Some(properties) = self.mermaid_graph_panel(locked, cx) {
             inspector = inspector.child(properties);
