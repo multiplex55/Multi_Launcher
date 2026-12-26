@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Bare Tmp Gesture Open
+
+Exact bare Tmp Gesture Open retains the distinct form and draft. No file write is requested. Focused verification passed 73/73. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#bare-tmp-gesture-open)
+
 ## Exact Timer/Alarm Guided Gesture Open
 
 Exact bare Timer/Alarm Guided Open uses a strict receipt and opens the existing dialog without scheduling. Focused verification passed 103/103 after rollback and geometry corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)

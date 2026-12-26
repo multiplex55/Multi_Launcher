@@ -69,3 +69,7 @@ All six Modify sections, history, snippets, prompts, temporary-file content, spe
 # Clipboard Modify layout checkpoint
 
 Layout preferences preserve stock bounds, sparse settings and retained geometry. Native clipboard and visual replay remain pending. [Verification](../VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
+
+## Bare Tmp Gesture Open
+
+Exact bare Tmp Gesture Open retains the distinct form and draft without a file write. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bare-tmp-gesture-open)

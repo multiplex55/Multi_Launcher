@@ -165,6 +165,7 @@ enum FirstRoute {
     Media(multi_launcher::commands::MediaCommand, ProviderSettingsWitness),
     TaskManager(ProviderSettingsWitness),
     Tempfile(multi_launcher::commands::StorageCommand, ProviderSettingsWitness),
+    TempfileOpen(ProviderSettingsWitness),
     Stopwatch(super::stopwatch_search::SearchRow, ProviderSettingsWitness),
     Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     UnitConvert(String, ProviderSettingsWitness),
@@ -965,6 +966,35 @@ impl GesturePinboardListReceipt {
         { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
             && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
             && root.gesture_pinboard_list_current(&self.query, &self.row, self.generation, cx) }
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+    }
+    // Called while the restart and visibility owners hold their claim locks.
+    pub(super) fn claim_admitted(&self, visibility: &RootVisibility) -> bool {
+        self.identity_current() && visibility.is_current(self.revision, true)
+            && self.claim.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTempfileOpenReceipt {
+    request: Request, turn: invocation::Turn, generation: u64, activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>, activation_signal: Arc<AtomicU64>, settings: ProviderSettingsWitness,
+    query: String, row: LauncherSearchResult, revision: u64, claim: Arc<AtomicBool>,
+}
+
+impl GestureTempfileOpenReceipt {
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+            && root.gesture_tempfile_dialog_current(&self.query, &self.row, self.generation, cx) }
         #[cfg(not(windows))]
         { let _ = (root, cx); false }
     }
@@ -2269,6 +2299,11 @@ impl RootWindow {
                 return Some((row, FirstRoute::TaskManager(settings)));
             }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "tempfile") {
+                if self.gesture_tempfile_dialog_current(&execution.query, &row, self.launcher_results.generation, cx) {
+                    let signal = self.favorite_effect_settings_epoch.clone();
+                    let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                    return Some((row, FirstRoute::TempfileOpen(settings)));
+                }
                 let command = self.gesture_tempfile_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
@@ -2677,6 +2712,15 @@ impl RootWindow {
                     generation_signal: self.launcher_results.generation_signal.clone(),
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() });
                 self.start_gesture_task_manager(row.action, query, receipt, window, cx);
+            }
+            FirstRoute::TempfileOpen(settings) => {
+                if !settings.current() || !self.gesture_tempfile_dialog_current(&query, &row, generation, cx) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureTempfileOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row, revision: accepted_revision,
+                    claim: Arc::new(AtomicBool::new(false)) };
+                self.open_gesture_tempfile(receipt, window, cx);
             }
             FirstRoute::Tempfile(command, settings) => {
                 if !settings.current() || self.external_launch.operation_pending()
@@ -3122,7 +3166,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::ClipboardHistoryOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::DateStudio(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
-                    | FirstRoute::TimerGuided(..) | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::TaskManager(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
+                    | FirstRoute::TimerGuided(..) | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::TaskManager(..) | FirstRoute::Tempfile(..) | FirstRoute::TempfileOpen(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {

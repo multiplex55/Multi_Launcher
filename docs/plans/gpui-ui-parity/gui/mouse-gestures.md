@@ -234,3 +234,7 @@ Explicit note reload and notes reload use the existing worker and a single epoch
 ## Timer/Alarm Guided Gesture Open
 
 Exact bare Timer/Alarm Guided Open uses a strict receipt to open the existing dialog without scheduling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)
+
+## Gesture Tmp Open
+
+Exact bare Tmp Gesture Open retains the distinct form and draft without a file write. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bare-tmp-gesture-open)

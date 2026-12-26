@@ -14,6 +14,28 @@ pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&Ha
         && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::TempfileDialog)))
 }
 
+fn gesture_dialog_row_current(results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters, split_action_filters};
+    let (effective, filters) = split_action_filters(query);
+    effective.trim().eq_ignore_ascii_case("tmp")
+        && results.resolve_result(generation, 0, query).is_some_and(|first| first == *row
+            && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "tempfile")
+            && action_matches_filters(&ActionFilterMetadata::from_action(&first.action), &filters)
+            && current_provider(&effective, &first.action, enabled, caps))
+}
+
+impl RootWindow {
+    pub(super) fn gesture_tempfile_dialog_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "tempfile")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_dialog_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
 #[derive(Clone)]
 enum SearchReceipt { Bare(String, u64), List(String, u64) }
 fn same_search(issued: Option<&SearchReceipt>, query: &str, generation: u64, list_revision: u64) -> bool {
@@ -296,6 +318,63 @@ impl Render for TempfileView {
 }
 
 impl RootWindow {
+    fn gesture_tempfile_dock_mount(&self, host: WindowId, owner: gpui::EntityId, cx: &App)
+        -> Option<Option<floating_workspace::MountIdentity>> {
+        let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+        let mount = match self.tempfile_view.as_ref() {
+            Some(view) => {
+                let view = view.read(cx);
+                if view.pending || !view.root.upgrade().is_some_and(|root| root.entity_id() == owner) { return None; }
+                if view.open {
+                    let mount = view.floating_mount_identity();
+                    if view.host.window_id() != host || !view.floating_mount_is_current(mount) { return None; }
+                    Some(mount)
+                } else { None }
+            }
+            None => None,
+        };
+        (self.floating_workspace.mounted_identity(key) == mount).then_some(mount)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_tempfile(&mut self, receipt: gesture_query::GestureTempfileOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(native), Some(focus)) = (self.native_window, window.focused(cx)) else { return; };
+        let owner = cx.entity().entity_id();
+        let host = window.window_handle().window_id();
+        if !receipt.current(self, cx) || !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|root| root.window_id() != host)
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || self.gesture_tempfile_dock_mount(host, owner, cx).is_none() { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        let claimed = self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+            receipt.claim_admitted(&self.root_visibility))).flatten();
+        if claimed != Some(true) { return; }
+        // Open retains an existing live form. Saving remains an explicit action.
+        self.open_tempfile(window, cx);
+        let Some(mount) = self.gesture_tempfile_dock_mount(host, owner, cx).flatten() else { return; };
+        let Some(view) = self.tempfile_view.clone() else { return; };
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let Some(root) = root.upgrade() else { return; };
+            if !receipt.current(root.read(app), app) || !window.is_window_active() || window.has_active_dialog(app)
+                || window.has_active_prompt() || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) { return; }
+            let root = root.read(app);
+            if root.root_menu_or_dialog_open(&window.context_stack()) { return; }
+            let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+            if root.gesture_tempfile_dock_mount(host, owner, app) != Some(Some(mount))
+                || !root.tempfile_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                || !root.floating_workspace_mount_is_current(key, mount, app) { return; }
+            if root.floating_workspace.focused_window() != Some(key) || !view.read(app).owns_floating_focus(window, app) {
+                tracing::debug!("Gesture Create Temp File focus did not settle");
+            }
+        });
+    }
+
     pub(super) fn open_tempfile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active() { return; }
         if let Some(view) = self.tempfile_view.as_ref().filter(|view| view.read(cx).open) {
@@ -439,6 +518,36 @@ pub(super) fn render_current_floating_frame(
 #[cfg(test)]
 mod tests {
     use super::{same_search, refresh_current_list, SearchReceipt};
+
+    #[::core::prelude::v1::test]
+    fn gesture_dialog_requires_exact_filtered_first_stock_row() {
+        use super::{gesture_dialog_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use std::collections::{HashMap, HashSet};
+        let action = super::search_providers::tempfile_rows("tmp", None, None).remove(0);
+        let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("tempfile".into()),
+            display_label: None, hide_description: false };
+        for query in ["tmp", "TmP kind:tempfile", "tmp id:tempfile:dialog"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into(); results.generation = 7; results.actions = vec![row.clone()];
+            assert!(gesture_dialog_row_current(&results, query, &row, 7, None, None));
+            assert!(!gesture_dialog_row_current(&results, query, &row, 6, None, None));
+            assert!(!gesture_dialog_row_current(&results, query, &row, 7, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("tempfile".into(), Vec::new())]);
+            assert!(!gesture_dialog_row_current(&results, query, &row, 7, None, Some(&caps)));
+            let mut forged = row.clone(); forged.action.label.push('!');
+            results.actions = vec![forged.clone()];
+            assert!(!gesture_dialog_row_current(&results, query, &forged, 7, None, None));
+            forged = row.clone(); forged.origin = LauncherResultOrigin::Saved;
+            results.actions = vec![forged.clone(), row.clone()];
+            assert!(!gesture_dialog_row_current(&results, query, &row, 7, None, None));
+            assert!(!gesture_dialog_row_current(&results, query, &forged, 7, None, None));
+        }
+        for query in ["tmp new", "tmp open", "tmp list", "tmp clear", "tmp !id:tempfile:dialog"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into(); results.generation = 7; results.actions = vec![row.clone()];
+            assert!(!gesture_dialog_row_current(&results, query, &row, 7, None, None));
+        }
+    }
     #[test]
     fn success_receipt_never_refreshes_a_later_query_or_generation() {
         let issued = SearchReceipt::Bare("tmp".to_owned(), 12);

@@ -1,5 +1,15 @@
 # Validation log
 
+## Bare Tmp Gesture Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(tempfile_view) | test(tempfile_search) | test(gesture_query) | test(search_providers)'`
+
+Elevated run `62b3807f-1a2a-48e0-a8ac-e0594dae08e1` passed 73/73, with 12428 skipped, exit 0. Build took 3m35s and tests took 4.487s. Log `gpui-gesture-tempfile-form-open-verification.log`.
+
+Exact bare Tmp Gesture Open retains the distinct form and draft without a file write. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Exact Timer/Alarm Guided Gesture Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(timer_view) | test(timer_search) | test(gesture_query) | test(utility_host) | test(plugins::timer)'`
