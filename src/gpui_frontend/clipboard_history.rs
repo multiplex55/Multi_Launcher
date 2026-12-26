@@ -23,6 +23,68 @@ pub(super) fn current_provider(
         && multi_launcher::settings::provider_search_capability_enabled(caps, "clipboard")
         && multi_launcher::plugins::clipboard::bare_history_opener(query).as_ref() == Some(action)
 }
+
+fn gesture_history_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    results.resolve_result(generation, 0, query).is_some_and(|row| {
+        matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard")
+            && row == *expected && current_provider(&effective, &row.action, enabled, caps)
+            && multi_launcher::common::query::action_matches_filters(
+                &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters)
+    })
+}
+
+struct GestureHistoryOpen {
+    receipt: gesture_query::GestureClipboardReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    query: String,
+    row: LauncherSearchResult,
+}
+
+impl GestureHistoryOpen {
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.receipt.matches(&self.query, &self.row.action) && root.native_window == Some(self.source.native)
+            && !root.restart_admission.is_fenced()
+            && root.root_visibility.is_current(self.source.revision, true)
+            && root.gesture_clipboard_history_current(&self.query, &self.row, root.launcher_results.generation, cx)
+            && {
+                #[cfg(windows)]
+                { !root.root_visibility.has_current_visibility_request() }
+                #[cfg(not(windows))]
+                { false }
+            }
+    }
+}
+
+struct ProvisionalHistoryOpen {
+    owner: EntityId,
+    previous: Option<Entity<ClipboardHistory>>,
+    mount: utility_mount::MountReceipt,
+}
+
+fn history_restore_current<T: PartialEq>(owner: T, current: Option<T>, popup: bool, retired: bool) -> bool {
+    current == Some(owner) && !popup && retired
+}
+
+fn history_popup_window_allowed(mounted: bool, native: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && !modal && !prompt && !menu
+}
+
+fn history_popup_window_current(view: &ClipboardHistory, mount: &utility_mount::MountReceipt,
+    target: NativeWindow, window: &mut Window, cx: &mut Context<ClipboardHistory>) -> bool {
+    let contexts = window.context_stack();
+    history_popup_window_allowed(
+        mount.is_current() && mount.matches(&view.receipt) && !view.rehosting && !view.busy
+            && view.is_mounted_in(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(target),
+        window.has_active_dialog(cx), window.has_active_prompt(),
+        context_stack_has_primary(&contexts, "PopupMenu") || context_stack_has_primary(&contexts, "Dialog")
+            || context_stack_has_primary(&contexts, "AlertDialog"),
+    )
+}
 fn close_key(key: &str, modifiers: Modifiers) -> bool {
     (key == "escape" && modifiers == Modifiers::default())
         || (key == "w"
@@ -154,6 +216,8 @@ pub(super) struct ClipboardHistory {
     effect_epoch: Arc<AtomicU64>,
     pub(super) admission: Arc<RestartAdmission>,
     visibility: RootVisibility,
+    gesture_open: Option<GestureHistoryOpen>,
+    provisional_open: Option<ProvisionalHistoryOpen>,
 }
 impl ClipboardHistory {
     fn new(
@@ -206,6 +270,8 @@ impl ClipboardHistory {
             effect_epoch: Arc::new(AtomicU64::new(0)),
             admission,
             visibility,
+            gesture_open: None,
+            provisional_open: None,
         }
     }
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
@@ -224,6 +290,8 @@ impl ClipboardHistory {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.receipt));
         let draft = self
             .editor
             .as_ref()
@@ -233,6 +301,7 @@ impl ClipboardHistory {
             self.preserve_unreadable = self.version.map(|version| (version, self.rows.clone()));
         }
         self.receipt = self.owner.attach();
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.receipt.clone(); }
         self.jump.rehost();
         self.host = host;
         self.native = native;
@@ -260,6 +329,15 @@ impl ClipboardHistory {
         self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
     }
     pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_open.is_some() {
+            if self.rehosting || !self.popout || !window.is_window_active() || window.has_active_dialog(cx)
+                || window.has_active_prompt() || checked_native_window(window).ok().flatten() != self.native
+                || self.native.is_none_or(|native| current_foreground_identity() != Some(native.identity))
+                || !self.root.upgrade().is_some_and(|root| self.gesture_open_current(root.read(cx), cx)) { return; }
+            self.gesture_open = None;
+            self.provisional_open = None;
+            self.refresh(cx);
+        }
         if self.rehosting {
             self.focus.focus(window, cx);
             return;
@@ -321,6 +399,8 @@ impl ClipboardHistory {
         cx.notify();
     }
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        if self.provisional_open.is_some() { self.rollback_gesture_open(cx); return; }
+        self.gesture_open = None;
         self.return_jump_keys(cx);
         self.open = false;
         self.owner.retire();
@@ -330,6 +410,48 @@ impl ClipboardHistory {
         self.edit = None;
         self.decision = None;
         self.loading = false;
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.receipt)
+                && root.clipboard_history.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value && !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
+    }
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.receipt) { return; }
+        self.shutdown(cx);
+        let retired = self.receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.clipboard_history.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.receipt)
+                });
+                if !history_restore_current(open.owner, root.clipboard_history.as_ref().map(|view| view.entity_id()),
+                    root.clipboard_popup.is_some(), owns) { return; }
+                root.clipboard_history = open.previous;
+                cx.notify();
+            });
+        }).detach();
     }
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open {
@@ -1206,6 +1328,138 @@ impl Render for ClipboardHistory {
     }
 }
 impl RootWindow {
+    pub(super) fn gesture_clipboard_history_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "clipboard")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_history_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_clipboard_history(&mut self, row: LauncherSearchResult, query: String,
+        receipt: gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.matches(&query, &row.action) || !self.gesture_clipboard_history_current(&query, &row, self.launcher_results.generation, cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !self.root_visibility.is_current_visible_revision(revision, native) || self.restart_admission.is_fenced() { return; }
+        let existing = self.clipboard_history.clone();
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(), revision };
+        if let Some(popup) = &self.clipboard_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || state.busy || !state.is_mounted_in(popup.window.window_id(), true)
+                || !checked_hash_popup_visible(target) { return; }
+            let mount = state.receipt.clone();
+            let activation = state.activation_revision.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                history_popup_window_current(view, &mount, target, window, cx)
+            }).unwrap_or(false);
+            // Reading the retained target can dispatch through its window owner.
+            // Recheck the original source after that read and again at native entry.
+            if !target_current || !receipt.matches(&query, &row.action)
+                || !self.gesture_clipboard_history_current(&query, &row, self.launcher_results.generation, cx)
+                || !self.clipboard_history.as_ref().is_some_and(|live| live.entity_id() == view.entity_id())
+                || !self.clipboard_popup.as_ref().is_some_and(|live| live.window.window_id() == popup_window.window_id() && live.native == Some(target))
+                || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt()
+                || self.root_menu_or_dialog_open(&window.context_stack()) || !focus.is_focused(window)
+                || !self.external_owner_is_current(Some(&focus), window, cx)
+                || !self.root_visibility.is_current_visible_revision(revision, native) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| receipt.claim()) != Some(true) { return; }
+            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            // Dialog ownership requires a mutable GPUI window and app. Read it
+            // on the UI thread immediately before the synchronous native call.
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            if !source_dialog_clear { return; }
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity),
+                &|| mount.is_current() && receipt.current() && !self.root_visibility.has_current_visibility_request()
+                    && self.root_visibility.is_current_visible_revision(revision, native)
+                    && self.gesture_clipboard_history_current(&query, &row, self.launcher_results.generation, app)
+                    && self.clipboard_history.as_ref().is_some_and(|live| live.entity_id() == view.entity_id())
+                    && self.clipboard_popup.as_ref().is_some_and(|live| live.window.window_id() == popup_window.window_id() && live.native == Some(target))
+                    && self.root_window.is_some_and(|host| host.window_id() == source_window.window_handle().window_id())
+                    && self.native_window == Some(native) && checked_native_window(source_window).ok().flatten() == Some(native)
+                    && source_dialog_clear && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack())
+                    && focus.is_focused(source_window) && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.matches(&query, &row.action)
+                    && root.clipboard_history_source_retained(&source, cx)
+                    && root.gesture_clipboard_history_current(&query, &row, root.launcher_results.generation, cx)
+                    && root.clipboard_history.as_ref().is_some_and(|live| live.entity_id() == view.entity_id())
+                    && root.clipboard_popup.as_ref().is_some_and(|live| live.window.window_id() == popup_window.window_id() && live.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
+                    || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if history_popup_window_current(view, &mount, target, window, cx)
+                        && window.is_window_active() && current_foreground_identity() == Some(target.identity) {
+                        view.focus_editor(window, cx);
+                    }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.busy || view.provisional_open.is_some()
+                || (view.open && !view.is_mounted_in(window.window_handle().window_id(), false))
+        }) { return; }
+        if self.root_visibility.claim_without_visibility_request(|| receipt.claim()) != Some(true) { return; }
+        let was_open = existing.as_ref().is_some_and(|view| view.read(cx).open);
+        if was_open && let Some(view) = existing.as_ref() {
+            view.update(cx, |view, cx| view.focus_editor(window, cx));
+            panel_stack::ensure(&mut self.panel_stack, Panel::ClipboardDialog);
+            self.scroll_to_clipboard(window.window_handle().window_id(), cx);
+            cx.notify();
+            return;
+        }
+        let popout = !was_open && multi_launcher::settings::UtilityToolKey::parse("clipboard-history").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if !popout {
+            self.open_clipboard_history(window, cx);
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let path = self.app_data_root.path().join(multi_launcher::plugins::clipboard::CLIPBOARD_FILE);
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        let visibility = self.root_visibility.clone();
+        let view = cx.new(|cx| ClipboardHistory::new(window, cx, root, path, admission, visibility,
+            source.host, Some(native), self.search_jump_mode.fresh()));
+        let mount = view.update(cx, |view, cx| {
+            view.open = true;
+            view.rehosting = true;
+            view.instance = view.instance.wrapping_add(1);
+            view.editor = Some(cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 14).placeholder("Clipboard entry")));
+            view.provisional_open = Some(ProvisionalHistoryOpen { owner: cx.entity().entity_id(), previous: existing, mount: view.receipt.clone() });
+            view.gesture_open = Some(GestureHistoryOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard, query, row });
+            view.receipt.clone()
+        });
+        self.clipboard_history = Some(view.clone());
+        self.start_hosted_rehost::<ClipboardHistory>(true, None, mount, None, Some(source), cx);
+        view.update(cx, |view, cx| { if !view.rehosting && !view.popout && view.provisional_open.is_some() { view.rollback_gesture_open(cx); } });
+        cx.notify();
+    }
+
     pub(super) fn open_clipboard_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || self
@@ -1611,6 +1865,72 @@ mod tests {
         ));
         let caps = HashMap::from([("clipboard".to_owned(), Vec::new())]);
         assert!(!current_provider("cb", &action, None, Some(&caps)));
+    }
+
+    #[test]
+    fn gesture_history_open_requires_exact_first_stock_row_and_routed_filters() {
+        use super::{gesture_history_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let action = multi_launcher::plugins::clipboard::bare_history_opener("cb").unwrap();
+        let row = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Provider("clipboard".into()),
+            display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        let query = "cb !id:unrelated";
+        results.query = query.into(); results.generation = 4; results.actions = vec![row.clone()];
+        assert!(gesture_history_row_current(&results, query, &row, 4, None, None));
+        assert!(!gesture_history_row_current(&results, query, &row, 3, None, None));
+        assert!(!gesture_history_row_current(&results, "cb", &row, 4, None, None));
+        assert!(!gesture_history_row_current(&results, query, &row, 4, Some(&HashSet::new()), None));
+        let caps = HashMap::from([("clipboard".into(), Vec::new())]);
+        assert!(!gesture_history_row_current(&results, query, &row, 4, None, Some(&caps)));
+        let mut other = row.clone(); other.origin = LauncherResultOrigin::Saved;
+        results.actions = vec![other, row.clone()];
+        assert!(!gesture_history_row_current(&results, query, &row, 4, None, None));
+        let mut forged = row.clone(); forged.action.label.push('!');
+        results.actions = vec![forged.clone()];
+        assert!(!gesture_history_row_current(&results, query, &forged, 4, None, None));
+        results.actions = vec![row.clone()];
+        let mut changed_display = row.clone(); changed_display.hide_description = !changed_display.hide_description;
+        assert!(!gesture_history_row_current(&results, query, &changed_display, 4, None, None));
+        results.query = "cb !id:clipboard:dialog".into();
+        assert!(!gesture_history_row_current(&results, "cb !id:clipboard:dialog", &row, 4, None, None));
+        for query in ["cb list", "cb 0", "cb rm 0", "cb copy 0"] {
+            results.query = query.into();
+            assert!(!gesture_history_row_current(&results, query, &row, 4, None, None));
+        }
+    }
+
+    #[test]
+    fn gesture_history_rollback_preserves_newer_or_live_mounts() {
+        use super::history_restore_current;
+        assert!(history_restore_current(1, Some(1), false, true));
+        assert!(!history_restore_current(1, Some(2), false, true));
+        assert!(!history_restore_current(1, Some(1), true, true));
+        assert!(!history_restore_current(1, Some(1), false, false));
+    }
+
+    #[test]
+    fn gesture_history_popup_requires_exact_mount_and_clear_target_before_activation() {
+        use super::{history_popup_window_allowed, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let issued = owner.attach();
+        let allowed = |mounted, native, modal, prompt, menu| history_popup_window_allowed(mounted, native, modal, prompt, menu);
+        assert!(allowed(issued.is_current() && issued.matches(&issued), true, false, false, false));
+        assert!(!allowed(true, false, false, false, false));
+        assert!(!allowed(true, true, true, false, false));
+        assert!(!allowed(true, true, false, true, false));
+        assert!(!allowed(true, true, false, false, true));
+        let replacement = owner.attach();
+        assert!(!allowed(issued.is_current() && issued.matches(&replacement), true, false, false, false));
+    }
+
+    #[test]
+    fn gesture_history_store_read_preserves_entries_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let bytes = b"[\"same\",\"same\",\"\\u732b\\ntext\"]";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load(&path).unwrap(), vec!["same", "same", "猫\ntext"]);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
     #[test]
     fn previews_are_stock_unicode_and_full_data_is_not_changed() {

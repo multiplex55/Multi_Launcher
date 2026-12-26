@@ -222,3 +222,7 @@ Gesture Media control checks the actual clip and 1x playback. Native, visual and
 ## Gesture Tempfile Create/Open
 
 Gesture Tempfile Create/Open checks raw and filtered effective queries and preserves created bytes. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-canvas-selection-and-gesture-tempfile-createopen)
+
+## Gesture Clipboard History Open
+
+Bare Gesture Clipboard History Open uses guarded native entry. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-node-drag-and-gesture-clipboard-history-open)

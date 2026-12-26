@@ -1,5 +1,6 @@
 use super::*;
 use multi_launcher::diagram::{CanvasMapping, DiagramScene, MAX_EXPORT_SIDE, ScenePoint, SceneRect, render_structural_mermaid_view};
+use super::mermaid_graph::{DragFrame, GraphDrag, GraphPress, project_graph_drag};
 
 const MIN_ZOOM: f64 = 0.025;
 const MAX_ZOOM: f64 = 8.;
@@ -33,6 +34,19 @@ impl PaintedMapping {
         }
     }
 
+    pub(super) fn screen_to_world(self, screen: ScenePoint) -> ScenePoint {
+        let viewport = self.raster.viewport;
+        self.raster.screen_to_world(ScenePoint {
+            x: viewport.min.x + (screen.x - self.image.min.x) * viewport.width() / self.image.width(),
+            y: viewport.min.y + (screen.y - self.image.min.y) * viewport.height() / self.image.height(),
+        })
+    }
+
+    fn image_bounds(self) -> gpui::Bounds<Pixels> {
+        gpui::Bounds::from_corners(gpui::point(px(self.image.min.x as f32), px(self.image.min.y as f32)),
+            gpui::point(px(self.image.max.x as f32), px(self.image.max.y as f32)))
+    }
+
     pub(super) fn contains(self, point: ScenePoint) -> bool {
         self.clip.contains_point(point)
     }
@@ -46,6 +60,23 @@ impl PaintedMapping {
         let max = ScenePoint { x: self.clip.max.x.min(self.image.max.x), y: self.clip.max.y.min(self.image.max.y) };
         if max.x <= min.x || max.y <= min.y { return None; }
         Some(gpui::Bounds::from_corners(gpui::point(px(min.x as f32), px(min.y as f32)), gpui::point(px(max.x as f32), px(max.y as f32))))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NodeDragAnchor {
+    world: ScenePoint,
+}
+
+impl NodeDragAnchor {
+    pub(super) fn new(mapping: PaintedMapping, threshold_position: ScenePoint) -> Self {
+        Self { world: mapping.screen_to_world(threshold_position) }
+    }
+
+    pub(super) fn delta(self, mapping: PaintedMapping, position: ScenePoint) -> Option<ScenePoint> {
+        let world = mapping.screen_to_world(position);
+        let delta = ScenePoint { x: world.x - self.world.x, y: world.y - self.world.y };
+        (delta.x.is_finite() && delta.y.is_finite()).then_some(delta)
     }
 }
 
@@ -107,6 +138,7 @@ struct CameraKey {
     viewport: gpui::Bounds<Pixels>,
     center: ScenePoint,
     zoom: f64,
+    drag: Option<DragFrame>,
 }
 
 struct CameraRequest {
@@ -115,7 +147,16 @@ struct CameraRequest {
 }
 
 impl CameraRequest {
-    fn render(&self) -> Result<(preview::Frame, CanvasMapping), String> {
+    fn render(&self) -> Result<(preview::Frame, CanvasMapping, Arc<DiagramScene>), String> {
+        if let Some(drag) = self.key.drag.as_ref() {
+            let raster = drag.mapping.raster;
+            let size = RasterSize::new(raster.viewport.width() as u32, raster.viewport.height() as u32)
+                .map_err(|error| error.to_string())?;
+            let scene = Arc::new(project_graph_drag(&self.scene, drag));
+            let (mapping, image) = render_structural_mermaid_view(&scene, size, raster.center, raster.zoom)
+                .map_err(|error| error.to_string())?;
+            return Ok((preview::display_raster(&image)?, mapping, scene));
+        }
         let width = f64::from(self.key.viewport.size.width.as_f32());
         let height = f64::from(self.key.viewport.size.height.as_f32());
         let limit = f64::from(MAX_EXPORT_SIDE);
@@ -124,7 +165,7 @@ impl CameraRequest {
             .map_err(|error| error.to_string())?;
         let (mapping, raster) = render_structural_mermaid_view(&self.scene, size, self.key.center, self.key.zoom * scale)
             .map_err(|error| error.to_string())?;
-        Ok((preview::display_raster(&raster)?, mapping))
+        Ok((preview::display_raster(&raster)?, mapping, self.scene.clone()))
     }
 }
 
@@ -160,8 +201,16 @@ struct MiddlePan {
 
 struct SelectionPress {
     navigation: NavigationReceipt,
-    graph: super::mermaid_graph::GraphPress,
+    graph: GraphPress,
+    position: ScenePoint,
     token: Rc<()>,
+    _activation: Subscription,
+}
+
+struct NodeDrag {
+    navigation: NavigationReceipt,
+    graph: GraphDrag,
+    serial: u64,
     _activation: Subscription,
 }
 
@@ -182,9 +231,11 @@ pub(super) struct EditorCamera {
     wanted: Option<CameraKey>,
     active: Option<CameraKey>,
     pending: Option<CameraRequest>,
-    ready: Option<(CameraKey, preview::Frame, CanvasMapping)>,
+    ready: Option<(CameraKey, preview::Frame, CanvasMapping, Arc<DiagramScene>)>,
     pan: Option<MiddlePan>,
     selection_press: Option<SelectionPress>,
+    drag: Option<NodeDrag>,
+    drag_serial: u64,
 }
 
 impl EditorCamera {
@@ -196,6 +247,7 @@ impl EditorCamera {
         self.ready = None;
         self.pan = None;
         self.selection_press = None;
+        self.drag = None;
     }
 
     pub(super) fn replace_document(&mut self) {
@@ -207,6 +259,7 @@ impl EditorCamera {
     pub(super) fn request_fit_for_revision(&mut self, revision: u64) {
         self.pan = None;
         self.selection_press = None;
+        self.drag = None;
         self.pose.change(CameraAction::Fit);
         self.fit_revision = Some(revision);
     }
@@ -228,11 +281,15 @@ impl EditorCamera {
         if self.selection_press.as_ref().is_some_and(|press| press.navigation.source != *source
             || press.navigation.mount.generation() != mount || press.navigation.lifecycle != lifecycle)
         { self.selection_press = None; }
+        if self.drag.as_ref().is_some_and(|drag| drag.navigation.source != *source
+            || drag.navigation.mount.generation() != mount || drag.navigation.lifecycle != lifecycle)
+        { self.drag = None; }
         if self.fit_revision.is_none_or(|revision| source.render.accepted_revision >= revision) {
             self.pose.fit(scene.bounds, viewport);
             self.fit_revision = None;
         }
-        let key = CameraKey { source: source.clone(), lifecycle, mount, viewport, center: self.pose.center, zoom: self.pose.zoom };
+        let key = CameraKey { source: source.clone(), lifecycle, mount, viewport, center: self.pose.center, zoom: self.pose.zoom,
+            drag: self.drag.as_ref().map(|drag| drag.graph.frame(drag.serial)) };
         if self.wanted.as_ref() != Some(&key) {
             self.wanted = Some(key.clone());
             self.pending = Some(CameraRequest { key, scene });
@@ -246,19 +303,29 @@ impl EditorCamera {
         Some(request)
     }
 
-    fn complete(&mut self, key: CameraKey, result: Result<(preview::Frame, CanvasMapping), String>, owner_current: bool) {
+    fn complete(&mut self, key: CameraKey, result: Result<(preview::Frame, CanvasMapping, Arc<DiagramScene>), String>, owner_current: bool) {
         if self.active.as_ref() != Some(&key) { return; }
         self.active = None;
-        if owner_current && self.wanted.as_ref() == Some(&key)
-            && let Ok((frame, mapping)) = result
+        let wanted = self.wanted.as_ref().is_some_and(|wanted| *wanted == key || same_drag_view(wanted, &key));
+        if owner_current && wanted
+            && let Ok((frame, mapping, scene)) = result
         {
-            self.ready = Some((key, frame, mapping));
+            self.ready = Some((key, frame, mapping, scene));
         }
     }
 }
 
+fn same_drag_view(a: &CameraKey, b: &CameraKey) -> bool {
+    a.source == b.source && a.lifecycle == b.lifecycle && a.mount == b.mount && a.viewport == b.viewport
+        && a.center == b.center && a.zoom == b.zoom
+        && a.drag.as_ref().zip(b.drag.as_ref()).is_some_and(|(a, b)| a.serial == b.serial && a.mapping == b.mapping)
+}
+
 impl DiagramStudio {
     pub(super) fn refresh_editor_camera(&mut self, cx: &mut Context<Self>) {
+        if self.editor_camera.drag.as_ref().is_some_and(|drag| !drag.graph.document_current(self, cx)) {
+            self.editor_camera.drag = None;
+        }
         if !self.open || self.mode == ViewMode::Source {
             self.editor_camera.retire_viewport();
             return;
@@ -295,6 +362,7 @@ impl DiagramStudio {
     fn change_editor_camera(&mut self, action: CameraAction, cx: &mut Context<Self>) {
         self.editor_camera.pan = None;
         self.editor_camera.selection_press = None;
+        self.editor_camera.drag = None;
         self.editor_camera.fit_revision = None;
         self.editor_camera.pose.change(action);
         self.refresh_editor_camera(cx);
@@ -303,6 +371,13 @@ impl DiagramStudio {
 
     pub(super) fn editor_camera_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.preview_focus.is_focused(window) || self.mode == ViewMode::Source { return false; }
+        if event.keystroke.key == "escape" && self.editor_camera.drag.take().is_some() {
+            self.refresh_editor_camera(cx);
+            cx.notify();
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
         if event.keystroke.key == "escape" && self.editor_camera.pan.take().is_some() {
             cx.notify();
             window.prevent_default();
@@ -341,11 +416,17 @@ impl DiagramStudio {
         });
         let selection = graph_receipt.as_ref().map(|_| self.mermaid_canvas_selection());
         let paint_scene = scene.clone();
-        let ready = self.editor_camera.ready.as_ref().filter(|(key, _, _)| {
-            self.editor_camera.wanted.as_ref() == Some(key) && key.lifecycle == receipt.lifecycle
-                && key.source == *source && key.mount == self.mount.generation()
+        let drag_view = self.editor_camera.drag.as_ref().filter(|drag| drag.graph.document_current(self, cx))
+            .map(|drag| (drag.serial, drag.graph.mapping()));
+        let ready = self.editor_camera.ready.as_ref().filter(|(key, _, mapping, _)| {
+            let view_current = if let Some((serial, pinned)) = drag_view {
+                key.drag.as_ref().map_or(*mapping == pinned.raster, |drag| drag.serial == serial && drag.mapping == pinned)
+            } else {
+                self.editor_camera.wanted.as_ref() == Some(key) && key.drag.is_none()
+            };
+            view_current && key.lifecycle == receipt.lifecycle && key.source == *source && key.mount == self.mount.generation()
         })
-            .map(|(key, frame, mapping)| (key.viewport, frame.image.clone(), *mapping));
+            .map(|(key, frame, mapping, scene)| (key.viewport, frame.image.clone(), *mapping, scene.clone()));
         let owner = cx.weak_entity();
         let measure_nonce = self.editor_camera.measure_nonce.clone();
         let paint_receipt = receipt.clone();
@@ -353,6 +434,8 @@ impl DiagramStudio {
         let paint_clip = painted.clone();
         let painted_mapping = Rc::new(Cell::new(None));
         let paint_mapping = painted_mapping.clone();
+        let motion_mapping = painted_mapping.clone();
+        let release_mapping = painted_mapping.clone();
         let width = f64::from(fallback.width);
         let height = f64::from(fallback.height);
         let world_bounds = scene.bounds;
@@ -376,6 +459,7 @@ impl DiagramStudio {
                     {
                         studio.editor_camera.pan = None;
                         studio.editor_camera.selection_press = None;
+                        studio.editor_camera.drag = None;
                         studio.editor_camera.viewport = Some(clip);
                         studio.refresh_editor_camera(cx);
                         cx.notify();
@@ -387,7 +471,7 @@ impl DiagramStudio {
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, app| {
                 if phase != gpui::DispatchPhase::Capture { return; }
                 let _ = move_owner.update(app, |studio, cx| {
-                    if event.pressed_button != Some(MouseButton::Left) { studio.editor_camera.selection_press = None; }
+                    studio.update_editor_node_drag(event, motion_mapping.get(), window, cx);
                     studio.update_editor_pan(&move_receipt, clip, event.position,
                         event.pressed_button != Some(MouseButton::Middle), false, window, cx);
                 });
@@ -398,6 +482,9 @@ impl DiagramStudio {
                 if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Middle {
                     let _ = up_owner.update(app, |studio, cx| studio.update_editor_pan(&up_receipt, clip, event.position, false, true, window, cx));
                 }
+                if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let _ = up_owner.update(app, |studio, cx| studio.release_editor_node_drag(event, release_mapping.get(), window, cx));
+                }
             });
             let exit_owner = owner.clone();
             let exit_receipt = paint_receipt.clone();
@@ -405,11 +492,25 @@ impl DiagramStudio {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = exit_owner.update(app, |studio, cx| {
                         studio.editor_camera.selection_press = None;
+                        if studio.editor_camera.drag.take().is_some() { studio.refresh_editor_camera(cx); cx.notify(); }
                         studio.update_editor_pan(&exit_receipt, clip, gpui::point(px(0.), px(0.)), true, false, window, cx);
                     });
                 }
             });
-            let painted = if let Some((viewport, image, mapping)) = &ready && *viewport == clip {
+            let mut displayed_scene = &paint_scene;
+            let painted = if let Some((_, pinned)) = drag_view && pinned.clip == screen_rect(clip) {
+                let image_bounds = pinned.image_bounds();
+                if let Some((_, image, _, scene)) = &ready {
+                    displayed_scene = scene;
+                    window.paint_image(clip, image_bounds, gpui::Corners::default(), image.clone(), 0, false)
+                        .is_ok().then_some(pinned)
+                } else if pinned.raster == base_mapping {
+                    window.paint_quad(gpui::fill(clip, background));
+                    window.paint_image(clip, image_bounds, gpui::Corners::default(), display.clone(), 0, false)
+                        .is_ok().then_some(pinned)
+                } else { None }
+            } else if let Some((viewport, image, mapping, scene)) = &ready && *viewport == clip {
+                displayed_scene = scene;
                 window.paint_image(clip, clip, gpui::Corners::default(), image.clone(), 0, false)
                     .is_ok().then_some(PaintedMapping::new(*mapping, clip, clip))
             } else {
@@ -422,7 +523,7 @@ impl DiagramStudio {
             };
             paint_mapping.set(painted);
             if let (Some(mapping), Some(selection)) = (painted, selection.as_ref()) {
-                super::mermaid_graph::paint_graph_selection(&paint_scene, selection, mapping, clip, window);
+                super::mermaid_graph::paint_graph_selection(displayed_scene, selection, mapping, clip, window);
             }
         }).w_full().h_full();
         let pan_receipt = receipt.clone();
@@ -451,6 +552,7 @@ impl DiagramStudio {
         Some(div().flex().flex_col().flex_1().min_h_0().child(controls).child(
             div().id("diagram-structural-preview").aria_label("Mermaid canvas").flex_1().min_h_0().min_w_0().child(canvas)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
+                    if studio.editor_camera.drag.is_some() { return; }
                     studio.editor_camera.selection_press = None;
                     if !focus_receipt.current(studio, window, cx) { return; }
                     studio.preview_focus.focus(window, cx);
@@ -472,7 +574,7 @@ impl DiagramStudio {
                         }
                     });
                     studio.editor_camera.selection_press = Some(SelectionPress {
-                        navigation: focus_receipt.clone(), graph, token, _activation: activation,
+                        navigation: focus_receipt.clone(), graph, position, token, _activation: activation,
                     });
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(move |studio, event: &gpui::MouseUpEvent, window, cx| {
@@ -493,6 +595,7 @@ impl DiagramStudio {
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
                     studio.editor_camera.selection_press = None;
+                    if studio.editor_camera.drag.take().is_some() { studio.refresh_editor_camera(cx); cx.notify(); }
                     let Some(clip) = painted.get().filter(|clip| clip.contains(&event.position)) else { return; };
                     if !pan_receipt.current(studio, window, cx) || studio.editor_camera.viewport != Some(clip)
                         || studio.editor_camera.pan.is_some()
@@ -526,6 +629,70 @@ impl DiagramStudio {
         ))
     }
 
+    fn update_editor_node_drag(&mut self, event: &gpui::MouseMoveEvent, mapping: Option<PaintedMapping>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.editor_camera.selection_press = None;
+            if self.editor_camera.drag.take().is_some() { self.refresh_editor_camera(cx); cx.notify(); }
+            return;
+        }
+        let point = ScenePoint { x: f64::from(event.position.x.as_f32()), y: f64::from(event.position.y.as_f32()) };
+        if let Some(mut drag) = self.editor_camera.drag.take() {
+            if mapping != Some(drag.graph.mapping()) || !drag.navigation.current(self, window, cx)
+                || !self.update_mermaid_node_drag(&mut drag.graph, point, window, cx)
+            {
+                self.refresh_editor_camera(cx);
+                cx.notify();
+                return;
+            }
+            self.editor_camera.drag = Some(drag);
+            self.refresh_editor_camera(cx);
+            cx.notify();
+            return;
+        }
+        let Some(press) = self.editor_camera.selection_press.take() else { return; };
+        if mapping != Some(press.graph.mapping()) || !press.navigation.current(self, window, cx) { return; }
+        if !node_drag_threshold(press.position, point) {
+            self.editor_camera.selection_press = Some(press);
+            return;
+        }
+        let extend = event.modifiers.shift || if cfg!(target_os = "macos") { event.modifiers.platform } else { event.modifiers.control };
+        let Some(mut graph) = self.begin_mermaid_node_drag(press.graph, point, extend, window, cx) else { return; };
+        if !self.update_mermaid_node_drag(&mut graph, point, window, cx) { return; }
+        self.editor_camera.drag_serial = self.editor_camera.drag_serial.wrapping_add(1);
+        let serial = self.editor_camera.drag_serial;
+        let activation = cx.observe_window_activation(window, move |studio, window, cx| {
+            if !window.is_window_active() && studio.editor_camera.drag.as_ref().is_some_and(|drag| drag.serial == serial) {
+                studio.editor_camera.drag = None;
+                studio.refresh_editor_camera(cx);
+                cx.notify();
+            }
+        });
+        self.editor_camera.drag = Some(NodeDrag { navigation: press.navigation, graph, serial, _activation: activation });
+        self.refresh_editor_camera(cx);
+        cx.notify();
+    }
+
+    fn release_editor_node_drag(&mut self, event: &gpui::MouseUpEvent, mapping: Option<PaintedMapping>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.editor_camera.drag.take() else {
+            let point = ScenePoint { x: f64::from(event.position.x.as_f32()), y: f64::from(event.position.y.as_f32()) };
+            if self.editor_camera.selection_press.as_ref().is_some_and(|press| node_drag_threshold(press.position, point)) {
+                self.editor_camera.selection_press = None;
+            }
+            return;
+        };
+        if mapping == Some(drag.graph.mapping()) && drag.navigation.current(self, window, cx) {
+            self.finish_mermaid_node_drag(drag.graph, ScenePoint {
+                x: f64::from(event.position.x.as_f32()), y: f64::from(event.position.y.as_f32()),
+            }, window, cx);
+        }
+        self.refresh_editor_camera(cx);
+        cx.notify();
+    }
+
     fn update_editor_pan(&mut self, receipt: &NavigationReceipt, clip: gpui::Bounds<Pixels>, cursor: gpui::Point<Pixels>,
         cancel: bool, release: bool, window: &mut Window, cx: &mut Context<Self>,
     ) {
@@ -547,6 +714,10 @@ impl DiagramStudio {
     }
 }
 
+fn node_drag_threshold(start: ScenePoint, current: ScenePoint) -> bool {
+    (current.x - start.x).hypot(current.y - start.y) >= 6.
+}
+
 fn fallback_image_bounds(base: CanvasMapping, pose: CameraPose, clip: gpui::Bounds<Pixels>, width: f64, height: f64) -> gpui::Bounds<Pixels> {
     let world_origin = base.screen_to_world(ScenePoint::default());
     let origin = gpui::point(
@@ -559,12 +730,61 @@ fn fallback_image_bounds(base: CanvasMapping, pose: CameraPose, clip: gpui::Boun
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraAction, CameraPose, EditorCamera, PaintedMapping, PreviewKey, fallback_image_bounds, pan_from_press, gpui, px};
+    use super::{CameraAction, CameraKey, CameraPose, DragFrame, EditorCamera, NodeDragAnchor, PaintedMapping, PreviewKey, fallback_image_bounds,
+        node_drag_threshold, pan_from_press, same_drag_view, gpui, px};
     use multi_launcher::diagram::{
-        CanvasMapping, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint,
-        SceneRect, build_scene, parse_mermaid, render_structural_mermaid_view,
+        CanvasMapping, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint,
+        SceneRect, build_scene, moved_positions, parse_mermaid, render_structural_mermaid_view,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn node_drag_snaps_from_the_threshold_event_instead_of_the_press() {
+        let viewport = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(200.), px(100.)));
+        let rect = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 200., y: 100. } };
+        let raster = CanvasMapping { viewport: rect, clip: rect, center: rect.center(), zoom: 1. };
+        let mapping = PaintedMapping::new(raster, viewport, viewport);
+        let press = ScenePoint { x: 30., y: 20. };
+        let threshold = ScenePoint { x: 37., y: 20. };
+        let release = ScenePoint { x: 45., y: 20. };
+        assert!(node_drag_threshold(press, threshold));
+        let anchor = NodeDragAnchor::new(mapping, threshold);
+        assert_eq!(anchor.delta(mapping, threshold), Some(ScenePoint::default()));
+        let original = [NodePosition { id: NodeId::new("A").unwrap(), position: Position::new(3., 4.).unwrap() }];
+        let delta = anchor.delta(mapping, release).unwrap();
+        assert_eq!(delta, ScenePoint { x: 8., y: 0. });
+        assert_eq!(moved_positions(&original, delta).unwrap()[0].position, Position::new(13., 4.).unwrap());
+        let press_delta = NodeDragAnchor::new(mapping, press).delta(mapping, release).unwrap();
+        assert_eq!(moved_positions(&original, press_delta).unwrap()[0].position, Position::new(23., 4.).unwrap());
+    }
+
+    #[test]
+    fn node_drag_threshold_and_latest_render_remain_bound_to_one_view() {
+        let origin = ScenePoint { x: 10., y: 20. };
+        assert!(!node_drag_threshold(origin, ScenePoint { x: 15., y: 20. }));
+        assert!(node_drag_threshold(origin, ScenePoint { x: 16., y: 20. }));
+        let viewport = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(200.), px(100.)));
+        let rect = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 200., y: 100. } };
+        let raster = CanvasMapping { viewport: rect, clip: rect, center: rect.center(), zoom: 1. };
+        let mapping = PaintedMapping::new(raster, viewport, viewport);
+        let key = CameraKey {
+            source: PreviewKey { render: RenderKey::new(RenderDocumentIdentity::fresh(), 1, RenderOptions::default()),
+                size: RasterSize::new(960, 720).unwrap() },
+            lifecycle: 1, mount: 1, viewport, center: rect.center(), zoom: 1.,
+            drag: Some(DragFrame { serial: 1, mapping, delta: ScenePoint::default(), nodes: Arc::from([NodeId::new("A").unwrap()]) }),
+        };
+        let mut next = key.clone();
+        next.drag.as_mut().unwrap().delta = ScenePoint { x: 10.5, y: 2. };
+        assert!(same_drag_view(&key, &next));
+        next.drag.as_mut().unwrap().serial = 2;
+        assert!(!same_drag_view(&key, &next));
+        next.drag.as_mut().unwrap().serial = 1;
+        next.lifecycle = 2;
+        assert!(!same_drag_view(&key, &next));
+        next.lifecycle = 1;
+        next.drag = None;
+        assert!(!same_drag_view(&key, &next));
+    }
 
     #[test]
     fn painted_fallback_maps_world_points_through_the_actual_image_and_clip() {

@@ -145,7 +145,7 @@ pub use scene::{
 pub use session::{
     DiagramSession, DiagramSessionError, GraphOperation, MAX_DIAGRAM_HISTORY_BYTES,
     MAX_DIAGRAM_HISTORY_ENTRIES, MAX_DIAGRAM_TRANSACTION_OPERATIONS, NodePosition, PreviewState,
-    SavedContentSnapshot, SessionStatus,
+    SavedContentSnapshot, SessionStatus, MERMAID_MOVE_GRID_SPACING, moved_positions,
 };
 pub use templates::{DiagramTemplate, DiagramTemplateCapability, DiagramTemplateError};
 

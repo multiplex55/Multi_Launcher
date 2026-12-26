@@ -27,7 +27,7 @@ use crate::diagram::{
     VisualScene, VisualSceneProjection, VisualShadow, VisualStyle, VisualSwimlaneOrientation,
     VisualTransform, VisualTransformMode, build_scene, color_with_opacity,
     duplicate_saved_document, export_drawio_scene, generic_preview_family, import_drawio_xml,
-    is_generic_preview_candidate, mermaid_visual_copy, preview_visual_transforms,
+    is_generic_preview_candidate, mermaid_visual_copy, moved_positions, preview_visual_transforms,
     project_visual_scene, publish_drawio_export, publish_visual_document_copy,
     read_drawio_xml_source, visual_canvas_align_selection, visual_canvas_distribute_selection,
     visual_canvas_hit_test, visual_canvas_connector_target_hit_test, visual_canvas_marquee_selection, visual_canvas_minimap_layout,
@@ -57,7 +57,8 @@ const CAMERA_MIN_ZOOM: f32 = 0.025;
 const CAMERA_MAX_ZOOM: f32 = 8.0;
 const CAMERA_KEYBOARD_PAN_SCREEN_POINTS: f64 = 64.0;
 const CAMERA_KEYBOARD_ZOOM_FACTOR: f32 = 1.2;
-const GRID_SPACING: f32 = 10.0;
+#[cfg(test)]
+use crate::diagram::MERMAID_MOVE_GRID_SPACING as GRID_SPACING;
 #[cfg(test)]
 const DRAG_NODE_SEPARATION: f64 = 120.0;
 const SPLITTER_WIDTH: f32 = 8.0;
@@ -15121,31 +15122,6 @@ fn prepared_text_line_clip(
     inherited_clip: egui::Rect,
 ) -> egui::Rect {
     line.intersect(bounds).intersect(inherited_clip)
-}
-
-fn moved_positions(
-    original: &[NodePosition],
-    delta: ScenePoint,
-) -> Result<Vec<NodePosition>, String> {
-    let delta_x = snap_delta(delta.x);
-    let delta_y = snap_delta(delta.y);
-    original
-        .iter()
-        .map(|target| {
-            let position = Position::new(target.position.x + delta_x, target.position.y + delta_y)
-                .map_err(|error| {
-                    format!("Move would leave the supported coordinate range: {error}")
-                })?;
-            Ok(NodePosition {
-                id: target.id.clone(),
-                position,
-            })
-        })
-        .collect()
-}
-
-fn snap_delta(value: f64) -> f32 {
-    ((value / f64::from(GRID_SPACING)).round() * f64::from(GRID_SPACING)) as f32
 }
 
 fn take_history_shortcut(ui: &mut egui::Ui) -> Option<PendingMutation> {

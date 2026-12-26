@@ -633,6 +633,16 @@ impl HostedUtility for super::clipboard_history::ClipboardHistory {
     fn root(&self) -> WeakEntity<RootWindow> {
         self.root.clone()
     }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_source_current(root, window, cx, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open_current(root, cx) && (!self.has_gesture_open() || root.clipboard_popup.as_ref().is_some_and(|popup| {
+            self.is_mounted_in(popup.window.window_id(), true)
+                && popup.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+        }))
+    }
+    fn transfer_requires_activation(&self) -> bool { self.has_gesture_open() }
     fn open(&self) -> bool {
         self.open
     }
@@ -666,8 +676,8 @@ impl HostedUtility for super::clipboard_history::ClipboardHistory {
     fn set_popout(&mut self, value: bool) {
         self.popout = value;
     }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) {
-        self.rehosting = value;
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.set_hosted_rehosting(value, cx);
     }
     fn set_error(&mut self, value: Option<String>) {
         self.presentation_error = value;
@@ -3743,10 +3753,13 @@ impl RootWindow {
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
             && self.utility_reveal_origin_current(&origin.focus, origin.host, true, false, cx)
     }
-    fn cold_utility_origin_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+    fn cold_utility_origin_retained(&self, origin: &ColdUtilityOrigin, strict_gesture: bool, cx: &mut Context<Self>) -> bool {
         self.native_window == Some(origin.native)
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.utility_reveal_origin_current(&origin.focus, origin.host, false, false, cx)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, false, strict_gesture, cx)
+    }
+    pub(super) fn clipboard_history_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.cold_utility_origin_retained(origin, true, cx)
     }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
@@ -4967,8 +4980,18 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, cx)
+                                && root.cold_utility_origin_retained(origin, T::KIND == utility_mount::UtilityKind::ClipboardHistory, cx)
                         }).unwrap_or(false));
+                }
+                if displayed && cold_origin.is_some() && T::KIND == utility_mount::UtilityKind::ClipboardHistory {
+                    displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
+                        let contexts = target.context_stack();
+                        target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()
+                            && !context_stack_has_primary(&contexts, "PopupMenu")
+                            && !context_stack_has_primary(&contexts, "Dialog") && !context_stack_has_primary(&contexts, "AlertDialog")
+                            && checked_native_window(target).ok().flatten() == Some(native)
+                            && current_foreground_identity() == Some(native.identity)
+                    }).unwrap_or(false));
                 }
                 if displayed
                     && T::KIND == utility_mount::UtilityKind::MkMacroRecordingReview

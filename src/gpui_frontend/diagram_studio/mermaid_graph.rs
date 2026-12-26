@@ -2,10 +2,10 @@ use super::*;
 use multi_launcher::diagram::{
     DiagramDocument, DiagramScene, EdgeId, FlowDirection, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
     MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MermaidColor, MermaidNodeStyle, NodeId, NodeShape,
-    SceneError, SceneMetrics, ScenePoint, SceneRect, CubicBezier, build_scene, next_mermaid_group, next_mermaid_node,
+    SceneError, SceneMetrics, ScenePoint, SceneRect, CubicBezier, NodePosition, build_scene, moved_positions, next_mermaid_group, next_mermaid_node,
 };
 use std::collections::BTreeSet;
-use super::preview_camera::PaintedMapping;
+use super::preview_camera::{NodeDragAnchor, PaintedMapping};
 
 #[derive(Default)]
 pub(super) struct GraphPanel {
@@ -99,6 +99,55 @@ pub(super) struct GraphPress {
     receipt: GraphReceipt,
     mapping: PaintedMapping,
     target: Option<GraphElement>,
+}
+
+impl GraphPress {
+    pub(super) fn mapping(&self) -> PaintedMapping { self.mapping }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct DragFrame {
+    pub(super) serial: u64,
+    pub(super) mapping: PaintedMapping,
+    pub(super) delta: ScenePoint,
+    pub(super) nodes: Arc<[NodeId]>,
+}
+
+pub(super) struct GraphDrag {
+    receipt: GraphReceipt,
+    mapping: PaintedMapping,
+    anchor: NodeDragAnchor,
+    delta: ScenePoint,
+    original: Vec<NodePosition>,
+    nodes: Arc<[NodeId]>,
+}
+
+impl GraphDrag {
+    pub(super) fn mapping(&self) -> PaintedMapping { self.mapping }
+
+    pub(super) fn document_current(&self, studio: &DiagramStudio, cx: &App) -> bool {
+        self.receipt.document_current(studio, cx)
+    }
+
+    pub(super) fn frame(&self, serial: u64) -> DragFrame {
+        DragFrame { serial, mapping: self.mapping, delta: self.delta, nodes: self.nodes.clone() }
+    }
+}
+
+pub(super) fn project_graph_drag(scene: &DiagramScene, frame: &DragFrame) -> DiagramScene {
+    let mut scene = scene.clone();
+    let nodes: BTreeSet<_> = frame.nodes.iter().collect();
+    let translate = |rect: SceneRect| SceneRect {
+        min: ScenePoint { x: rect.min.x + frame.delta.x, y: rect.min.y + frame.delta.y },
+        max: ScenePoint { x: rect.max.x + frame.delta.x, y: rect.max.y + frame.delta.y },
+    };
+    for node in &mut scene.nodes {
+        if nodes.contains(&node.id) {
+            node.bounds = translate(node.bounds);
+            node.label_bounds = translate(node.label_bounds);
+        }
+    }
+    scene
 }
 
 pub(super) fn canvas_frame_is_current(expected: Option<&PreviewKey>, painted: &PreviewKey) -> bool {
@@ -322,20 +371,23 @@ pub(super) struct GraphReceipt {
 }
 
 impl GraphReceipt {
-    fn current(&self, studio: &DiagramStudio, window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
+    fn document_current(&self, studio: &DiagramStudio, cx: &App) -> bool {
         self.mount.is_current() && studio.mount.matches(&self.mount) && studio.host.window_id() == self.host
-            && window.window_handle().window_id() == self.host && studio.native == self.native
-            && studio.identity == self.identity && studio.source == self.editor
+            && studio.native == self.native && studio.identity == self.identity && studio.source == self.editor
             && studio.mermaid_graph.selection == self.selection && !studio.busy() && !studio.pending()
             && Rc::ptr_eq(&studio.mermaid_graph.selection_token, &self.selection_token)
             && !studio.inline_label_active() && !studio.visual.connector_tool_active()
-            && !window.has_active_prompt() && studio.input_owner_current(window, cx)
             && studio.mermaid_graph_rehost_ready(cx) && studio.mermaid_colors_rehost_ready(cx)
             && !studio.source.read(cx).has_active_composition()
             && studio.document.as_ref().and_then(DiagramDocumentController::session).is_some_and(|session| {
                 session.revision() == self.revision && session.draft() == studio.source.read(cx).value().as_str()
                     && session.current_graph().is_some()
             })
+    }
+
+    fn current(&self, studio: &DiagramStudio, window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
+        self.document_current(studio, cx) && window.window_handle().window_id() == self.host
+            && !window.has_active_prompt() && studio.input_owner_current(window, cx)
     }
 }
 
@@ -640,6 +692,54 @@ impl DiagramStudio {
         Some(GraphPress { receipt: receipt.clone(), mapping, target: graph_hit_test(scene, mapping, point) })
     }
 
+    pub(super) fn begin_mermaid_node_drag(&mut self, press: GraphPress, threshold_position: ScenePoint, extend: bool, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<GraphDrag> {
+        if !press.receipt.current(self, window, cx) { return None; }
+        let Some(GraphElement::Node(id)) = press.target else { return None; };
+        let (source, _, _, _) = self.preview.structural_view()?;
+        if !canvas_frame_is_current(self.mermaid_preview_key(press.receipt.revision).as_ref(), source) { return None; }
+        if !self.mermaid_graph.selection.nodes.contains(&id) {
+            let mut next = self.mermaid_graph.selection.clone();
+            next.pick(Some(GraphElement::Node(id.clone())), extend);
+            self.select_mermaid_element(next.primary.clone(), window, cx);
+            if self.mermaid_graph.selection.primary != next.primary { return None; }
+            self.mermaid_graph.selection = next;
+        }
+        let (revision, graph) = self.native_graph()?;
+        let original: Vec<_> = graph.nodes.iter().filter(|node| self.mermaid_graph.selection.nodes.contains(&node.id))
+            .map(|node| NodePosition { id: node.id.clone(), position: node.position }).collect();
+        if original.is_empty() || !original.iter().any(|node| node.id == id) { return None; }
+        let nodes = original.iter().map(|node| node.id.clone()).collect::<Vec<_>>().into();
+        cx.notify();
+        Some(GraphDrag { receipt: self.graph_receipt(revision), mapping: press.mapping,
+            anchor: NodeDragAnchor::new(press.mapping, threshold_position), delta: ScenePoint::default(), original, nodes })
+    }
+
+    pub(super) fn update_mermaid_node_drag(&self, drag: &mut GraphDrag, point: ScenePoint, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !drag.receipt.current(self, window, cx) { return false; }
+        let Some((source, _, _, _)) = self.preview.structural_view() else { return false; };
+        if !canvas_frame_is_current(self.mermaid_preview_key(drag.receipt.revision).as_ref(), source) { return false; }
+        let Some(delta) = drag.anchor.delta(drag.mapping, point) else { return false; };
+        drag.delta = delta;
+        true
+    }
+
+    pub(super) fn finish_mermaid_node_drag(&mut self, mut drag: GraphDrag, point: ScenePoint, window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.update_mermaid_node_drag(&mut drag, point, window, cx) { return; }
+        match moved_positions(&drag.original, drag.delta) {
+            Ok(positions) if positions != drag.original => {
+                self.apply_mermaid_graph_transaction(&[GraphOperation::MoveNodes { positions }], None, window, cx);
+            }
+            Ok(_) => {}
+            Err(error) => { self.message = Some(error); cx.notify(); }
+        }
+    }
+
     pub(super) fn finish_mermaid_canvas(&mut self, press: GraphPress, mapping: PaintedMapping,
         point: ScenePoint, extend: bool, window: &mut Window, cx: &mut Context<Self>,
     ) {
@@ -756,9 +856,66 @@ mod tests {
     use super::{
         DIRECTIONS, DiagramDocumentController, FlowDirection, GraphElement, GraphOperation, MermaidColor,
         NodeShape, NodeValues, default_edge_operation, direction_operation, edge_operations, new_group_operation,
-        next_mermaid_node, node_placement_center, graph_hit_test, canvas_frame_is_current, same_canvas_target, GraphSelection, PaintedMapping, PreviewKey, gpui, px,
+        next_mermaid_node, node_placement_center, graph_hit_test, canvas_frame_is_current, same_canvas_target,
+        project_graph_drag, DragFrame, GraphSelection, PaintedMapping, PreviewKey, gpui, px,
     };
-    use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, parse_mermaid};
+    use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, moved_positions, parse_mermaid};
+    use std::sync::Arc;
+
+    #[test]
+    fn mermaid_drag_preview_moves_only_selected_nodes_without_changing_document() {
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nsubgraph G[\"Group\"]\nA[\"First\"] --> B[\"Second\"]\nend\n").unwrap();
+        let session = document.session().unwrap();
+        let graph = session.current_graph().unwrap();
+        let source = session.draft().to_owned();
+        let revision = session.revision();
+        let history = session.undo_depth();
+        let scene = build_scene(graph, SceneMetrics::default()).unwrap();
+        let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 200., y: 100. } };
+        let raster = CanvasMapping { viewport, clip: viewport, center: viewport.center(), zoom: 1. };
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(200.), px(100.)));
+        let mapping = PaintedMapping::new(raster, bounds, bounds);
+        let delta = ScenePoint { x: 14.25, y: -5.5 };
+        let frame = DragFrame { serial: 1, mapping, delta, nodes: Arc::from([scene.nodes[0].id.clone()]) };
+        let projected = project_graph_drag(&scene, &frame);
+        assert_eq!(projected.nodes[0].bounds.min.x, scene.nodes[0].bounds.min.x + delta.x);
+        assert_eq!(projected.nodes[0].label_bounds.max.y, scene.nodes[0].label_bounds.max.y + delta.y);
+        assert_eq!(projected.nodes[1], scene.nodes[1]);
+        assert_eq!(projected.edges, scene.edges);
+        assert_eq!(projected.groups, scene.groups);
+        assert_eq!(session.draft(), source);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.undo_depth(), history);
+    }
+
+    #[test]
+    fn mermaid_drag_release_snaps_one_group_delta_and_undoes_once() {
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart LR\nA --> B\n").unwrap();
+        let session = document.session().unwrap();
+        let original: Vec<_> = session.current_graph().unwrap().nodes.iter()
+            .map(|node| NodePosition { id: node.id.clone(), position: node.position }).collect();
+        let revision = session.revision();
+        let depth = session.undo_depth();
+        let delta = ScenePoint { x: 14.25, y: -5.5 };
+        let positions = moved_positions(&original, delta).unwrap();
+        for (before, after) in original.iter().zip(&positions) {
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.position, Position::new(before.position.x + 10., before.position.y - 10.).unwrap());
+        }
+        assert_eq!(moved_positions(&original, ScenePoint { x: 4.99, y: -4.99 }).unwrap(), original);
+        assert!(moved_positions(&[NodePosition {
+            id: original[0].id.clone(), position: Position::new(multi_launcher::diagram::MAX_POSITION_ABS, 0.).unwrap(),
+        }], ScenePoint { x: 10., y: 0. }).is_err());
+        assert!(document.apply_transaction(&[GraphOperation::MoveNodes { positions }]).unwrap());
+        assert_eq!(document.session().unwrap().revision(), revision + 1);
+        assert_eq!(document.session().unwrap().undo_depth(), depth + 1);
+        assert!(document.undo().unwrap());
+        let restored: Vec<_> = document.session().unwrap().current_graph().unwrap().nodes.iter()
+            .map(|node| NodePosition { id: node.id.clone(), position: node.position }).collect();
+        assert_eq!(restored, original);
+    }
 
     #[test]
     fn mermaid_canvas_rejects_a_last_good_frame_from_another_revision_or_document() {

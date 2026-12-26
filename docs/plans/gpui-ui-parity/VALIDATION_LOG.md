@@ -1,5 +1,15 @@
 # Validation log
 
+## Structural node drag and Gesture Clipboard History Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::session) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(clipboard_history) | test(utility_host)'`
+
+Initial build exited 101 with E0308 at clipboard_history.rs:83 and E0596 at :1390. Mutable target reading and observing the source dialog before synchronous native entry corrected the errors. Elevated run `cb40eaaf-42a6-46e1-b2ad-2597ddafbdf8` passed 342/342, with 12071 skipped, exit 0. Build took 20m34s and tests took 27.430s. Logs `gpui-mermaid-node-drag-gesture-clipboard-history-verification.log` and `gpui-mermaid-node-drag-gesture-clipboard-history-reverification.log`.
+
+No real clipboard effects were performed. Native, visual and formal acceptance remain pending.
+
+
+
 ## Structural canvas selection and Gesture Tempfile Create/Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(tempfile) | test(external_launch)'`

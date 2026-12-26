@@ -12,6 +12,7 @@ use super::model::{
     GraphValidationError, GroupId, MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MAX_POSITION_ABS, NodeId,
     NodeShape, Position,
 };
+use super::scene::ScenePoint;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,6 +21,7 @@ use std::fmt;
 pub const MAX_DIAGRAM_TRANSACTION_OPERATIONS: usize = 256;
 pub const MAX_DIAGRAM_HISTORY_ENTRIES: usize = 64;
 pub const MAX_DIAGRAM_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+pub const MERMAID_MOVE_GRID_SPACING: f32 = 10.;
 
 const ANCHOR_GRID_SIDE: usize = 64;
 const ANCHOR_GRID_SLOTS: usize = ANCHOR_GRID_SIDE * ANCHOR_GRID_SIDE;
@@ -96,6 +98,20 @@ impl EditHistory {
 pub struct NodePosition {
     pub id: NodeId,
     pub position: Position,
+}
+
+/// Move a group by a common grid-snapped delta while preserving its spacing.
+pub fn moved_positions(original: &[NodePosition], delta: ScenePoint) -> Result<Vec<NodePosition>, String> {
+    let snap = |value: f64| {
+        let grid = f64::from(MERMAID_MOVE_GRID_SPACING);
+        ((value / grid).round() * grid) as f32
+    };
+    let (dx, dy) = (snap(delta.x), snap(delta.y));
+    original.iter().map(|target| {
+        let position = Position::new(target.position.x + dx, target.position.y + dy)
+            .map_err(|error| format!("Move would leave the supported coordinate range: {error}"))?;
+        Ok(NodePosition { id: target.id.clone(), position })
+    }).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]

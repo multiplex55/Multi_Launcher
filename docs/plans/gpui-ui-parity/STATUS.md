@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Structural node drag and Gesture Clipboard History Open
+
+Structural node drag and bare Gesture Clipboard History Open are implemented. Focused verification passed 342/342. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#structural-node-drag-and-gesture-clipboard-history-open)
+
 ## Structural canvas selection and Gesture Tempfile Create/Open
 
 Structural canvas selection and Gesture Tempfile Create/Open are implemented. Focused verification passed 444/444. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#structural-canvas-selection-and-gesture-tempfile-createopen)

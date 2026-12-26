@@ -137,6 +137,7 @@ enum FirstRoute {
     ClipboardUndo(multi_launcher::clipboard_modify::clipboard::UndoWitness,
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
+    ClipboardHistoryOpen(ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     SnippetEdit(super::snippets::NamedEditWitness, ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
@@ -1617,6 +1618,13 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::CalendarOpen(authority, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard") {
+                if self.gesture_clipboard_history_current(&execution.query, &row, self.launcher_results.generation, cx) {
+                    let signal = self.favorite_effect_settings_epoch.clone();
+                    let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                    return Some((row, FirstRoute::ClipboardHistoryOpen(settings)));
+                }
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify") {
                 if let Some(section) = self.clipboard_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) {
                     let signal = self.favorite_effect_settings_epoch.clone();
@@ -1933,6 +1941,16 @@ impl RootWindow {
                     claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
                 self.start_checked_gesture_clipboard_undo(row.action, query, source, witness, catalog, receipt, window, cx);
             }
+            FirstRoute::ClipboardHistoryOpen(settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || !self.gesture_clipboard_history_current(&query, &row, generation, cx) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
+                self.open_gesture_clipboard_history(row, query, receipt, accepted_revision, window, cx);
+            }
             FirstRoute::ClipboardOpen(section, settings) => {
                 if !settings.current() || self.clipboard_gesture_open_current(&query, &row.action, generation, cx) != Some(section)
                     || self.external_launch.operation_pending() { return; }
@@ -2101,7 +2119,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::ClipboardHistoryOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
