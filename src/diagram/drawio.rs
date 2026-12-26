@@ -1802,7 +1802,7 @@ pub fn export_drawio_xml(
 
 /// Export one committed visual scene without copying its controller history
 /// or saved baseline into a temporary document.
-pub(crate) fn export_drawio_scene(
+pub fn export_drawio_scene(
     scene: &VisualScene,
 ) -> Result<DrawioExportResult, DrawioWireError> {
     scene

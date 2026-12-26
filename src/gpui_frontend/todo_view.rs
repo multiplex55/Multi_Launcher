@@ -44,6 +44,15 @@ struct TodoEntryHandoff {
     permit: EffectPermit,
     origin_current: std::rc::Rc<dyn Fn(&RootWindow, bool, &App) -> bool>,
     replacement_query: Option<String>,
+    gesture: Option<Arc<super::gesture_query::GestureTodoOpenReceipt>>,
+}
+
+struct ProvisionalTodoOpen {
+    owner: EntityId,
+    previous: Option<Entity<TodoView>>,
+    source: Arc<super::gesture_query::GestureTodoOpenReceipt>,
+    focus: FocusHandle,
+    host: AnyWindowHandle,
 }
 
 #[derive(Clone)]
@@ -151,6 +160,28 @@ pub(super) fn todo_search_rows_for_snapshot(
         })
     })
     .collect()
+}
+
+fn gesture_todo_row_current(
+    results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult, generation: u64,
+) -> Option<TodoSearchEntry> {
+    if results.resolve_result(generation, 0, query).as_ref() != Some(row) || row.action.args.is_some() {
+        return None;
+    }
+    let LauncherResultOrigin::TodoEdit(entry) = &row.origin else { return None; };
+    if !entry.snapshot.actionable
+        || entry.membership.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) != *revision)
+        || !Arc::ptr_eq(&entry.snapshot, &entry.owner.snapshot())
+    { return None; }
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    let filter = multi_launcher::plugins::todo::todo_edit_filter(&effective)?;
+    todo_search_rows_for_snapshot(entry.owner.clone(), entry.snapshot.clone(), filter).into_iter()
+        .any(|(action, projected)| action == row.action && projected.id == entry.id)
+        .then(|| entry.clone())
+}
+
+fn provisional_todo_can_restore<T: PartialEq>(issued: T, current: Option<T>, popup: bool, retired: bool) -> bool {
+    current == Some(issued) && !popup && retired
 }
 
 enum TodoWrite {
@@ -284,6 +315,7 @@ pub(super) struct TodoView {
     pub(super) geometry_error: Option<String>,
     transfer_epoch: u64,
     transfer: Option<FilterTransfer>,
+    provisional_gesture: Option<ProvisionalTodoOpen>,
     focus_guard: Option<Subscription>,
     activation_guard: Option<Subscription>,
 }
@@ -346,6 +378,7 @@ impl TodoView {
             geometry_error: None,
             transfer_epoch: 0,
             transfer: None,
+            provisional_gesture: None,
             focus_guard: None,
             activation_guard: None,
         }
@@ -485,6 +518,7 @@ impl TodoView {
     }
 
     pub(super) fn shutdown(&mut self) {
+        self.provisional_gesture = None;
         self.mount_owner.retire();
         self.open = false;
         self.rehosting = false;
@@ -500,6 +534,53 @@ impl TodoView {
         self.clear_review = None;
         self.focus_guard = None;
         self.activation_guard = None;
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.provisional_gesture.as_ref().is_none_or(|open| {
+            root.todo_view.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+                && open.source.root_current(root, cx)
+        })
+    }
+
+    pub(super) fn settle_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_gesture.take() else { return; };
+        if self.popout { return; }
+        let candidate_focus = self.draft.as_ref().map(|draft| draft.text_input().focus_handle(cx))
+            .unwrap_or_else(|| self.focus.clone());
+        self.shutdown();
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let Some(root) = root.upgrade() else { return; };
+            let ProvisionalTodoOpen { owner, previous, source, focus, host } = open;
+            let restored = root.update(cx, |root, cx| {
+                let current = root.todo_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && view.mount.matches(&retired)
+                });
+                if !provisional_todo_can_restore(owner, root.todo_view.as_ref().map(|view| view.entity_id()), root.todo_popup.is_some(), current) {
+                    return false;
+                }
+                if root.floating_workspace.is_mounted(FLOATING_KEY, floating::identity(&retired)) {
+                    root.floating_workspace.unmount(FLOATING_KEY);
+                }
+                root.todo_view = previous;
+                cx.notify();
+                true
+            });
+            if restored {
+                let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                    if source.root_current(root, cx) && window.is_window_active()
+                        && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                        && root.native_window.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                            && current_foreground_identity() == Some(native.identity))
+                        && window.focused(cx).as_ref() == Some(&candidate_focus) {
+                        focus.focus(window, cx);
+                    }
+                });
+            }
+        }).detach();
     }
 
     pub(super) fn transfer_source_current(
@@ -518,6 +599,14 @@ impl TodoView {
                             && self.popout
                     })
                 });
+        }
+        if self.provisional_gesture.is_some()
+            && (!self.gesture_open_current(root, cx)
+                || window.has_active_prompt()
+                || checked_native_window(window).ok().flatten() != root.native_window
+                || root.root_menu_or_dialog_open(&window.context_stack()))
+        {
+            return false;
         }
         !modal
             && root.action_sheet.is_none()
@@ -740,6 +829,28 @@ impl TodoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if let Some(open) = &self.provisional_gesture {
+            let source_current = self.root.upgrade().is_some_and(|root| {
+                open.host.update(cx, |_, source_window, app| {
+                    let modal = source_window.has_active_dialog(app);
+                    let root = root.read(app);
+                    !source_window.has_active_prompt()
+                        && !modal
+                        && checked_native_window(source_window).ok().flatten() == root.native_window
+                        && !root.root_menu_or_dialog_open(&source_window.context_stack())
+                        && self.gesture_open_current(root, app)
+                }).unwrap_or(false)
+            });
+            if !source_current || !window.is_window_active() || window.has_active_prompt()
+                || window.has_active_dialog(cx)
+                || self.native.is_none_or(|native| {
+                    checked_native_window(window).ok().flatten() != Some(native)
+                        || current_foreground_identity() != Some(native.identity)
+                })
+            {
+                return Err("The Todo gesture source or destination changed before the host switch.".into());
+            }
+        }
         let PreparedTodoEditors {
             destination: issued,
             filter: next,
@@ -870,7 +981,9 @@ impl TodoView {
     fn reveal_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = &self.draft {
             self.pending_draft_reveal = Some(draft.revision);
-            draft.focus(None, window, cx);
+            if self.provisional_gesture.is_none() {
+                draft.focus(None, window, cx);
+            }
             cx.notify();
         }
     }
@@ -932,6 +1045,17 @@ impl TodoView {
             self.install_checked_draft(basis, self.draft_epoch, window, cx);
         }
         true
+    }
+
+    fn gesture_destination_current(&self, source: &super::gesture_query::GestureTodoOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.current(window, cx) && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && self.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native))
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                source.root_current(root, cx) && !root.root_menu_or_dialog_open(&window.context_stack())
+                    && root.todo_view.as_ref().is_some_and(|view| view.entity_id() == cx.entity().entity_id())
+            })
     }
 
     fn begin_edit(
@@ -1764,6 +1888,65 @@ mod tests {
     }
 
     #[test]
+    fn gesture_todo_open_requires_exact_rank_row_membership_and_snapshot() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::plugins::todo::{CheckedTodoEdit, TODO_FILE};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        std::fs::write(dir.path().join(TODO_FILE), br#"[
+            {"id":"a","text":"Review","done":false},
+            {"id":"b","text":"Review","done":false}
+        ]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let epoch = Arc::new(AtomicU64::new(4));
+        let mut rows = todo_search_rows(owner.clone(), "Review");
+        assert_eq!(rows.len(), 2);
+        for (_, entry) in &mut rows { entry.bind_membership(&epoch, 4); }
+        let make = |(action, entry): &(multi_launcher::actions::Action, super::TodoSearchEntry)| LauncherSearchResult {
+            action: action.clone(), origin: LauncherResultOrigin::TodoEdit(entry.clone()),
+            display_label: None, hide_description: false,
+        };
+        let first = make(&rows[0]);
+        let second = make(&rows[1]);
+        let mut results = LauncherSearchResults {
+            generation: 7, query: "todo edit Review".into(),
+            actions: vec![first.clone(), second.clone()], ..Default::default()
+        };
+        let check = |results: &LauncherSearchResults, query, row: &LauncherSearchResult, generation| {
+            super::gesture_todo_row_current(results, query, row, generation).is_some()
+        };
+        assert!(check(&results, "todo edit Review", &first, 7));
+        assert!(!check(&results, "todo edit Review", &second, 7));
+        assert!(!check(&results, "todo edit Review", &first, 8));
+        assert!(!check(&results, "todo edit Other", &first, 7));
+        let mut forged = first.clone();
+        forged.origin = second.origin.clone();
+        results.actions[0] = forged.clone();
+        assert!(!check(&results, "todo edit Review", &forged, 7));
+        results.actions[0] = first.clone();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!check(&results, "todo edit Review", &first, 7));
+        epoch.store(4, Ordering::Release);
+        let entry = &rows[0].1;
+        let basis = owner.edit_basis(&entry.snapshot, &entry.id).unwrap();
+        owner.edit(&basis, &CheckedTodoEdit { text: "Changed".into(), priority: 0, tags: "".into() }, || true).unwrap();
+        assert!(!check(&results, "todo edit Review", &first, 7));
+        owner.shutdown();
+    }
+
+    #[test]
+    fn gesture_todo_rollback_preserves_newer_views_and_mounts() {
+        assert!(super::provisional_todo_can_restore(1, Some(1), false, true));
+        assert!(!super::provisional_todo_can_restore(1, None, false, true));
+        assert!(!super::provisional_todo_can_restore(1, Some(2), false, true));
+        assert!(!super::provisional_todo_can_restore(1, Some(1), true, true));
+        assert!(!super::provisional_todo_can_restore(1, Some(1), false, false));
+    }
+
+    #[test]
     fn todo_entry_inline_position_uses_visible_unique_identity_after_reorder() {
         let row = |id: &str| TodoEntry {
             id: id.to_owned(),
@@ -1897,6 +2080,16 @@ impl RootWindow {
         self.todo_membership_enabled() && super::todo_links::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
 
+    pub(super) fn gesture_todo_open_current(
+        &self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App,
+    ) -> Option<TodoSearchEntry> {
+        if !self.todo_edit_search_enabled() || self.plugin_membership_uncertain
+            || self.plugin_editor.as_ref().is_some_and(|editor| editor.read(cx).pending)
+        { return None; }
+        let entry = gesture_todo_row_current(&self.launcher_results, query, row, generation)?;
+        entry.is_current(self).then_some(entry)
+    }
+
     pub(super) fn project_todo_edit_rows(
         &self,
         query: &str,
@@ -2004,7 +2197,7 @@ impl RootWindow {
         let replacement_query = query_override.or_else(|| Some(format!("todo edit {}", basis.entry().text)));
         let entry = TodoEntryHandoff {
             owner, snapshot, basis, permit, origin_current: std::rc::Rc::new(origin_current),
-            replacement_query,
+            replacement_query, gesture: None,
         };
         self.open_todo_view_with(Some(entry), window, cx);
     }
@@ -2034,6 +2227,7 @@ impl RootWindow {
             basis,
             permit,
             replacement_query: None,
+            gesture: None,
             origin_current: std::rc::Rc::new(move |root, _, cx| {
                 root.search_command_epoch == search_epoch
                     && source.is_current(root)
@@ -2043,6 +2237,22 @@ impl RootWindow {
                         matches!(row.origin, LauncherResultOrigin::TodoEdit(current) if current == source)
                     })
             }),
+        };
+        self.open_todo_view_with(Some(handoff), window, cx);
+    }
+
+    pub(super) fn present_gesture_todo(
+        &mut self, entry: TodoSearchEntry, receipt: Arc<super::gesture_query::GestureTodoOpenReceipt>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !receipt.claim_presentation(self, window, cx) || !entry.is_current(self) { return; }
+        let Some(basis) = entry.owner.edit_basis(&entry.snapshot, &entry.id) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let origin = receipt.clone();
+        let handoff = TodoEntryHandoff {
+            owner: entry.owner, snapshot: entry.snapshot, basis, permit, replacement_query: None,
+            origin_current: std::rc::Rc::new(move |root, _, cx| origin.root_current(root, cx)),
+            gesture: Some(receipt),
         };
         self.open_todo_view_with(Some(handoff), window, cx);
     }
@@ -2060,7 +2270,7 @@ impl RootWindow {
         let query = self.query.read(cx).value().to_string();
         let source = entry.clone();
         let handoff = TodoEntryHandoff {
-            owner: entry.owner, snapshot: entry.snapshot, basis, permit, replacement_query: None,
+            owner: entry.owner, snapshot: entry.snapshot, basis, permit, replacement_query: None, gesture: None,
             origin_current: std::rc::Rc::new(move |root, _, cx| {
                 current() && source.is_current(root) && root.query.read(cx).value().as_str() == query
             }),
@@ -2074,6 +2284,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let gesture = handoff.as_ref().and_then(|entry| entry.gesture.clone());
+        if gesture.as_ref().is_some_and(|source| !source.presentation_current(self, window, cx)) { return false; }
         if (handoff.is_none() && !self.todo_membership_enabled()) || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
@@ -2088,15 +2300,16 @@ impl RootWindow {
             return false;
         };
         if self.todo_popup.is_some() {
-            return if let Some(TodoEntryHandoff { owner, snapshot, basis, permit, origin_current, replacement_query }) = handoff {
+            return if let Some(TodoEntryHandoff { owner, snapshot, basis, permit, origin_current, replacement_query, gesture }) = handoff {
                 let source_query = self.query.read(cx).value();
                 let root = cx.weak_entity();
                 let source = window.window_handle();
                 let activation_origin = origin_current.clone();
                 let issued_query = source_query.clone();
-                self.reveal_todo_popup_checked(
+                self.reveal_hosted_popup_if_with_source::<TodoView>(
                     window,
                     cx,
+                    gesture.is_some(),
                     move |root, cx| {
                         root.query.read(cx).value() == issued_query
                             && activation_origin(
@@ -2105,6 +2318,8 @@ impl RootWindow {
                     },
                     move |view, window, cx| {
                         let Some(native) = view.native else { return; };
+                        if let Some(source) = &gesture
+                            && (!view.gesture_destination_current(source, window, cx)) { return; }
                         if !view.install_handoff_entry(&owner, &snapshot, basis, window, cx) {
                             return;
                         }
@@ -2160,11 +2375,20 @@ impl RootWindow {
             cx.notify();
             return false;
         }
+        let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("todo-view")
+            .ok().is_some_and(|key| self.utility_presentations.preference(key)
+                == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        let provisional = if gesture.is_some() && prefers_popup
+            && self.todo_view.as_ref().is_none_or(|view| !view.read(cx).open) {
+            let Some(focus) = window.focused(cx) else { return false; };
+            Some((self.todo_view.take(), focus))
+        } else { None };
+        let provisional_focus = provisional.as_ref().map(|(_, focus)| focus.clone());
         let view = match self.todo_view.clone() {
             Some(view) if view.read(cx).open => {
                 if !view.read(cx).rehosting {
                     if let Some(entry) = handoff.take() {
-                        self.install_docked_todo_handoff(&view, entry, window, cx);
+                        if !self.install_docked_todo_handoff(&view, entry, window, cx) && gesture.is_some() { return false; }
                     }
                     self.raise_todo_workspace(window, cx);
                     return true;
@@ -2190,26 +2414,32 @@ impl RootWindow {
                 view
             }
         };
-        if let Some(entry) = handoff {
-            self.install_docked_todo_handoff(&view, entry, window, cx);
-        }
-        self.raise_todo_workspace(window, cx);
-        let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("todo-view")
-            .ok()
-            .is_some_and(|key| {
-                self.utility_presentations
-                    .preference(key)
-                    .unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
-                    == multi_launcher::settings::RememberedPresentation::Popout
+        if let Some((previous, focus)) = provisional {
+            let source = gesture.as_ref().unwrap().clone();
+            let host = window.window_handle();
+            view.update(cx, |view, cx| {
+                view.provisional_gesture = Some(ProvisionalTodoOpen {
+                    owner: cx.entity().entity_id(), previous, source, focus, host,
+                });
             });
+        }
+        if let Some(entry) = handoff {
+            if !self.install_docked_todo_handoff(&view, entry, window, cx) && gesture.is_some() {
+                view.update(cx, |view, cx| view.settle_gesture_open(cx));
+                return false;
+            }
+        }
+        // A cold gesture remains unpublished on the launcher until Pop Out commits.
+        if provisional_focus.is_none() { self.raise_todo_workspace(window, cx); }
         if prefers_popup {
-            let focus = {
+            let gesture_is_provisional = provisional_focus.is_some();
+            let focus = provisional_focus.unwrap_or_else(|| {
                 let view = view.read(cx);
                 match (&view.draft, view.resume_draft_focus) {
                     (Some(draft), Some(0)) => draft.text_input().focus_handle(cx),
                     _ => view.filter.focus_handle(cx),
                 }
-            };
+            });
             let origin = utility_host::ColdUtilityOrigin {
                 host: window.window_handle(),
                 native,
@@ -2228,6 +2458,11 @@ impl RootWindow {
             cx.spawn(async move |root, cx| {
                 let _ = root.update(cx, |root, cx| {
                     root.start_todo_rehost(true, None, source, Some(origin), cx);
+                    if gesture_is_provisional {
+                        view.update(cx, |view, cx| {
+                            if !view.rehosting && !view.popout { view.settle_gesture_open(cx); }
+                        });
+                    }
                 });
             })
             .detach();
@@ -2242,13 +2477,14 @@ impl RootWindow {
         entry: TodoEntryHandoff,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if entry.gesture.as_ref().is_some_and(|source| !source.presentation_current(self, window, cx)) { return false; }
         let TodoEntryHandoff { owner, snapshot, basis, permit, replacement_query, .. } = entry;
-        if view.update(cx, |view, cx| view.install_handoff_entry(&owner, &snapshot, basis, window, cx))
-            && let Some(query) = replacement_query
-        {
+        let installed = view.update(cx, |view, cx| view.install_handoff_entry(&owner, &snapshot, basis, window, cx));
+        if installed && let Some(query) = replacement_query {
             let _ = self.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx);
         }
+        installed
     }
 
     pub(super) fn todo_scroll_item(&self, id: WindowId, cx: &App) -> usize {

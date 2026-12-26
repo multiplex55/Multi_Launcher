@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Draw.io export review and Gesture Todo edit Open
+
+Draw.io export review/publish and Gesture Todo edit Open are implemented. Focused verification passed 331/331 after corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)
+
 ## Rendered Mermaid export and Gesture Calendar Open
 
 Rendered Mermaid SVG/PNG export and bare Gesture Calendar Open are implemented. Focused verification passed 410/410 after a fixture correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)

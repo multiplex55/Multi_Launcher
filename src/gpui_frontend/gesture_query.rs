@@ -140,6 +140,7 @@ enum FirstRoute {
     SnippetsOpen(ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
     CalendarOpen(super::calendar_view::OpenAuthority, ProviderSettingsWitness),
+    TodoOpen(super::todo_view::TodoSearchEntry, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
@@ -360,6 +361,50 @@ fn claim_calendar_open(claimed: &AtomicBool, current: bool) -> bool {
 
 fn calendar_clear_generation_current(issued: u64, live: u64, original_row_current: bool, empty_results: bool) -> bool {
     (live == issued && original_row_current) || (live == issued.wrapping_add(1).max(1) && empty_results)
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTodoOpenReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    entry: super::todo_view::TodoSearchEntry,
+    claimed: Arc<AtomicBool>,
+}
+
+impl GestureTodoOpenReceipt {
+    pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+        #[cfg(windows)]
+        { gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current() && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root) && root.root_visibility.is_current(self.revision, true)
+            && !root.root_visibility.has_current_visibility_request()
+            && root.query.read(cx).value().as_str() == self.query
+            && root.gesture_todo_open_current(&self.query, &self.row, self.generation, cx).as_ref() == Some(&self.entry) }
+    }
+
+    pub(super) fn presentation_current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        self.root_current(root, cx) && checked_native_window(window).ok().flatten() == Some(self.request.root)
+            && current_foreground_identity() == Some(self.request.root.identity) && window.is_window_active()
+            && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && !root.root_menu_or_dialog_open(&window.context_stack())
+            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+
+    pub(super) fn claim_presentation(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        claim_calendar_open(&self.claimed, self.presentation_current(root, window, cx))
+    }
 }
 
 #[derive(Clone)]
@@ -1290,6 +1335,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::NoteOpen(version, note, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::TodoEdit(_)) {
+                let entry = self.gesture_todo_open_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::TodoOpen(entry, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "calendar") {
                 let authority = self.gesture_calendar_open_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1451,6 +1502,15 @@ impl RootWindow {
                     revision: accepted_revision, authority, claimed: Arc::new(AtomicBool::new(false)),
                     cleared: Arc::new(AtomicBool::new(false)) });
                 if receipt.presentation_current(self, window, cx) { self.open_gesture_calendar_direct(query, receipt, window, cx); }
+            }
+            FirstRoute::TodoOpen(entry, settings) => {
+                if !settings.current() || self.gesture_todo_open_current(&query, &row, generation, cx).as_ref() != Some(&entry) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(GestureTodoOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row,
+                    revision: accepted_revision, entry: entry.clone(), claimed: Arc::new(AtomicBool::new(false)) });
+                self.present_gesture_todo(entry, receipt, window, cx);
             }
             FirstRoute::TimerCreate(command, settings) => {
                 if !settings.current() || self.gesture_timer_create_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
@@ -1637,7 +1697,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

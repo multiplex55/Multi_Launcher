@@ -166,3 +166,7 @@ Gesture Timer Start and Alarm Set use checked queued prompt dismissal. Native, v
 ## Gesture Calendar Open
 
 Bare Gesture Calendar Open guards the prompt and shared lock. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)
+
+## Gesture Todo edit Open
+
+Gesture Todo edit Open uses the checked editor route. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)

@@ -4,8 +4,8 @@ use super::codec::{
     DiagramCodecError, DiagramFileDocument, DiagramFileDocumentRef, MAX_DIAGRAM_SESSION_BYTES,
     decode_document, encode_document,
 };
-use super::drawio::MAX_DRAWIO_XML_BYTES;
-use super::export::DiagramExportFormat;
+use super::drawio::{DrawioExportResult, MAX_DRAWIO_XML_BYTES};
+use super::export::{DiagramExportFormat, same_export_destination};
 use super::mermaid::MAX_MERMAID_SOURCE_BYTES;
 use super::session::DiagramSession;
 use super::visual::VisualDiagramDocument;
@@ -718,15 +718,78 @@ pub(crate) fn publish_drawio_export(
     if !has_extension(path, "drawio") {
         return Err(DrawioFileError::WrongExtension(path.to_path_buf()));
     }
-    if bytes.len() > MAX_DRAWIO_XML_BYTES {
-        return Err(DrawioFileError::Persistence(
-            DiagramPersistenceError::Oversized {
-                path: path.to_path_buf(),
-                max_bytes: MAX_DRAWIO_XML_BYTES,
-            },
-        ));
+    ensure_drawio_export_size(path, bytes.len())?;
+    let destination = DrawioExportDestination::resolve(path)?;
+    destination.stage_bytes(bytes)?.file.publish().map_err(DrawioFileError::Persistence)
+}
+
+/// Destination pinned to the canonical parent chosen for one draw.io export.
+pub struct DrawioExportDestination {
+    path: PathBuf,
+    parent: ResolvedExportParent,
+}
+
+impl DrawioExportDestination {
+    pub fn prepare(path: &Path, native: Option<&Path>) -> Result<Self, String> {
+        let mut path = path.to_path_buf();
+        if !has_extension(&path, "drawio") {
+            path.set_extension("drawio");
+        }
+        if let Some(native) = native {
+            if same_export_destination(native, &path).map_err(|error| error.to_string())? {
+                return Err(format!("Cannot export over the active native Diagram document: {}", path.display()));
+            }
+        }
+        Self::resolve(&path).map_err(|error| error.to_string())
     }
-    publish_unoccupied_bytes(path, bytes).map_err(DrawioFileError::Persistence)
+
+    fn resolve(path: &Path) -> Result<Self, DrawioFileError> {
+        if !has_extension(path, "drawio") {
+            return Err(DrawioFileError::WrongExtension(path.to_path_buf()));
+        }
+        let parent = resolve_export_parent(path).map_err(DrawioFileError::Persistence)?;
+        ensure_unoccupied_at(&parent.destination, path).map_err(DrawioFileError::Persistence)?;
+        Ok(Self { path: path.to_path_buf(), parent })
+    }
+
+    pub fn stage_reviewed(self, candidate: &DrawioExportResult) -> Result<StagedDrawioExport, String> {
+        if candidate.report.total_issues != 0 || !candidate.report.issues.is_empty() || candidate.bytes.is_empty() {
+            return Err("Only a complete reviewed draw.io export may be published.".into());
+        }
+        self.stage_bytes(&candidate.bytes).map_err(|error| error.to_string())
+    }
+
+    fn stage_bytes(self, bytes: &[u8]) -> Result<StagedDrawioExport, DrawioFileError> {
+        ensure_drawio_export_size(&self.path, bytes.len())?;
+        let parent = self.parent;
+        let file = stage_unoccupied_file(parent.destination, self.path, Some((parent.requested_parent, parent.resolved_parent)), bytes)
+            .map_err(DrawioFileError::Persistence)?;
+        Ok(StagedDrawioExport { file })
+    }
+}
+
+fn ensure_drawio_export_size(path: &Path, size: usize) -> Result<(), DrawioFileError> {
+    if size > MAX_DRAWIO_XML_BYTES {
+        return Err(DrawioFileError::Persistence(DiagramPersistenceError::Oversized {
+            path: path.to_path_buf(),
+            max_bytes: MAX_DRAWIO_XML_BYTES,
+        }));
+    }
+    Ok(())
+}
+
+pub struct StagedDrawioExport {
+    file: StagedUnoccupiedFile,
+}
+
+impl StagedDrawioExport {
+    pub fn path(&self) -> &Path { self.file.destination() }
+
+    pub fn publish(self) -> Result<PathBuf, String> {
+        let path = self.file.destination().to_path_buf();
+        self.file.publish().map_err(|error| DrawioFileError::Persistence(error).to_string())?;
+        Ok(path)
+    }
 }
 
 /// Copy an explicitly chosen saved Diagram file byte-for-byte. Decode first
@@ -798,7 +861,7 @@ fn stage_unoccupied_file(
     if let Some((requested, expected)) = &verified_parent {
         verify_export_parent(&display_path, requested, expected)?;
     }
-    ensure_unoccupied(&destination)?;
+    ensure_unoccupied_at(&destination, &display_path)?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -873,12 +936,16 @@ fn encode_document_for_path(
 }
 
 fn ensure_unoccupied(path: &Path) -> Result<(), DiagramPersistenceError> {
+    ensure_unoccupied_at(path, path)
+}
+
+fn ensure_unoccupied_at(path: &Path, display_path: &Path) -> Result<(), DiagramPersistenceError> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Err(DiagramPersistenceError::OccupiedPath(path.to_path_buf())),
+        Ok(_) => Err(DiagramPersistenceError::OccupiedPath(display_path.to_path_buf())),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(DiagramPersistenceError::Io {
             operation: "inspect",
-            path: path.to_path_buf(),
+            path: display_path.to_path_buf(),
             source,
         }),
     }
@@ -957,7 +1024,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiagramDocumentStore, DiagramPersistenceError, DiskConflictKind, DrawioFileError,
+        DiagramDocumentStore, DiagramPersistenceError, DiskConflictKind, DrawioExportDestination, DrawioFileError,
         MAX_DIAGRAM_DOCUMENT_BYTES, MAX_MERMAID_SOURCE_BYTES, MermaidFile, MermaidImportError,
         duplicate_saved_document, publish_drawio_export, publish_visual_document_copy,
         read_drawio_xml_source,
@@ -971,6 +1038,23 @@ mod tests {
         DiagramDocumentController, DiagramSession, MAX_DRAWIO_XML_BYTES, VisualDiagramDocument,
     };
     use std::fs;
+
+    #[test]
+    fn reviewed_drawio_export_rejects_reports_and_late_collision() {
+        use crate::diagram::{DrawioExportResult, DrawioReport, export_drawio_xml};
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("review.drawio");
+        let refused = DrawioExportResult { bytes: b"partial bytes".to_vec(), report: DrawioReport { total_issues: 1, ..DrawioReport::default() } };
+        assert!(DrawioExportDestination::prepare(&path, None).unwrap().stage_reviewed(&refused).is_err());
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+        let candidate = export_drawio_xml(&VisualDiagramDocument::new()).unwrap();
+        let staged = DrawioExportDestination::prepare(&path, None).unwrap().stage_reviewed(&candidate).unwrap();
+        assert!(!path.exists());
+        fs::write(&path, b"occupied").unwrap();
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"occupied");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn diagram_persistence_reads_are_bounded_and_require_regular_files() {

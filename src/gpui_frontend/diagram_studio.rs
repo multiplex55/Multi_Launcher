@@ -10,6 +10,7 @@ use preview::{Preview, PreviewKey, Request};
 
 mod floating;
 mod document_templates;
+mod drawio;
 mod markdown_link;
 mod preview;
 mod viewer;
@@ -63,6 +64,7 @@ pub(super) struct DiagramStudio {
     preview: Preview,
     visual: visual_canvas::CanvasState,
     visual_export: visual_export::VisualExport,
+    drawio_export: drawio::ExportWorkflow,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -189,6 +191,7 @@ impl DiagramStudio {
             preview: Preview::default(),
             visual: visual_canvas::CanvasState::default(),
             visual_export: visual_export::VisualExport::new(window, cx),
+            drawio_export: drawio::ExportWorkflow::default(),
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -320,6 +323,7 @@ impl DiagramStudio {
         self.visual.cancel_drag();
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
+        self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
     }
@@ -371,7 +375,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running()
+        self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running() || self.drawio_export.running()
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -481,6 +485,7 @@ impl DiagramStudio {
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.visual_export.cancel();
+        self.drawio_export.retire();
         self.retire_visual_assets(cx);
         self.retire_viewer(cx);
         self.mount_owner.retire();
@@ -525,6 +530,7 @@ impl DiagramStudio {
             self.links.reconcile(document);
         }
         if replaced {
+            self.drawio_export.retire();
             self.retire_visual_assets(cx);
             self.visual.reset_for_document();
             self.identity = RenderDocumentIdentity::fresh();
@@ -800,6 +806,7 @@ fn run_file_action(
 }
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_stale_drawio_export();
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -864,6 +871,7 @@ impl Render for DiagramStudio {
             .gap_1()
             .child(file)
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
+            .when(visual_document.is_some(), |row| row.child(self.drawio_export_control(locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(
@@ -1021,6 +1029,7 @@ impl Render for DiagramStudio {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::document_shortcut))
             .child(toolbar)
+            .when_some(self.drawio_export_panel(locked, cx), |panel, review| panel.child(review))
             .when(self.pending(), |panel| {
                 panel.child(
                     div()

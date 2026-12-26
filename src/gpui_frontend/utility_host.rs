@@ -1965,6 +1965,7 @@ impl HostedUtility for super::todo_view::TodoView {
                 && !self.admission.is_fenced()
                 && current_foreground_identity() == Some(native.identity)
                 && self.note_opening_current(cx)
+                && self.gesture_open_current(root, cx)
                 && Self::workspace(root).is_some_and(|view| view.read(cx).mount.matches(&self.mount))
                 && Self::popup(root).is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native))
         })
@@ -2001,7 +2002,10 @@ impl HostedUtility for super::todo_view::TodoView {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
-    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.finish_host_rehosting(value, cx); }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.finish_host_rehosting(value, cx);
+        if !value { self.settle_gesture_open(cx); }
+    }
     fn set_error(&mut self, value: Option<String>) { self.feedback = value; }
     fn popout_error(&self) -> Option<String> { self.feedback.clone() }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }

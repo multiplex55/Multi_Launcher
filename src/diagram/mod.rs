@@ -39,13 +39,12 @@ pub use document::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, DiagramSourceCopy,
     DiagramSourceCopyOrigin, PendingDiagramTransition, TransitionDecision, TransitionOutcome,
 };
-pub(crate) use drawio::export_drawio_scene;
 pub use drawio::{
     DrawioExportResult, DrawioImportResult, DrawioIssue, DrawioReport, DrawioWireError,
     MAX_DRAWIO_ATTRIBUTE_NAME_BYTES, MAX_DRAWIO_ATTRIBUTE_VALUE_BYTES,
     MAX_DRAWIO_ATTRIBUTES_PER_ELEMENT, MAX_DRAWIO_CELLS, MAX_DRAWIO_ENCODED_ATTRIBUTE_BYTES,
     MAX_DRAWIO_ID_BYTES, MAX_DRAWIO_ISSUES, MAX_DRAWIO_STYLE_BYTES, MAX_DRAWIO_XML_BYTES,
-    MAX_DRAWIO_XML_DEPTH, export_drawio_xml, import_drawio_xml,
+    MAX_DRAWIO_XML_DEPTH, export_drawio_scene, export_drawio_xml, import_drawio_xml,
 };
 pub use export::{
     DiagramExportArtifact, DiagramExportError, DiagramExportFormat, DiagramExportWarnings,
@@ -122,6 +121,7 @@ pub(crate) use persistence::{
     DrawioFileError, duplicate_saved_document, publish_drawio_export, publish_visual_document_copy,
     read_drawio_xml_source,
 };
+pub use persistence::{DrawioExportDestination, StagedDrawioExport};
 pub(crate) use recents::RecentDiagramIndex;
 pub use rendering::{
     DiagramFamily, DiagramRenderError, DiagramRenderOutput, RasterImage, RasterSize,

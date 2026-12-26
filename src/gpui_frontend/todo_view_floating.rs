@@ -61,6 +61,10 @@ impl RootWindow {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<MountIdentity> {
+        // A cold Gesture Pop Out is private until its native handoff commits.
+        if self.todo_view.as_ref().is_some_and(|view| view.read(cx).provisional_gesture.is_some()) {
+            return None;
+        }
         let mount = self.root_window.and_then(|host| {
             let view = self.todo_view.as_ref()?.read(cx);
             (view.note_handoff.is_none() && view.mounted(host.window_id(), false))

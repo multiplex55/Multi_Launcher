@@ -1,5 +1,15 @@
 # Validation log
 
+## Drawio export review and Gesture Todo edit Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(drawio) | test(diagram::persistence) | test(gesture_query) | test(todo_view) | test(todo_links) | test(utility_host)'`
+
+Initial build exited 101 with E0502 at todo_view.rs:837. Run `21911865-c951-4530-8cb0-3655c9847349` passed 330/331, exit 100, build 17m07s, tests 26.425s. The Draw.io OccupiedPath assertion expected the selected display path. Correcting the assertion resolved the failure. Final run `2ee93f70-6bc0-413f-9e6e-c052ad6fe36b` passed 331/331, with 12010 skipped, exit 0. Build took 10m00s and tests took 26.784s. Logs `gpui-drawio-export-gesture-todo-verification.log`, `gpui-drawio-export-gesture-todo-reverification.log` and `gpui-drawio-export-gesture-todo-final-verification.log`.
+
+PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Rendered Mermaid export and Gesture Calendar Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::rendering) | test(diagram::persistence) | test(gesture_query) | test(calendar) | test(utility_host)'`

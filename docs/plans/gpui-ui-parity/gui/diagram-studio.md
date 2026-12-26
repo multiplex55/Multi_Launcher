@@ -108,3 +108,7 @@ Mermaid .mmd source export supports the source editor and export prompt. Native,
 ## Rendered Mermaid export
 
 Rendered Mermaid SVG and PNG export uses the exact accepted renderer. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)
+
+## Draw.io export review
+
+Draw.io export supports review and publish. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-export-review-and-gesture-todo-edit-open)
