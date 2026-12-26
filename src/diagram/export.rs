@@ -2,7 +2,10 @@
 
 use super::assets::decode_visual_asset_payload;
 use super::model::NodeShape;
-use super::persistence::DiagramExportPublicationError;
+use super::persistence::{
+    DiagramExportPublicationError, ResolvedExportDestination, StagedUnoccupiedFile,
+    resolve_export_destination, stage_export_unoccupied,
+};
 use super::rendering::{DiagramRenderOutput, RasterSize, rasterize_output_svg, unpremultiply_rgba};
 use super::scene::{
     ArrowHead, CubicBezier, DiagramScene, PreparedText, PreparedTextLine, SceneMetrics, SceneNode,
@@ -25,9 +28,11 @@ use image::{ImageEncoder, Rgba, RgbaImage};
 use resvg::{tiny_skia, usvg};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_EXPORT_SIDE: u32 = 4_096;
@@ -281,6 +286,231 @@ impl DiagramVisualSnapshot {
     ) -> Result<DiagramExportArtifact, DiagramExportError> {
         encode_visual_png(self, options, default_font_sets()?)
     }
+}
+
+/// Encoded output held in a temporary file until the caller accepts publication.
+pub struct StagedVisualImage {
+    file: StagedUnoccupiedFile,
+    pub revision: u64,
+    pub dimensions: Option<(u32, u32)>,
+    pub warnings: DiagramExportWarnings,
+}
+
+impl StagedVisualImage {
+    pub fn destination(&self) -> &Path { self.file.destination() }
+
+    #[cfg(test)]
+    pub(crate) fn temporary_path_for_test(&self) -> &Path {
+        self.file.temporary_path_for_test()
+    }
+
+    pub fn publish(self) -> Result<(), String> {
+        self.file.publish().map(|_| ()).map_err(|error| error.to_string())
+    }
+}
+
+/// Destination receipt resolving and pinning the selected parent before image preparation.
+pub struct VisualImageDestination(ResolvedExportDestination);
+
+pub fn prepare_visual_image_destination(
+    format: DiagramExportFormat,
+    destination: &Path, native_path: Option<&Path>,
+) -> Result<VisualImageDestination, String> {
+    let mut destination = destination.to_path_buf();
+    if destination.extension().is_none_or(|extension| extension.is_empty()) {
+        destination.set_extension(format.extension());
+    }
+    if let Some(native) = native_path {
+        if same_export_destination(native, &destination).map_err(|error| error.to_string())? {
+            return Err(format!("Cannot export over the active native Diagram document: {}", destination.display()));
+        }
+    }
+    let resolved = resolve_export_destination(&destination, format).map_err(|error| error.to_string())?;
+    Ok(VisualImageDestination(resolved))
+}
+
+impl VisualImageDestination {
+    /// Recheck caller authority after encoding and before creating the temporary file.
+    pub fn stage_if_current(
+        self, snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<StagedVisualImage>, String> {
+        stage_resolved_visual_image_if_current(snapshot, format, options, self.0, current)
+    }
+}
+
+pub(crate) fn stage_resolved_visual_image(
+    snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
+    destination: ResolvedExportDestination,
+) -> Result<StagedVisualImage, String> {
+    stage_resolved_visual_image_if_current(snapshot, format, options, destination, || true)?
+        .ok_or_else(|| "Visual export retired before staging.".into())
+}
+
+fn stage_resolved_visual_image_if_current(
+    snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
+    destination: ResolvedExportDestination, current: impl FnOnce() -> bool,
+) -> Result<Option<StagedVisualImage>, String> {
+    let artifact = match format {
+        DiagramExportFormat::Svg => snapshot.encode_svg(options),
+        DiagramExportFormat::Png => snapshot.encode_png(options),
+        DiagramExportFormat::Mermaid => return Err("visual documents cannot be exported as Mermaid source".into()),
+    }.map_err(|error| format!("could not encode visual export: {error}"))?;
+    if !current() { return Ok(None); }
+    let file = stage_export_unoccupied(destination, format, artifact.bytes()).map_err(|error| error.to_string())?;
+    Ok(Some(StagedVisualImage { file, revision: artifact.revision(), dimensions: artifact.dimensions(), warnings: artifact.warnings() }))
+}
+
+pub fn same_export_destination(native_path: &Path, export_path: &Path) -> io::Result<bool> {
+    paths_equal_for_export(
+        &resolved_export_path_identity(native_path)?,
+        &resolved_export_path_identity(export_path)?,
+    )
+}
+
+fn resolved_export_path_identity(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let absolute = lexically_normalize(&strip_windows_verbatim_prefix(&absolute));
+    let mut existing = absolute.clone();
+    let mut missing_components: Vec<OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(file_name) = existing.file_name() else {
+                    return Err(error);
+                };
+                missing_components.push(file_name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(error);
+                };
+                existing = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let mut resolved = fs::canonicalize(existing)?;
+    for component in missing_components.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(lexically_normalize(&strip_windows_verbatim_prefix(
+        &resolved,
+    )))
+}
+
+#[cfg(windows)]
+fn paths_equal_for_export(left: &Path, right: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let left = left.as_os_str().encode_wide().collect::<Vec<_>>();
+    let right = right.as_os_str().encode_wide().collect::<Vec<_>>();
+    if left.len() > i32::MAX as usize || right.len() > i32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "export path exceeds the Windows comparison length limit",
+        ));
+    }
+    if left.is_empty() || right.is_empty() {
+        return Ok(left.is_empty() && right.is_empty());
+    }
+    // SAFETY: both UTF-16 buffers stay alive for the call, their lengths fit
+    // the Windows API's i32 parameters, and CompareStringOrdinal only compares
+    // the supplied slices without retaining pointers or opening either path.
+    let result = unsafe { CompareStringOrdinal(&left, &right, BOOL(1)) };
+    if result.0 == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result == CSTR_EQUAL)
+}
+
+#[cfg(not(windows))]
+fn paths_equal_for_export(left: &Path, right: &Path) -> io::Result<bool> {
+    Ok(left == right)
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    normalized
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        const VERBATIM_UNC_PREFIX: [u16; 8] = [92, 92, 63, 92, 85, 78, 67, 92];
+        const VERBATIM_PREFIX: [u16; 4] = [92, 92, 63, 92];
+        let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        let is_verbatim_unc = wide.len() >= VERBATIM_UNC_PREFIX.len()
+            && wide[..4] == VERBATIM_PREFIX
+            && matches!(wide[4], 85 | 117)
+            && matches!(wide[5], 78 | 110)
+            && matches!(wide[6], 67 | 99)
+            && wide[7] == VERBATIM_UNC_PREFIX[7];
+        if is_verbatim_unc {
+            let mut normalized = vec![92, 92];
+            normalized.extend_from_slice(&wide[VERBATIM_UNC_PREFIX.len()..]);
+            return PathBuf::from(OsString::from_wide(&normalized));
+        }
+        if wide.starts_with(&VERBATIM_PREFIX) {
+            return PathBuf::from(OsString::from_wide(&wide[VERBATIM_PREFIX.len()..]));
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn visual_export_warning_summary(warnings: DiagramExportWarnings) -> String {
+    let mut parts = Vec::new();
+    if warnings.glyph_substitutions() != 0 {
+        parts.push(format!(
+            "{} glyph substitutions",
+            warnings.glyph_substitutions()
+        ));
+    }
+    if warnings.visual_asset_placeholders() != 0 {
+        parts.push(format!(
+            "{} image placeholders",
+            warnings.visual_asset_placeholders()
+        ));
+    }
+    if warnings.visual_truncated_text_items() != 0 {
+        parts.push(format!(
+            "{} shortened text items",
+            warnings.visual_truncated_text_items()
+        ));
+    }
+    if warnings.visual_simplified_dash_paths() != 0 {
+        parts.push(format!(
+            "{} simplified dashed paths",
+            warnings.visual_simplified_dash_paths()
+        ));
+    }
+    if warnings.visual_connector_route_fallbacks() != 0 {
+        parts.push(format!(
+            "{} connector route fallbacks",
+            warnings.visual_connector_route_fallbacks()
+        ));
+    }
+    parts.join(", ")
 }
 
 /// Immutable generic-render result captured for image export. It contains the
@@ -3611,7 +3841,7 @@ mod tests {
         DiagramExportPublicationError, DiagramImageSnapshot, DiagramSourceSnapshot,
         DiagramVisualExportOptions, DiagramVisualSnapshot, FontSet, MAX_EXPORT_PIXELS,
         MAX_EXPORT_SIDE, MAX_PNG_BYTES, MAX_PREPARED_GLYPHS, MAX_RASTER_PIXEL_VISITS,
-        is_xml_character,
+        is_xml_character, prepare_visual_image_destination,
     };
     use crate::diagram::{
         DEFAULT_LAYER_ID, DiagramDocumentController, DiagramSession, FlowDirection, GraphOperation,
@@ -4237,6 +4467,41 @@ mod tests {
             DiagramVisualSnapshot::capture(document.revision(), Arc::new(projection.clone())),
             projection,
         )
+    }
+
+    #[test]
+    fn visual_image_staging_refuses_native_alias_and_late_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("diagram.mld");
+        fs::write(&native, b"native").unwrap();
+        let destination = directory.path().join("diagram");
+        let expected = destination.with_extension("svg");
+        let (snapshot, _) = visual_export_snapshot(&VisualDiagramDocument::new());
+        let options = DiagramVisualExportOptions::default();
+        let format = DiagramExportFormat::Svg;
+        let prepare = |path| prepare_visual_image_destination(format, path, Some(&native));
+        assert!(prepare(&native).is_err());
+        assert_eq!(fs::read(&native).unwrap(), b"native");
+        let retired = prepare(&destination).unwrap().stage_if_current(snapshot.clone(), format, options, || false).unwrap();
+        assert!(retired.is_none());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        let canceled = prepare(&destination).unwrap().stage_if_current(snapshot.clone(), format, options, || true).unwrap().unwrap();
+        assert_eq!(canceled.destination(), expected);
+        assert!(!expected.exists());
+        drop(canceled);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        let staged = prepare(&destination).unwrap().stage_if_current(snapshot.clone(), format, options, || true).unwrap().unwrap();
+        fs::write(&expected, b"occupied").unwrap();
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(&expected).unwrap(), b"occupied");
+
+        let child = directory.path().join("selected-parent");
+        fs::create_dir(&child).unwrap();
+        let resolved = prepare(&child.join("selected.svg")).unwrap();
+        let retired_parent = directory.path().join("retired-parent");
+        fs::rename(&child, &retired_parent).unwrap();
+        assert!(resolved.stage_if_current(snapshot, format, options, || true).is_err());
+        assert_eq!(fs::read_dir(retired_parent).unwrap().count(), 0);
     }
 
     #[test]

@@ -52,7 +52,10 @@ pub use export::{
     DiagramImageSnapshot, DiagramRenderedImageSnapshot, DiagramSourceSnapshot,
     DiagramVisualExportOptions, DiagramVisualSnapshot, MAX_EXPORT_PIXELS, MAX_EXPORT_SIDE,
     MAX_PNG_BYTES, MAX_PREPARED_GLYPHS, MAX_RASTER_PIXEL_VISITS, MAX_SVG_BYTES,
+    StagedVisualImage, VisualImageDestination, prepare_visual_image_destination,
+    same_export_destination, visual_export_warning_summary,
 };
+pub(crate) use export::stage_resolved_visual_image;
 pub use visual::{
     next_visual_object_transform, visual_frame_can_parent, visual_frame_draft, visual_frame_style,
     DEFAULT_LAYER_ID, MAX_VISUAL_ASSET_BYTES, MAX_VISUAL_ASSET_DIMENSION, MAX_VISUAL_ASSET_PIXELS,
@@ -142,9 +145,6 @@ pub use templates::{DiagramTemplate, DiagramTemplateCapability, DiagramTemplateE
 
 pub use visual_templates::VisualAuthoringTemplate;
 
-pub(crate) use persistence::{
-    ResolvedExportDestination, StagedUnoccupiedFile, resolve_export_destination,
-    stage_export_unoccupied,
-};
+pub(crate) use persistence::{ResolvedExportDestination, resolve_export_destination};
 
 pub use visual_scene::connector_attachment as visual_connector_attachment;

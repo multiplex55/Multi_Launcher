@@ -15,6 +15,7 @@ mod preview;
 mod viewer;
 pub(super) use viewer::Viewer;
 mod visual_canvas;
+mod visual_export;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, VIEWER_KEY, VIEWER_SIZE, render_current_frame,
 };
@@ -61,6 +62,7 @@ pub(super) struct DiagramStudio {
     source_subscription: Subscription,
     preview: Preview,
     visual: visual_canvas::CanvasState,
+    visual_export: visual_export::VisualExport,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -186,6 +188,7 @@ impl DiagramStudio {
             source_subscription,
             preview: Preview::default(),
             visual: visual_canvas::CanvasState::default(),
+            visual_export: visual_export::VisualExport::new(window, cx),
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -316,6 +319,7 @@ impl DiagramStudio {
         self.host = host;
         self.visual.cancel_drag();
         self.rebind_visual_properties(window, cx);
+        self.rebind_visual_export(window, cx);
         self.native = native;
         self.mount = self.mount_owner.attach();
     }
@@ -367,7 +371,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.document.is_none() || self.rehosting || self.visual_asset_importing()
+        self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running()
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -476,6 +480,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.visual_export.cancel();
         self.retire_visual_assets(cx);
         self.retire_viewer(cx);
         self.mount_owner.retire();
@@ -607,7 +612,7 @@ impl DiagramStudio {
         cx: &mut Context<Self>,
     ) {
         if self.inline_label_key(event, window, cx) { return; }
-        if self.visual_property_focused(window, cx) {
+        if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx) {
             return;
         }
         if !self.owns_focus(window, cx) {
@@ -858,6 +863,7 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
+            .when(visual_document.is_some(), |row| row.child(self.visual_export_controls(locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(

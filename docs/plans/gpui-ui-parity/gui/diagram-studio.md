@@ -96,3 +96,7 @@ Edit connector endpoints through Properties. Native, visual and formal acceptanc
 ## Two-click connectors
 
 Two-click connector authoring uses the canvas interaction owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#two-click-connectors-and-gesture-snippets-open)
+
+## Visual SVG and PNG export
+
+Visual SVG and PNG export uses the visual document export owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-export-and-gesture-note-open)

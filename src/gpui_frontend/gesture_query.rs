@@ -138,6 +138,7 @@ enum FirstRoute {
         Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, ProviderSettingsWitness),
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
+    NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -214,6 +215,60 @@ struct ProviderSettingsWitness { signal: Arc<AtomicU64>, epoch: u64 }
 
 impl ProviderSettingsWitness {
     fn current(&self) -> bool { self.signal.load(Ordering::Acquire) == self.epoch }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureNoteReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    version: u64,
+}
+
+impl GestureNoteReceipt {
+    pub(super) fn matches_note(&self, version: u64, expected: &multi_launcher::plugins::note::Note) -> bool {
+        self.version == version && matches!(&self.row.origin,
+            LauncherResultOrigin::Note { version: live, note } if *live == version && note.as_ref() == expected)
+    }
+    pub(super) fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == self.generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current() && multi_launcher::plugins::note::note_version() == self.version
+    }
+    pub(super) fn worker_current(&self, visibility: &super::RootVisibility) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && visibility.is_current(self.revision, true) && !visibility.has_current_visibility_request() }
+        #[cfg(not(windows))]
+        { let _ = visibility; false }
+    }
+    pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+        #[cfg(windows)]
+        {
+        self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+            && root.query.read(cx).value().as_str() == self.query
+            && root.launcher_results.resolve_result(self.generation, 0, &self.query).as_ref() == Some(&self.row)
+            && root.gesture_note_search_current(&self.query, &self.row, self.generation, cx)
+                .is_some_and(|(version, _)| version == self.version)
+        }
+    }
+    pub(super) fn presentation_current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        self.root_current(root, cx) && current_foreground_identity() == Some(self.request.root.identity)
+            && native_window_is_valid(self.request.root) && window.is_window_active()
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+    pub(super) fn revision(&self) -> u64 { self.revision }
 }
 
 #[derive(Clone)]
@@ -1068,6 +1123,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::ClipboardUndo(witness, catalog, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Note { .. }) {
+                let (version, note) = self.gesture_note_search_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::NoteOpen(version, note, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify") {
                 if let Some(section) = self.clipboard_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) {
                     let signal = self.favorite_effect_settings_epoch.clone();
@@ -1202,6 +1263,16 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query, action: row.action,
                     revision: accepted_revision, claim: Arc::new(AtomicBool::new(false)) };
                 self.open_gesture_snippets(receipt, window, cx);
+            }
+            FirstRoute::NoteOpen(version, note, settings) => {
+                if !settings.current() || !self.gesture_note_search_current(&query, &row, generation, cx)
+                    .is_some_and(|(v, n)| v == version && Arc::ptr_eq(&n, &note)) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(GestureNoteReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query, row,
+                    revision: accepted_revision, version });
+                if receipt.presentation_current(self, window, cx) { self.open_gesture_note(note.as_ref().clone(), version, receipt, window, cx); }
             }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
@@ -1380,7 +1451,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

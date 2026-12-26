@@ -1,5 +1,15 @@
 # Validation log
 
+## Visual export and Gesture Note Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::persistence) | test(visual_canvas) | test(gesture_query) | test(note_editor) | test(notes_search)'`
+
+Earlier builds exited 101 with E0599 at note_editor.rs:7121 for .ok() on bool and three E0599 test accessor forwarding errors in gui/diagram_studio.rs:24792, 25039 and 25075. Corrected elevated run `0499f3ce-6381-47fd-866b-bcca59bc854f` passed 424/424, with 11901 skipped, exit 0. Build took 15m23s and tests took 33.039s. Logs `gpui-visual-export-gesture-note-open-verification.log`, `gpui-visual-export-gesture-note-open-reverification.log` and `gpui-visual-export-gesture-note-open-final-verification.log`.
+
+Gesture Note Open pins the parent before projection and preserves active aliases. Native picker, visual and formal acceptance remain pending. PID28184 still holds the stable executable.
+
+
+
 ## Two-click connectors and Gesture Snippets Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippets) | test(snippet_prompt) | test(utility_host) | test(external_launch)'`

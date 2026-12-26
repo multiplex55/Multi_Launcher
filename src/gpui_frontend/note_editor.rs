@@ -180,6 +180,10 @@ pub(super) enum OpenOrigin {
     GestureOmni {
         receipt: Arc<super::gesture_query::GestureOmniReceipt>,
     },
+    GestureSearch {
+        receipt: Arc<super::gesture_query::GestureNoteReceipt>,
+        presentation: Option<GestureNotePresentation>,
+    },
     Link {
         generation: u64,
         index: usize,
@@ -208,6 +212,31 @@ pub(super) enum OpenOrigin {
     Graph {
         source: super::note_graph::OpenReceipt,
     },
+}
+
+#[derive(Clone)]
+pub(super) struct GestureNotePresentation {
+    editor: EntityId,
+    mount: utility_mount::MountReceipt,
+    transition: u64,
+    presentation: u64,
+    host: WindowId,
+    native: Option<NativeWindow>,
+}
+
+impl GestureNotePresentation {
+    fn capture(editor: &Entity<NoteEditor>, cx: &App) -> Option<Self> {
+        let view = editor.read(cx);
+        (view.open && view.mount.is_current() && !view.transition_pending && view.decision.is_none()).then(|| Self {
+            editor: editor.entity_id(), mount: view.mount.clone(), transition: view.transition,
+            presentation: view.presentation_epoch, host: view.host.window_id(), native: view.native,
+        })
+    }
+    fn current(&self, editor: &Entity<NoteEditor>, cx: &App) -> bool {
+        Self::capture(editor, cx).is_some_and(|live| live.editor == self.editor
+            && self.mount.is_current() && self.mount.matches(&live.mount) && live.transition == self.transition
+            && live.presentation == self.presentation && live.host == self.host && live.native == self.native)
+    }
 }
 
 #[derive(Clone)]
@@ -1136,6 +1165,7 @@ pub(super) struct NoteEditor {
     native_host_liveness: Option<(note_editor_host::HostReceipt, Arc<AtomicBool>)>,
     pending_presentation: Option<PreparedPresentation>,
     staged_quick_parent_attempt: Option<u64>,
+    gesture_open: Option<Arc<super::gesture_query::GestureNoteReceipt>>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
@@ -2225,6 +2255,7 @@ impl NoteEditor {
 
     pub(super) fn cancel_transition(&mut self, transition: u64, message: Option<String>, cx: &mut Context<Self>) {
         if !self.transition_pending || self.transition != transition { return; }
+        self.gesture_open = None;
         self.transition_guard.fetch_add(1, Ordering::AcqRel);
         self.transition_pending = false;
         self.pending_presentation = None;
@@ -2554,6 +2585,7 @@ impl NoteEditor {
             native_host_liveness: None,
             pending_presentation: None,
             staged_quick_parent_attempt: None,
+            gesture_open: None,
             owner,
             mount,
             focus: cx.focus_handle(),
@@ -5128,7 +5160,100 @@ impl Render for NoteEditor {
     }
 }
 
+fn gesture_note_row(query: &str, row: &LauncherSearchResult) -> Option<(String, u64, Arc<Note>)> {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    let mut words = effective.split_whitespace();
+    if !words.next().is_some_and(|word| word.eq_ignore_ascii_case("note") || word.eq_ignore_ascii_case("notes"))
+        || !words.next().is_some_and(|word| word.eq_ignore_ascii_case("search"))
+        || super::search_providers::note_relationship_query(&effective) { return None; }
+    let LauncherResultOrigin::Note { version, note } = &row.origin else { return None; };
+    let Ok(Command::Note(multi_launcher::commands::NoteCommand::Open { slug })) = parse_action(&row.action) else { return None; };
+    if slug != note.slug || note.path.as_os_str().is_empty() { return None; }
+    Some((effective, *version, note.clone()))
+}
+
 impl RootWindow {
+    pub(super) fn gesture_note_search_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<(u64, Arc<Note>)> {
+        if !self.notes_search_enabled() || self.plugin_membership_uncertain
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.launcher_results.resolve_result(generation, 0, query).as_ref() != Some(row) { return None; }
+        let (effective, version, note) = gesture_note_row(query, row)?;
+        if version != note::note_version() { return None; }
+        let (live_version, live) = self.search_catalog.providers.note_source(&effective, &row.action)?;
+        (live_version == version && Arc::ptr_eq(&live, &note)).then_some((version, note))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_note(&mut self, expected: Note, version: u64,
+        receipt: Arc<super::gesture_query::GestureNoteReceipt>, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.presentation_current(self, window, cx) || !self.query.focus_handle(cx).is_focused(window) { return; }
+        let destination = Destination::existing(expected.clone());
+        let presentation = match self.note_editors.editor_for_destination(&destination, cx) {
+            Some(editor) => match GestureNotePresentation::capture(&editor, cx) {
+                Some(witness) => Some(witness), None => return,
+            },
+            None => None,
+        };
+        self.open_checked_note(expected, version, OpenOrigin::GestureSearch { receipt, presentation }, window, cx);
+    }
+
+    #[cfg(windows)]
+    fn present_gesture_note(&mut self, destination: Destination, receipt: Arc<super::gesture_query::GestureNoteReceipt>,
+        presentation: Option<&GestureNotePresentation>, open_epoch: &AtomicU64, attempt: u64,
+        native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.presentation_current(self, window, cx) || !open_attempt_current(open_epoch, attempt) { return; }
+        let existing = self.note_editors.editor_for_destination(&destination, cx);
+        match (presentation, existing) {
+            (Some(witness), Some(editor)) if witness.current(&editor, cx) => {
+                let view = editor.read(cx);
+                if !same_identity(&view.identity, &destination.identity) || !same_note(&view.note, &destination.note) { return; }
+                if view.presentation == note_editor_host::Presentation::Docked {
+                    self.raise_note_destination_in_editor(editor, &destination, native, None, None, None, window, cx);
+                    return;
+                }
+                let floating_workspace::FloatingWindowKey::NoteEditor(key) = view.floating_key else { return; };
+                let Some(host) = self.note_native_hosts.get(key) else { return; };
+                let (target_window, target_native, host_receipt) = (host.window, host.native, host.receipt);
+                if !self.inherited_note_host_current(note_editor_host::InheritedSource { key, native: target_native, host: host_receipt }, cx)
+                    || !native_window_is_valid(target_native) { return; }
+                let visibility = self.root_visibility.clone();
+                let admission = self.restart_admission.clone();
+                if !activate_for_secondary_window_if(open_epoch, attempt, target_native, Some(native.identity), &|| {
+                    witness.mount.is_current() && receipt.identity_current() && !admission.is_fenced()
+                        && json_utility::native_host_current(&visibility, receipt.revision(), Some(native), false)
+                        && !visibility.has_current_visibility_request()
+                }) || current_foreground_identity() != Some(target_native.identity)
+                    || !receipt.root_current(self, cx) || !witness.current(&editor, cx)
+                    || !self.inherited_note_host_current(note_editor_host::InheritedSource {
+                        key, native: target_native, host: host_receipt,
+                    }, cx) { return; }
+                let _ = update_kit_window_content(target_window, &editor, cx, |view, window, cx| {
+                    if witness.mount.is_current() && witness.mount.matches(&view.mount)
+                        && view.transition == witness.transition && view.presentation_epoch == witness.presentation
+                        && view.host.window_id() == window.window_handle().window_id() && view.native == Some(target_native)
+                        && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && current_foreground_identity() == Some(target_native.identity) && receipt.identity_current() {
+                        view.focus_existing(None, window, cx);
+                    }
+                });
+            }
+            (None, None) => {
+                let retained = destination.clone();
+                self.mount_note_destination(destination, native, window, cx, None, None, None);
+                let popout = multi_launcher::settings::UtilityToolKey::parse("note-editor").ok()
+                    .and_then(|key| self.utility_presentations.preference(key))
+                    == Some(multi_launcher::settings::RememberedPresentation::Popout);
+                if popout && let Some(editor) = self.note_editors.editor_for_destination(&retained, cx) {
+                    editor.update(cx, |view, _| {
+                        if same_identity(&view.identity, &retained.identity) && same_source(&view.note, &retained.note) {
+                            view.gesture_open = Some(receipt);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
     pub(super) fn notes_membership_pending(&self) -> bool {
         self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
     }
@@ -5865,6 +5990,11 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let key = receipt.key;
+        let gesture_open = editor.read(cx).gesture_open.clone();
+        if gesture_open.as_ref().is_some_and(|gesture| !gesture.root_current(self, cx)) {
+            editor.update(cx, |view, cx| view.cancel_transition(receipt.transition, None, cx));
+            return;
+        }
         let source_presentation = editor.read(cx).presentation();
         let Some(source_native) = editor.read(cx).native_window() else {
             self.cancel_note_rehost_with_native_parent(&editor, receipt, inherited_source, native_parent.as_ref(), native_parent_owner, "The Note Editor has no checked native source window.", cx);
@@ -6225,6 +6355,7 @@ impl RootWindow {
                         ) && root.native_window == Some(source_native)
                             && root.root_window.is_some_and(|window| window.window_id() == receipt.source_window)
                             && inherited_current
+                            && gesture_open.as_ref().is_none_or(|gesture| gesture.root_current(root, cx))
                     }).unwrap_or(false);
                     // The checked Win32 reveal bypasses the hidden GPUI window's
                     // deferred placement. Prepare the exact HWND while still hidden.
@@ -6261,6 +6392,7 @@ impl RootWindow {
                                 source_presentation,
                                 cx,
                             ) && parent_current
+                                && gesture_open.as_ref().is_none_or(|gesture| gesture.root_current(root, cx))
                                 && !root.restart_admission.is_fenced()
                         }).unwrap_or(false)
                         && current_foreground_identity() == Some(activation_source.identity)
@@ -6272,6 +6404,7 @@ impl RootWindow {
                             Some(activation_source.identity),
                             &|| {
                                 transition_guard.load(Ordering::Acquire) == receipt.transition
+                                    && gesture_open.as_ref().is_none_or(|gesture| gesture.worker_current(&visibility))
                                     && (inherited_source.is_some()
                                         || native_parent.is_some()
                                         || visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true))
@@ -6297,6 +6430,8 @@ impl RootWindow {
                             root.update(cx, |root, cx| {
                                 root.native_note_parent_current(source, cx, false)
                             }).unwrap_or(false)
+                        }) && gesture_open.as_ref().is_none_or(|gesture| {
+                            root.update(cx, |root, cx| gesture.root_current(root, cx)).unwrap_or(false)
                         });
                         if current_foreground_identity() == Some(candidate_native.identity)
                             && inherited_source_current
@@ -6351,7 +6486,7 @@ impl RootWindow {
                             source_native,
                             source_presentation,
                             cx,
-                        );
+                        ) && gesture_open.as_ref().is_none_or(|gesture| gesture.root_current(root, cx));
                         let editor = editor_for_task.read(cx);
                         let floating_workspace::FloatingWindowKey::NoteEditor(editor_key) = editor.floating_key else {
                             return Err("The Note Editor lost its retained workspace identity.".to_owned());
@@ -6377,16 +6512,20 @@ impl RootWindow {
                         ) {
                             return Err("The Note Editor source changed before the popout switch.".to_owned());
                         }
-                        let committed = editor_for_task.update(cx, |view, cx| view.commit_transition(
-                            destination_receipt,
-                            note_editor_host::Presentation::Popout,
-                            candidate_window,
-                            candidate_native,
-                            Some((host_receipt, Arc::clone(&host_liveness))),
-                            None,
-                            true,
-                            cx,
-                        ));
+                        let committed = editor_for_task.update(cx, |view, cx| {
+                            let result = view.commit_transition(
+                                destination_receipt,
+                                note_editor_host::Presentation::Popout,
+                                candidate_window,
+                                candidate_native,
+                                Some((host_receipt, Arc::clone(&host_liveness))),
+                                None,
+                                true,
+                                cx,
+                            );
+                            if result.is_ok() { view.gesture_open = None; }
+                            result
+                        });
                         if let Err(error) = committed { return Err(error); }
                         let presentation = editor_for_task.read(cx).native_host_presentation();
                         let host_receipt = note_editor_host::HostReceipt {
@@ -6434,6 +6573,8 @@ impl RootWindow {
                             root.update(cx, |root, cx| {
                                 root.native_note_parent_current(source, cx, false)
                             }).unwrap_or(false)
+                        }) && gesture_open.as_ref().is_none_or(|gesture| {
+                            root.update(cx, |root, cx| gesture.root_current(root, cx)).unwrap_or(false)
                         });
                         if current_foreground_identity() == Some(candidate_native.identity)
                             && activation_source_current
@@ -6451,7 +6592,7 @@ impl RootWindow {
                                 "The Note Editor popout could not commit. The attached editor remains available.",
                                 cx,
                             );
-                            (inherited_source.is_none() && native_parent.is_none())
+                            (inherited_source.is_none() && native_parent.is_none() && activation_source_current)
                                 .then_some(root.root_window)
                                 .flatten()
                         }).ok().flatten();
@@ -6975,6 +7116,13 @@ impl RootWindow {
                 let editor = view.clone();
                 let root = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
+                    let gesture = editor.read(cx).gesture_open.clone();
+                    if gesture.as_ref().is_some_and(|gesture| {
+                        root.upgrade().is_none_or(|root| !root.update(cx, |root, cx| gesture.root_current(root, cx)))
+                    }) {
+                        editor.update(cx, |view, _| view.gesture_open = None);
+                        return;
+                    }
                     let transition = editor.update(cx, |view, cx| {
                         let focus = view.capture_focus(window, cx);
                         let begun = if inherited_source.is_some() || native_parent.is_some() {
@@ -7034,6 +7182,7 @@ impl RootWindow {
                                 }
                             } else {
                                 editor.update(cx, |view, cx| {
+                                    view.gesture_open = None;
                                     view.message = Some(error);
                                     cx.notify();
                                 });
@@ -7097,6 +7246,7 @@ impl RootWindow {
                 && receipt.identity_current()
                 && receipt.source == multi_launcher::plugins::omni_search::OmniSource::Note
                 && receipt.projection.note_for(&receipt.action).is_some_and(|(v, note)| v == version && note.as_ref() == expected),
+            OpenOrigin::GestureSearch { receipt, .. } => self.notes_search_enabled() && receipt.identity_current(),
             OpenOrigin::Dashboard { .. } | OpenOrigin::PinnedDashboard { .. } | OpenOrigin::Graph { .. } => true,
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
@@ -7529,6 +7679,11 @@ impl RootWindow {
         let Some(focus) = window.focused(cx) else {
             return;
         };
+        let gesture_blurred = Rc::new(Cell::new(false));
+        let gesture_blur = if matches!(&origin, OpenOrigin::GestureSearch { .. }) {
+            let blurred = gesture_blurred.clone();
+            Some(cx.on_blur(&focus, window, move |_, _, _| blurred.set(true)))
+        } else { None };
         let flight = self.note_editors.begin_open_flight();
         let open_epoch = self.note_open_epoch.clone();
         let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -7552,12 +7707,17 @@ impl RootWindow {
             OpenOrigin::GestureOmni { receipt } => Some(receipt.clone()),
             _ => None,
         };
+        let gesture_note = match &origin {
+            OpenOrigin::GestureSearch { receipt, .. } => Some(receipt.clone()),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
             let current = || {
                 open_attempt_current(&worker_epoch, attempt)
                     && omni_source.as_ref().is_none_or(|(projection, action)|
                         projection.source_for(action) == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
                     && gesture_source.as_ref().is_none_or(|receipt| receipt.identity_current())
+                    && gesture_note.as_ref().is_none_or(|receipt| receipt.worker_current(&visibility))
                     && note::note_version() == version
                     && !admission.is_fenced()
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
@@ -7573,6 +7733,7 @@ impl RootWindow {
             let _ = host.update(cx, |_, window, cx| {
                 let _ = root.update(cx, |root, cx| {
                     if !open_attempt_current(&open_epoch, attempt)
+                        || gesture_blurred.get()
                         || !focus.is_focused(window)
                         || !window.is_window_active()
                         || window.has_active_dialog(cx)
@@ -7613,6 +7774,8 @@ impl RootWindow {
                         }
                         OpenOrigin::GestureOmni { receipt } => receipt.presentation_current(root, window, cx)
                             && receipt.row.origin == (LauncherResultOrigin::OmniNote { version, note: Arc::new(expected.clone()) }),
+                        OpenOrigin::GestureSearch { receipt, .. } => receipt.presentation_current(root, window, cx)
+                            && receipt.matches_note(version, &expected),
                         OpenOrigin::Search {
                             generation,
                             index,
@@ -7680,10 +7843,18 @@ impl RootWindow {
                         }
                     };
                     let destination = Destination::existing(note);
-                    root.mount_note_destination(destination, native, window, cx, None, None, None);
+                    if let OpenOrigin::GestureSearch { receipt, presentation } = &origin {
+                        #[cfg(windows)]
+                        root.present_gesture_note(destination, receipt.clone(), presentation.as_ref(), &open_epoch, attempt, native, window, cx);
+                        #[cfg(not(windows))]
+                        let _ = (destination, receipt, presentation);
+                    } else {
+                        root.mount_note_destination(destination, native, window, cx, None, None, None);
+                    }
                     cx.notify();
                 });
             });
+            drop(gesture_blur);
         })
         .detach();
     }
@@ -7889,6 +8060,39 @@ mod tests {
             aliases: vec![],
             entity_refs: vec![],
         }
+    }
+
+    #[test]
+    fn gesture_note_search_requires_exact_existing_first_row() {
+        use super::{Action, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults, gesture_note_row};
+        use std::sync::Arc;
+
+        let expected = Arc::new(note("alpha", "alpha.md"));
+        let row = |action: &str, origin| LauncherSearchResult {
+            action: Action { label: "Alpha".into(), desc: "Note".into(), action: action.into(), args: None },
+            origin, display_label: None, hide_description: false,
+        };
+        let origin = || LauncherResultOrigin::Note { version: 17, note: expected.clone() };
+        let valid = row("note:open:alpha", origin());
+        let (effective, version, live) = gesture_note_row("note search alpha", &valid).unwrap();
+        assert_eq!((effective.as_str(), version), ("note search alpha", 17));
+        assert!(Arc::ptr_eq(&expected, &live));
+        assert!(gesture_note_row("notes search alpha", &valid).is_some());
+        for query in ["note backlinks alpha", "note mentions alpha", "note list", "note new alpha", "omni alpha"] {
+            assert!(gesture_note_row(query, &valid).is_none());
+        }
+        for invalid in [row("note:open:other", origin()), row("note:remove:alpha", origin()),
+            row("note:open:alpha", LauncherResultOrigin::Saved),
+            row("note:open:alpha", LauncherResultOrigin::OmniNote { version: 17, note: expected.clone() }),
+            row("note:open:alpha", LauncherResultOrigin::Note { version: 17, note: Arc::new(note("alpha", "")) })] {
+            assert!(gesture_note_row("note search alpha", &invalid).is_none());
+        }
+        let mut results = LauncherSearchResults::default();
+        results.replace("note search alpha".into(), vec![row("note:remove:alpha", origin()), valid.clone()], Default::default(), 10);
+        let generation = results.generation;
+        assert!(gesture_note_row("note search alpha", &results.resolve_result(generation, 0, "note search alpha").unwrap()).is_none());
+        results.replace("note search alpha".into(), vec![valid], Default::default(), 10);
+        assert!(results.resolve_result(generation, 0, "note search alpha").is_none());
     }
 
     #[::core::prelude::v1::test]

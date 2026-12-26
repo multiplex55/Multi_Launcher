@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual SVG and PNG export and Gesture Note Open
+
+G17 Visual SVG and PNG export and G21 rank-zero existing Note Open are implemented. Note Open pins the parent before projection and preserves active aliases. Focused verification passed 424/424. Native picker, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-export-and-gesture-note-open)
+
 ## Two-click connectors and Gesture Snippets Open
 
 G17 two-click connector authoring and G21 Gesture bare Snippets editor Open are implemented. Focused verification passed 508/508 after a compile correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#two-click-connectors-and-gesture-snippets-open)

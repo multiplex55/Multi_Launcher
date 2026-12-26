@@ -154,3 +154,7 @@ Gesture Clipboard Modify Open uses guarded prompt and cold provisional rollback 
 ## Gesture Snippets Open
 
 Gesture Open supports the bare Snippets editor. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#two-click-connectors-and-gesture-snippets-open)
+
+## Gesture Note Open
+
+Rank-zero Gesture Note Open pins the parent before projection and preserves active aliases. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-export-and-gesture-note-open)
