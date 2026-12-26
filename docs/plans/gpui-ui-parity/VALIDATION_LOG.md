@@ -1,5 +1,15 @@
 # Validation log
 
+## Visual Properties sidebar and Gesture Password Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(password_generator) | test(gesture_query) | test(search_providers)'`
+
+Initial build encountered E0308 from binding shadowing. Elevated run `ddd62db4-af6a-4832-8767-4f068b4820f4` passed 405/405, with 12082 skipped, exit 0. Build took 3m51s and tests took 32.174s. Log `gpui-visual-properties-split-gesture-password-open-reverification.log`.
+
+Visual Properties retains its right sidebar and ratio. Password Open performs no generation or copying. PID28184 still holds the stable executable. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending.
+
+
+
 ## Diagram Structure lists and Gesture Pinboard List
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(pinboard_list) | test(gesture_query) | test(search_providers)'`

@@ -2,26 +2,56 @@
 
 pub(super) const DIVIDER_WIDTH: f32 = 8.0;
 pub(super) const STACKED_CANVAS_MIN_HEIGHT: f32 = 300.0;
+
+/// Visibility changes retire old toolbar actions without changing the split ratio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VisualInspectorVisibility {
+    open: bool,
+    generation: u64,
+}
+
+impl Default for VisualInspectorVisibility {
+    fn default() -> Self { Self { open: true, generation: 0 } }
+}
+
+impl VisualInspectorVisibility {
+    pub(super) fn is_open(self) -> bool { self.open }
+
+    pub(super) fn toggle_from(&mut self, expected: Self) -> bool {
+        if *self != expected { return false; }
+        self.open = !self.open;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    pub(super) fn reveal(&mut self) -> bool {
+        if self.open { return false; }
+        self.toggle_from(*self)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitSpec {
     SourcePreview,
     InspectorCanvas,
+    VisualProperties,
 }
 
 impl SplitSpec {
-    fn limits(self) -> (f32, f32, f32, f32) {
+    fn limits(self, width: f32) -> (f32, f32, f32, f32) {
         match self {
             Self::SourcePreview => (860.0, 280.0, 340.0, 0.42),
             Self::InspectorCanvas => (460.0, 180.0, 220.0, 0.38),
+            Self::VisualProperties => (0.0, (width - DIVIDER_WIDTH - 340.0).max(120.0), 240.0, 0.66),
         }
     }
 
     fn validated_ratio(self, ratio: f32, width: f32) -> f32 {
-        let (_, first_min, second_min, default_ratio) = self.limits();
+        let (_, first_min, second_min, default_ratio) = self.limits(width);
         let content = width - DIVIDER_WIDTH;
         if !width.is_finite() || content < first_min + second_min { return default_ratio; }
         let ratio = if ratio.is_finite() { ratio } else { default_ratio };
-        ratio.clamp(first_min / content, 1.0 - second_min / content)
+        let minimum = first_min / content;
+        ratio.clamp(minimum, (1.0 - second_min / content).max(minimum))
     }
 }
 
@@ -40,11 +70,11 @@ pub(super) enum Layout {
 }
 
 fn panes(width: f32, ratio: f32) -> Panes {
-    let content = width - DIVIDER_WIDTH;
+    let content = (width - DIVIDER_WIDTH).max(0.0);
     Panes {
         width,
         source: content * ratio,
-        divider: DIVIDER_WIDTH,
+        divider: width.min(DIVIDER_WIDTH),
         preview: content * (1.0 - ratio),
     }
 }
@@ -74,21 +104,22 @@ impl<Owner> Default for SourceSplit<Owner> {
 
 impl<Owner> SourceSplit<Owner> {
     pub(super) fn new(spec: SplitSpec) -> Self {
-        Self { spec, ratio: spec.limits().3, capture: None }
+        Self { spec, ratio: spec.limits(0.0).3, capture: None }
     }
 
     /// Wide layouts adopt the stock minimum widths. Stacked layouts retain the
     /// last wide ratio and retire any divider capture.
     pub(super) fn layout(&mut self, width: f32) -> Layout {
-        if !width.is_finite() || width < self.spec.limits().0 {
+        if !width.is_finite() || width < self.spec.limits(width).0 {
             self.cancel();
             return Layout::Stacked;
         }
         if self.capture.as_ref().is_some_and(|capture| capture.width != width) {
             self.cancel();
         }
-        self.ratio = self.spec.validated_ratio(self.ratio, width);
-        Layout::Wide(panes(width, self.capture.as_ref().map_or(self.ratio, |capture| capture.ratio)))
+        let ratio = self.spec.validated_ratio(self.ratio, width);
+        if self.spec != SplitSpec::VisualProperties { self.ratio = ratio; }
+        Layout::Wide(panes(width, self.capture.as_ref().map_or(ratio, |capture| capture.ratio)))
     }
 
     /// Start only from the current painted divider. `splitter_left` is its
@@ -96,15 +127,16 @@ impl<Owner> SourceSplit<Owner> {
     pub(super) fn begin(&mut self, owner: Owner, painted: Panes, splitter_left: f32, press_x: f32) -> bool {
         if self.capture.is_some() || !splitter_left.is_finite() || !painted.width.is_finite()
             || !press_x.is_finite() || press_x < splitter_left || press_x > splitter_left + DIVIDER_WIDTH
-            || painted.width < self.spec.limits().0 || painted != panes(painted.width, self.spec.validated_ratio(self.ratio, painted.width))
+            || painted.width <= DIVIDER_WIDTH || painted.width < self.spec.limits(painted.width).0
+            || painted != panes(painted.width, self.spec.validated_ratio(self.ratio, painted.width))
         {
             return false;
         }
         let content_left = splitter_left - painted.source;
         if !content_left.is_finite() { return false; }
-        self.ratio = self.spec.validated_ratio(self.ratio, painted.width);
+        let ratio = self.spec.validated_ratio(self.ratio, painted.width);
         self.capture = Some(Capture { owner, width: painted.width, content_left, press_x, moved: false,
-            ratio: self.ratio });
+            ratio });
         true
     }
 
@@ -135,6 +167,7 @@ impl<Owner> SourceSplit<Owner> {
     pub(super) fn finish(&mut self, width: f32, pointer_x: f32, owner_current: bool) -> bool {
         if !self.move_to(width, pointer_x, owner_current) { return false; }
         let Some(capture) = self.capture.take() else { return false; };
+        if !capture.moved { return false; }
         let changed = self.ratio != capture.ratio;
         self.ratio = capture.ratio;
         changed
@@ -248,5 +281,62 @@ mod tests {
         let Layout::Wide(outer_panes) = outer.layout(1000.0) else { panic!("expected wide source"); };
         assert!(close(outer_panes.source, 992.0 * DEFAULT_RATIO));
         assert_eq!(SplitSpec::InspectorCanvas.validated_ratio(-1.0, 1000.0), 180.0 / 992.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_split_stays_side_by_side_and_retains_the_canvas_fraction() {
+        let mut split = SourceSplit::<u64>::new(SplitSpec::VisualProperties);
+        let initial = wide(&mut split, 1000.0);
+        assert!(close(initial.source, 992.0 * 0.66));
+        assert_eq!(initial.divider, 8.0);
+        assert!(initial.preview >= 240.0 && initial.preview <= 340.0);
+
+        let narrow = wide(&mut split, 400.0);
+        assert!(close(narrow.preview, 240.0));
+        assert!(narrow.source >= 120.0);
+        assert!(split.begin(1, narrow, narrow.source, narrow.source + 4.0));
+        assert!(!split.finish(400.0, narrow.source + 4.0, true));
+        assert_eq!(wide(&mut split, 1000.0), initial);
+
+        let divider = 50.0 + initial.source;
+        assert!(split.begin(2, initial, divider, divider + 4.0));
+        assert!(split.finish(1000.0, 760.0, true));
+        let changed = wide(&mut split, 1000.0);
+        assert!(close(changed.source, 710.0));
+        assert!(close(changed.preview, 282.0));
+        assert!(wide(&mut split, 500.0).preview >= 239.99);
+        assert_eq!(wide(&mut split, 1000.0), changed);
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_split_handles_infeasible_width_and_canceled_capture_without_changing_ratio() {
+        let mut split = SourceSplit::<u64>::new(SplitSpec::VisualProperties);
+        let initial = wide(&mut split, 1000.0);
+        let tiny = wide(&mut split, 300.0);
+        assert!(close(tiny.source, 292.0 * 0.66));
+        assert!(split.begin(1, initial, initial.source, initial.source + 4.0));
+        assert!(split.move_to(1000.0, 730.0, true));
+        assert!(!split.finish(1000.0, 740.0, false));
+        assert_eq!(wide(&mut split, 1000.0), initial);
+        assert_eq!(wide(&mut split, 4.0).divider, 4.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_inspector_hide_and_reveal_retire_stale_actions_without_resetting_width() {
+        let mut split = SourceSplit::<u64>::new(SplitSpec::VisualProperties);
+        let initial = wide(&mut split, 1000.0);
+        assert!(split.begin(1, initial, initial.source, initial.source + 4.0));
+        assert!(split.finish(1000.0, 710.0, true));
+        let adjusted = wide(&mut split, 1000.0);
+        let mut visibility = VisualInspectorVisibility::default();
+        let old = visibility;
+        assert!(visibility.toggle_from(old));
+        assert!(!visibility.is_open());
+        assert!(!visibility.toggle_from(old));
+        assert!(visibility.reveal());
+        assert!(visibility.is_open());
+        assert!(!visibility.toggle_from(old));
+        assert!(!visibility.reveal());
+        assert_eq!(wide(&mut split, 1000.0), adjusted);
     }
 }

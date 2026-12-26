@@ -402,6 +402,15 @@ struct Properties {
     endpoints: Option<ConnectorEndpointDraft>,
 }
 
+struct VisualInspectorReceipt {
+    mount: utility_mount::MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    identity: RenderDocumentIdentity,
+    revision: Option<u64>,
+    visibility: super::source_split::VisualInspectorVisibility,
+}
+
 #[derive(Clone, Copy)]
 struct ConnectorEndpointDraft {
     initial: [VisualConnectorEndpoint; 2],
@@ -1159,6 +1168,41 @@ fn paint_projection(projection: &VisualSceneProjection, selected: &BTreeSet<Visu
 }
 
 impl DiagramStudio {
+    pub(super) fn visual_inspector_ready(&self, cx: &App) -> bool {
+        self.visual.drag.is_none() && self.visual.minimap.is_none() && self.visual.marquee.is_none()
+            && self.visual.inline.is_none() && !self.visual.connector_tool_active()
+            && self.visual.properties.as_ref().is_none_or(|draft| {
+                draft.fields.iter().all(|field| !field.read(cx).has_active_composition())
+            })
+    }
+
+    fn toggle_visual_inspector(&mut self, receipt: &VisualInspectorReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.mount.is_current() || !self.mount.matches(&receipt.mount) || receipt.host != self.host.window_id()
+            || receipt.host != window.window_handle().window_id() || receipt.native != self.native
+            || receipt.identity != self.identity || receipt.visibility != self.visual_inspector
+            || !self.visual_current(&receipt.mount, &receipt.identity, receipt.revision, window, cx)
+            || window.has_active_prompt() || self.source_split_active() || self.editor_camera.structural_capture_active()
+            || !self.visual_inspector_ready(cx)
+        { return; }
+        self.reset_visual_split(window, cx);
+        if self.visual_inspector.is_open() && self.visual_property_focused(window, cx) { self.focus.focus(window, cx); }
+        self.visual_inspector.toggle_from(receipt.visibility);
+        cx.notify();
+    }
+
+    fn reveal_visual_properties(&mut self, id: VisualObjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
+        if !self.visual.properties.as_ref().is_some_and(|draft| draft.id == id && Some(draft.revision) == revision) {
+            self.open_visual_properties(id, window, cx);
+        }
+        if self.visual.properties.as_ref().is_some_and(|draft| draft.id == id && Some(draft.revision) == revision)
+            && !self.visual_inspector.is_open()
+        {
+            self.reset_visual_split(window, cx);
+            self.visual_inspector.reveal();
+        }
+    }
+
     fn begin_visual_drag(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         if self.visual.drag.is_some() || self.visual.minimap_active() || drag.capture.replace(true) { return; }
         if drag.transform.as_ref().is_some_and(|transform| transform.translation.is_some()) {
@@ -1694,7 +1738,7 @@ impl DiagramStudio {
                                 if !exists { return; }
                                 studio.visual.selected = BTreeSet::from([id]);
                                 studio.visual.set_primary(Some(id));
-                                studio.open_visual_properties(id, window, cx);
+                                studio.reveal_visual_properties(id, window, cx);
                                 cx.notify();
                             });
                         });
@@ -1876,7 +1920,9 @@ impl DiagramStudio {
         cx.notify();
     }
 
-    pub(super) fn visual_canvas_view(&mut self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn visual_canvas_view(&mut self, locked: bool, split_layout: super::source_split::Layout,
+        frame: super::source_split_view::Frame, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.hydrate_visual_assets(cx);
         if let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) {
             self.visual.selected_preset = current_preset(scene, self.visual.selected_preset);
@@ -2152,7 +2198,7 @@ impl DiagramStudio {
                             InlineTarget::Properties => {
                                 studio.visual.selected = BTreeSet::from([id]);
                                 studio.visual.set_primary(Some(id));
-                                studio.open_visual_properties(id, window, cx);
+                                studio.reveal_visual_properties(id, window, cx);
                                 cx.notify();
                                 return;
                             }
@@ -2256,6 +2302,12 @@ impl DiagramStudio {
             }));
         let surface = surface.relative().when_some(self.inline_label_view(cx), |surface, label| surface.child(label));
         let mut tools = div().flex().flex_wrap().gap_1();
+        let inspector = VisualInspectorReceipt { mount: mount.clone(), host: self.host.window_id(), native: self.native,
+            identity: identity.clone(), revision, visibility: self.visual_inspector };
+        tools = tools.child(Button::new("diagram-visual-toggle-properties")
+            .label(if self.visual_inspector.is_open() { "Hide properties ▸" } else { "Show properties ◂" })
+            .disabled(locked || !self.visual_inspector_ready(cx) || self.source_split_active())
+            .on_click(cx.listener(move |studio, _, window, cx| studio.toggle_visual_inspector(&inspector, window, cx))));
         let image_mount = mount.clone();
         let image_identity = identity.clone();
         tools = tools.child(Button::new("diagram-visual-import-image").label("Import image…").disabled(locked)
@@ -2471,7 +2523,10 @@ impl DiagramStudio {
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx)
                         || studio.visual.selected != selection { return; }
-                    if !studio.settle_visual_properties(cx) { return; }
+                    let existing = action == 3 && selection.first().is_some_and(|id| {
+                        studio.visual.properties.as_ref().is_some_and(|draft| draft.id == *id && Some(draft.revision) == revision)
+                    });
+                    if !existing && !studio.settle_visual_properties(cx) { return; }
                     match action {
                         0 => {
                             let mapping = painted_bounds.get().map(|(bounds, visible)| minimap_mapping(bounds, visible, center, zoom));
@@ -2486,7 +2541,7 @@ impl DiagramStudio {
                                 if is_frame { studio.visual_apply(&[VisualOperation::Ungroup(id)], cx); }
                             }
                         }
-                        3 => { if let Some(id) = selection.first().copied() { studio.open_visual_properties(id, window, cx); } }
+                        3 => { if let Some(id) = selection.first().copied() { studio.reveal_visual_properties(id, window, cx); } }
                         4 => {
                             let ids: Vec<_> = selection.iter().copied().filter(|id| *id != TITLE_OBJECT_ID).collect();
                             if !ids.is_empty() {
@@ -2561,11 +2616,31 @@ impl DiagramStudio {
                     cx.notify();
                 })));
         }
-        div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools)
-            .when_some(self.visual_properties_view(locked, cx), |view, properties| {
-                view.child(div().id("diagram-visual-properties").max_h(px(240.)).overflow_y_scroll().child(properties))
-            })
-            .child(surface)
+        let body = if self.visual_inspector.is_open() {
+            let mut inspector = div().id("diagram-visual-properties").flex().flex_col().min_h_0().min_w_0()
+                .overflow_scroll().child(div().min_w(px(240.)).flex().flex_col().gap_1().child(Label::new("Properties"))
+                    .when_some(self.visual_properties_view(locked, cx), |view, properties| view.child(properties))
+                    .when(self.visual.properties.is_none(), |view| view.child(Label::new("Select an object and choose Properties."))));
+            let mut body = div().relative().flex().flex_1().min_h_0().min_w_0();
+            match split_layout {
+                super::source_split::Layout::Wide(panes) => {
+                    let canvas = div().flex().flex_col().min_h_0().min_w_0().w(px(panes.source)).h_full().flex_shrink_0().child(surface);
+                    inspector = inspector.w(px(panes.preview)).h_full().flex_shrink_0();
+                    body = body.child(canvas).child(self.split_grip(super::source_split::SplitSpec::VisualProperties, panes, frame.clone(), cx))
+                        .child(inspector);
+                }
+                super::source_split::Layout::Stacked => {
+                    // Measure the body before the first paint of the divider.
+                    body = body.child(div().flex().flex_col().flex_1().min_h_0().min_w_0().child(surface))
+                        .child(inspector.w(px(240.)).h_full().flex_shrink_0());
+                }
+            }
+            let panes = match split_layout { super::source_split::Layout::Wide(panes) => Some(panes), super::source_split::Layout::Stacked => None };
+            body.child(self.split_measurement(super::source_split::SplitSpec::VisualProperties, panes, frame, cx))
+        } else {
+            div().relative().flex().flex_1().min_h_0().min_w_0().child(surface)
+        };
+        div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_1().child(tools).child(body)
     }
 }
 

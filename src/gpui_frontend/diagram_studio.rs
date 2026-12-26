@@ -177,6 +177,8 @@ pub(super) struct DiagramStudio {
     help: document_templates::HelpState,
     source_split: source_split_view::SplitView,
     inspector_split: source_split_view::SplitView,
+    visual_split: source_split_view::SplitView,
+    visual_inspector: source_split::VisualInspectorVisibility,
     recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -318,6 +320,8 @@ impl DiagramStudio {
             help: document_templates::HelpState::default(),
             source_split: source_split_view::SplitView::default(),
             inspector_split: source_split_view::SplitView::inspector(),
+            visual_split: source_split_view::SplitView::visual(),
+            visual_inspector: source_split::VisualInspectorVisibility::default(),
             recents,
             open: true,
             popout: false,
@@ -1389,6 +1393,9 @@ impl Render for DiagramStudio {
         let inspector_enabled = is_mermaid && !self.mode.is_source() && self.preview.structural_view().is_some();
         let inspector_layout = self.split_layout(source_split::SplitSpec::InspectorCanvas, inspector_enabled, window, cx);
         let inspector_frame = source_split_view::Frame::default();
+        let visual_layout = self.split_layout(source_split::SplitSpec::VisualProperties,
+            visual_document.is_some() && self.visual_inspector.is_open(), window, cx);
+        let visual_frame = source_split_view::Frame::default();
         let mut panes = div().relative().flex().flex_1().min_h_0().min_w_0()
             .when(split_panes.is_none(), |panes| panes.gap_2());
         if let Some(name) = visual_document {
@@ -1401,7 +1408,7 @@ impl Render for DiagramStudio {
                     .min_w_0()
                     .gap_1()
                     .child(Label::new(name))
-                    .child(self.visual_canvas_view(locked, cx)),
+                    .child(self.visual_canvas_view(locked, visual_layout, visual_frame, cx)),
             );
         }
         let width = if self.popout {

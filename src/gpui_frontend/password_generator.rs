@@ -111,6 +111,23 @@ impl PasswordOpener {
     }
 }
 
+fn gesture_password_row_current(opener: &PasswordOpener, results: &LauncherSearchResults, query: &str,
+    expected: &LauncherSearchResult, generation: u64, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    effective.eq_ignore_ascii_case("password")
+        && results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+            && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "random")
+            && row.action.action == "password:generator" && row.action.args.is_none()
+            && opener.current_row(&effective, &row.action, enabled, caps)
+            && multi_launcher::common::query::action_matches_filters(
+                &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+fn gesture_password_dock_matches(view: Option<MountIdentity>, dock: Option<MountIdentity>, owner_current: bool) -> bool {
+    view == dock && owner_current
+}
+
 pub(super) struct Host {
     owner: utility_mount::MountOwner,
     preferences: GeneratorPreferences,
@@ -161,6 +178,67 @@ impl Drop for Host {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_password_generator_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "random")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_password_row_current(&self.search_catalog.providers.password_opener, &self.launcher_results, query, row,
+                generation, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    fn gesture_password_dock_mount(&self, host: WindowId, owner: EntityId, cx: &App) -> Option<Option<MountIdentity>> {
+        let (mount, owner_current) = match (&self.password_generator.view, &self.password_generator.active) {
+            (None, None) => (None, true),
+            (Some(view), Some((session, receipt))) => {
+                let presenter = view.read(cx);
+                let mount = presenter.mount()?;
+                (Some(mount), presenter.host == host && presenter.accepts_mount(receipt)
+                    && Arc::ptr_eq(&presenter.session, session)
+                    && presenter.root.upgrade().is_some_and(|root| root.entity_id() == owner))
+            }
+            _ => return None,
+        };
+        gesture_password_dock_matches(mount, self.floating_workspace.mounted_identity(KEY), owner_current).then_some(mount)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_password_generator(&mut self, receipt: gesture_query::GesturePasswordGeneratorReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let owner = cx.entity().entity_id();
+        let host = window.window_handle().window_id();
+        if !receipt.current(self, cx) || !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|root| root.window_id() != host)
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || self.gesture_password_dock_mount(host, owner, cx).is_none() { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        let claimed = self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+            receipt.claim_admitted(&self.root_visibility))).flatten();
+        if claimed != Some(true) { return; }
+        // The installed opener retains the current session and only focuses the
+        // dock. Generation and copy remain explicit user actions.
+        self.open_password_generator(window, cx);
+        let Some(mount) = self.gesture_password_dock_mount(host, owner, cx).flatten() else { return; };
+        let Some(view) = self.password_generator.view.clone() else { return; };
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let Some(root) = root.upgrade() else { return; };
+            if !receipt.current(root.read(app), app) || !window.is_window_active() || window.has_active_dialog(app)
+                || window.has_active_prompt() || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) { return; }
+            let root = root.read(app);
+            if root.gesture_password_dock_mount(host, owner, app) != Some(Some(mount))
+                || !root.password_generator.view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id()) { return; }
+            if root.floating_workspace.focused_window() != Some(KEY) || !view.read(app).owns_focus(window, app) {
+                tracing::debug!("Gesture Password Generator focus did not settle");
+            }
+        });
+    }
+
     // Persist the latest valid policy after typing settles. The transaction
     // checks the revision while holding the settings lock.
     fn save_password_generator_preferences(
@@ -1584,6 +1662,65 @@ mod tests {
     };
     use multi_launcher::platform::protected_clipboard::{ClipboardError, CopyStatus};
     use std::sync::atomic::Ordering;
+
+    #[::core::prelude::v1::test]
+    fn gesture_password_requires_exact_stock_rank_and_provider() {
+        use super::{gesture_password_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults, PasswordOpener};
+        use multi_launcher::plugin::Plugin as _;
+        use std::collections::{HashMap, HashSet};
+        // A deterministic provider is sufficient for the constant opener row.
+        let opener = PasswordOpener(multi_launcher::plugins::random::RandomPlugin::from_seed(0));
+        for query in ["password", "  PaSsWoRd\t", "kind:password password"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: opener.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("random".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 9;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_password_row_current(&opener, &results, query, &row, 9, None, None));
+            assert!(!gesture_password_row_current(&opener, &results, query, &row, 8, None, None));
+            assert!(!gesture_password_row_current(&opener, &results, query, &row, 9, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("random".into(), Vec::new())]);
+            assert!(!gesture_password_row_current(&opener, &results, query, &row, 9, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_password_row_current(&opener, &results, query, &forged, 9, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_password_row_current(&opener, &results, query, &forged, 9, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_password_row_current(&opener, &results, query, &forged, 9, None, None));
+            results.actions = vec![forged, row];
+            let second = &results.actions[1];
+            assert!(!gesture_password_row_current(&opener, &results, query, second, 9, None, None));
+        }
+        let row = LauncherSearchResult { action: opener.search("password").remove(0),
+            origin: LauncherResultOrigin::Provider("random".into()), display_label: None, hide_description: false };
+        for query in ["password extra", "password 20", "rand number 10", "random dice", "random password 20", "password !id:password:generator"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 9;
+            results.actions.push(row.clone());
+            assert!(!gesture_password_row_current(&opener, &results, query, &row, 9, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_password_requires_exact_dock_owner() {
+        use super::{gesture_password_dock_matches, MountIdentity};
+        let first = MountIdentity { generation: 1, session_epoch: 4 };
+        let replacement = MountIdentity { generation: 2, session_epoch: 4 };
+        assert!(gesture_password_dock_matches(None, None, true));
+        assert!(gesture_password_dock_matches(Some(first), Some(first), true));
+        assert!(!gesture_password_dock_matches(Some(first), Some(replacement), true));
+        assert!(!gesture_password_dock_matches(Some(first), None, true));
+        assert!(!gesture_password_dock_matches(None, Some(first), true));
+        assert!(!gesture_password_dock_matches(Some(first), Some(first), false));
+    }
 
     #[test]
     fn attached_password_generator_focus_preserves_and_close_revokes_the_secret() {

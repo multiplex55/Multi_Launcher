@@ -1,9 +1,15 @@
-//! GPUI measurement and pointer ownership for the Mermaid Source/Visual divider.
+//! GPUI measurement and pointer ownership for diagram workspace dividers.
 use super::*;
 use super::source_split::{Layout, Panes, SourceSplit, SplitSpec};
 use gpui::{Bounds, HitboxBehavior, HitboxId, Pixels};
 use gpui_kit::component::ActiveTheme as _;
 use std::cell::Cell;
+
+#[derive(Clone, PartialEq, Eq)]
+enum SplitDisplay {
+    Mermaid(PreviewKey, u64),
+    Visual(u64),
+}
 
 struct Owner {
     mount: utility_mount::MountReceipt,
@@ -11,7 +17,7 @@ struct Owner {
     native: Option<NativeWindow>,
     identity: RenderDocumentIdentity,
     mode: ViewMode,
-    display: Option<(PreviewKey, u64)>,
+    display: Option<SplitDisplay>,
     bounds: Bounds<Pixels>,
     pointer: Rc<Cell<Option<HitboxId>>>,
     token: Rc<()>,
@@ -26,7 +32,7 @@ struct PaintAuthority {
     native: Option<NativeWindow>,
     identity: RenderDocumentIdentity,
     mode: ViewMode,
-    display: Option<(PreviewKey, u64)>,
+    display: Option<SplitDisplay>,
     nonce: Rc<Cell<u64>>,
     serial: u64,
 }
@@ -63,6 +69,10 @@ impl SplitView {
         Self { split: SourceSplit::new(SplitSpec::InspectorCanvas), ..Self::default() }
     }
 
+    pub(super) fn visual() -> Self {
+        Self { split: SourceSplit::new(SplitSpec::VisualProperties), ..Self::default() }
+    }
+
     pub(super) fn layout(&mut self) -> Layout {
         self.split.layout(self.bounds.map_or(0., |bounds| f32::from(bounds.size.width)))
     }
@@ -89,37 +99,46 @@ fn release(window: &mut Window, pointer: Option<HitboxId>) {
 
 impl DiagramStudio {
     fn split_view(&self, spec: SplitSpec) -> &SplitView {
-        match spec { SplitSpec::SourcePreview => &self.source_split, SplitSpec::InspectorCanvas => &self.inspector_split }
+        match spec { SplitSpec::SourcePreview => &self.source_split, SplitSpec::InspectorCanvas => &self.inspector_split,
+            SplitSpec::VisualProperties => &self.visual_split }
     }
 
     fn split_view_mut(&mut self, spec: SplitSpec) -> &mut SplitView {
-        match spec { SplitSpec::SourcePreview => &mut self.source_split, SplitSpec::InspectorCanvas => &mut self.inspector_split }
+        match spec { SplitSpec::SourcePreview => &mut self.source_split, SplitSpec::InspectorCanvas => &mut self.inspector_split,
+            SplitSpec::VisualProperties => &mut self.visual_split }
     }
 
     fn split_enabled(&self, spec: SplitSpec) -> bool {
-        self.document.as_ref().and_then(DiagramDocumentController::session).is_some() && match spec {
-            SplitSpec::SourcePreview => self.mode == ViewMode::Split,
-            SplitSpec::InspectorCanvas => !self.mode.is_source() && self.preview.structural_view().is_some(),
+        match spec {
+            SplitSpec::SourcePreview => self.document.as_ref().and_then(DiagramDocumentController::session).is_some() && self.mode == ViewMode::Split,
+            SplitSpec::InspectorCanvas => self.document.as_ref().and_then(DiagramDocumentController::session).is_some()
+                && !self.mode.is_source() && self.preview.structural_view().is_some(),
+            SplitSpec::VisualProperties => self.visual_inspector.is_open()
+                && self.document.as_ref().and_then(DiagramDocumentController::visual_revision).is_some(),
         }
     }
 
-    fn split_display(&self, spec: SplitSpec) -> Option<(PreviewKey, u64)> {
+    fn split_display(&self, spec: SplitSpec) -> Option<SplitDisplay> {
         match spec {
             SplitSpec::SourcePreview => None,
-            SplitSpec::InspectorCanvas => self.preview.structural_view().map(|(key, _, _, _)| (key.clone(), self.preview.lifecycle())),
+            SplitSpec::InspectorCanvas => self.preview.structural_view().map(|(key, _, _, _)| SplitDisplay::Mermaid(key.clone(), self.preview.lifecycle())),
+            SplitSpec::VisualProperties => self.document.as_ref().and_then(DiagramDocumentController::visual_revision).map(SplitDisplay::Visual),
         }
     }
 
     pub(super) fn source_split_active(&self) -> bool {
-        [SplitSpec::SourcePreview, SplitSpec::InspectorCanvas].into_iter().any(|spec| self.split_view(spec).split.owner().is_some())
+        [SplitSpec::SourcePreview, SplitSpec::InspectorCanvas, SplitSpec::VisualProperties].into_iter()
+            .any(|spec| self.split_view(spec).split.owner().is_some())
     }
 
     fn split_input_current(&self, spec: SplitSpec, window: &mut Window, cx: &mut App) -> bool {
-        let other = match spec { SplitSpec::SourcePreview => SplitSpec::InspectorCanvas, SplitSpec::InspectorCanvas => SplitSpec::SourcePreview };
-        self.split_enabled(spec) && self.split_view(other).split.owner().is_none()
+        let others_idle = [SplitSpec::SourcePreview, SplitSpec::InspectorCanvas, SplitSpec::VisualProperties].into_iter()
+            .filter(|other| *other != spec).all(|other| self.split_view(other).split.owner().is_none());
+        self.split_enabled(spec) && others_idle
             && self.input_owner_current(window, cx) && !window.has_active_prompt()
             && !self.busy() && !self.pending() && !self.inline_label_active()
-            && !self.visual.connector_tool_active() && !self.visual.template_interaction_blocked()
+            && !self.visual.connector_tool_active()
+            && (if spec == SplitSpec::VisualProperties { self.visual_inspector_ready(cx) } else { !self.visual.template_interaction_blocked() })
             && !self.editor_camera.structural_capture_active() && !self.source.read(cx).has_active_composition()
             && self.mermaid_graph_rehost_ready(cx) && self.mermaid_colors_rehost_ready(cx)
     }
@@ -150,24 +169,33 @@ impl DiagramStudio {
     pub(super) fn cancel_source_split(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let outer = self.cancel_split(SplitSpec::SourcePreview, window, cx);
         let inner = self.cancel_split(SplitSpec::InspectorCanvas, window, cx);
-        outer || inner
+        let visual = self.cancel_split(SplitSpec::VisualProperties, window, cx);
+        outer || inner || visual
     }
 
     pub(super) fn reset_source_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_source_split(window, cx);
         self.source_split.invalidate();
         self.inspector_split.invalidate();
+        self.visual_split.invalidate();
+    }
+
+    pub(super) fn reset_visual_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_split(SplitSpec::VisualProperties, window, cx);
+        self.visual_split.invalidate();
     }
 
     pub(super) fn retire_source_split(&mut self, cx: &mut Context<Self>) {
         let outer = self.source_split.cancel();
         let inner = self.inspector_split.cancel();
+        let visual = self.visual_split.cancel();
         self.source_split.invalidate();
         self.inspector_split.invalidate();
-        if outer.is_some() || inner.is_some() {
+        self.visual_split.invalidate();
+        if outer.is_some() || inner.is_some() || visual.is_some() {
             let host = self.host;
             cx.spawn(async move |_, cx| {
-                let _ = host.update(cx, |_, window, _| { release(window, outer); release(window, inner); });
+                let _ = host.update(cx, |_, window, _| { release(window, outer); release(window, inner); release(window, visual); });
             }).detach();
         }
     }

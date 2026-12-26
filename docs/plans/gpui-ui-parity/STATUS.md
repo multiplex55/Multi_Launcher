@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual Properties sidebar and Gesture Password Open
+
+Visual Properties retains the sidebar on the right and its ratio. Exact Gesture Password Open avoids generation or copying. Focused verification passed 405/405. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)
+
 ## Diagram Structure lists and Gesture Pinboard List
 
 Diagram Structure lists and exact Gesture Pinboard List passed focused verification 384/384. Stale rows remain visible and disabled. No capture or clipboard effects were performed. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)

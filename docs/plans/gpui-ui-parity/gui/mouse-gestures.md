@@ -206,3 +206,7 @@ Exact two-alias Mouse Settings Open retains the mouse draft and section. Native 
 ## Gesture Pinboard List
 
 Exact Gesture Pinboard List uses checked admission. This route performs no capture or clipboard effects. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)
+
+## Gesture Password Open
+
+Exact Gesture Password Open avoids generation and copying. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)

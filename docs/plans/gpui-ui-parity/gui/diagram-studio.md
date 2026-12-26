@@ -220,3 +220,7 @@ The structural-only split retains independent ratio and scroll and a 300px stack
 ## Diagram Structure lists
 
 Structure lists retain stale rows. Stale rows remain visible and disabled. Native exact row click/focus and Pinboard settlement, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-structure-lists-and-gesture-pinboard-list)
+
+## Visual Properties sidebar
+
+Visual Properties retains the right sidebar and ratio. Native sidebar focus/drag, warm/cold Gesture and visual/formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-properties-sidebar-and-gesture-password-open)
