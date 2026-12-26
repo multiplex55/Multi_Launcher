@@ -2421,19 +2421,27 @@ fn execute_request(
             } else {
                 authority.execute_claimed(
                     &|| guard.current() && authority.active_origin_is_current(&guard.visibility, guard.revision),
-                    &|| authority.active_origin_is_current(&guard.visibility, guard.revision) && guard.effect_current())
+                    &|| if authority.gesture_receipt().is_some() {
+                        claim_gesture_copy_without_visibility_request(&guard.visibility, || guard.effect_current())
+                    } else {
+                        authority.active_origin_is_current(&guard.visibility, guard.revision) && guard.effect_current()
+                    })
             };
             if effect.is_ok() && guard.effect_gate.is_entered()
                 && (authority.foreground_target_current() || authority.destination_current()) {
                 switched.store(true, Ordering::Release);
             }
-            CommandBus.complete_checked_virtual_desktop_action(
-                &request.action, request.source,
-                multi_launcher::commands::LauncherRunPreferences {
-                    clear_query_after_run: request.settings.clear_query_after_run,
-                    hide_after_run: request.settings.hide_after_run, refocus: false,
-                }, effect.map_err(anyhow::Error::msg),
-            )
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
+                clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run, refocus: false,
+            };
+            if let Some(target) = authority.gesture_target() {
+                CommandBus.complete_checked_gesture_desktop_switch(target, &request.action, request.source,
+                    preferences, effect.map_err(anyhow::Error::msg))
+            } else {
+                CommandBus.complete_checked_virtual_desktop_action(&request.action, request.source,
+                    preferences, effect.map_err(anyhow::Error::msg))
+            }
         }
         RunCommand::ProcessSwitch { delivery, guard } => {
             use multi_launcher::commands::{Command, SystemCommand};
@@ -3264,6 +3272,12 @@ fn virtual_desktop_local_receipt_current(
     local_current && !(success && entered && window_hosted)
 }
 
+/// The desktop effect can settle its own query even when the destination has no
+/// foreground window. Foreground-dependent presentation is checked separately.
+fn gesture_desktop_terminal_current(entered: bool, switched: bool, owner_current: bool, target_current: bool) -> bool {
+    entered && switched && owner_current && target_current
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MutationSettlement {
     Unchanged,
@@ -3318,6 +3332,27 @@ impl RootWindow {
         };
         self.start_run(action, RunCommand::VirtualDesktop { authority, guard, switched: Arc::new(AtomicBool::new(false)) },
             query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_virtual_desktop(
+        &mut self, action: Action, authority: super::virtual_desktop_search::Authority,
+        catalog: super::virtual_desktop_search::GestureCatalog, query: String,
+        receipt: super::gesture_query::GestureDesktopReceipt, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !receipt.matches(&query, &action)
+            || !authority.live() || !authority.matches_action(&action) { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let authority = authority.with_gesture(receipt, catalog);
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision, native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::VirtualDesktop { authority, guard, switched: Arc::new(AtomicBool::new(false)) },
+            query, ActivationSource::Gesture, None, window, cx);
     }
 
     pub(super) fn start_gesture_external(&mut self, guard: super::gesture_query::Request, cx: &mut Context<Self>) {
@@ -5600,7 +5635,14 @@ impl RootWindow {
                                     && authority.active_origin_is_current(&guard.visibility, guard.revision)
                                     && root.plugin_membership_pending.is_none()
                                     && root.search_catalog.providers.virtual_desktop.current(&request.query, &request.action,
-                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+                                    && authority.gesture_receipt().is_none_or(|gesture| {
+                                        request.source == ActivationSource::Gesture && gesture.matches(&request.query, &request.action)
+                                            && root.launcher_results.resolve_result(root.launcher_results.generation, 0, &request.query)
+                                                .is_some_and(|row| row.action == request.action && root.gesture_virtual_desktop_current(
+                                                    &request.query, &row, root.launcher_results.generation, cx)
+                                                    .is_some_and(|(current, _)| authority.same_gesture_switch(&current)))
+                                    }),
                                 RunCommand::DashboardWindowSwitch { delivery, .. } => delivery.current()
                                     && delivery.origin.current_ui(root, window, cx) && !window.has_active_dialog(cx)
                                     && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack()),
@@ -5959,6 +6001,8 @@ impl RootWindow {
             }),
             RunCommand::DashboardWindowSwitch { delivery, .. } => Some(delivery.target),
             RunCommand::GestureWindowSwitch { delivery, .. } => Some(delivery.target),
+            RunCommand::VirtualDesktop { authority, guard, .. } if receipt.result.outcome.is_ok() && authority.gesture_receipt().is_some() =>
+                authority.gesture_foreground(guard.native.identity),
             _ => None,
         };
         let close_target = match &receipt.request.command {
@@ -6000,13 +6044,32 @@ impl RootWindow {
                     && gesture.settlement_current(guard) && self.native_window == Some(guard.native));
         #[cfg(not(windows))]
         let provider_shell_handoff = false;
+        let desktop_gesture = matches!(&receipt.request.command,
+            RunCommand::VirtualDesktop { authority, .. } if authority.gesture_receipt().is_some());
+        let desktop_gesture_terminal = match &receipt.request.command {
+            RunCommand::VirtualDesktop { authority, guard, switched } if authority.gesture_receipt().is_some() => {
+                gesture_desktop_terminal_current(guard.effect_gate.is_entered(), switched.load(Ordering::Acquire),
+                    receipt.result.outcome.is_ok() && receipt.request.source == ActivationSource::Gesture
+                        && authority.matches_action(&receipt.request.action)
+                        && authority.gesture_receipt().is_some_and(|g| g.matches(&receipt.request.query, &receipt.request.action))
+                        && authority.live() && guard.receipt_current() && self.native_window == Some(guard.native)
+                        && window.window_handle().window_id() == root.window_id()
+                        && gesture_copy_visibility_current(&guard.visibility)
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && !self.root_menu_or_dialog_open(&window.context_stack()),
+                    authority.gesture_target().is_some() && authority.destination_current())
+            }
+            _ => false,
+        };
         let desktop_handoff = matches!(&receipt.request.command,
             RunCommand::VirtualDesktop { authority, guard, switched }
                 if receipt.result.outcome.is_ok() && switched.load(Ordering::Acquire)
                     && guard.effect_gate.is_entered() && guard.receipt_current() && authority.live()
-                    && (if authority.exact_foreground_handoff() { authority.foreground_target_current() }
+                    && (if authority.gesture_receipt().is_some() { desktop_gesture_terminal && switch_target.is_some_and(|target| authority.gesture_foreground(guard.native.identity) == Some(target)) }
+                        else if authority.exact_foreground_handoff() { authority.foreground_target_current() }
                         else { current_foreground_identity().is_some_and(|foreground| foreground != guard.native.identity) })
-                    && !window.has_active_dialog(cx) && !window.has_active_prompt());
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && (authority.gesture_receipt().is_none() || !self.root_menu_or_dialog_open(&window.context_stack())));
         // Lock and logoff can remove the foreground before the worker returns.
         // Only an entered successful effect may settle without local focus.
         let system_settlement = match &receipt.request.command {
@@ -6059,6 +6122,12 @@ impl RootWindow {
                     && activation_signal.load(Ordering::Acquire) == *activation_epoch
                     && dashboard.as_ref().is_none_or(|origin| origin.current())
                     && !window.has_active_dialog(cx) && !window.has_active_prompt(),
+            RunCommand::VirtualDesktop { authority, guard, switched } if authority.gesture_receipt().is_some() => authority.live()
+                && receipt.request.source == ActivationSource::Gesture
+                && authority.gesture_receipt().is_some_and(|g| g.matches(&receipt.request.query, &receipt.request.action))
+                && self.native_window == Some(guard.native) && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && !self.root_menu_or_dialog_open(&window.context_stack())
+                && (if receipt.result.outcome.is_ok() { desktop_gesture_terminal } else { guard.current() && window.is_window_active() }),
             RunCommand::VirtualDesktop { authority, guard, switched } => authority.live()
                 && (desktop_handoff || virtual_desktop_local_receipt_current(
                     receipt.result.outcome.is_ok(), guard.effect_gate.is_entered(), authority.exact_foreground_handoff(),
@@ -6283,7 +6352,7 @@ impl RootWindow {
         let current = (presentation_current || system_settlement) && window.window_handle().window_id() == root.window_id()
             && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
                 if window.has_active_dialog(cx) || window.has_active_prompt())
-            && (local_focus_owned || native_switch_handoff || system_settlement
+            && (local_focus_owned || native_switch_handoff || system_settlement || desktop_gesture_terminal
                 || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff) && !window.is_window_active())) && switch_current;
         if let RunCommand::DashboardSystem { origin, .. } = &receipt.request.command {
             origin.settle(self);
@@ -6345,7 +6414,7 @@ impl RootWindow {
         } else {
             receipt.stamp.may_refocus(root.window_id(), window.is_window_active())
         };
-        let focus_owned = may_refocus
+        let focus_owned = !desktop_gesture && may_refocus
             && local_focus_owned
             && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileOpen { .. })
                 || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)));
@@ -6377,6 +6446,11 @@ impl RootWindow {
             }
             _ => None,
         };
+        let desktop_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::VirtualDesktop { authority, guard, .. }, Some(query)) => authority.gesture_receipt()
+                .and_then(|gesture| gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered())),
+            _ => None,
+        };
         if let Some(query) = query_to_apply {
             changed_query = Some(query.to_owned());
             self.query_history.reset();
@@ -6395,7 +6469,7 @@ impl RootWindow {
                 if snippet && outcome.focus && focus_owned && switch_target.is_none() {
                     self.query.focus_handle(cx).focus(window, cx);
                 }
-                if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide {
+                if outcome.visibility == multi_launcher::commands::VisibilityPolicy::Hide && (!desktop_gesture || desktop_handoff) {
                     if let Some(target) = switch_target {
                         let current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
                             RunCommand::GestureWindowSwitch { delivery, .. } => {
@@ -6409,11 +6483,31 @@ impl RootWindow {
                                     && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
                                         else { receipt.current() }))
                             }
+                            RunCommand::VirtualDesktop { authority, guard, .. } if authority.gesture_receipt().is_some() => {
+                                let authority = authority.clone();
+                                let gesture = authority.gesture_receipt().unwrap().clone();
+                                let lease = guard.lease.clone();
+                                let initiating = guard.native.identity;
+                                let settlement = desktop_gesture_settlement.clone();
+                                let query_changed = changed_query.is_some();
+                                Some(Arc::new(move || lease.load(Ordering::Acquire)
+                                    && authority.gesture_foreground(initiating).is_some()
+                                    && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                        else { gesture.current() }))
+                            }
                             _ => None,
                         };
-                        self.root_visibility.request_window_switch_hide(
-                            revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query), current,
-                        );
+                        if matches!(&receipt.request.command, RunCommand::VirtualDesktop { authority, .. } if authority.gesture_receipt().is_some()) {
+                            if let Some(current) = current {
+                                self.root_visibility.request_gesture_desktop_switch_hide(
+                                    revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query), current,
+                                );
+                            }
+                        } else {
+                            self.root_visibility.request_window_switch_hide(
+                                revision, target, changed_query.as_deref().unwrap_or(&receipt.request.query), current,
+                            );
+                        }
                     } else if let Some(target) = close_target {
                         if let RunCommand::WindowClose(checked, _) = &receipt.request.command {
                             let root = ForegroundIdentity {
@@ -6579,7 +6673,7 @@ impl RootWindow {
                         self.query.update(cx, |input, cx| input.set_selected_range(len..len, cx));
                     }
                 }
-                if settings.enable_toasts {
+                if settings.enable_toasts && (!desktop_gesture || desktop_handoff) {
                     for (index, toast) in outcome.toasts.iter().enumerate() {
                         let message = match toast {
                             multi_launcher::commands::ToastPolicy::Launched(label) => {
@@ -8155,6 +8249,15 @@ mod tests {
         assert!(virtual_desktop_local_receipt_current(false, true, true, true));
         assert!(virtual_desktop_local_receipt_current(true, true, false, true));
         assert!(!virtual_desktop_local_receipt_current(false, true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_desktop_switch_settles_only_its_entered_current_effect() {
+        assert!(gesture_desktop_terminal_current(true, true, true, true));
+        assert!(!gesture_desktop_terminal_current(false, true, true, true));
+        assert!(!gesture_desktop_terminal_current(true, false, true, true));
+        assert!(!gesture_desktop_terminal_current(true, true, false, true));
+        assert!(!gesture_desktop_terminal_current(true, true, true, false));
     }
 
     #[::core::prelude::v1::test]

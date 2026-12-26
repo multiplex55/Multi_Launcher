@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Flowchart edge authoring and Gesture Virtual Desktop Switch
+
+Flowchart Add Edge and Edge Properties and Gesture Virtual Desktop Switch are implemented. Focused verification passed 368/368. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#flowchart-edge-authoring-and-gesture-virtual-desktop-switch)
+
 ## Flowchart node authoring and Gesture Date Arithmetic Copy
 
 Flowchart Add Node and Node Properties and Gesture Date Arithmetic Copy are implemented. Focused verification passed 648/648. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)

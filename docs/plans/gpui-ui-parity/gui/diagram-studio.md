@@ -140,3 +140,7 @@ Structural Mermaid preview retains current and stale render results. Small-graph
 ## Flowchart node authoring
 
 Flowchart Add Node and Node Properties use exact placement with a fallback. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)
+
+## Flowchart edge authoring
+
+Flowchart Add Edge and Edge Properties use the shared document owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-edge-authoring-and-gesture-virtual-desktop-switch)

@@ -95,6 +95,11 @@ trait DesktopBackend: Send + Sync {
     fn window_current(&self, window: &WindowReceipt) -> bool {
         window_receipt(window.identity.native.hwnd).as_ref() == Some(window)
     }
+    fn desktop_for_window(&self, hwnd: usize) -> Result<Option<VirtualDesktopId>, String> {
+        VirtualDesktopService.desktops_for_windows(&[hwnd]).map_err(|e| e.to_string())?
+            .into_iter().find(|(window, _)| *window == hwnd)
+            .map(|(_, id)| id).ok_or_else(|| "Window desktop unavailable".into())
+    }
     fn move_window(&self, window: &WindowReceipt, id: &VirtualDesktopId,
         expected: &VirtualDesktopSnapshot, current: &dyn Fn() -> bool) -> Result<(), String> {
         let _ = (window, id, expected, current);
@@ -249,6 +254,73 @@ struct Projection {
     active_origin: Option<(u64, WindowReceipt)>,
 }
 
+/// Window identities are sampled independently of the desktop snapshot. A desktop
+/// switch may change the catalog generation, so the captured identities survive
+/// the handoff while the foreground window is checked again at settlement.
+#[derive(Clone)]
+pub(super) struct GestureCatalog {
+    windows: Arc<HashMap<usize, WindowReceipt>>,
+}
+
+fn capture_gesture_catalog(catalog: &multi_launcher::window_catalog::WindowCatalog) -> Option<GestureCatalog> {
+    let mut generation = catalog.generation();
+    if generation == 0 {
+        let snapshot = catalog.refresh_and_wait(std::time::Duration::from_secs(3)).ok()?;
+        generation = snapshot.generation;
+    }
+    if generation == 0 { return None; }
+    let windows = catalog.snapshot();
+    let mut captured = HashMap::new();
+    for window in windows.iter() {
+        let Some(receipt) = window_receipt(window.hwnd) else { continue; };
+        if receipt.identity.native.pid == window.pid
+            && receipt.identity.descriptor.matches(window)
+            && captured.insert(window.hwnd, receipt).is_some()
+        { return None; }
+    }
+    (catalog.generation() == generation).then_some(GestureCatalog { windows: Arc::new(captured) })
+}
+
+/// Only an explicit GUID in the user's command can authorize a gesture switch.
+pub(super) fn gesture_switch_id(query: &str) -> Option<VirtualDesktopId> {
+    let (effective, _) = split_action_filters(query);
+    let mut words = effective.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("vd") || !words.next()?.eq_ignore_ascii_case("switch") { return None; }
+    let token = words.next()?;
+    if words.next().is_some() { return None; }
+    let id = VirtualDesktopId::parse(token).ok()?;
+    (token.eq_ignore_ascii_case(id.as_str()) || token.eq_ignore_ascii_case(&format!("{{{id}}}"))).then_some(id)
+}
+
+fn gesture_switch_target(query: &str, row: &Action, target: &Target, snapshot: &VirtualDesktopSnapshot) -> Option<VirtualDesktopId> {
+    let id = gesture_switch_id(query)?;
+    if !matches!(parse_action(row).ok()?, Command::VirtualDesktop(VirtualDesktopCommand::Switch { target })
+        if VirtualDesktopId::parse(&target).ok().as_ref() == Some(&id))
+        || !matches!(target, Target::Switch(Some(actual)) if actual == &id)
+        || !snapshot.capabilities.enumeration || !snapshot.capabilities.direct_switching
+        || snapshot.desktops.iter().filter(|d| d.id == id).count() != 1
+        || snapshot.current().ok()?.id == id
+    { return None; }
+    Some(id)
+}
+
+fn gesture_foreground_with(
+    initiating: ForegroundIdentity, foreground: Option<ForegroundIdentity>, catalog: &GestureCatalog,
+    target: &VirtualDesktopId, backend: &dyn DesktopBackend, foreground_after: impl FnOnce() -> Option<ForegroundIdentity>,
+) -> Option<ForegroundIdentity> {
+    let foreground = foreground?;
+    if foreground == initiating { return None; }
+    let window = catalog.windows.get(&foreground.hwnd)?;
+    let native = window.identity.native;
+    if native.pid != foreground.process_id || native.tid != foreground.thread_id
+        || !backend.window_current(window)
+        || !backend.snapshot().is_ok_and(|snapshot| snapshot.current().is_ok_and(|d| &d.id == target))
+        || !backend.desktop_for_window(native.hwnd).is_ok_and(|id| id.as_ref() == Some(target))
+        || foreground_after() != Some(foreground)
+    { return None; }
+    Some(foreground)
+}
+
 #[cfg(test)]
 fn project(query: &str, snapshot: VirtualDesktopSnapshot) -> Projection {
     project_with_active(query, snapshot, None)
@@ -397,9 +469,30 @@ pub(super) struct Authority {
     launch_source: Option<(Arc<AtomicU64>, u64)>,
     launch_catalog: Option<Arc<multi_launcher::window_catalog::WindowCatalog>>,
     launched: Arc<Mutex<Option<multi_launcher::virtual_desktop::launch::LaunchWindowIdentity>>>,
+    gesture: Option<(super::gesture_query::GestureDesktopReceipt, GestureCatalog)>,
 }
 
 impl Authority {
+    pub(super) fn same_gesture_switch(&self, other: &Self) -> bool {
+        self.action == other.action && self.target == other.target && self.snapshot == other.snapshot
+            && Arc::ptr_eq(&self.epoch, &other.epoch) && self.revision == other.revision && self.live() && other.live()
+    }
+    pub(super) fn with_gesture(mut self, receipt: super::gesture_query::GestureDesktopReceipt, catalog: GestureCatalog) -> Self {
+        self.gesture = Some((receipt, catalog));
+        self
+    }
+    pub(super) fn gesture_receipt(&self) -> Option<&super::gesture_query::GestureDesktopReceipt> {
+        self.gesture.as_ref().map(|(receipt, _)| receipt)
+    }
+    pub(super) fn gesture_target(&self) -> Option<&VirtualDesktopId> {
+        match &self.target { Target::Switch(Some(id)) if self.gesture.is_some() => Some(id), _ => None }
+    }
+    pub(super) fn gesture_foreground(&self, initiating: ForegroundIdentity) -> Option<ForegroundIdentity> {
+        let (_, catalog) = self.gesture.as_ref()?;
+        let target = self.gesture_target()?;
+        gesture_foreground_with(initiating, super::current_foreground_identity(), catalog, target,
+            self.backend.as_ref(), super::current_foreground_identity)
+    }
     pub(super) fn active_origin_is_current(&self, visibility: &RootVisibility, revision: u64) -> bool {
         if self.action.action != "vd:move-active" { return true; }
         let Target::Move { window, .. } = &self.target else { return false; };
@@ -535,6 +628,7 @@ impl Authority {
     pub(super) fn live(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.revision
             && self.launch_source.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)
+            && self.gesture.as_ref().is_none_or(|(receipt, _)| receipt.current())
     }
 
     pub(super) fn destination_current(&self) -> bool {
@@ -624,6 +718,13 @@ pub(super) struct Owner {
     epoch: Arc<AtomicU64>,
     projected: Mutex<Option<Projection>>,
     pending: Mutex<Option<(String, u64)>>,
+    gesture_catalog: Mutex<Option<GestureCatalog>>,
+    #[cfg(windows)]
+    next_gesture: Mutex<Option<String>>,
+    #[cfg(windows)]
+    gesture: Mutex<Option<(String, u64, u64, super::gesture_query::PendingExecution)>>,
+    #[cfg(windows)]
+    ready_gesture: Mutex<Option<(String, u64, super::gesture_query::PendingExecution)>>,
     navigation: Mutex<Option<WindowReceipt>>,
     workspace_navigation: Mutex<Option<WorkspaceNavigation>>,
     launch_timeout: AtomicU64,
@@ -636,6 +737,13 @@ impl Default for Owner {
             epoch: Arc::new(AtomicU64::new(0)),
             projected: Mutex::new(None),
             pending: Mutex::new(None),
+            gesture_catalog: Mutex::new(None),
+            #[cfg(windows)]
+            next_gesture: Mutex::new(None),
+            #[cfg(windows)]
+            gesture: Mutex::new(None),
+            #[cfg(windows)]
+            ready_gesture: Mutex::new(None),
             navigation: Mutex::new(None),
             workspace_navigation: Mutex::new(None),
             launch_timeout: AtomicU64::new(10_000),
@@ -654,6 +762,48 @@ fn eligible(
 }
 
 impl Owner {
+    #[cfg(windows)]
+    pub(super) fn expect_gesture(&self, query: Option<&str>) {
+        *self.next_gesture.lock().unwrap_or_else(|e| e.into_inner()) =
+            query.filter(|q| gesture_switch_id(q).is_some()).map(str::to_owned);
+    }
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64)
+        -> Result<(), super::gesture_query::PendingExecution> {
+        let effective = split_action_filters(query).0;
+        let revision = self.epoch.load(Ordering::Acquire);
+        if gesture_switch_id(query).is_none() || !self.pending.lock().is_ok_and(|pending|
+            pending.as_ref().is_some_and(|(q, g)| q == &effective && *g == generation)) {
+            return Err(execution);
+        }
+        *self.gesture.lock().unwrap_or_else(|e| e.into_inner()) = Some((query.into(), generation, revision, execution));
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn take_gesture(&self, query: &str, generation: u64, revision: u64) -> Option<super::gesture_query::PendingExecution> {
+        let mut gesture = self.gesture.lock().ok()?;
+        if !gesture.as_ref().is_some_and(|(q, g, r, _)| q == query && *g == generation && *r == revision) { return None; }
+        gesture.take().map(|(_, _, _, execution)| execution)
+    }
+    #[cfg(windows)]
+    pub(super) fn take_queued_gesture(&self, query: &str, generation: u64) -> Option<super::gesture_query::PendingExecution> {
+        let effective = split_action_filters(query).0;
+        if !self.pending.lock().ok()?.as_ref().is_some_and(|(q, g)| q == &effective && *g == generation) { return None; }
+        self.take_gesture(query, generation, self.epoch.load(Ordering::Acquire))
+    }
+    #[cfg(windows)]
+    pub(super) fn reject_gesture(&self, query: &str, generation: u64) {
+        let revision = self.epoch.load(Ordering::Acquire);
+        let _ = self.take_gesture(query, generation, revision);
+        let mut ready = self.ready_gesture.lock().unwrap_or_else(|e| e.into_inner());
+        if ready.as_ref().is_some_and(|(q, g, _)| q == query && *g == generation) { ready.take(); }
+    }
+    #[cfg(windows)]
+    pub(super) fn take_ready_gesture(&self, query: &str, generation: u64) -> Option<super::gesture_query::PendingExecution> {
+        let mut ready = self.ready_gesture.lock().ok()?;
+        if !ready.as_ref().is_some_and(|(q, g, _)| q == query && *g == generation) { return None; }
+        ready.take().map(|(_, _, execution)| execution)
+    }
     pub(super) fn fence_launch(&self) {
         self.launch_timeout.store(0, Ordering::Release);
         self.retire();
@@ -709,6 +859,12 @@ impl Owner {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.projected.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.gesture_catalog.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(windows)]
+        {
+            *self.gesture.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.ready_gesture.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     pub(super) fn retire_after_mutation(&self, query: &str) {
@@ -757,7 +913,17 @@ impl Owner {
             launch_source: projection.launch_source.clone(),
             launch_catalog: None,
             launched: Arc::new(Mutex::new(None)),
+            gesture: None,
         })
+    }
+
+    pub(super) fn gesture_switch_authority(&self, query: &str, result: &LauncherSearchResult,
+        enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<(Authority, GestureCatalog)> {
+        if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "virtual_desktop") { return None; }
+        let authority = self.identity(query, &result.action, enabled, caps)?;
+        gesture_switch_target(query, &result.action, &authority.target, &authority.snapshot)?;
+        let catalog = self.gesture_catalog.lock().ok()?.clone()?;
+        Some((authority, catalog))
     }
 
     pub(super) fn current(
@@ -837,6 +1003,23 @@ impl Plugin for Owner {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_virtual_desktop_current(&self, query: &str, result: &LauncherSearchResult,
+        generation: u64, cx: &Context<Self>) -> Option<(Authority, GestureCatalog)> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query
+            || self.launcher_results.resolve_result(generation, 0, query).as_ref() != Some(result) { return None; }
+        let enabled = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        self.search_catalog.providers.virtual_desktop.gesture_switch_authority(query, result, enabled.as_deref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn deliver_virtual_desktop_gesture(&mut self, query: &str, provisional: u64, cx: &mut Context<Self>) {
+        let Some(execution) = self.search_catalog.providers.virtual_desktop.take_ready_gesture(query, provisional) else { return; };
+        if self.launcher_results.generation != provisional.wrapping_add(1).max(1)
+            || self.query.read(cx).value().as_str() != query { return; }
+        self.schedule_gesture_query_execution(execution, true, cx);
+    }
+
     /// A newly acknowledged visibility revision can replace the active-window
     /// source even when the launcher query itself did not change.
     pub(super) fn invalidate_active_desktop_projection(&mut self, query: &str) -> bool {
@@ -914,6 +1097,10 @@ impl RootWindow {
             Some(basis)
         } else { None };
         let owner = &self.search_catalog.providers.virtual_desktop;
+        #[cfg(windows)]
+        let capture_gesture = owner.next_gesture.lock().unwrap_or_else(|e| e.into_inner()).take().as_deref() == Some(query);
+        #[cfg(not(windows))]
+        let capture_gesture = false;
         if let Some(basis) = &binding_basis {
             let stale = owner.projected.lock().is_ok_and(|projection| projection.as_ref().is_some_and(|p| p.workspace_source.as_ref() != Some(basis)));
             if stale { owner.retire_projection(); }
@@ -927,10 +1114,10 @@ impl RootWindow {
             projection.as_ref().is_some_and(|p| p.active_origin != active_origin)) {
             owner.retire_projection();
         }
-        if owner.has_projection(&effective) {
+        if owner.has_projection(&effective) && !capture_gesture {
             return false;
         }
-        if !matches!(
+        if !capture_gesture && !matches!(
             self.relationship_search,
             search_providers::RelationshipFlight::Idle
         ) && owner.pending.lock().is_ok_and(|p| {
@@ -959,10 +1146,7 @@ impl RootWindow {
             .is_some_and(|word| word.eq_ignore_ascii_case("windows")) {
             Some(self.shared_window_catalog())
         } else { None };
-        let was_idle = matches!(
-            self.relationship_search,
-            search_providers::RelationshipFlight::Idle
-        );
+        let gesture_window_catalog = capture_gesture.then(|| self.shared_window_catalog().shared_window_catalog());
         self.start_relationship_search(
             move || {
                 let current = || {
@@ -978,6 +1162,7 @@ impl RootWindow {
                 if !current() {
                     return None;
                 }
+                let gesture_catalog = gesture_window_catalog.as_ref().and_then(|catalog| capture_gesture_catalog(catalog));
                 let snapshot = backend.snapshot();
                 if !current() {
                     return None;
@@ -1036,9 +1221,10 @@ impl RootWindow {
                             }],
                         },
                     },
+                    gesture_catalog,
                 ))
             },
-            |root, (revision, projection), cx| {
+            |root, (revision, projection, gesture_catalog), cx| {
                 if !root.project_virtual_desktop(&projection.query) {
                     return false;
                 }
@@ -1051,7 +1237,15 @@ impl RootWindow {
                 if owner.epoch.load(Ordering::Acquire) != revision {
                     return false;
                 }
+                #[cfg(windows)]
+                let gesture = owner.take_gesture(&root.launcher_results.query, root.launcher_results.generation, revision);
                 owner.retire_projection();
+                *owner.gesture_catalog.lock().unwrap_or_else(|e| e.into_inner()) = gesture_catalog.clone();
+                #[cfg(windows)]
+                if let (Some(execution), Some(_)) = (gesture, gesture_catalog.as_ref()) {
+                    *owner.ready_gesture.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                        root.launcher_results.query.clone(), root.launcher_results.generation, execution));
+                }
                 let generation = projection.catalog_generation;
                 *owner.projected.lock().unwrap_or_else(|e| e.into_inner()) = Some(projection);
                 if let Some(generation) = generation
@@ -1064,7 +1258,7 @@ impl RootWindow {
             scroll,
             cx,
         );
-        if was_idle {
+        if !self.restart_admission.is_fenced() {
             *self
                 .search_catalog
                 .providers
@@ -1152,11 +1346,19 @@ mod tests {
         switches: AtomicUsize,
         fail: AtomicBool,
         mutations: AtomicUsize,
+        window: Mutex<Option<WindowReceipt>>,
+        membership: Mutex<Option<VirtualDesktopId>>,
     }
 
     impl DesktopBackend for FakeDesktop {
         fn snapshot(&self) -> Result<VirtualDesktopSnapshot, String> {
             self.state.lock().unwrap().clone()
+        }
+        fn window_current(&self, window: &WindowReceipt) -> bool {
+            self.window.lock().unwrap().as_ref() == Some(window)
+        }
+        fn desktop_for_window(&self, _: usize) -> Result<Option<VirtualDesktopId>, String> {
+            Ok(self.membership.lock().unwrap().clone())
         }
         fn switch(
             &self,
@@ -1195,12 +1397,21 @@ mod tests {
             switches: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             mutations: AtomicUsize::new(0),
+            window: Mutex::new(None),
+            membership: Mutex::new(None),
         });
         let owner = Owner {
             backend: backend.clone(),
             epoch: Arc::new(AtomicU64::new(0)),
             projected: Mutex::new(Some(project(query, snapshot()))),
             pending: Mutex::new(None),
+            gesture_catalog: Mutex::new(None),
+            #[cfg(windows)]
+            next_gesture: Mutex::new(None),
+            #[cfg(windows)]
+            gesture: Mutex::new(None),
+            #[cfg(windows)]
+            ready_gesture: Mutex::new(None),
             navigation: Mutex::new(None),
             workspace_navigation: Mutex::new(None),
             launch_timeout: AtomicU64::new(10_000),
@@ -1214,6 +1425,98 @@ mod tests {
             .into_iter()
             .find(|row| row.action == action)
             .unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_switch_accepts_only_explicit_unique_noncurrent_guid() {
+        let query = format!("vd switch {}", id(3));
+        let (owner, _) = owner(&query);
+        let action = row(&owner, &query, "vd:switch");
+        let authority = owner.identity(&query, &action, None, None).unwrap();
+        assert_eq!(gesture_switch_target(&query, &action, &authority.target, &authority.snapshot), Some(id(3)));
+        assert_eq!(gesture_switch_id(&format!("VD SWITCH {{{}}}", id(3))), Some(id(3)));
+        for query in ["vd next", "vd previous", "vd switch 3", "vd switch Work 3", "vd switch", "vd move active 3", "vd close current"] {
+            assert!(gesture_switch_id(query).is_none(), "{query}");
+        }
+        assert!(gesture_switch_target(&format!("vd switch {}", id(1)), &action, &authority.target, &authority.snapshot).is_none());
+        let mut unavailable = authority.snapshot.clone();
+        unavailable.capabilities.direct_switching = false;
+        assert!(gesture_switch_target(&query, &action, &authority.target, &unavailable).is_none());
+        let mut duplicate = authority.snapshot.clone();
+        duplicate.desktops.push(duplicate.desktops[2].clone());
+        assert!(gesture_switch_target(&query, &action, &authority.target, &duplicate).is_none());
+        let mut current = authority.snapshot.clone();
+        for desktop in &mut current.desktops { desktop.is_current = desktop.id == id(3); }
+        assert!(gesture_switch_target(&query, &action, &authority.target, &current).is_none());
+        let next = project("vd next", snapshot());
+        let (next_action, next_target) = &next.rows[0];
+        assert!(gesture_switch_target(&query, next_action, next_target, &snapshot()).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_switch_uses_one_snapshot_checked_effect_and_exact_foreground() {
+        let query = format!("vd switch {}", id(3));
+        let (owner, backend) = owner(&query);
+        let action = row(&owner, &query, "vd:switch");
+        let authority = owner.identity(&query, &action, None, None).unwrap();
+        let window = test_receipt();
+        *backend.window.lock().unwrap() = Some(window.clone());
+        *backend.membership.lock().unwrap() = Some(id(3));
+        let catalog = GestureCatalog { windows: Arc::new(HashMap::from([(42, window.clone())])) };
+        let root = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let foreground = ForegroundIdentity { hwnd: 42, process_id: 7, thread_id: 8 };
+        let settle = |fg, after| gesture_foreground_with(root, fg, &catalog, &id(3), backend.as_ref(), || after);
+        assert!(settle(Some(foreground), Some(foreground)).is_none()); // Desktop is still 2.
+        assert!(authority.execute_claimed(&|| true, &|| true).is_ok());
+        assert!(authority.execute_claimed(&|| true, &|| true).is_err());
+        assert_eq!(backend.switches.load(Ordering::Acquire), 1);
+        assert_eq!(settle(Some(foreground), Some(foreground)), Some(foreground));
+        assert!(settle(Some(root), Some(root)).is_none());
+        let unrelated = ForegroundIdentity { hwnd: 99, ..foreground };
+        assert!(settle(Some(unrelated), Some(unrelated)).is_none());
+        assert!(settle(Some(foreground), Some(unrelated)).is_none());
+        *backend.membership.lock().unwrap() = Some(id(2));
+        assert!(settle(Some(foreground), Some(foreground)).is_none());
+        *backend.membership.lock().unwrap() = Some(id(3));
+        let mut reused = window;
+        reused.birth += 1;
+        *backend.window.lock().unwrap() = Some(reused);
+        assert!(settle(Some(foreground), Some(foreground)).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_switch_refuses_revocation_or_snapshot_drift_before_native_effect() {
+        for drift in [false, true] {
+            let query = format!("vd switch {}", id(3));
+            let (owner, backend) = owner(&query);
+            let action = row(&owner, &query, "vd:switch");
+            let authority = owner.identity(&query, &action, None, None).unwrap();
+            if drift { backend.state.lock().unwrap().as_mut().unwrap().desktops.swap(0, 2); }
+            else { owner.retire(); }
+            assert!(authority.execute_claimed(&|| true, &|| true).is_err());
+            assert_eq!(backend.switches.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_switch_to_empty_desktop_settles_only_the_exact_desktop() {
+        let query = format!("vd switch {}", id(3));
+        let (owner, backend) = owner(&query);
+        let action = row(&owner, &query, "vd:switch");
+        let authority = owner.identity(&query, &action, None, None).unwrap();
+        let empty = GestureCatalog { windows: Arc::new(HashMap::new()) };
+        let root = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let unrelated = ForegroundIdentity { hwnd: 42, process_id: 7, thread_id: 8 };
+        assert!(!authority.destination_current());
+        authority.execute_claimed(&|| true, &|| true).unwrap();
+        assert!(authority.destination_current());
+        assert!(gesture_foreground_with(root, None, &empty, &id(3), backend.as_ref(), || None).is_none());
+        assert!(gesture_foreground_with(root, Some(unrelated), &empty, &id(3), backend.as_ref(), || Some(unrelated)).is_none());
+        for desktop in &mut backend.state.lock().unwrap().as_mut().unwrap().desktops {
+            desktop.is_current = desktop.id == id(1);
+        }
+        assert!(!authority.destination_current());
+        assert_eq!(backend.switches.load(Ordering::Acquire), 1);
     }
 
     #[::core::prelude::v1::test]
@@ -1411,7 +1714,7 @@ mod tests {
         let (action, target) = projection.rows.into_iter().next().unwrap();
         (Authority { action, target, snapshot: snapshot(), backend: backend.clone(),
             epoch: Arc::new(AtomicU64::new(0)), revision: 0, claimed: Arc::new(AtomicBool::new(false)),
-            active_origin_revision: None, launch_source: None, launch_catalog: None, launched: Arc::new(Mutex::new(None)) }, backend)
+            active_origin_revision: None, launch_source: None, launch_catalog: None, launched: Arc::new(Mutex::new(None)), gesture: None }, backend)
     }
 
     #[::core::prelude::v1::test]

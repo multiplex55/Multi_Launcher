@@ -198,3 +198,7 @@ Named Gesture Snippet Edit Open guards the exact popup commit. Native, visual an
 ## Gesture Date Arithmetic Copy
 
 Gesture Date Arithmetic Copy uses the frozen relative result. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-node-authoring-and-gesture-date-arithmetic-copy)
+
+## Gesture Virtual Desktop Switch
+
+Gesture Virtual Desktop Switch settles the exact stock query without presentation when no target is foreground. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-edge-authoring-and-gesture-virtual-desktop-switch)

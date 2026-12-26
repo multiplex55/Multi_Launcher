@@ -334,7 +334,7 @@ impl DiagramStudio {
         self.rebind_visual_properties(window, cx);
         self.rebind_visual_export(window, cx);
         self.rebind_mermaid_colors(window, cx);
-        self.rebind_mermaid_node(window, cx);
+        self.rebind_mermaid_graph(window, cx);
         self.drawio_export.retire();
         self.native = native;
         self.mount = self.mount_owner.attach();
@@ -392,7 +392,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn diagram_editor_rehost_ready(&self, cx: &App) -> bool {
-        self.mermaid_colors_rehost_ready(cx) && self.mermaid_node_rehost_ready(cx)
+        self.mermaid_colors_rehost_ready(cx) && self.mermaid_graph_rehost_ready(cx)
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -644,7 +644,7 @@ impl DiagramStudio {
     ) {
         if self.inline_label_key(event, window, cx) { return; }
         if self.visual_property_focused(window, cx) || self.visual_export_color_focused(window, cx)
-            || self.mermaid_color_focused(window, cx) || self.mermaid_node_focused(window, cx)
+            || self.mermaid_color_focused(window, cx) || self.mermaid_graph_focused(window, cx)
         {
             return;
         }
@@ -948,7 +948,7 @@ impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_drawio_export(cx);
         self.refresh_mermaid_colors(window, cx);
-        self.reconcile_mermaid_node();
+        self.reconcile_mermaid_graph();
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
@@ -1179,7 +1179,7 @@ impl Render for DiagramStudio {
             .capture_key_down(cx.listener(Self::document_shortcut))
             .child(toolbar)
             .when_some(self.drawio_export_panel(locked, cx), |panel, review| panel.child(review))
-            .when_some(self.mermaid_node_panel(locked, cx), |panel, properties| panel.child(properties))
+            .when_some(self.mermaid_graph_panel(locked, cx), |panel, properties| panel.child(properties))
             .when(self.pending(), |panel| {
                 panel.child(
                     div()

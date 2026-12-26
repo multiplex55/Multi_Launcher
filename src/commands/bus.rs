@@ -108,6 +108,25 @@ impl CommandBus {
         let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
         handle_checked_headless_effect(preferences, &invocation, result)
     }
+    /// Settle only the explicit desktop GUID switch admitted by a Gesture.
+    pub fn complete_checked_gesture_desktop_switch(
+        &self, target: &crate::virtual_desktop::VirtualDesktopId, action: &Action,
+        source: ActivationSource, preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use super::VirtualDesktopCommand;
+        let Ok(command) = super::parse_action(action) else {
+            return Err(CommandError::new("launcher", "Invalid Gesture desktop switch"));
+        };
+        let Command::VirtualDesktop(VirtualDesktopCommand::Switch { target: actual }) = &command else {
+            return Err(CommandError::new("launcher", "Invalid Gesture desktop switch"));
+        };
+        if source != ActivationSource::Gesture || action.action != "vd:switch"
+            || crate::virtual_desktop::VirtualDesktopId::parse(actual).ok().as_ref() != Some(target) {
+            return Err(CommandError::new("launcher", "Invalid Gesture desktop switch"));
+        }
+        let invocation = CommandInvocation { command, original_action: action.clone(), query_override: None, source };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
     /// Settle an explicitly admitted stock Data Folder action after its checked open.
     pub fn complete_checked_data_folder(
         &self, action: &Action, source: ActivationSource,
@@ -871,6 +890,27 @@ mod tests {
             assert_eq!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Click, preferences, Ok(())).unwrap(), expected);
             assert!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Gesture, preferences, Ok(())).is_err());
             assert!(CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Click, preferences, Err(anyhow::anyhow!("failed"))).is_err());
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn gesture_desktop_completion_accepts_only_the_checked_guid_switch() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::actions::Action;
+        use crate::commands::{ActivationSource, VirtualDesktopTargetPayload};
+        use crate::virtual_desktop::VirtualDesktopId;
+        let target = VirtualDesktopId::parse("00000003-0000-0000-0000-000000000000").unwrap();
+        let action = Action { label: "Switch".into(), desc: "Virtual Desktop".into(), action: "vd:switch".into(),
+            args: serde_json::to_string(&VirtualDesktopTargetPayload { target: target.to_string() }).ok() };
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: false };
+        let ordinary = CommandBus.complete_checked_virtual_desktop_action(&action, ActivationSource::Enter, preferences, Ok(())).unwrap();
+        assert_eq!(CommandBus.complete_checked_gesture_desktop_switch(&target, &action, ActivationSource::Gesture, preferences, Ok(())).unwrap(), ordinary);
+        assert!(CommandBus.complete_checked_gesture_desktop_switch(&target, &action, ActivationSource::Click, preferences, Ok(())).is_err());
+        assert!(CommandBus.complete_checked_gesture_desktop_switch(&target, &action, ActivationSource::Gesture, preferences, Err(anyhow::anyhow!("failed"))).is_err());
+        let other = VirtualDesktopId::parse("00000002-0000-0000-0000-000000000000").unwrap();
+        assert!(CommandBus.complete_checked_gesture_desktop_switch(&other, &action, ActivationSource::Gesture, preferences, Ok(())).is_err());
+        for name in ["vd:next", "vd:previous", "vd:create", "vd:close-current"] {
+            let other = Action { action: name.into(), args: None, ..action.clone() };
+            assert!(CommandBus.complete_checked_gesture_desktop_switch(&target, &other, ActivationSource::Gesture, preferences, Ok(())).is_err());
         }
     }
     #[test]

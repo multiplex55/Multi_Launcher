@@ -1,5 +1,15 @@
 # Validation log
 
+## Flowchart edge authoring and Gesture Virtual Desktop Switch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(gesture_query) | test(virtual_desktop_search) | test(external_launch) | test(checked_virtual_desktop)'`
+
+Elevated run `77e16ab5-37c4-4b5f-ad55-d581f6609715` passed 368/368, with 12012 skipped, exit 0. Build took 12m31s and tests took 28.429s. Log `gpui-mermaid-edges-gesture-desktop-switch-verification.log`.
+
+Empty Switch settles the exact stock query without presentation when no target is foreground. Actual native switching, visual and formal acceptance remain pending.
+
+
+
 ## Flowchart node authoring and Gesture Date Arithmetic Copy
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::scene) | test(mermaid_graph) | test(gesture_query) | test(date_search) | test(external_launch) | test(clipboard_modify) | test(utility_host)'`

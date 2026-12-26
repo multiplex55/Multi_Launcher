@@ -13057,26 +13057,51 @@ impl RootWindow {
                 let next = root.relationship_search.settle(root.launcher_results.generation);
                 if root.restart_admission.is_fenced() { return; }
                 if let Some(scroll) = next {
+                    #[cfg(windows)]
+                    root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
                     // Re-evaluate membership and snapshot ownership for the latest
                     // query only. Intermediate requests never queue a graph build.
                     let latest = root.launcher_results.query.clone();
                     if root.query.read(cx).value().as_str() == latest {
+                        #[cfg(windows)]
+                        let desktop_gesture = root.search_catalog.providers.virtual_desktop
+                            .take_queued_gesture(&latest, root.launcher_results.generation);
+                        #[cfg(windows)]
+                        if desktop_gesture.is_some() {
+                            root.search_catalog.providers.virtual_desktop.expect_gesture(Some(&latest));
+                        }
+                        #[cfg(windows)]
+                        let resumed_query = latest.clone();
                         root.refresh_launcher_results_with_viewport(latest, scroll, cx);
+                        #[cfg(windows)]
+                        if let Some(execution) = desktop_gesture {
+                            let _ = root.search_catalog.providers.virtual_desktop.defer_gesture(
+                                execution, &resumed_query, root.launcher_results.generation);
+                            root.search_catalog.providers.virtual_desktop.expect_gesture(None);
+                        }
                         cx.notify();
                     }
                     return;
                 }
-                let Some(projection) = projection else { return; };
+                let Some(projection) = projection else {
+                    #[cfg(windows)]
+                    root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
+                    return;
+                };
                 if root.launcher_results.generation != generation
                     || root.launcher_results.query != query
                     || root.query.read(cx).value().as_str() != query
                     || !install(root, projection, cx)
                 {
+                    #[cfg(windows)]
+                    root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
                     return;
                 }
                 // Route the completed projection through the usual membership,
                 // action-filter, scoring and generation checks.
-                root.refresh_launcher_results_with_viewport(query, scroll_to_search, cx);
+                root.refresh_launcher_results_with_viewport(query.clone(), scroll_to_search, cx);
+                #[cfg(windows)]
+                root.deliver_virtual_desktop_gesture(&query, generation, cx);
                 cx.notify();
             });
         }).detach();
@@ -22302,6 +22327,7 @@ enum RootVisibilityRequest {
     HideAfterExternalLaunch(u64),
     HideAfterPaste(paste_sequences::runtime::HideRequest),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
+    HideAfterGestureDesktopSwitch(u64, ForegroundIdentity, Arc<str>, Arc<dyn Fn() -> bool + Send + Sync>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
     HideAfterClipboardUndo(u64, ForegroundIdentity, u64, Arc<str>, Arc<AtomicBool>, Option<FocusHandle>, Option<Arc<dyn Fn() -> bool + Send + Sync>>, HidePromptPolicy),
 }
@@ -22895,6 +22921,7 @@ impl RootVisibilityRequest {
             }
             Self::HideAfterPaste(request) => request.edge_current(revision, visible, newer_pending),
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _, _)
+                | Self::HideAfterGestureDesktopSwitch(expected, _, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
                 | Self::HideAfterClipboardUndo(expected, ..) => {
                 *expected == revision && visible && !newer_pending
@@ -22903,7 +22930,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(..)) && take_hotkey()
+        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _, _) | Self::HideAfterGestureDesktopSwitch(_, _, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(..)) && take_hotkey()
     }
 }
 
@@ -23071,6 +23098,11 @@ impl RootVisibility {
         self.queue_visible(RootVisibilityRequest::HideAfterWindowSwitch(revision, target, Arc::from(query), current))
     }
 
+    fn request_gesture_desktop_switch_hide(&self, revision: u64, target: ForegroundIdentity, query: &str, current: Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
+        if current_foreground_identity() != Some(target) { return false; }
+        self.queue_visible(RootVisibilityRequest::HideAfterGestureDesktopSwitch(revision, target, Arc::from(query), current))
+    }
+
     fn request_external_hide(&self, revision: u64) -> bool {
         self.queue_visible(RootVisibilityRequest::HideAfterExternalLaunch(revision))
     }
@@ -23107,6 +23139,7 @@ impl RootVisibility {
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
                     | RootVisibilityRequest::HideAfterPaste(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _, _)
+                    | RootVisibilityRequest::HideAfterGestureDesktopSwitch(_, _, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(..) | RootVisibilityRequest::HideAfterPaste(_)))
                 && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
@@ -23288,6 +23321,10 @@ impl RootVisibility {
             }
             RootVisibilityRequest::HideAfterWindowSwitch(_, target, _, current) => {
                 if current_foreground_identity() != Some(*target) || current.as_ref().is_some_and(|current| !current()) { return None; }
+                false
+            }
+            RootVisibilityRequest::HideAfterGestureDesktopSwitch(_, target, _, current) => {
+                if current_foreground_identity() != Some(*target) || !current() { return None; }
                 false
             }
         };
@@ -25865,12 +25902,16 @@ pub(crate) fn run_foundation_window(
                         restart_admission_for_hotkey.is_fenced(),
                     ) && native_window_is_valid(NativeWindow { identity: request.source() }) && gesture_destination_available);
                     let switch_hide = requested_visible.as_ref().and_then(|request| match request {
-                        RootVisibilityRequest::HideAfterWindowSwitch(_, target, query, current) => Some((*target, Arc::clone(query), current.clone())),
+                        RootVisibilityRequest::HideAfterWindowSwitch(_, target, query, current) => Some((*target, Arc::clone(query), current.clone(), false)),
+                        RootVisibilityRequest::HideAfterGestureDesktopSwitch(_, target, query, current) => Some((*target, Arc::clone(query), Some(current.clone()), true)),
                         _ => None,
                     });
-                    let switch_query_current = switch_hide.as_ref().is_none_or(|(_, expected, current)| {
+                    let switch_query_current = switch_hide.as_ref().is_none_or(|(_, expected, current, strict)| {
                         update_kit_window_content(root_window, &root_view, &mut *cx,
-                            |root, _, cx| root.query.read(cx).value().as_str() == expected.as_ref()
+                            |root, window, cx| root.query.read(cx).value().as_str() == expected.as_ref()
+                                && (!strict || (root.native_window == Some(native_window)
+                                    && !root.restart_admission.is_fenced() && !window.has_active_dialog(cx)
+                                    && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())))
                                 && current.as_ref().is_none_or(|current| current()),
                         ).unwrap_or(false)
                     });
@@ -26900,11 +26941,16 @@ pub(crate) fn run_foundation_window(
                     let show_request_is_current = desired_visible
                         && foreground
                             .is_some_and(|captured| Some(captured) == foreground_before_transition);
-                    if let Some((target, ref expected_query, ref current)) = switch_hide {
+                    if let Some((target, ref expected_query, ref current, strict)) = switch_hide {
                         let current_query = update_kit_window_content(
                             root_window, &root_view, &mut *cx,
-                            |root, _, cx| root.query.read(cx).value().to_string(),
-                        ).ok();
+                            |root, window, cx| {
+                                if strict && (root.native_window != Some(native_window) || root.restart_admission.is_fenced()
+                                    || window.has_active_dialog(cx) || window.has_active_prompt()
+                                    || root.root_menu_or_dialog_open(&window.context_stack())) { return None; }
+                                Some(root.query.read(cx).value().to_string())
+                            },
+                        ).ok().flatten();
                         if current.as_ref().is_some_and(|current| !current()) || !window_switch_hide_is_current(
                             target, current_foreground_identity(), Some(expected_query.as_ref()), current_query.as_deref(),
                         ) {

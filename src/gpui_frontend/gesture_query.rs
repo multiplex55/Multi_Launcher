@@ -160,6 +160,7 @@ enum FirstRoute {
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
     Process(super::process_search::Authority),
     WindowSwitch(super::window_search::SwitchAuthority, ProviderSettingsWitness),
+    DesktopSwitch(super::virtual_desktop_search::Authority, ProviderSettingsWitness),
     Omni {
         source: multi_launcher::plugins::omni_search::OmniSource,
         projection: Arc<super::omni_search::Projection>,
@@ -592,6 +593,19 @@ impl GestureWindowReceipt {
     pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureWindowSettlement> {
         let generation = owned_query_change_generation(self.generation, &self.query, previous, next, entered, self.current())?;
         Some(GestureWindowSettlement { receipt: self.clone(), generation })
+    }
+}
+
+/// A desktop switch has the same release, turn and owned-query settlement rules
+/// as a window switch. Its native destination is checked separately by its owner.
+#[derive(Clone)]
+pub(super) struct GestureDesktopReceipt(GestureWindowReceipt);
+
+impl GestureDesktopReceipt {
+    pub(super) fn current(&self) -> bool { self.0.current() }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool { self.0.matches(query, action) }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureWindowSettlement> {
+        self.0.acknowledge_query_change(previous, next, entered)
     }
 }
 
@@ -1315,11 +1329,19 @@ impl RootWindow {
                 && execution.activation_epoch == self.search_command_epoch
         });
         self.window_search.expect_gesture_query(execution.as_ref().map(|_| query));
+        self.search_catalog.providers.virtual_desktop.expect_gesture(execution.as_ref().map(|_| query));
         execution
     }
 
     #[cfg(windows)]
     pub(super) fn schedule_gesture_query_execution(&mut self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
+        let execution = if !terminal {
+            let query = execution.query.clone();
+            match self.search_catalog.providers.virtual_desktop.defer_gesture(execution, &query, self.launcher_results.generation) {
+                Ok(()) => return,
+                Err(execution) => execution,
+            }
+        } else { execution };
         if !terminal && super::window_search::query_is_windows(&execution.query) {
             let query = execution.query.clone();
             self.window_search.defer_gesture(execution, &query, self.launcher_results.generation);
@@ -1408,6 +1430,12 @@ impl RootWindow {
                 let signal = self.favorite_effect_settings_epoch.clone();
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::WindowSwitch(authority, settings)));
+            }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "virtual_desktop") {
+                let (authority, _) = self.gesture_virtual_desktop_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::DesktopSwitch(authority, settings)));
             }
             if row.action.action == "snippet:dialog" {
                 if !self.snippets_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) { return None; }
@@ -1796,6 +1824,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone() };
                 self.start_gesture_window_switch(row.action, authority, query, receipt, window, cx);
             }
+            FirstRoute::DesktopSwitch(authority, settings) => {
+                let Some((current, catalog)) = self.gesture_virtual_desktop_current(&query, &row, generation, cx) else { return; };
+                if !settings.current() || self.external_launch.operation_pending() || !authority.same_gesture_switch(&current) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureDesktopReceipt(GestureWindowReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone() });
+                self.start_gesture_virtual_desktop(row.action, current, catalog, query, receipt, window, cx);
+            }
             FirstRoute::ProviderAssociation(command, kind, authority, settings) => {
                 let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
                 if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1883,7 +1920,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
