@@ -2,6 +2,13 @@ use super::*;
 use gpui_kit::component::input::{Input, NumberInput};
 use multi_launcher::notes_markdown::print_layout::Margins;
 
+// Kit reserves two 32 px steppers before laying out the editable value.
+pub(super) const NUMBER_MIN_WIDTH: f32 = 144.;
+
+pub(super) fn settings_width(viewport_width: f32) -> f32 {
+    ((viewport_width - 16.) / 2.).clamp(210., 310.)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaperChoice {
     Letter,
@@ -219,16 +226,27 @@ impl LayoutControls {
     fn number(&self, field: Field) -> impl IntoElement {
         div()
             .id(field.row_id())
+            .w_full()
+            .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .child(Label::new(field.label()))
             .child(
-                NumberInput::new(&self.inputs[field as usize])
-                    .accessibility_label(field.label())
-                    .w(px(70.)),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(NUMBER_MIN_WIDTH + 24.))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        NumberInput::new(&self.inputs[field as usize])
+                            .accessibility_label(field.label())
+                            .min_w(px(NUMBER_MIN_WIDTH)),
+                    )
+                    .child(Label::new("pt")),
             )
-            .child(Label::new("pt"))
     }
 
     pub(super) fn render(&self, width: f32, cx: &Context<PrintPreview>) -> impl IntoElement {
@@ -273,14 +291,7 @@ impl LayoutControls {
                 ),
             )
             .when(self.paper == PaperChoice::Custom, |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(self.number(Field::Width))
-                        .child(self.number(Field::Height)),
-                )
+                panel.child(self.number(Field::Width)).child(self.number(Field::Height))
             })
             .child(
                 div().flex().gap_1().children(
@@ -338,14 +349,8 @@ impl LayoutControls {
                 panel.children(Field::MARGINS.map(|field| self.number(field)))
             })
             .child(Label::new("Text"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(self.number(Field::Body))
-                    .child(self.number(Field::Code)),
-            )
+            .child(self.number(Field::Body))
+            .child(self.number(Field::Code))
             .children([Field::Title, Field::Header, Field::Footer].map(|field| {
                 div()
                     .id(field.row_id())
@@ -364,6 +369,18 @@ impl LayoutControls {
 #[cfg(test)]
 mod tests {
     use super::{Field, LayoutControls, MarginChoice, Orientation, PaperChoice};
+
+    #[test]
+    fn print_numeric_rows_fit_the_stepper_value_and_unit_at_minimum_and_factory_sizes() {
+        use super::{NUMBER_MIN_WIDTH, settings_width};
+        use super::super::{DEFAULT_SIZE, MIN_SIZE};
+        assert!(NUMBER_MIN_WIDTH - 2. * 32. >= 72.);
+        for width in [MIN_SIZE.width, DEFAULT_SIZE.width, 920.] {
+            let available = settings_width(width) - 8.;
+            assert!(available >= 60. + NUMBER_MIN_WIDTH + 24.);
+        }
+        assert!(settings_width(320.) - 8. >= NUMBER_MIN_WIDTH + 24.);
+    }
 
     #[test]
     fn print_layout_field_scopes_are_unique_with_custom_paper_and_margins() {

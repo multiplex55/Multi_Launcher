@@ -8803,10 +8803,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::TempfileCreate => Some((
                 tempfile_floating::CREATE_MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
-                self.floating_workspace.preferred_size(
-                    key,
-                    self.tempfile_view.as_ref().map(|view| view.read(cx).preferred_size())?,
-                ),
+                self.floating_workspace.preferred_size(key, tempfile_view::DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::TempfileAlias => Some((
                 tempfile_floating::ALIAS_MIN_SIZE,

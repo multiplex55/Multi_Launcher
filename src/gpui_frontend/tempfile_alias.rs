@@ -62,7 +62,6 @@ pub(super) struct AliasView {
     resize_focus: FocusHandle,
     input: Entity<InputState>,
     body_scroll: ScrollHandle,
-    size: multi_launcher::settings::PreferredWindowSize,
     seed: String,
     error: Option<String>,
     collapsed: bool,
@@ -78,7 +77,6 @@ impl AliasView {
         action: Action,
         row: ListedTempFile,
         authority: Arc<AtomicBool>,
-        size: multi_launcher::settings::PreferredWindowSize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,7 +122,6 @@ impl AliasView {
             resize_focus: cx.focus_handle(),
             input,
             body_scroll: ScrollHandle::default(),
-            size,
             seed,
             error: None,
             collapsed: false,
@@ -140,7 +137,6 @@ impl AliasView {
     pub(super) fn title_focus_handle(&self) -> FocusHandle { self.title_focus.clone() }
     pub(super) fn resize_focus_handle(&self) -> FocusHandle { self.resize_focus.clone() }
     pub(super) fn body_scroll_handle(&self) -> ScrollHandle { self.body_scroll.clone() }
-    pub(super) fn preferred_size(&self) -> multi_launcher::settings::PreferredWindowSize { self.size }
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
         self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
             || self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
@@ -611,17 +607,9 @@ impl RootWindow {
         }
         let root = cx.entity().downgrade();
         let visibility = self.root_visibility.clone();
-        let size = UtilityToolKey::parse("tempfile-alias").ok().map(|key| {
-            let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.track_key(key);
-            match store.preference(key) {
-                multi_launcher::settings::UtilitySizePreference::Preferred(size) => size,
-                _ => tempfile_floating::ALIAS_DEFAULT_SIZE,
-            }
-        }).unwrap_or(tempfile_floating::ALIAS_DEFAULT_SIZE);
         let view = cx.new(|cx| {
             AliasView::new(
-                root, native, visibility, generation, index, query, action, row, authority, size, window,
+                root, native, visibility, generation, index, query, action, row, authority, window,
                 cx,
             )
         });
@@ -632,6 +620,7 @@ impl RootWindow {
         self.tempfile_alias = Some(view);
         let key = floating_workspace::FloatingWindowKey::TempfileAlias;
         self.floating_workspace.mount(key, mount);
+        self.seed_attached_utility_size(key, cx);
         self.raise_floating_workspace_window(key, mount, window, cx);
         cx.notify();
     }
@@ -650,7 +639,7 @@ pub(super) fn render_current_floating_frame(
     let mount = view.read(cx).floating_mount_identity();
     if !root.floating_workspace_mount_is_current(key, mount, cx) { return None; }
     let available = root.root_body_viewport.unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-    let preferred = root.floating_workspace.preferred_size(key, view.read(cx).preferred_size());
+    let preferred = root.floating_workspace.preferred_size(key, tempfile_floating::ALIAS_DEFAULT_SIZE);
     let fitted = root.floating_workspace.fitted_rect(key, preferred, available)?;
     let collapsed = view.read(cx).collapsed();
     let fitted = tempfile_floating::fit_collapsed_rect(fitted, available, collapsed);

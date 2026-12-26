@@ -545,6 +545,22 @@ impl PrintPreview {
     }
 }
 
+fn print_viewport(scroll: &ScrollHandle) -> Option<(f32, f32)> {
+    let bounds = scroll.bounds().size;
+    let width = f32::from(bounds.width).floor();
+    let height = f32::from(bounds.height).floor();
+    (width > 0. && height > 0. && width.is_finite() && height.is_finite()).then_some((width, height))
+}
+
+fn print_fit_scale((width, height): (f32, f32), page: (f32, f32)) -> f32 {
+    let fit = (width / page.0).min(height / page.1).clamp(f32::MIN_POSITIVE, 2.0);
+    ((fit * 128.0).floor() / 128.0).max(fit.min(1.0 / 128.0))
+}
+
+fn print_fit_changed(rendered: f32, page: (f32, f32), measured: Option<(f32, f32)>) -> bool {
+    measured.is_some_and(|extent| print_fit_scale(extent, page) != rendered)
+}
+
 impl Render for PrintPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pdf.retire_stale_review();
@@ -567,7 +583,7 @@ impl Render for PrintPreview {
             .attached_extent
             .map(|extent| size(px(extent.width), px(extent.height)))
             .unwrap_or_else(|| window.viewport_size());
-        let settings_width = ((f32::from(viewport.width) - 16.0) / 2.0).clamp(210.0, 310.0);
+        let settings_width = controls::settings_width(f32::from(viewport.width));
         let previous = self.page.as_ref().is_some_and(|page| page.page > 0);
         let next = self
             .page
@@ -577,21 +593,40 @@ impl Render for PrintPreview {
             || "Page preview".to_owned(),
             |page| format!("Page {} of {}", page.page + 1, page.scene.pages.len()),
         );
+        let fitted = self.page.as_ref().filter(|_| self.fit).map(|page| {
+            let dimensions = (page.width, page.height);
+            let extent = print_viewport(&self.scroll).unwrap_or_else(|| (
+                (f32::from(viewport.width) - settings_width - 48.).max(1.),
+                (f32::from(viewport.height) - 136.).max(1.),
+            ));
+            (dimensions, print_fit_scale(extent, dimensions))
+        });
         let rendered = self.page.as_ref().map(|page| {
-            let scale = if self.fit {
-                let width = (f32::from(viewport.width) - settings_width - 48.0).max(120.0);
-                let height = (f32::from(viewport.height) - 136.0).max(120.0);
-                let fit = (width / page.width)
-                    .min(height / page.height)
-                    .clamp(f32::MIN_POSITIVE, 2.0);
-                ((fit * 128.0).floor() / 128.0).max(fit.min(1.0 / 128.0))
-            } else {
-                self.zoom_percent / 100.0
-            };
+            let scale = fitted.map_or(self.zoom_percent / 100., |(_, scale)| scale);
             img(page.image.clone())
                 .w(px(page.width * scale))
                 .h(px(page.height * scale))
                 .flex_shrink_0()
+        });
+        // Scroll bounds are published during prepaint. Only request another
+        // frame if wrapping or resizing actually changed the fitted scale.
+        let measure = fitted.map(|(dimensions, scale)| {
+            let owner = cx.weak_entity();
+            let generation = self.host_generation;
+            let scroll = self.scroll.clone();
+            gpui::canvas(|_, _, _| (), move |_, _, window, app| {
+                if print_fit_changed(scale, dimensions, print_viewport(&scroll)) {
+                    window.defer(app, move |_, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if view.fit && view.host_generation == generation
+                                && print_fit_changed(scale, dimensions, print_viewport(&view.scroll))
+                            {
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            }).absolute().inset_0()
         });
         let warnings = self
             .page
@@ -676,12 +711,19 @@ impl Render for PrintPreview {
                     ),
             )
             .child(
-                NumberInput::new(&self.zoom)
-                    .accessibility_label("Zoom percent")
-                    .disabled(self.fit)
-                    .w(px(76.)),
-            )
-            .child(Label::new("%"));
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        NumberInput::new(&self.zoom)
+                            .accessibility_label("Zoom percent")
+                            .disabled(self.fit)
+                            .min_w(px(controls::NUMBER_MIN_WIDTH)),
+                    )
+                    .child(Label::new("%")),
+            );
         div()
             .id(("note-print-preview", cx.entity_id()))
             .track_focus(&self.focus)
@@ -696,17 +738,24 @@ impl Render for PrintPreview {
                 }),
             )
             .child(
-                Button::new("note-print-close")
-                    .label("Close")
-                    .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Button::new("note-print-presentation")
+                            .label(if self.popout { "Dock" } else { "Pop Out" })
+                            .disabled(self.docking)
+                            .on_click(cx.listener(|view, _, window, cx| view.rehost(window, cx))),
+                    )
+                    .child(
+                        Button::new("note-print-close")
+                            .label("Close")
+                            .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
+                    )
+                    .child(self.render_pdf_controls(cx)),
             )
-            .child(
-                Button::new("note-print-presentation")
-                    .label(if self.popout { "Dock" } else { "Pop Out" })
-                    .disabled(self.docking)
-                    .on_click(cx.listener(|view, _, window, cx| view.rehost(window, cx))),
-            )
-            .child(self.render_pdf_controls(cx))
             .children(printer)
             .children(self.host_error.clone().map(|text| Label::new(text).id("print-host-error")))
             .child(
@@ -731,11 +780,13 @@ impl Render for PrintPreview {
                             .child(
                                 div()
                                     .id("note-print-scroll")
+                                    .relative()
                                     .min_h(px(0.))
                                     .flex_1()
                                     .overflow_scroll()
                                     .track_scroll(&self.scroll)
-                                    .children(rendered),
+                                    .children(rendered)
+                                    .children(measure),
                             ),
                     ),
             )
@@ -747,6 +798,21 @@ mod tests {
         print_layout::{Drawable, PrintSettings, raster::raster_page},
         publication::prepare_note_print_layout,
     };
+
+    #[test]
+    fn print_fit_settles_after_compact_controls_wrap() {
+        use super::{print_fit_changed, print_fit_scale};
+        let page = (612., 792.);
+        let initial = print_fit_scale((240., 244.), page);
+        let compact = (236., 92.);
+        assert!(print_fit_changed(initial, page, Some(compact)));
+        let scale = print_fit_scale(compact, page);
+        assert!(scale * page.0 <= compact.0 && scale * page.1 <= compact.1);
+        assert!(!print_fit_changed(scale, page, Some(compact)));
+        assert!(!print_fit_changed(scale, page, Some((235., 92.))));
+        assert!(!print_fit_changed(scale, page, None));
+        assert!(print_fit_changed(scale, page, Some((480., 510.))));
+    }
 
     #[test]
     fn studio_print_uses_current_source_and_resolves_only_from_its_document_base() {

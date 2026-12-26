@@ -170,6 +170,7 @@ impl RootWindow {
         };
         self.floating_workspace
             .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        self.seed_attached_utility_size(KEY, cx);
         self.floating_workspace.raise(KEY);
         self.shared_window_catalog()
             .window_catalog()

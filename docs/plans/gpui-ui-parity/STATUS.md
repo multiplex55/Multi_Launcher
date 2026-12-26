@@ -1,12 +1,18 @@
 # GPUI parity continuation status
 
+## Print layout and attached utility sizing
+
+On `feat/gpui-ui-parity` after verified GitLab parent `7025b6daf`, Export / Print keeps numeric values visible at minimum size and fits the page to the measured preview area. Screen Recorder Setup, Create Temp File and Temporary File Alias use shared attached size preferences and reset handling. Focused verification passed 91/91. Windows replay verified paired opening sizes, GPUI resize persistence for Setup and Create, and minimum-size Print with a margin edit retained through Dock. [Verification](VALIDATION_LOG.md#g06-print-layout-and-attached-utility-sizing)
+
+Continue the grouped Windows replay for Macro child windows and prompts. Stock Screen Recorder Setup Pop Out, attached layout differences, Temporary File Alias replay, and the three utilities’ live reset replay remain open. Gesture Ignore Window Picker still has no GPUI host. Full visual and formal acceptance remain open.
+
 ## Macro prompts and print accessibility
 
 On `feat/gpui-ui-parity` after verified GitLab parent `07b1dbc44`, Macro Parameters and Runtime Prompt have native restore and reset handling. Recording Annotation tracks attached and native sizing. Export / Print includes a fix for the duplicate accessibility node crash. Focused verification passed 40/40. [Verification](VALIDATION_LOG.md#g06-macro-prompts-and-print-accessibility)
 
 Windows replay verified both Note Editors reset together while preserving independent drafts, followed by Dock and separate saves. Settings wheel input stayed within the utility list. UI Automation focus readback remains open. [Note Editor replay](VALIDATION_LOG.md#g06-note-editor-windows-sizing-replay)
 
-The corrected Print candidate opened with accessibility active and retained a changed margin through Dock, Pop Out and live reset. Fix hidden numeric values for paper and text, then replay. Macro child and prompt replay remains open. Manual Macro Run parameters remain inline. The stock resizable screen-recording setup remains a separate gap from the GPUI compact controller. Gesture Ignore Window Picker still has no GPUI host. Visual and formal acceptance remain open.
+The corrected Print candidate opened with accessibility active and retained a changed margin through Dock, Pop Out and live reset. The compact layout correction and replay are recorded above. Macro child and prompt replay remains open. Manual Macro Run parameters remain inline. The later attached sizing checkpoint is recorded above. Gesture Ignore Window Picker still has no GPUI host. Visual and formal acceptance remain open.
 
 
 ## Macro picker and Markdown print sizing

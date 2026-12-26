@@ -24,6 +24,9 @@ pub(super) fn committed_reset(
 /// have an instance key and are resolved by their current form owner.
 pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
     let key = match window {
+        screen_recorder::KEY => "screen-recording",
+        FloatingWindowKey::TempfileCreate => "create-tempfile",
+        FloatingWindowKey::TempfileAlias => "tempfile-alias",
         favorites::KEY => "favorites",
         hotkey_directory::FLOATING_KEY => "hotkey-directory",
         paste_sequences::FLOATING_KEY => "paste-sequences",
@@ -78,6 +81,23 @@ fn attached_key(window: FloatingWindowKey, picker: Option<utility_host::MacroChi
 impl RootWindow {
     pub(super) fn attached_size_key(&self, window: FloatingWindowKey) -> Option<UtilityToolKey> {
         attached_key(window, self.mkmacro_picker_size_kind)
+    }
+
+    pub(super) fn seed_attached_utility_size(&mut self, window: FloatingWindowKey, cx: &App) {
+        let Some(key) = self.attached_size_key(window) else { return; };
+        let Some((min, max, _)) = self.floating_workspace_size_policy(window, cx) else { return; };
+        let preference = {
+            let mut store = self.utility_size_store.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.preference(key)
+        };
+        if let UtilitySizePreference::Preferred(size) = preference {
+            self.floating_workspace.seed_preferred_size(window, PreferredWindowSize {
+                width: size.width.clamp(min.width, max.width),
+                height: size.height.clamp(min.height, max.height),
+            });
+        }
     }
 
     pub(super) fn seed_macro_child_size(&mut self, window: FloatingWindowKey, kind: utility_host::MacroChildKind) {
@@ -276,12 +296,31 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn calculation_pad_child_dock_reset_preserves_sibling_and_placement() {
+        check_attached_reset(
+            FloatingWindowKey::CalculationCharts,
+            FloatingWindowKey::CalculationDependencies,
+            "calculation-pad-charts",
+            PreferredWindowSize { width: 700.0, height: 560.0 },
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn recorder_and_tempfile_resets_restore_only_the_selected_factory_size() {
+        use FloatingWindowKey::{TempfileAlias, TempfileCreate};
+        check_attached_reset(screen_recorder::KEY, TempfileCreate, "screen-recording", screen_recorder::DEFAULT_SIZE);
+        check_attached_reset(TempfileCreate, TempfileAlias, "create-tempfile", tempfile_view::DEFAULT_SIZE);
+        check_attached_reset(TempfileAlias, screen_recorder::KEY, "tempfile-alias", tempfile_floating::ALIAS_DEFAULT_SIZE);
+    }
+
+    fn check_attached_reset(
+        target: FloatingWindowKey,
+        sibling: FloatingWindowKey,
+        name: &str,
+        factory: PreferredWindowSize,
+    ) {
         use floating_workspace::{FloatingWorkspace, MountIdentity, PointerKind};
-        let target = FloatingWindowKey::CalculationCharts;
-        let sibling = FloatingWindowKey::CalculationDependencies;
         let target_mount = MountIdentity { generation: 1, session_epoch: 12 };
         let sibling_mount = MountIdentity { generation: 2, session_epoch: 12 };
-        let factory = PreferredWindowSize { width: 700.0, height: 560.0 };
         let saved = PreferredWindowSize { width: 800.0, height: 630.0 };
         let viewport = AppliedWindowSize { width: 1516.0, height: 906.0 };
         let mut workspace = FloatingWorkspace::default();
@@ -294,7 +333,8 @@ mod tests {
         assert!(workspace.begin_capture(capture, 0.0, 0.0, frame));
         let focus = workspace.focused_window();
 
-        let key = UtilityToolKey::parse("calculation-pad-charts").unwrap();
+        let key = UtilityToolKey::parse(name).unwrap();
+        assert_eq!(attached_key(target, None), Some(key));
         for window in [target, sibling] {
             if utility_key(window) == Some(key) {
                 assert!(workspace.reset_preferred_size(window));

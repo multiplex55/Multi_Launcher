@@ -7,7 +7,7 @@ pub(super) const WAIT: &str = "Wait for Create Temp File to finish.";
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 const TITLE_HEIGHT: f32 = 43.0;
 const COMPACT_TITLE: PreferredWindowSize = PreferredWindowSize { width: 204.0, height: TITLE_HEIGHT };
-const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 360.0, height: 240.0 };
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 360.0, height: 240.0 };
 
 pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     search_providers::tempfile_rows(query, enabled, caps).contains(action)
@@ -68,21 +68,20 @@ pub(super) struct TempfileView {
     body_scroll: ScrollHandle,
     feedback: Option<String>,
     focus_guard: Option<Subscription>,
-    size: multi_launcher::settings::PreferredWindowSize,
     body_viewport_height: f32,
     collapsed: bool,
 }
 
 impl TempfileView {
-    fn new(root: WeakEntity<RootWindow>, size: multi_launcher::settings::PreferredWindowSize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         Self { open: true, pending: false, root, owner, mount, host: window.window_handle(), focus: cx.focus_handle(),
             frame_focus: cx.focus_handle(), title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             alias: cx.new(|cx| InputState::new(window, cx)),
             text: cx.new(|cx| TextareaState::new(window, cx)),
-            body_scroll: ScrollHandle::default(), feedback: None, focus_guard: None, size,
-            body_viewport_height: (size.height - 200.0).max(32.0), collapsed: false }
+            body_scroll: ScrollHandle::default(), feedback: None, focus_guard: None,
+            body_viewport_height: (DEFAULT_SIZE.height - 200.0).max(32.0), collapsed: false }
     }
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity { generation: self.mount.generation(), session_epoch: self.mount.owner_identity() }
@@ -93,7 +92,6 @@ impl TempfileView {
     pub(super) fn floating_focus_handle(&self) -> FocusHandle { self.frame_focus.clone() }
     pub(super) fn title_focus_handle(&self) -> FocusHandle { self.title_focus.clone() }
     pub(super) fn resize_focus_handle(&self) -> FocusHandle { self.resize_focus.clone() }
-    pub(super) fn preferred_size(&self) -> multi_launcher::settings::PreferredWindowSize { self.size }
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
         self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
             || self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
@@ -385,23 +383,15 @@ impl RootWindow {
             cx.notify();
             return;
         }
-        let key = UtilityToolKey::parse("create-tempfile").ok();
-        let size = key.map(|key| {
-            let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            store.track_key(key);
-            match store.preference(key) {
-                multi_launcher::settings::UtilitySizePreference::Preferred(size) => size,
-                _ => DEFAULT_SIZE,
-            }
-        }).unwrap_or(DEFAULT_SIZE);
         let root = cx.entity().downgrade();
-        let view = cx.new(|cx| TempfileView::new(root, size, window, cx));
+        let view = cx.new(|cx| TempfileView::new(root, window, cx));
         view.read(cx).alias.focus_handle(cx).focus(window, cx);
         self.tempfile_view = Some(view);
         let Some(view) = self.tempfile_view.as_ref() else { return; };
         let mount = view.read(cx).floating_mount_identity();
         let key = floating_workspace::FloatingWindowKey::TempfileCreate;
         self.floating_workspace.mount(key, mount);
+        self.seed_attached_utility_size(key, cx);
         self.raise_floating_workspace_window(key, mount, window, cx);
         cx.notify();
     }
@@ -419,7 +409,7 @@ pub(super) fn render_current_floating_frame(
     let key = floating_workspace::FloatingWindowKey::TempfileCreate;
     let mount = view.read(cx).floating_mount_identity();
     if !root.floating_workspace_mount_is_current(key, mount, cx) { return None; }
-    let preferred = root.floating_workspace.preferred_size(key, view.read(cx).preferred_size());
+    let preferred = root.floating_workspace.preferred_size(key, DEFAULT_SIZE);
     let collapsed = view.read(cx).collapsed();
     let fitted = root.floating_workspace.fit_client_window_with_compact_title(
         key, preferred, collapsed.then_some(COMPACT_TITLE),
