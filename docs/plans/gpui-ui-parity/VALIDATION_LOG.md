@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid source export and Gesture Timer Start/Alarm Set
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::persistence) | test(gesture_query) | test(timer_view) | test(timer_session) | test(external_launch) | test(clipboard_modify)'`
+
+Elevated run `3b2e548a-16e9-42bb-96ba-133f4950ef91` passed 669/669, with 11661 skipped, exit 0. Build took 19m55s and tests took 53.459s. Log `gpui-mermaid-source-gesture-timer-verification.log`.
+
+Source export accounts for IME and the export prompt. Timer Start and Alarm Set guard queued prompt dismissal. No live native interaction was performed. Native, visual and formal acceptance remain pending.
+
+
+
 ## Visual export and Gesture Note Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::persistence) | test(visual_canvas) | test(gesture_query) | test(note_editor) | test(notes_search)'`

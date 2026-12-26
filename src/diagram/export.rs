@@ -289,14 +289,14 @@ impl DiagramVisualSnapshot {
 }
 
 /// Encoded output held in a temporary file until the caller accepts publication.
-pub struct StagedVisualImage {
+pub struct StagedDiagramExport {
     file: StagedUnoccupiedFile,
     pub revision: u64,
     pub dimensions: Option<(u32, u32)>,
     pub warnings: DiagramExportWarnings,
 }
 
-impl StagedVisualImage {
+impl StagedDiagramExport {
     pub fn destination(&self) -> &Path { self.file.destination() }
 
     #[cfg(test)]
@@ -309,13 +309,13 @@ impl StagedVisualImage {
     }
 }
 
-/// Destination receipt resolving and pinning the selected parent before image preparation.
-pub struct VisualImageDestination(ResolvedExportDestination);
+/// Destination receipt pinning the selected parent before artifact preparation.
+pub struct DiagramExportDestination(ResolvedExportDestination);
 
-pub fn prepare_visual_image_destination(
+pub fn prepare_diagram_export_destination(
     format: DiagramExportFormat,
     destination: &Path, native_path: Option<&Path>,
-) -> Result<VisualImageDestination, String> {
+) -> Result<DiagramExportDestination, String> {
     let mut destination = destination.to_path_buf();
     if destination.extension().is_none_or(|extension| extension.is_empty()) {
         destination.set_extension(format.extension());
@@ -326,23 +326,29 @@ pub fn prepare_visual_image_destination(
         }
     }
     let resolved = resolve_export_destination(&destination, format).map_err(|error| error.to_string())?;
-    Ok(VisualImageDestination(resolved))
+    Ok(DiagramExportDestination(resolved))
 }
 
-impl VisualImageDestination {
+impl DiagramExportDestination {
     /// Recheck caller authority after encoding and before creating the temporary file.
     pub fn stage_if_current(
         self, snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
         current: impl FnOnce() -> bool,
-    ) -> Result<Option<StagedVisualImage>, String> {
+    ) -> Result<Option<StagedDiagramExport>, String> {
         stage_resolved_visual_image_if_current(snapshot, format, options, self.0, current)
+    }
+
+    pub fn stage_source_if_current(
+        self, snapshot: DiagramSourceSnapshot, current: impl FnOnce() -> bool,
+    ) -> Result<Option<StagedDiagramExport>, String> {
+        stage_diagram_artifact_if_current(snapshot.encode(), self.0, current)
     }
 }
 
 pub(crate) fn stage_resolved_visual_image(
     snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
     destination: ResolvedExportDestination,
-) -> Result<StagedVisualImage, String> {
+) -> Result<StagedDiagramExport, String> {
     stage_resolved_visual_image_if_current(snapshot, format, options, destination, || true)?
         .ok_or_else(|| "Visual export retired before staging.".into())
 }
@@ -350,15 +356,21 @@ pub(crate) fn stage_resolved_visual_image(
 fn stage_resolved_visual_image_if_current(
     snapshot: DiagramVisualSnapshot, format: DiagramExportFormat, options: DiagramVisualExportOptions,
     destination: ResolvedExportDestination, current: impl FnOnce() -> bool,
-) -> Result<Option<StagedVisualImage>, String> {
+) -> Result<Option<StagedDiagramExport>, String> {
     let artifact = match format {
         DiagramExportFormat::Svg => snapshot.encode_svg(options),
         DiagramExportFormat::Png => snapshot.encode_png(options),
         DiagramExportFormat::Mermaid => return Err("visual documents cannot be exported as Mermaid source".into()),
     }.map_err(|error| format!("could not encode visual export: {error}"))?;
+    stage_diagram_artifact_if_current(artifact, destination, current)
+}
+
+fn stage_diagram_artifact_if_current(artifact: DiagramExportArtifact, destination: ResolvedExportDestination, current: impl FnOnce() -> bool)
+    -> Result<Option<StagedDiagramExport>, String>
+{
     if !current() { return Ok(None); }
-    let file = stage_export_unoccupied(destination, format, artifact.bytes()).map_err(|error| error.to_string())?;
-    Ok(Some(StagedVisualImage { file, revision: artifact.revision(), dimensions: artifact.dimensions(), warnings: artifact.warnings() }))
+    let file = stage_export_unoccupied(destination, artifact.format, artifact.bytes()).map_err(|error| error.to_string())?;
+    Ok(Some(StagedDiagramExport { file, revision: artifact.revision(), dimensions: artifact.dimensions(), warnings: artifact.warnings() }))
 }
 
 pub fn same_export_destination(native_path: &Path, export_path: &Path) -> io::Result<bool> {
@@ -3841,7 +3853,7 @@ mod tests {
         DiagramExportPublicationError, DiagramImageSnapshot, DiagramSourceSnapshot,
         DiagramVisualExportOptions, DiagramVisualSnapshot, FontSet, MAX_EXPORT_PIXELS,
         MAX_EXPORT_SIDE, MAX_PNG_BYTES, MAX_PREPARED_GLYPHS, MAX_RASTER_PIXEL_VISITS,
-        is_xml_character, prepare_visual_image_destination,
+        is_xml_character, prepare_diagram_export_destination,
     };
     use crate::diagram::{
         DEFAULT_LAYER_ID, DiagramDocumentController, DiagramSession, FlowDirection, GraphOperation,
@@ -4479,7 +4491,7 @@ mod tests {
         let (snapshot, _) = visual_export_snapshot(&VisualDiagramDocument::new());
         let options = DiagramVisualExportOptions::default();
         let format = DiagramExportFormat::Svg;
-        let prepare = |path| prepare_visual_image_destination(format, path, Some(&native));
+        let prepare = |path| prepare_diagram_export_destination(format, path, Some(&native));
         assert!(prepare(&native).is_err());
         assert_eq!(fs::read(&native).unwrap(), b"native");
         let retired = prepare(&destination).unwrap().stage_if_current(snapshot.clone(), format, options, || false).unwrap();
@@ -4502,6 +4514,29 @@ mod tests {
         fs::rename(&child, &retired_parent).unwrap();
         assert!(resolved.stage_if_current(snapshot, format, options, || true).is_err());
         assert_eq!(fs::read_dir(retired_parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mermaid_source_staging_preserves_exact_invalid_draft_and_captured_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let selected = directory.path().join("source");
+        let mut session = fresh_session("flowchart TD\n  A --> B\n");
+        let invalid = "flowchart TD\r\n  A --> [\r\n  %% untouched unicode: 図\r\n";
+        session.replace_source(invalid).unwrap();
+        let snapshot = DiagramSourceSnapshot::capture(&session);
+        let revision = snapshot.revision();
+        session.replace_source("flowchart TD\n  X --> Y").unwrap();
+        assert_ne!(session.revision(), revision);
+
+        let path = selected.with_extension("mmd");
+        let destination = prepare_diagram_export_destination(DiagramExportFormat::Mermaid, &selected, None).unwrap();
+        let staged = destination.stage_source_if_current(snapshot, || true).unwrap().unwrap();
+        assert_eq!(staged.revision, revision);
+        assert_eq!(staged.destination(), path);
+        assert!(!path.exists());
+        staged.publish().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), invalid.as_bytes());
+        assert!(prepare_diagram_export_destination(DiagramExportFormat::Mermaid, &selected, None).is_err());
     }
 
     #[test]

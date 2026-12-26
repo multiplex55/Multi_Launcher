@@ -36,7 +36,7 @@ use crate::diagram::{
 };
 use crate::diagram::{
     DiagramExportWarnings, DiagramVisualExportOptions, DiagramVisualSnapshot,
-    ResolvedExportDestination, StagedVisualImage, resolve_export_destination,
+    ResolvedExportDestination, StagedDiagramExport, resolve_export_destination,
     same_export_destination, visual_export_warning_summary, stage_resolved_visual_image,
 };
 use eframe::egui;
@@ -585,7 +585,7 @@ struct StagedVisualExport {
     revision: u64,
     dimensions: Option<(u32, u32)>,
     warnings: crate::diagram::DiagramExportWarnings,
-    staged: StagedVisualImage,
+    staged: StagedDiagramExport,
 }
 
 #[derive(Clone)]

@@ -1,8 +1,8 @@
 use super::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use multi_launcher::diagram::{
-    DiagramExportFormat, DiagramVisualExportOptions, DiagramVisualSnapshot, VisualColor,
-    prepare_visual_image_destination, project_visual_scene, same_export_destination, visual_export_warning_summary,
+    DiagramExportFormat, DiagramSourceSnapshot, DiagramVisualExportOptions, DiagramVisualSnapshot, VisualColor, VisualScene,
+    prepare_diagram_export_destination, project_visual_scene, same_export_destination, visual_export_warning_summary,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +65,15 @@ enum Choice {
     Background(Option<VisualColor>),
 }
 
+enum ExportInput {
+    Source(DiagramSourceSnapshot),
+    Visual { scene: VisualScene, options: DiagramVisualExportOptions },
+}
+
+fn source_receipt_current(revision: u64, current_revision: u64, draft: &str, field: &str, composing: bool) -> bool {
+    !composing && revision == current_revision && draft == field
+}
+
 impl DiagramStudio {
     pub(super) fn rebind_visual_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (color, subscription) = VisualExport::bind_color(self.visual_export.options.background, window, cx);
@@ -76,7 +85,7 @@ impl DiagramStudio {
         self.visual_export.color.read(cx).hex_input().focus_handle(cx).is_focused(window)
     }
 
-    pub(super) fn visual_export_controls(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn export_controls(&self, mermaid: bool, locked: bool, cx: &Context<Self>) -> impl IntoElement {
         let mut controls = div().flex().items_center().gap_1();
         if self.visual_export.running() {
             return controls.child(Button::new("diagram-cancel-visual-export").label("Cancel export")
@@ -92,6 +101,18 @@ impl DiagramStudio {
         let options = self.visual_export.options;
         let mount = self.mount.clone();
         let identity = self.identity.clone();
+        if mermaid {
+            return controls.child(Button::new("diagram-export-mermaid-source").label("Export Mermaid source…")
+                .disabled(locked || self.source.read(cx).has_active_composition())
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    if studio.mount.matches(&mount) && studio.identity == identity && !studio.busy() && !studio.pending()
+                        && !window.has_active_prompt() && !studio.source.read(cx).has_active_composition()
+                        && studio.input_owner_current(window, cx) && studio.sync_source(cx)
+                    {
+                        studio.start_export(DiagramExportFormat::Mermaid, window, cx);
+                    }
+                })));
+        }
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
         let owner = cx.weak_entity();
         controls = controls.child(Button::new("diagram-visual-export").label("Export image").disabled(locked)
@@ -130,7 +151,7 @@ impl DiagramStudio {
                                     return;
                                 }
                                 match choice {
-                                    Choice::Export(format) => studio.start_visual_image_export(format, window, cx),
+                                    Choice::Export(format) => studio.start_export(format, window, cx),
                                     Choice::Scale(scale) => studio.visual_export.options.scale = scale,
                                     Choice::Background(color) => {
                                         studio.visual_export.options.background = color;
@@ -151,16 +172,33 @@ impl DiagramStudio {
         controls
     }
 
-    fn start_visual_image_export(&mut self, format: DiagramExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_export(&mut self, format: DiagramExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_prompt()
+            || format == DiagramExportFormat::Mermaid && self.source.read(cx).has_active_composition()
+        {
+            return;
+        }
         let Some(native) = self.native else { return; };
         let Some(document) = self.document.as_ref() else { return; };
-        let (Some(revision), Some(scene)) = (document.visual_revision(), document.visual_scene()) else { return; };
+        let (revision, input) = match format {
+            DiagramExportFormat::Mermaid => {
+                let Some(session) = document.session() else { return; };
+                let snapshot = DiagramSourceSnapshot::capture(session);
+                (snapshot.revision(), ExportInput::Source(snapshot))
+            }
+            DiagramExportFormat::Svg | DiagramExportFormat::Png => {
+                let (Some(revision), Some(scene)) = (document.visual_revision(), document.visual_scene()) else { return; };
+                (revision, ExportInput::Visual { scene: scene.clone(), options: self.visual_export.options })
+            }
+        };
         let Some(permit) = self.admission.admit() else { return; };
         let native_path = document.path().map(Path::to_path_buf);
-        let scene = scene.clone();
-        let options = self.visual_export.options;
         let extension = format.extension();
-        let format_name = if format == DiagramExportFormat::Svg { "SVG image" } else { "PNG image" };
+        let format_name = match format {
+            DiagramExportFormat::Mermaid => "Mermaid source",
+            DiagramExportFormat::Svg => "SVG image",
+            DiagramExportFormat::Png => "PNG image",
+        };
         let stem = native_path.as_deref().and_then(Path::file_stem).and_then(|stem| stem.to_str()).unwrap_or("diagram");
         let mut picker = rfd::FileDialog::new().set_parent(&*window).add_filter(format_name, &[extension])
             .set_file_name(format!("{stem}.{extension}"));
@@ -180,12 +218,17 @@ impl DiagramStudio {
             let staged = (|| {
                 if !current() || current_foreground_identity() != Some(native.identity) { return Ok(None); }
                 let Some(path) = picker.save_file().filter(|_| current()) else { return Ok(None); };
-                let destination = prepare_visual_image_destination(format, &path, native_path.as_deref())?;
+                let destination = prepare_diagram_export_destination(format, &path, native_path.as_deref())?;
                 if !current() { return Ok(None); }
-                let projection = project_visual_scene(&scene).map_err(|error| error.to_string())?;
-                if !current() { return Ok(None); }
-                let snapshot = DiagramVisualSnapshot::capture(revision, Arc::new(projection));
-                let staged = destination.stage_if_current(snapshot, format, options, &current)?;
+                let staged = match input {
+                    ExportInput::Source(snapshot) => destination.stage_source_if_current(snapshot, &current)?,
+                    ExportInput::Visual { scene, options } => {
+                        let projection = project_visual_scene(&scene).map_err(|error| error.to_string())?;
+                        if !current() { return Ok(None); }
+                        let snapshot = DiagramVisualSnapshot::capture(revision, Arc::new(projection));
+                        destination.stage_if_current(snapshot, format, options, &current)?
+                    }
+                };
                 Ok(staged.filter(|_| current()))
             })();
             (staged, permit)
@@ -196,15 +239,23 @@ impl DiagramStudio {
                 let _ = view.update(app, |studio, cx| {
                     if studio.visual_export.running.as_ref().is_none_or(|active| !Arc::ptr_eq(active, &cancel)) { return; }
                     studio.visual_export.running = None;
+                    let source_current = || studio.document.as_ref().and_then(DiagramDocumentController::session).is_some_and(|session| {
+                        let source = studio.source.read(cx);
+                        source_receipt_current(revision, session.revision(), session.draft(), source.value().as_str(), source.has_active_composition())
+                    });
+                    let document_current = match format {
+                        DiagramExportFormat::Mermaid => source_current(),
+                        _ => studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == Some(revision),
+                    };
                     let current = studio.open && mount.is_current() && studio.mount.matches(&mount)
                         && studio.identity == identity && studio.native == Some(native)
                         && studio.mounted(window.window_handle().window_id(), studio.popout)
-                        && native_window_is_valid(native) && !studio.admission.is_fenced() && !studio.pending()
-                        && studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == Some(revision);
+                        && native_window_is_valid(native) && !studio.admission.is_fenced() && !studio.pending() && !window.has_active_prompt()
+                        && document_current;
                     if current {
                         studio.message = if cancel.load(Ordering::Acquire) { None } else {
                             match staged {
-                                Ok(Some(image)) if image.revision == revision => Some(publish_visual_image(image, format_name, studio.document.as_ref().and_then(DiagramDocumentController::path))),
+                                Ok(Some(image)) if image.revision == revision => Some(publish_export(image, format_name, studio.document.as_ref().and_then(DiagramDocumentController::path))),
                                 Ok(_) => None,
                                 Err(error) => Some(error),
                             }
@@ -218,7 +269,7 @@ impl DiagramStudio {
     }
 }
 
-fn publish_visual_image(image: multi_launcher::diagram::StagedVisualImage, format: &str, native: Option<&Path>) -> String {
+fn publish_export(image: multi_launcher::diagram::StagedDiagramExport, format: &str, native: Option<&Path>) -> String {
     let target = image.destination().to_path_buf();
     if let Some(native) = native {
         match same_export_destination(native, &target) {
@@ -233,5 +284,18 @@ fn publish_visual_image(image: multi_launcher::diagram::StagedVisualImage, forma
     match image.publish() {
         Ok(()) => format!("Exported {format} to {}{size}{warning_text}.", target.display()),
         Err(error) => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_receipt_current;
+
+    #[test]
+    fn source_export_receipt_rejects_composition_stale_revision_and_different_bytes() {
+        assert!(source_receipt_current(4, 4, "図\r\n", "図\r\n", false));
+        assert!(!source_receipt_current(4, 4, "図\r\n", "図\r\n", true));
+        assert!(!source_receipt_current(4, 5, "図\r\n", "図\r\n", false));
+        assert!(!source_receipt_current(4, 4, "図\r\n", "図\n", false));
     }
 }

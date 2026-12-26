@@ -863,7 +863,7 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
-            .when(visual_document.is_some(), |row| row.child(self.visual_export_controls(locked, cx)))
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(

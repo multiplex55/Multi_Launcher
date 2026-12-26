@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid source export and Gesture Timer Start/Alarm Set
+
+G17 Mermaid .mmd source export and G21 Gesture Timer Start/Alarm Set are implemented. Focused verification passed 669/669. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)
+
 ## Visual SVG and PNG export and Gesture Note Open
 
 G17 Visual SVG and PNG export and G21 rank-zero existing Note Open are implemented. Note Open pins the parent before projection and preserves active aliases. Focused verification passed 424/424. Native picker, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-export-and-gesture-note-open)

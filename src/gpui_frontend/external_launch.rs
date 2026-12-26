@@ -935,7 +935,7 @@ pub(super) enum RunCommand {
     ProcessKill { authority: super::process_search::KillAuthority, guard: OmniGuard, generation: u64, generation_signal: Arc<AtomicU64>, activation_epoch: u64, activation_signal: Arc<AtomicU64>, dashboard: Option<super::dashboard::DashboardProcessOrigin> },
     GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
     GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
-    TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
+    TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane>, gesture: Option<super::gesture_query::GestureTimerReceipt> },
     DashboardTimer {
         session: Arc<multi_launcher::plugins::timer_session::TimerSession>,
         operation: multi_launcher::plugins::timer_session::DashboardTimerAction,
@@ -2389,12 +2389,19 @@ fn execute_request(
             command, &request.action, request.source, None,
             &mut GestureHost { host, guard, visibility, admission, gate },
         ),
-        RunCommand::TimerCreate { session, command, guard, .. } => {
+        RunCommand::TimerCreate { session, command, guard, gesture, .. } => {
+            let current = || gesture.as_ref().map_or_else(|| guard.current(), |gesture| gesture.current(guard));
+            let claim = || {
+                if let Some(gesture) = gesture {
+                    claim_gesture_copy_without_visibility_request(&guard.visibility, || gesture.identity_current() && guard.effect_current())
+                        && current()
+                } else { guard.effect_current() }
+            };
             let effect = match command {
                 multi_launcher::commands::TimerCommand::Start { duration, name } =>
-                    session.start_typed_timer_if(duration, name, || guard.current(), || guard.effect_current()),
+                    session.start_typed_timer_if(duration, name, current, claim),
                 multi_launcher::commands::TimerCommand::AlarmSet { time, name } =>
-                    session.start_typed_alarm_if(time, name, || guard.current(), || guard.effect_current()),
+                    session.start_typed_alarm_if(time, name, current, claim),
                 _ => Err("Invalid Timer request".into()),
             }.map(|_| ()).map_err(anyhow::Error::msg);
             CommandBus.complete_checked_timer_start(
@@ -3397,7 +3404,22 @@ impl RootWindow {
             revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
             admission: self.restart_admission.clone(),
         };
-        self.start_run(action, RunCommand::TimerCreate { session, command, guard, lane }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::TimerCreate { session, command, guard, lane, gesture: None }, query, source, None, window, cx);
+    }
+    #[cfg(windows)]
+    pub(super) fn start_gesture_timer(&mut self, action: Action, command: multi_launcher::commands::TimerCommand,
+        query: String, gesture: super::gesture_query::GestureTimerReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(session) = self.timer_session.clone() else { return; };
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native, admission: self.restart_admission.clone() };
+        if !gesture.matches(&query, &action) || !gesture.current(&guard) || !gesture.ui_current(self, &command, cx)
+            || !self.query.focus_handle(cx).is_focused(window) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack()) { return; }
+        let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
+        self.start_run(action, RunCommand::TimerCreate { session, command, guard, lane, gesture: Some(gesture) },
+            query, ActivationSource::Gesture, None, window, cx);
     }
     pub(super) fn start_dashboard_timer_action(
         &mut self,
@@ -5238,6 +5260,15 @@ impl RootWindow {
                 pending.query_guard = Some(subscription);
             }
         }
+        if let RunCommand::TimerCreate { guard, gesture: Some(_), .. } = &request.command {
+            let lease = guard.lease.clone();
+            let subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.query_guard = Some(subscription);
+            }
+        }
         if let RunCommand::SnippetUpsert { lease, .. } = &request.command {
             let lease = lease.clone();
             let guard = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
@@ -5422,9 +5453,15 @@ impl RootWindow {
                                     && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                                     && !window.has_active_dialog(cx)
                                     && root.dashboard_timer_origin_current(origin, window, cx),
-                                RunCommand::TimerCreate { guard, .. } => guard.current()
+                                RunCommand::TimerCreate { session, command, guard, gesture, .. } => guard.current()
                                     && super::timer_view::current_provider(&request.query, &request.action,
-                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                        root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+                                    && gesture.as_ref().is_none_or(|gesture| request.source == ActivationSource::Gesture
+                                        && gesture.current(guard) && gesture.matches(&request.query, &request.action)
+                                        && gesture.ui_current(root, command, cx)
+                                        && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                        && !root.root_menu_or_dialog_open(&window.context_stack())),
                                 RunCommand::SnippetUpsert { owner, snapshot, epoch, authority_epoch, current, .. } => {
                                     let exact_result = root.snippets_search.published.as_ref().is_some_and(|(published_query, effective, generation, published_snapshot)| {
                                         published_query == &request.query
@@ -5860,6 +5897,11 @@ impl RootWindow {
                     )
                     && window.is_window_active()
             }
+            RunCommand::TimerCreate { session, command, guard, gesture: Some(gesture), .. } => guard.current()
+                && gesture.current(guard) && receipt.request.source == ActivationSource::Gesture
+                && gesture.matches(&receipt.request.query, &receipt.request.action) && gesture.ui_current(self, command, cx)
+                && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
+                && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt(),
             RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
             RunCommand::DashboardClipboardCopy { guard, origin } => guard.current()
                 && !window.has_active_dialog(cx) && self.dashboard_clipboard_history_origin_current(origin, window, cx),
@@ -6068,6 +6110,11 @@ impl RootWindow {
             }
             _ => None,
         };
+        let timer_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::TimerCreate { gesture: Some(gesture), guard, .. }, Some(query)) =>
+                gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            _ => None,
+        };
         let window_gesture_settlement = match (&receipt.request.command, query_to_apply) {
             (RunCommand::GestureWindowSwitch { delivery, .. }, Some(query)) => {
                 delivery.receipt.acknowledge_query_change(&receipt.request.query, query, delivery.guard.effect_gate.is_entered())
@@ -6123,8 +6170,10 @@ impl RootWindow {
                             );
                         }
                     } else if let RunCommand::ClipboardUndo(_, lease, _) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. }
-                        | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
+                        | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::TimerCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
+                            let timer_gesture = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. });
                             let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
                                 RunCommand::ClipboardUndo(_, _, Some((_, gesture, catalog))) => {
                                     let catalog = catalog.clone();
@@ -6152,6 +6201,15 @@ impl RootWindow {
                                             gesture.current()
                                         }))
                                 }
+                                RunCommand::TimerCreate { gesture: Some(gesture), guard, .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = timer_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
+                                    let visibility = guard.visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility)
+                                        && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                            else { gesture.identity_current() }))
+                                }
                                 RunCommand::SnippetRun { owner, snapshot, dashboard, gesture, .. } => {
                                     let owner = owner.clone();
                                     let snapshot = snapshot.clone();
@@ -6170,7 +6228,8 @@ impl RootWindow {
                                 _ => None,
                             };
                             if matches!(&receipt.request.command, RunCommand::SnippetRun { .. }
-                                | RunCommand::CheckedProviderCopy { gesture: Some(_), .. }) && changed_query.is_some() {
+                                | RunCommand::CheckedProviderCopy { gesture: Some(_), .. }
+                                | RunCommand::TimerCreate { gesture: Some(_), .. }) && changed_query.is_some() {
                                 let expected_query = changed_query.clone().unwrap_or_default();
                                 let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);
                                 let expected_focus = window.focused(cx);
@@ -6183,14 +6242,23 @@ impl RootWindow {
                                             && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                                             && root.native_window == Some(native) && window.is_window_active()
                                             && !window.has_active_dialog(cx)
+                                            && (!timer_gesture || !window.has_active_prompt())
                                             && root.external_owner_is_current(expected_focus.as_ref(), window, cx)
                                             && !root.restart_admission.is_fenced()
                                             && current_foreground_identity() == Some(native.identity)
                                         {
-                                            root.root_visibility.request_clipboard_undo_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
+                                            if timer_gesture {
+                                                root.root_visibility.request_gesture_timer_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
+                                            } else {
+                                                root.root_visibility.request_clipboard_undo_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
+                                            }
                                         }
                                     });
                                 });
+                            } else if timer_gesture {
+                                if !window.has_active_prompt() {
+                                    self.root_visibility.request_gesture_timer_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
+                                }
                             } else {
                                 self.root_visibility.request_clipboard_undo_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
                             }
@@ -6781,6 +6849,36 @@ mod tests {
         assert!(!claim_gesture_copy_without_visibility_request(&visibility, || panic!("Queued visibility owns the edge")));
         assert!(visibility.take_requested_visible().is_some());
         assert!(gesture_copy_visibility_current(&visibility));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gesture_timer_creation_claim_is_single_use_and_yields_to_visibility() {
+        use std::cell::Cell;
+        let visibility = super::super::RootVisibility::new();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        visibility.bind_request_sender(sender);
+        assert!(visibility.activate());
+        let gate = EffectGate::default();
+        let live = Cell::new(false);
+        let effects = Cell::new(0);
+        let create = || {
+            let current = || live.get();
+            if !current() || !claim_gesture_copy_without_visibility_request(&visibility, || gate.claim(current)) || !current() {
+                return false;
+            }
+            effects.set(effects.get() + 1);
+            true
+        };
+        assert!(!create());
+        live.set(true);
+        assert!(visibility.request_external_hide(0));
+        assert!(!create());
+        assert!(!gate.is_entered());
+        assert!(visibility.take_requested_visible().is_some());
+        assert!(create());
+        assert!(!create());
+        assert_eq!(effects.get(), 1);
     }
 
     #[::core::prelude::v1::test]

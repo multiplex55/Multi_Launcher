@@ -52,7 +52,7 @@ pub use export::{
     DiagramImageSnapshot, DiagramRenderedImageSnapshot, DiagramSourceSnapshot,
     DiagramVisualExportOptions, DiagramVisualSnapshot, MAX_EXPORT_PIXELS, MAX_EXPORT_SIDE,
     MAX_PNG_BYTES, MAX_PREPARED_GLYPHS, MAX_RASTER_PIXEL_VISITS, MAX_SVG_BYTES,
-    StagedVisualImage, VisualImageDestination, prepare_visual_image_destination,
+    StagedDiagramExport, DiagramExportDestination, prepare_diagram_export_destination,
     same_export_destination, visual_export_warning_summary,
 };
 pub(crate) use export::stage_resolved_visual_image;

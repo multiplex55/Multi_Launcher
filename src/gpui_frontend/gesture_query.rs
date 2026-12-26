@@ -139,6 +139,7 @@ enum FirstRoute {
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
+    TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -269,6 +270,53 @@ impl GestureNoteReceipt {
             && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
     }
     pub(super) fn revision(&self) -> u64 { self.revision }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTimerReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_epoch: u64,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+}
+
+impl GestureTimerReceipt {
+    fn current_at_generation(&self, generation: u64) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn identity_current(&self) -> bool { self.current_at_generation(self.generation) }
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool {
+        #[cfg(windows)]
+        { self.current_at_generation(self.generation) && guard.current() && !guard.visibility.has_current_visibility_request() }
+        #[cfg(not(windows))]
+        { let _ = guard; false }
+    }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
+        self.query == query && self.row.action == *action && self.current_at_generation(self.generation)
+    }
+    pub(super) fn ui_current(&self, root: &RootWindow, command: &multi_launcher::commands::TimerCommand, cx: &App) -> bool {
+        root.native_window == Some(self.request.root)
+            && root.gesture_timer_create_current(&self.query, &self.row, self.generation, cx).as_ref() == Some(command)
+    }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureTimerSettlement> {
+        let generation = owned_query_change_generation(self.generation, &self.query, previous, next, entered,
+            self.current_at_generation(self.generation))?;
+        Some(GestureTimerSettlement { receipt: self.clone(), generation })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTimerSettlement { receipt: GestureTimerReceipt, generation: u64 }
+impl GestureTimerSettlement {
+    pub(super) fn current(&self) -> bool { self.receipt.current_at_generation(self.generation) }
 }
 
 #[derive(Clone)]
@@ -1079,6 +1127,12 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer") {
+                let command = self.gesture_timer_create_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::TimerCreate(command, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "ip") {
                 let authority = self.ip_gesture_copy_current(&execution.query, &row.action, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1274,6 +1328,14 @@ impl RootWindow {
                     revision: accepted_revision, version });
                 if receipt.presentation_current(self, window, cx) { self.open_gesture_note(note.as_ref().clone(), version, receipt, window, cx); }
             }
+            FirstRoute::TimerCreate(command, settings) => {
+                if !settings.current() || self.gesture_timer_create_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureTimerReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() };
+                self.start_gesture_timer(row.action, command, query, receipt, window, cx);
+            }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1451,7 +1513,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

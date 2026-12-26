@@ -75,6 +75,26 @@ pub(super) fn current_provider(
         .any(|(name, row)| name == "timer" && row == *action)
 }
 
+impl RootWindow {
+    pub(super) fn gesture_timer_create_current(&self, query: &str, row: &LauncherSearchResult,
+        generation: u64, cx: &App) -> Option<multi_launcher::commands::TimerCommand> {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some()
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query
+            || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "timer")
+            || self.launcher_results.resolve_result(generation, 0, query).as_ref() != Some(row) { return None; }
+        gesture_timer_command(query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
+fn gesture_timer_command(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> Option<multi_launcher::commands::TimerCommand> {
+    if !current_provider(query, action, enabled, caps) { return None; }
+    let Ok(Command::Timer(command @ (multi_launcher::commands::TimerCommand::Start { .. }
+        | multi_launcher::commands::TimerCommand::AlarmSet { .. }))) = parse_action(action) else { return None; };
+    Some(command)
+}
+
 pub(super) struct TimerView {
     pub open: bool,
     pub session: Arc<TimerSession>,
@@ -2109,6 +2129,33 @@ mod tests {
         }
         assert!(!super::search_providers::TimerBare.search("timer list").iter().any(|row| row.action.starts_with("timer:show:")));
         assert!(super::search_providers::TimerBare.commands().iter().any(|row| row.action == "query:timer add "));
+    }
+
+    #[test]
+    fn gesture_timer_creation_accepts_only_exact_stock_start_and_alarm_rows() {
+        use super::{gesture_timer_command, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let enabled = HashSet::from(["timer".to_owned()]);
+        for query in ["timer add 5m tea", "alarm 1d 12:00 meeting"] {
+            let action = TimerPlugin.search(query).remove(0);
+            assert!(gesture_timer_command(query, &action, Some(&enabled), None).is_some());
+            assert!(gesture_timer_command(query, &action, Some(&HashSet::new()), None).is_none());
+            let mut forged = action.clone();
+            forged.label.push('!');
+            assert!(gesture_timer_command(query, &forged, Some(&enabled), None).is_none());
+            let make_row = |action, origin| LauncherSearchResult { action, origin, display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.into(), vec![make_row(forged, LauncherResultOrigin::Saved),
+                make_row(action.clone(), LauncherResultOrigin::Provider("timer".into()))], Default::default(), 10);
+            let generation = results.generation;
+            assert_ne!(results.resolve_result(generation, 0, query).unwrap().action, action);
+            results.replace(query.into(), vec![make_row(action, LauncherResultOrigin::Provider("timer".into()))], Default::default(), 10);
+            assert!(results.resolve_result(generation, 0, query).is_none());
+        }
+        for query in ["timer", "alarm", "timer pause 42", "timer resume 42", "timer cancel 42"] {
+            for action in TimerPlugin.search(query) {
+                assert!(gesture_timer_command(query, &action, Some(&enabled), None).is_none());
+            }
+        }
     }
 
     #[test]

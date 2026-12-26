@@ -158,3 +158,7 @@ Gesture Open supports the bare Snippets editor. Native, visual and formal accept
 ## Gesture Note Open
 
 Rank-zero Gesture Note Open pins the parent before projection and preserves active aliases. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-export-and-gesture-note-open)
+
+## Gesture Timer Start/Alarm Set
+
+Gesture Timer Start and Alarm Set use checked queued prompt dismissal. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)

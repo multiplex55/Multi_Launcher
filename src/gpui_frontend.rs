@@ -22303,7 +22303,14 @@ enum RootVisibilityRequest {
     HideAfterPaste(paste_sequences::runtime::HideRequest),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
-    HideAfterClipboardUndo(u64, ForegroundIdentity, u64, Arc<str>, Arc<AtomicBool>, Option<FocusHandle>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
+    HideAfterClipboardUndo(u64, ForegroundIdentity, u64, Arc<str>, Arc<AtomicBool>, Option<FocusHandle>, Option<Arc<dyn Fn() -> bool + Send + Sync>>, HidePromptPolicy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HidePromptPolicy { Allow, Reject }
+
+impl HidePromptPolicy {
+    fn current(self, active_prompt: bool) -> bool { self == Self::Allow || !active_prompt }
 }
 
 fn exclude_closed_return_target(return_target: Option<ForegroundIdentity>, closed: ForegroundIdentity) -> Option<ForegroundIdentity> {
@@ -22889,14 +22896,14 @@ impl RootVisibilityRequest {
             Self::HideAfterPaste(request) => request.edge_current(revision, visible, newer_pending),
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
-                | Self::HideAfterClipboardUndo(expected, _, _, _, _, _, _) => {
+                | Self::HideAfterClipboardUndo(expected, ..) => {
                 *expected == revision && visible && !newer_pending
             }
         }
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(..)) && take_hotkey()
     }
 }
 
@@ -23069,7 +23076,11 @@ impl RootVisibility {
     }
 
     fn request_clipboard_undo_hide(&self, revision: u64, root: ForegroundIdentity, generation: u64, query: &str, lease: Arc<AtomicBool>, focus: Option<FocusHandle>, catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> bool {
-        self.queue_visible(RootVisibilityRequest::HideAfterClipboardUndo(revision, root, generation, Arc::from(query), lease, focus, catalog_current))
+        self.queue_visible(RootVisibilityRequest::HideAfterClipboardUndo(revision, root, generation, Arc::from(query), lease, focus, catalog_current, HidePromptPolicy::Allow))
+    }
+
+    fn request_gesture_timer_hide(&self, revision: u64, root: ForegroundIdentity, generation: u64, query: &str, lease: Arc<AtomicBool>, focus: Option<FocusHandle>, catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> bool {
+        self.queue_visible(RootVisibilityRequest::HideAfterClipboardUndo(revision, root, generation, Arc::from(query), lease, focus, catalog_current, HidePromptPolicy::Reject))
     }
 
     fn request_window_close_hide(&self, revision: u64, root: ForegroundIdentity, target: ForegroundIdentity, query: &str) -> bool {
@@ -23097,7 +23108,7 @@ impl RootVisibility {
                     | RootVisibilityRequest::HideAfterPaste(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
-            let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _) | RootVisibilityRequest::HideAfterPaste(_)))
+            let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(..) | RootVisibilityRequest::HideAfterPaste(_)))
                 && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
                 pending.as_ref().and_then(RootVisibilityRequest::gesture).is_some(),
@@ -23271,7 +23282,7 @@ impl RootVisibility {
                 false
             }
             RootVisibilityRequest::HideAfterWindowClose(_, _, _, _) => false,
-            RootVisibilityRequest::HideAfterClipboardUndo(_, root, _, _, lease, _, _) => {
+            RootVisibilityRequest::HideAfterClipboardUndo(_, root, _, _, lease, _, _, _) => {
                 if !lease.load(Ordering::Acquire) || current_foreground_identity() != Some(*root) { return None; }
                 false
             }
@@ -25872,11 +25883,12 @@ pub(crate) fn run_foundation_window(
                             && window_close_hide_is_current(*root, current_foreground_identity(), expected, current_query.as_deref())
                     });
                     let undo_current = requested_visible.as_ref().is_none_or(|request| {
-                        let RootVisibilityRequest::HideAfterClipboardUndo(_, expected_root, generation, expected_query, lease, focus, catalog_current) = request else { return true; };
+                        let RootVisibilityRequest::HideAfterClipboardUndo(_, expected_root, generation, expected_query, lease, focus, catalog_current, prompt_policy) = request else { return true; };
                         native_window.identity == *expected_root && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                             root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                                 && root.native_window == Some(native_window)
                                 && !window.has_active_dialog(cx)
+                                && prompt_policy.current(window.has_active_prompt())
                                 && root.external_owner_is_current(focus.as_ref(), window, cx)
                                 && catalog_current.as_ref().is_none_or(|current| current())
                                 && clipboard_undo_hide_is_current(*expected_root, current_foreground_identity(), *generation, root.launcher_results.generation, expected_query, root.query.read(cx).value().as_str(), lease.load(Ordering::Acquire))
@@ -25980,7 +25992,7 @@ pub(crate) fn run_foundation_window(
                     } else { None };
                     let undo_hide = if accepted_visible.is_some() {
                         requested_visible.as_ref().and_then(|request| match request {
-                            RootVisibilityRequest::HideAfterClipboardUndo(_, root, generation, query, lease, focus, catalog_current) => Some((*root, *generation, Arc::clone(query), Arc::clone(lease), focus.clone(), catalog_current.clone())),
+                            RootVisibilityRequest::HideAfterClipboardUndo(_, root, generation, query, lease, focus, catalog_current, prompt_policy) => Some((*root, *generation, Arc::clone(query), Arc::clone(lease), focus.clone(), catalog_current.clone(), *prompt_policy)),
                             _ => None,
                         })
                     } else { None };
@@ -26912,11 +26924,12 @@ pub(crate) fn run_foundation_window(
                             continue;
                         }
                     }
-                    if let Some((expected_root, generation, expected_query, lease, focus, catalog_current)) = &undo_hide {
+                    if let Some((expected_root, generation, expected_query, lease, focus, catalog_current, prompt_policy)) = &undo_hide {
                         let current = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                             root.native_window == Some(native_window)
                                 && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                                 && !window.has_active_dialog(cx)
+                                && prompt_policy.current(window.has_active_prompt())
                                 && root.external_owner_is_current(focus.as_ref(), window, cx)
                                 && catalog_current.as_ref().is_none_or(|current| current())
                                 && clipboard_undo_hide_is_current(*expected_root, current_foreground_identity(), *generation, root.launcher_results.generation, expected_query, root.query.read(cx).value().as_str(), lease.load(Ordering::Acquire))
@@ -34306,10 +34319,19 @@ mod tests {
         assert!(!check(root, Some(root), 7, 8, "cm undo", "cm undo", true));
         assert!(!check(root, Some(root), 7, 7, "cm undo", "cm", true));
         assert!(!check(root, Some(root), 7, 7, "cm undo", "cm undo", false));
-        let request = super::RootVisibilityRequest::HideAfterClipboardUndo(5, root, 7, Arc::from("cm undo"), Arc::new(std::sync::atomic::AtomicBool::new(true)), None, None);
+        let request = super::RootVisibilityRequest::HideAfterClipboardUndo(5, root, 7, Arc::from("cm undo"), Arc::new(std::sync::atomic::AtomicBool::new(true)), None, None, super::HidePromptPolicy::Allow);
         assert!(request.is_current(5, true, false));
         assert!(request.superseded_by_hotkey(|| true));
         assert!(!request.is_current(6, true, false));
+    }
+
+    #[test]
+    fn timer_hide_rejects_active_prompt_without_changing_ordinary_hide_policy() {
+        use super::HidePromptPolicy;
+        assert!(HidePromptPolicy::Reject.current(false));
+        assert!(!HidePromptPolicy::Reject.current(true));
+        assert!(HidePromptPolicy::Allow.current(false));
+        assert!(HidePromptPolicy::Allow.current(true));
     }
 
     #[cfg(windows)]

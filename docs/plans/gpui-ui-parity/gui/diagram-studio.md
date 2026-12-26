@@ -100,3 +100,7 @@ Two-click connector authoring uses the canvas interaction owner. Native, visual 
 ## Visual SVG and PNG export
 
 Visual SVG and PNG export uses the visual document export owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-export-and-gesture-note-open)
+
+## Mermaid source export
+
+Mermaid .mmd source export supports the source editor and export prompt. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)
