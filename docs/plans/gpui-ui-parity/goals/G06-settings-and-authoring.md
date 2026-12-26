@@ -215,3 +215,7 @@ Gesture Bind Action and the Gesture Settings window picker bind exact lease/epoc
 ## Note Editor child forms live native reset
 
 Three exact child kinds bind multi-instance parent, form and observer authority. Siblings drain before shared size resets. Factory size is 460 × 460 with minimum 320 × 220. Draft and focus remain intact. Focused verification passed 138/138. Native, visual and formal acceptance and other owners remain pending. [Verification](../VALIDATION_LOG.md#note-editor-child-forms-live-native-reset)
+
+## Image Viewer native reset
+
+Image Viewer reset binds the exact per-instance key, path and observer. Sibling samples drain before shared reset. Factory size is 620 × 480 with minimum 200 × 160. Focused verification passed 20/20. Native, visual and formal acceptance and remaining owners stay pending. [Verification](../VALIDATION_LOG.md#image-viewer-native-reset)

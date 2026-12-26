@@ -6,7 +6,7 @@ use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{RenderImage, img};
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
-use multi_launcher::settings::UtilityToolKey;
+use multi_launcher::settings::{UtilitySizeRevision, UtilityToolKey};
 use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -52,10 +52,45 @@ impl JumpControl {
 pub(super) struct Session {
     view: Entity<NoteImageViewer>,
     pub(super) native: Option<AnyWindowHandle>,
-    geometry: Option<utility_host::ShellGeometry>,
+    geometry: Option<ViewerNativeGeometry>,
     generation: u64,
     dock_owner: utility_mount::MountOwner,
     dock_receipt: Option<utility_mount::MountReceipt>,
+}
+
+struct ViewerNativeGeometry {
+    owner: utility_mount::MountOwner,
+    observer: utility_host::ShellGeometry,
+}
+
+impl Drop for ViewerNativeGeometry {
+    fn drop(&mut self) { self.owner.retire(); }
+}
+
+type ViewerGeometrySample = (UtilityNativeGeometrySample, Option<PreferredWindowSize>, NativeWindow);
+
+impl ViewerNativeGeometry {
+    fn take(&self) -> Option<ViewerGeometrySample> {
+        self.observer.take().map(|(sample, factory)| (sample, factory, self.observer.native))
+    }
+}
+
+#[derive(Clone)]
+struct ViewerResetOwner {
+    path: PathBuf,
+    view: gpui::EntityId,
+    generation: u64,
+    window: WindowId,
+    native: NativeWindow,
+    observer: utility_mount::MountReceipt,
+}
+
+impl ViewerResetOwner {
+    fn matches_current(&self, current: &Self) -> bool {
+        self.path == current.path && self.view == current.view && self.generation == current.generation
+            && self.window == current.window && self.native == current.native
+            && self.observer.is_current() && self.observer.matches(&current.observer)
+    }
 }
 
 impl Session {
@@ -509,7 +544,7 @@ impl RootWindow {
         view: Entity<NoteImageViewer>,
         preferred: PreferredWindowSize,
         cx: &mut Context<Self>,
-    ) -> Result<(AnyWindowHandle, Option<utility_host::ShellGeometry>), String> {
+    ) -> Result<(AnyWindowHandle, Option<ViewerNativeGeometry>), String> {
         let key = UtilityToolKey::parse(GEOMETRY_KEY).map_err(|error| error.to_string())?;
         let remembered = {
             let mut store = self
@@ -566,13 +601,15 @@ impl RootWindow {
             {
                 tracing::warn!(%error, "Could not restore Image Viewer geometry");
             }
+            let owner = utility_mount::MountOwner::default();
             utility_host::ShellGeometry::attach(
                 native,
                 key,
-                utility_mount::MountOwner::default().attach(),
+                owner.attach(),
                 self.hash_geometry_sequence.clone(),
                 self.hash_wake_signal.clone(),
             )
+            .map(|observer| ViewerNativeGeometry { owner, observer })
             .map_err(|error| tracing::warn!(%error, "Could not observe Image Viewer geometry"))
             .ok()
         });
@@ -581,7 +618,7 @@ impl RootWindow {
 
     fn remember_note_image_geometry(
         &self,
-        (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>),
+        (sample, factory, native): ViewerGeometrySample,
         cx: &mut Context<Self>,
     ) {
         let Ok(key) = UtilityToolKey::parse(GEOMETRY_KEY) else {
@@ -592,10 +629,10 @@ impl RootWindow {
                 .utility_size_store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let factory = if store.effective_native_geometry(key).is_none() {
-                factory
+            let factory = if store.native_reset_size_is_current(key) {
+                utility_host::reset_factory_outer_size(native, (DEFAULT_SIZE.width, DEFAULT_SIZE.height))
             } else {
-                None
+                store.effective_native_geometry(key).is_none().then_some(factory).flatten()
             };
             store.observe_native_geometry(key, sample, factory)
         };
@@ -606,13 +643,91 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn drain_note_image_geometry(&self, cx: &mut Context<Self>) {
-        for sample in self
-            .note_image_viewers
-            .values()
-            .filter_map(|session| session.geometry.as_ref()?.take())
-        {
+    fn note_image_reset_owner(&self, path: &Path, key: UtilityToolKey, cx: &App) -> Option<ViewerResetOwner> {
+        if self.restart_admission.is_fenced() { return None; }
+        let session = self.note_image_viewers.get(path)?;
+        let window = session.native?.window_id();
+        let geometry = session.geometry.as_ref()?;
+        let view = session.view.read(cx);
+        let native = geometry.observer.native;
+        if !view.popout || view.docking || session.dock_receipt.is_some() || view.path.as_path() != path
+            || !native_window_is_valid(native)
+            || !geometry.observer.reset_owner_current(key, native, &geometry.observer.receipt)
+        { return None; }
+        Some(ViewerResetOwner {
+            path: path.to_owned(), view: session.view.entity_id(), generation: session.generation,
+            window, native, observer: geometry.observer.receipt.clone(),
+        })
+    }
+
+    fn note_image_reset_geometry_mut(&mut self, owner: &ViewerResetOwner) -> Option<&mut utility_host::ShellGeometry> {
+        let session = self.note_image_viewers.get_mut(&owner.path)?;
+        if session.view.entity_id() != owner.view || session.generation != owner.generation
+            || session.native.map(|window| window.window_id()) != Some(owner.window) || session.dock_receipt.is_some()
+        { return None; }
+        let geometry = &mut session.geometry.as_mut()?.observer;
+        (owner.observer.is_current() && geometry.receipt.matches(&owner.observer)).then_some(geometry)
+    }
+
+    fn prepare_note_image_native_reset(
+        &mut self, owner: &ViewerResetOwner, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression)> {
+        let current = self.note_image_reset_owner(&owner.path, key, cx)?;
+        if !owner.matches_current(&current) { return None; }
+        let target = checked_geometry_target(owner.native)?;
+        let window = self.note_image_viewers.get(&owner.path)?.native?;
+        if window.window_id() != owner.window || !window.update(cx, |_, window, _| {
+            checked_native_window(window).ok().flatten() == Some(owner.native)
+        }).unwrap_or(false) { return None; }
+        self.note_image_reset_geometry_mut(owner)?.clear_pending_reset(revision);
+        // A newer resize in any viewer supersedes the shared size preference.
+        self.drain_note_image_geometry(cx);
+        let current = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current_accepted_native_reset(key, revision);
+        if !current { return None; }
+        let suppression = self.note_image_reset_geometry_mut(owner)?.prepare_reset(revision)?;
+        Some((target, suppression))
+    }
+
+    fn schedule_note_image_reset_owner(
+        &mut self, owner: ViewerResetOwner, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>,
+    ) {
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let prepared = root.update(cx, |root, cx| root.prepare_note_image_native_reset(&owner, key, revision, cx)).ok().flatten();
+            let Some((target, suppression)) = prepared else { return; };
+            let result = multi_launcher::utility_geometry_binding::reset_native_window_client_size(
+                target, (DEFAULT_SIZE.width, DEFAULT_SIZE.height), (MIN_SIZE.width, MIN_SIZE.height), 1.0,
+            );
+            drop(suppression);
+            if let Err(error) = result { tracing::warn!(%error, "Could not reset Image Viewer window size"); }
+        }).detach();
+    }
+
+    pub(super) fn schedule_note_image_native_reset(&mut self, key: UtilityToolKey, revision: UtilitySizeRevision, cx: &mut Context<Self>) {
+        if key.as_str() != GEOMETRY_KEY { return; }
+        let owners = self.note_image_viewers.keys().filter_map(|path| self.note_image_reset_owner(path, key, cx)).collect::<Vec<_>>();
+        for owner in owners { self.schedule_note_image_reset_owner(owner, key, revision, cx); }
+    }
+
+    pub(super) fn drain_note_image_geometry(&mut self, cx: &mut Context<Self>) {
+        let mut samples = Vec::new();
+        let mut resets = Vec::new();
+        for (path, session) in &mut self.note_image_viewers {
+            let Some(geometry) = session.geometry.as_mut() else { continue; };
+            if let Some(sample) = geometry.take() { samples.push(sample); }
+            if let Some(revision) = geometry.observer.take_ready_reset() {
+                resets.push((path.clone(), session.view.entity_id(), session.generation, revision));
+            }
+        }
+        for sample in samples {
             self.remember_note_image_geometry(sample, cx);
+        }
+        let Ok(key) = UtilityToolKey::parse(GEOMETRY_KEY) else { return; };
+        for (path, view, generation, revision) in resets {
+            if let Some(owner) = self.note_image_reset_owner(&path, key, cx)
+                && owner.view == view && owner.generation == generation
+            { self.schedule_note_image_reset_owner(owner, key, revision, cx); }
         }
     }
 
@@ -1058,6 +1173,32 @@ fn image_title(path: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use super::ViewerImage;
+
+    #[::core::prelude::v1::test]
+    fn native_reset_requires_exact_path_session_window_and_observer() {
+        use super::{ViewerResetOwner, utility_mount::MountOwner};
+        use crate::gpui_frontend::{ForegroundIdentity, NativeWindow};
+        use gpui_kit::{EntityId, WindowId};
+        use std::path::PathBuf;
+
+        let observer = MountOwner::default();
+        let owner = ViewerResetOwner {
+            path: PathBuf::from("image.png"), view: EntityId::from(7), generation: 3,
+            window: WindowId::from(4),
+            native: NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } },
+            observer: observer.attach(),
+        };
+        assert!(owner.matches_current(&owner));
+        assert!(!owner.matches_current(&ViewerResetOwner { path: PathBuf::from("other.png"), ..owner.clone() }));
+        assert!(!owner.matches_current(&ViewerResetOwner { view: EntityId::from(8), ..owner.clone() }));
+        assert!(!owner.matches_current(&ViewerResetOwner { generation: 4, ..owner.clone() }));
+        assert!(!owner.matches_current(&ViewerResetOwner { window: WindowId::from(5), ..owner.clone() }));
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 9, process_id: 2, thread_id: 3 } };
+        assert!(!owner.matches_current(&ViewerResetOwner { native, ..owner.clone() }));
+        let next = observer.attach();
+        assert!(!owner.matches_current(&ViewerResetOwner { observer: next, ..owner.clone() }));
+        assert!(!owner.matches_current(&owner));
+    }
 
     #[test]
     fn image_jump_target_rejects_another_surface_or_viewer_mount() {

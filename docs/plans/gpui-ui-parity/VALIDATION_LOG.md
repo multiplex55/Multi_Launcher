@@ -1,5 +1,15 @@
 # Validation log
 
+## Image Viewer native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(note_image_viewer) | test(utility_host) | test(docked_utility_sizes)'`
+
+Elevated run `174ed7ee-d0e5-44c7-b7c7-430cc8473ce2` passed 20/20, with 2806 skipped, exit 0. Build took 3m58s and tests took 1.057s. Log `gpui-image-viewer-native-size-reset-verification.log`.
+
+Reset binds exact per-instance key, path and observer. Sibling samples drain before shared reset. Factory size is 620 × 480 with minimum 200 × 160. PID28184 still holds the stable executable. Native, visual and formal acceptance and remaining owners stay pending.
+
+
+
 ## Note Editor child forms live native reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(note_editor_child_form) | test(note_editor) | test(utility_host)'`

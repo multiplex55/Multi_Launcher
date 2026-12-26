@@ -1,4 +1,7 @@
 # GPUI parity continuation status
+## Image Viewer native reset
+
+Image Viewer reset binds the exact per-instance key, path and observer. Sibling samples drain before shared reset. Factory size is 620 × 480 with minimum 200 × 160. Focused verification passed 20/20. Native, visual and formal acceptance and remaining owners stay pending. [Verification](VALIDATION_LOG.md#image-viewer-native-reset)
 
 ## Stable Windows replay slot
 

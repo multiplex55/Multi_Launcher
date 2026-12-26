@@ -3642,6 +3642,10 @@ impl RootWindow {
         revision: UtilitySizeRevision,
         cx: &mut Context<Self>,
     ) {
+        if key.as_str() == "image-viewer" {
+            self.schedule_note_image_native_reset(key, revision, cx);
+            return;
+        }
         if super::note_editor::child_form::ChildKind::ALL.into_iter().any(|kind| kind.geometry_key() == Some(key)) {
             self.schedule_note_form_native_reset(key, revision, cx);
             return;
