@@ -169,3 +169,7 @@ Visual SVG and PNG export uses the visual document export owner. Native, visual 
 ## Mermaid source export
 
 Mermaid .mmd source export supports the source editor and export prompt. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)
+
+## Rendered Mermaid export
+
+Rendered Mermaid SVG and PNG export uses the exact accepted renderer. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)

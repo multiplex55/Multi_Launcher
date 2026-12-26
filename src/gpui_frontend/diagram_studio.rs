@@ -259,21 +259,21 @@ impl DiagramStudio {
             self.preview.clear(true);
             return;
         }
-        let Ok(size) = RasterSize::new(960, 720) else {
+        let Some(key) = self.mermaid_preview_key(session.revision()) else {
             return;
         };
         self.preview.request(Request {
-            key: PreviewKey {
-                render: RenderKey::new(
-                    self.identity.clone(),
-                    session.revision(),
-                    RenderOptions::default(),
-                ),
-                size,
-            },
+            key,
             source: session.draft().to_owned(),
         });
         self.start_preview(cx);
+    }
+
+    fn mermaid_preview_key(&self, revision: u64) -> Option<PreviewKey> {
+        Some(PreviewKey {
+            render: RenderKey::new(self.identity.clone(), revision, RenderOptions::default()),
+            size: RasterSize::new(960, 720).ok()?,
+        })
     }
 
     fn start_preview(&mut self, cx: &mut Context<Self>) {

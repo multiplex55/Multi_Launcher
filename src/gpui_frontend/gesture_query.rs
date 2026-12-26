@@ -139,6 +139,7 @@ enum FirstRoute {
     ClipboardOpen(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload, ProviderSettingsWitness),
     SnippetsOpen(ProviderSettingsWitness),
     NoteOpen(u64, Arc<multi_launcher::plugins::note::Note>, ProviderSettingsWitness),
+    CalendarOpen(super::calendar_view::OpenAuthority, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
@@ -270,6 +271,95 @@ impl GestureNoteReceipt {
             && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
     }
     pub(super) fn revision(&self) -> u64 { self.revision }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureCalendarOpenReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    activation_epoch: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    row: LauncherSearchResult,
+    revision: u64,
+    authority: super::calendar_view::OpenAuthority,
+    claimed: Arc<AtomicBool>,
+    cleared: Arc<AtomicBool>,
+}
+
+impl GestureCalendarOpenReceipt {
+    fn identity_current(&self) -> bool {
+        gesture_omni_identity_current(true,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current() && self.authority.current()
+    }
+
+    pub(super) fn worker_current(&self, visibility: &super::RootVisibility) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && self.generation_signal.load(Ordering::Acquire) == self.generation
+            && visibility.is_current(self.revision, true) && !visibility.has_current_visibility_request() }
+        #[cfg(not(windows))]
+        { let _ = visibility; false }
+    }
+
+    pub(super) fn matches_owner(&self, owner: &Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>,
+        snapshot: &Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>) -> bool {
+        self.authority.matches(owner, snapshot)
+    }
+
+    pub(super) fn root_current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+        #[cfg(windows)]
+        { self.worker_current(&root.root_visibility) && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root)
+            && root.query.read(cx).value().as_str() == self.query
+            && root.gesture_calendar_open_current(&self.query, &self.row, self.generation, cx)
+                .is_some_and(|authority| self.authority.same(&authority)) }
+    }
+
+    pub(super) fn presentation_current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        self.root_current(root, cx) && current_foreground_identity() == Some(self.request.root.identity)
+            && native_window_is_valid(self.request.root) && window.is_window_active()
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && !root.root_menu_or_dialog_open(&window.context_stack())
+            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+
+    pub(super) fn claim_presentation(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        claim_calendar_open(&self.claimed, self.presentation_current(root, window, cx))
+    }
+
+    pub(super) fn begin_clear(&self, root: &RootWindow, cx: &App) -> bool {
+        self.root_current(root, cx) && self.cleared.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(super) fn settlement_current(&self, root: &RootWindow, cx: &App) -> bool {
+        #[cfg(not(windows))]
+        { let _ = (root, cx); false }
+        #[cfg(windows)]
+        { if !self.cleared.load(Ordering::Acquire) { return self.root_current(root, cx); }
+          let generation = self.generation_signal.load(Ordering::Acquire);
+          self.identity_current() && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root)
+            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+            && root.query.read(cx).value().is_empty()
+            && calendar_clear_generation_current(self.generation, generation,
+                root.launcher_results.resolve_result(self.generation, 0, &self.query).as_ref() == Some(&self.row),
+                root.launcher_results.query.is_empty()) }
+    }
+}
+
+fn claim_calendar_open(claimed: &AtomicBool, current: bool) -> bool {
+    current && claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+fn calendar_clear_generation_current(issued: u64, live: u64, original_row_current: bool, empty_results: bool) -> bool {
+    (live == issued && original_row_current) || (live == issued.wrapping_add(1).max(1) && empty_results)
 }
 
 #[derive(Clone)]
@@ -712,6 +802,23 @@ mod tests {
     use crate::gpui_frontend::LauncherResultOrigin;
     use super::super::ForegroundIdentity;
     use super::super::query_set_outcome_text;
+
+    #[test]
+    fn calendar_open_claim_is_one_shot_and_clear_accepts_only_owned_generation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let claimed = AtomicBool::new(false);
+        assert!(!super::claim_calendar_open(&claimed, false));
+        assert!(!claimed.load(Ordering::Acquire));
+        assert!(super::claim_calendar_open(&claimed, true));
+        assert!(!super::claim_calendar_open(&claimed, true));
+        let current = super::calendar_clear_generation_current;
+        assert!(current(7, 7, true, false));
+        assert!(!current(7, 7, false, true));
+        assert!(current(7, 8, false, true));
+        assert!(!current(7, 8, false, false));
+        assert!(!current(7, 9, true, true));
+        assert!(current(u64::MAX, 1, false, true));
+    }
 
     #[::core::prelude::v1::test]
     fn direct_provider_settings_epoch_revokes_claim_and_settlement() {
@@ -1183,6 +1290,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::NoteOpen(version, note, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "calendar") {
+                let authority = self.gesture_calendar_open_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::CalendarOpen(authority, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "clipboard_modify") {
                 if let Some(section) = self.clipboard_gesture_open_current(&execution.query, &row.action, self.launcher_results.generation, cx) {
                     let signal = self.favorite_effect_settings_epoch.clone();
@@ -1327,6 +1440,17 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query, row,
                     revision: accepted_revision, version });
                 if receipt.presentation_current(self, window, cx) { self.open_gesture_note(note.as_ref().clone(), version, receipt, window, cx); }
+            }
+            FirstRoute::CalendarOpen(authority, settings) => {
+                if !settings.current() || !self.gesture_calendar_open_current(&query, &row, generation, cx)
+                    .is_some_and(|current| authority.same(&current)) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = Arc::new(GestureCalendarOpenReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row,
+                    revision: accepted_revision, authority, claimed: Arc::new(AtomicBool::new(false)),
+                    cleared: Arc::new(AtomicBool::new(false)) });
+                if receipt.presentation_current(self, window, cx) { self.open_gesture_calendar_direct(query, receipt, window, cx); }
             }
             FirstRoute::TimerCreate(command, settings) => {
                 if !settings.current() || self.gesture_timer_create_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
@@ -1513,7 +1637,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use gpui_kit::RenderImage;
-use multi_launcher::diagram::{RasterSize, RenderKey, render_mermaid_preview_with_options};
+use multi_launcher::diagram::{DiagramFamily, DiagramRenderOutput, RasterSize, RenderKey, render_mermaid_preview_with_options};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreviewKey {
@@ -21,24 +21,31 @@ pub(super) struct Frame {
     pub height: u32,
 }
 
+pub(super) struct RenderedFrame {
+    display: Frame,
+    rendered: Option<Arc<DiagramRenderOutput>>,
+}
+
 impl Request {
-    pub(super) fn render(&self) -> Result<Frame, String> {
+    pub(super) fn render(&self) -> Result<RenderedFrame, String> {
         let output = render_mermaid_preview_with_options(
             &self.source,
             self.key.size,
             self.key.render.options,
         )
         .map_err(|error| error.to_string())?;
-        let raster = output.raster;
+        let raster = &output.raster;
         let rgba = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba.to_vec())
             .ok_or("The diagram renderer returned an invalid raster.")?;
         let pixels = super::super::screenshot_editor::bgra_for_render_image(&rgba)
             .ok_or("Could not display the Mermaid raster.")?;
-        Ok(Frame {
+        let display = Frame {
             image: Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])),
             width: raster.width,
             height: raster.height,
-        })
+        };
+        let rendered = (output.family != DiagramFamily::Flowchart).then(|| Arc::new(output));
+        Ok(RenderedFrame { display, rendered })
     }
 }
 
@@ -48,7 +55,7 @@ pub(super) struct Preview {
     wanted: Option<PreviewKey>,
     running: Option<PreviewKey>,
     pending: Option<Request>,
-    shown: Option<(PreviewKey, Frame)>,
+    shown: Option<(PreviewKey, RenderedFrame)>,
     error: Option<String>,
 }
 
@@ -80,7 +87,7 @@ impl Preview {
         Some(request)
     }
 
-    pub(super) fn complete(&mut self, key: PreviewKey, result: Result<Frame, String>) {
+    pub(super) fn complete(&mut self, key: PreviewKey, result: Result<RenderedFrame, String>) {
         if self.running.as_ref() != Some(&key) {
             return;
         }
@@ -97,7 +104,13 @@ impl Preview {
     pub(super) fn frame(&self) -> Option<(&Frame, bool)> {
         self.shown
             .as_ref()
-            .map(|(key, frame)| (frame, self.wanted.as_ref() != Some(key)))
+            .map(|(key, frame)| (&frame.display, self.wanted.as_ref() != Some(key)))
+    }
+
+    pub(super) fn accepted_image(&self, expected: &PreviewKey) -> Option<Option<Arc<DiagramRenderOutput>>> {
+        let (key, frame) = self.shown.as_ref()?;
+        (key == expected && self.wanted.as_ref() == Some(expected) && self.error.is_none())
+            .then(|| frame.rendered.clone())
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -129,7 +142,9 @@ mod tests {
     #[test]
     fn diagram_preview_renders_a_flowchart_into_a_gpui_frame() {
         let request = request(&RenderDocumentIdentity::fresh(), 1);
-        let frame = request.render().expect("render the tiny flowchart");
+        let rendered = request.render().expect("render the tiny flowchart");
+        let frame = rendered.display;
+        assert!(rendered.rendered.is_none());
         let bytes = frame.image.as_bytes(0).expect("one GPUI raster frame");
         assert_eq!((frame.width, frame.height), (640, 480));
         assert_eq!(bytes.len(), 640 * 480 * 4);
@@ -165,5 +180,35 @@ mod tests {
         assert_eq!(next.key, key);
         preview.complete(next.key, Err("current failure".into()));
         assert_eq!(preview.error(), Some("current failure"));
+    }
+
+    #[test]
+    fn diagram_preview_exports_only_the_exact_accepted_generic_render() {
+        let document = RenderDocumentIdentity::fresh();
+        let mut initial = request(&document, 1);
+        initial.source = "timeline\n    title ExactAccepted\n    2025 : Planning\n".into();
+        let initial_key = initial.key.clone();
+        let mut preview = Preview::default();
+        preview.request(initial);
+        assert!(preview.accepted_image(&initial_key).is_none());
+        let running = preview.start().unwrap();
+        let output = running.render();
+        preview.complete(running.key, output);
+        let rendered = preview.accepted_image(&initial_key).unwrap().unwrap();
+        assert!(rendered.svg.contains("ExactAccepted"));
+        let wrong_document = request(&RenderDocumentIdentity::fresh(), 1).key;
+        assert!(preview.accepted_image(&wrong_document).is_none());
+        let mut wrong_size = initial_key.clone();
+        wrong_size.size = RasterSize::new(320, 240).unwrap();
+        assert!(preview.accepted_image(&wrong_size).is_none());
+        let replacement = request(&document, 2);
+        let replacement_key = replacement.key.clone();
+        preview.request(replacement);
+        assert!(preview.accepted_image(&initial_key).is_none());
+        assert!(preview.accepted_image(&replacement_key).is_none());
+        let running = preview.start().unwrap();
+        preview.complete(running.key, Err("Current export render failed".into()));
+        assert!(preview.accepted_image(&replacement_key).is_none());
+        assert!(rendered.svg.contains("ExactAccepted"));
     }
 }

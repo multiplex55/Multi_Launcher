@@ -125,11 +125,11 @@ pub(crate) use persistence::{
 pub(crate) use recents::RecentDiagramIndex;
 pub use rendering::{
     DiagramFamily, DiagramRenderError, DiagramRenderOutput, RasterImage, RasterSize,
-    RenderDocumentIdentity, RenderKey, RenderOptions, RenderTheme, render_mermaid_preview,
+    RenderDocumentIdentity, RenderKey, RenderOptions, RenderTheme, generic_preview_family, render_mermaid_preview,
     render_mermaid_preview_with_options,
 };
 pub(crate) use rendering::{
-    GenericPreviewStatus, RendererService, generic_preview_family, is_generic_preview_candidate,
+    GenericPreviewStatus, RendererService, is_generic_preview_candidate,
 };
 pub use scene::{
     ArrowHead, CubicBezier, DiagramScene, MAX_SCENE_COORDINATE_ABS, PreparedText, PreparedTextLine,

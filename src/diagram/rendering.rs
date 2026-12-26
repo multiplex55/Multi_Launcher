@@ -45,7 +45,7 @@ pub enum DiagramFamily {
 
 /// Selects one of the bounded source-rendered Mermaid families. The strict
 /// parser and family admission checks still decide whether its source renders.
-pub(crate) fn generic_preview_family(source: &str) -> Option<DiagramFamily> {
+pub fn generic_preview_family(source: &str) -> Option<DiagramFamily> {
     let header = source.lines().find_map(|raw_line| {
         let line = strip_trailing_mermaid_comment(raw_line).trim();
         (!line.is_empty() && !line.starts_with("%%")).then_some(line)

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Rendered Mermaid export and Gesture Calendar Open
+
+Rendered Mermaid SVG/PNG export and bare Gesture Calendar Open are implemented. Focused verification passed 410/410 after a fixture correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)
+
 ## Mermaid source export and Gesture Timer Start/Alarm Set
 
 G17 Mermaid .mmd source export and G21 Gesture Timer Start/Alarm Set are implemented. Focused verification passed 669/669. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)

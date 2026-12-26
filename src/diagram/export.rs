@@ -343,6 +343,30 @@ impl DiagramExportDestination {
     ) -> Result<Option<StagedDiagramExport>, String> {
         stage_diagram_artifact_if_current(snapshot.encode(), self.0, current)
     }
+
+    pub fn stage_structured_mermaid_if_current(
+        self, snapshot: DiagramImageSnapshot, format: DiagramExportFormat, scale: f64,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<StagedDiagramExport>, String> {
+        let artifact = match format {
+            DiagramExportFormat::Svg => snapshot.encode_svg(scale),
+            DiagramExportFormat::Png => snapshot.encode_png(scale),
+            DiagramExportFormat::Mermaid => return Err("Choose SVG or PNG for a rendered Mermaid export.".into()),
+        }.map_err(|error| error.to_string())?;
+        stage_diagram_artifact_if_current(artifact, self.0, current)
+    }
+
+    pub fn stage_rendered_mermaid_if_current(
+        self, snapshot: DiagramRenderedImageSnapshot, format: DiagramExportFormat, scale: f64,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<StagedDiagramExport>, String> {
+        let artifact = match format {
+            DiagramExportFormat::Svg => snapshot.encode_svg(scale),
+            DiagramExportFormat::Png => snapshot.encode_png(scale),
+            DiagramExportFormat::Mermaid => return Err("Choose SVG or PNG for a rendered Mermaid export.".into()),
+        }.map_err(|error| error.to_string())?;
+        stage_diagram_artifact_if_current(artifact, self.0, current)
+    }
 }
 
 pub(crate) fn stage_resolved_visual_image(

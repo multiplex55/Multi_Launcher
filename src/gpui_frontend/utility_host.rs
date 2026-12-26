@@ -114,6 +114,10 @@ fn inherited_popup_target_allowed(mount: bool, installed: bool, presented: bool,
     mount && installed && presented && modal_clear
 }
 
+fn reveal_source_window_current(strict_gesture: bool, prompt: bool, menu_or_dialog: bool, native: bool) -> bool {
+    !strict_gesture || (!prompt && !menu_or_dialog && native)
+}
+
 /// A checked geometry observer owned by one utility shell mount.
 pub(super) struct ShellGeometry {
     key: UtilityToolKey,
@@ -3702,9 +3706,13 @@ impl RootWindow {
         self.reveal_hosted_popup_if::<zip_extractor::ZipExtractorView>(window, cx, origin_current, apply)
     }
 
-    fn utility_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool, cx: &mut Context<Self>) -> bool {
+    fn utility_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool,
+        strict_gesture: bool, cx: &mut Context<Self>) -> bool {
         if self.root_window.is_none_or(|window| window.window_id() != host.window_id()) || self.restart_admission.is_fenced() { return false; }
         host.update(cx, |_, window, app| (!require_active || window.is_window_active()) && !window.has_active_dialog(app)
+            && reveal_source_window_current(strict_gesture, window.has_active_prompt(),
+                self.root_menu_or_dialog_open(&window.context_stack()),
+                !strict_gesture || self.native_window.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)))
             && window.focused(app).as_ref() == Some(focus)
             && self.external_owner_is_current(Some(focus), window, app)).unwrap_or(false)
     }
@@ -3712,12 +3720,12 @@ impl RootWindow {
         self.native_window == Some(origin.native)
             && current_foreground_identity() == Some(origin.native.identity)
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.utility_reveal_origin_current(&origin.focus, origin.host, true, cx)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, true, false, cx)
     }
     fn cold_utility_origin_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.native_window == Some(origin.native)
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.utility_reveal_origin_current(&origin.focus, origin.host, false, cx)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, false, false, cx)
     }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
@@ -3727,6 +3735,17 @@ impl RootWindow {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
+        apply: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> bool {
+        self.reveal_hosted_popup_if_with_source::<T>(window, cx, false, origin_current, apply)
+    }
+
+    pub(super) fn reveal_hosted_popup_if_with_source<T: HostedUtility>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        strict_gesture: bool,
         origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
         apply: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> bool {
@@ -3743,7 +3762,7 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             let current = root.update(cx, |root, cx| {
-                origin_current(root, cx) && root.utility_reveal_origin_current(&focus, origin_host, true, cx)
+                origin_current(root, cx) && root.utility_reveal_origin_current(&focus, origin_host, true, strict_gesture, cx)
             }).unwrap_or(false);
             if !current || current_foreground_identity() != Some(source.identity) { return; }
             let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
@@ -3753,7 +3772,7 @@ impl RootWindow {
             let current = root.update(cx, |root, cx| T::popup(root).is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
                 && T::workspace(root).as_ref().is_some_and(|v| v.entity_id() == view.entity_id()) && !root.restart_admission.is_fenced()
                 && view.read(cx).mounted(host.window_id(), true) && origin_current(root, cx)
-                && root.utility_reveal_origin_current(&focus, origin_host, false, cx)).unwrap_or(false);
+                && root.utility_reveal_origin_current(&focus, origin_host, false, strict_gesture, cx)).unwrap_or(false);
             if current { let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                 if mount.is_current() && view.mounted(window.window_handle().window_id(), true)
                     && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) { apply(view, window, cx); cx.notify(); }
@@ -5310,6 +5329,17 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gesture_reveal_rejects_prompt_menu_or_replaced_source_native() {
+        use super::reveal_source_window_current as current;
+        assert!(current(true, false, false, true));
+        assert!(!current(true, true, false, true));
+        assert!(!current(true, false, true, true));
+        assert!(!current(true, false, false, false));
+        // Ordinary reveal retains its existing source policy.
+        assert!(current(false, true, true, false));
+    }
+
     #[test]
     fn clipboard_modify_size_respects_utility_preference_and_retained_geometry() {
         use multi_launcher::settings::{ClipboardModifyPluginSettings, PreferredWindowSize, UtilitySizePreference};

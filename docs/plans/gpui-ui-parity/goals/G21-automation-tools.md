@@ -162,3 +162,7 @@ Rank-zero Gesture Note Open pins the parent before projection and preserves acti
 ## Gesture Timer Start/Alarm Set
 
 Gesture Timer Start and Alarm Set use checked queued prompt dismissal. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-source-export-and-gesture-timer-startalarm-set)
+
+## Gesture Calendar Open
+
+Bare Gesture Calendar Open guards the prompt and shared lock. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#rendered-mermaid-export-and-gesture-calendar-open)

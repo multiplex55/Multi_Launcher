@@ -1,8 +1,9 @@
 use super::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use multi_launcher::diagram::{
-    DiagramExportFormat, DiagramSourceSnapshot, DiagramVisualExportOptions, DiagramVisualSnapshot, VisualColor, VisualScene,
-    prepare_diagram_export_destination, project_visual_scene, same_export_destination, visual_export_warning_summary,
+    DiagramExportFormat, DiagramImageSnapshot, DiagramRenderOutput, DiagramRenderedImageSnapshot, DiagramSession, DiagramSourceSnapshot,
+    DiagramVisualExportOptions, DiagramVisualSnapshot, SceneMetrics, VisualColor, VisualScene,
+    generic_preview_family, prepare_diagram_export_destination, project_visual_scene, same_export_destination, visual_export_warning_summary,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,7 +68,24 @@ enum Choice {
 
 enum ExportInput {
     Source(DiagramSourceSnapshot),
+    StructuredMermaid(DiagramImageSnapshot),
+    RenderedMermaid(DiagramRenderedImageSnapshot),
     Visual { scene: VisualScene, options: DiagramVisualExportOptions },
+}
+
+fn capture_mermaid_image(
+    session: &DiagramSession,
+    accepted_generic: impl FnOnce() -> Option<Arc<DiagramRenderOutput>>,
+) -> Result<ExportInput, String> {
+    if let Some(family) = generic_preview_family(session.draft()) {
+        let Some(output) = accepted_generic() else { return Err("The current Mermaid render is not ready for image export.".into()); };
+        if output.family != family {
+            return Err("The current Mermaid render does not match the active source family.".into());
+        }
+        return Ok(ExportInput::RenderedMermaid(DiagramRenderedImageSnapshot::capture(session.revision(), output)));
+    }
+    DiagramImageSnapshot::capture(session, SceneMetrics::default())
+        .map(ExportInput::StructuredMermaid).map_err(|error| error.to_string())
 }
 
 fn source_receipt_current(revision: u64, current_revision: u64, draft: &str, field: &str, composing: bool) -> bool {
@@ -102,10 +120,12 @@ impl DiagramStudio {
         let mount = self.mount.clone();
         let identity = self.identity.clone();
         if mermaid {
-            return controls.child(Button::new("diagram-export-mermaid-source").label("Export Mermaid source…")
+            let source_mount = mount.clone();
+            let source_identity = identity.clone();
+            controls = controls.child(Button::new("diagram-export-mermaid-source").label("Export Mermaid source…")
                 .disabled(locked || self.source.read(cx).has_active_composition())
                 .on_click(cx.listener(move |studio, _, window, cx| {
-                    if studio.mount.matches(&mount) && studio.identity == identity && !studio.busy() && !studio.pending()
+                    if studio.mount.matches(&source_mount) && studio.identity == source_identity && !studio.busy() && !studio.pending()
                         && !window.has_active_prompt() && !studio.source.read(cx).has_active_composition()
                         && studio.input_owner_current(window, cx) && studio.sync_source(cx)
                     {
@@ -115,7 +135,9 @@ impl DiagramStudio {
         }
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
         let owner = cx.weak_entity();
-        controls = controls.child(Button::new("diagram-visual-export").label("Export image").disabled(locked)
+        let menu_id = if mermaid { "diagram-rendered-mermaid-export" } else { "diagram-visual-export" };
+        controls = controls.child(Button::new(menu_id).label("Export image")
+            .disabled(locked || mermaid && self.source.read(cx).has_active_composition())
             .dropdown_menu(move |mut menu, _, _| {
                 let choices = [
                     ("Export SVG…", Choice::Export(DiagramExportFormat::Svg)),
@@ -129,6 +151,7 @@ impl DiagramStudio {
                     ("Charcoal background", Choice::Background(Some(VisualColor::rgba(34, 39, 46, 255)))),
                 ];
                 for (label, choice) in choices {
+                    if mermaid && matches!(choice, Choice::Background(_)) { continue; }
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let identity = identity.clone();
@@ -145,13 +168,17 @@ impl DiagramStudio {
                             let _ = owner.update(app, |studio, cx| {
                                 if !studio.mount.matches(&mount) || studio.identity != identity || studio.busy()
                                     || studio.pending() || !studio.input_owner_current(window, cx)
-                                    || studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) != revision
+                                    || window.has_active_prompt()
+                                    || !mermaid && studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) != revision
+                                    || mermaid && studio.source.read(cx).has_active_composition()
                                     || studio.visual.template_interaction_blocked()
                                 {
                                     return;
                                 }
                                 match choice {
-                                    Choice::Export(format) => studio.start_export(format, window, cx),
+                                    Choice::Export(format) => {
+                                        if !mermaid || studio.sync_source(cx) { studio.start_export(format, window, cx); }
+                                    }
                                     Choice::Scale(scale) => studio.visual_export.options.scale = scale,
                                     Choice::Background(color) => {
                                         studio.visual_export.options.background = color;
@@ -165,7 +192,7 @@ impl DiagramStudio {
                 }
                 menu
             }));
-        if !locked {
+        if !locked && !mermaid {
             controls = controls.child(ColorPicker::new(&self.visual_export.color)
                 .label("Custom background").accessibility_label("Custom image export background"));
         }
@@ -173,26 +200,41 @@ impl DiagramStudio {
     }
 
     fn start_export(&mut self, format: DiagramExportFormat, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_prompt()
-            || format == DiagramExportFormat::Mermaid && self.source.read(cx).has_active_composition()
+        if window.has_active_prompt() || self.source.read(cx).has_active_composition()
         {
             return;
         }
         let Some(native) = self.native else { return; };
         let Some(document) = self.document.as_ref() else { return; };
-        let (revision, input) = match format {
+        let (revision, input, expected_preview) = match format {
             DiagramExportFormat::Mermaid => {
                 let Some(session) = document.session() else { return; };
                 let snapshot = DiagramSourceSnapshot::capture(session);
-                (snapshot.revision(), ExportInput::Source(snapshot))
+                (snapshot.revision(), ExportInput::Source(snapshot), None)
+            }
+            DiagramExportFormat::Svg | DiagramExportFormat::Png if document.session().is_some() => {
+                let Some(session) = document.session() else { return; };
+                let revision = session.revision();
+                let Some(key) = self.mermaid_preview_key(revision) else { return; };
+                let input = match capture_mermaid_image(session, || self.preview.accepted_image(&key).flatten()) {
+                    Ok(input) => input,
+                    Err(error) => {
+                        self.message = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let generic = matches!(input, ExportInput::RenderedMermaid(_));
+                (revision, input, Some((key, generic)))
             }
             DiagramExportFormat::Svg | DiagramExportFormat::Png => {
                 let (Some(revision), Some(scene)) = (document.visual_revision(), document.visual_scene()) else { return; };
-                (revision, ExportInput::Visual { scene: scene.clone(), options: self.visual_export.options })
+                (revision, ExportInput::Visual { scene: scene.clone(), options: self.visual_export.options }, None)
             }
         };
         let Some(permit) = self.admission.admit() else { return; };
         let native_path = document.path().map(Path::to_path_buf);
+        let scale = self.visual_export.options.scale;
         let extension = format.extension();
         let format_name = match format {
             DiagramExportFormat::Mermaid => "Mermaid source",
@@ -222,6 +264,8 @@ impl DiagramStudio {
                 if !current() { return Ok(None); }
                 let staged = match input {
                     ExportInput::Source(snapshot) => destination.stage_source_if_current(snapshot, &current)?,
+                    ExportInput::StructuredMermaid(snapshot) => destination.stage_structured_mermaid_if_current(snapshot, format, scale, &current)?,
+                    ExportInput::RenderedMermaid(snapshot) => destination.stage_rendered_mermaid_if_current(snapshot, format, scale, &current)?,
                     ExportInput::Visual { scene, options } => {
                         let projection = project_visual_scene(&scene).map_err(|error| error.to_string())?;
                         if !current() { return Ok(None); }
@@ -243,9 +287,13 @@ impl DiagramStudio {
                         let source = studio.source.read(cx);
                         source_receipt_current(revision, session.revision(), session.draft(), source.value().as_str(), source.has_active_composition())
                     });
-                    let document_current = match format {
-                        DiagramExportFormat::Mermaid => source_current(),
-                        _ => studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == Some(revision),
+                    let document_current = if let Some((expected, generic)) = &expected_preview {
+                        source_current() && studio.mermaid_preview_key(revision).as_ref() == Some(expected)
+                            && (!*generic || studio.preview.accepted_image(expected).flatten().is_some())
+                    } else if format == DiagramExportFormat::Mermaid {
+                        source_current()
+                    } else {
+                        studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == Some(revision)
                     };
                     let current = studio.open && mount.is_current() && studio.mount.matches(&mount)
                         && studio.identity == identity && studio.native == Some(native)
@@ -289,7 +337,7 @@ fn publish_export(image: multi_launcher::diagram::StagedDiagramExport, format: &
 
 #[cfg(test)]
 mod tests {
-    use super::source_receipt_current;
+    use super::{DiagramSession, ExportInput, capture_mermaid_image, source_receipt_current};
 
     #[test]
     fn source_export_receipt_rejects_composition_stale_revision_and_different_bytes() {
@@ -297,5 +345,23 @@ mod tests {
         assert!(!source_receipt_current(4, 4, "図\r\n", "図\r\n", true));
         assert!(!source_receipt_current(4, 5, "図\r\n", "図\r\n", false));
         assert!(!source_receipt_current(4, 4, "図\r\n", "図\n", false));
+    }
+
+    #[test]
+    fn same_frame_structural_edit_captures_current_image_while_generic_waits() {
+        let mut session = DiagramSession::new();
+        session.replace_source("flowchart TD\n  A[\"Original\"] --> B").unwrap();
+        let initial = session.revision();
+        session.replace_source("flowchart TD\n  A[\"ExactCurrent\"] --> B").unwrap();
+        let captured = capture_mermaid_image(&session, || panic!("Structural capture does not wait on the renderer")).unwrap();
+        let ExportInput::StructuredMermaid(snapshot) = captured else { panic!("Expected structural snapshot") };
+        assert_ne!(snapshot.revision(), initial);
+        assert_eq!(snapshot.revision(), session.revision());
+        let svg = snapshot.encode_svg(1.).unwrap();
+        assert!(std::str::from_utf8(svg.bytes()).unwrap().contains("ExactCurrent"));
+        session.replace_source("flowchart TD\n  A[Unquoted] --> B").unwrap();
+        assert!(capture_mermaid_image(&session, || panic!("Invalid structural source must never use stale renderer output")).is_err());
+        session.replace_source("timeline\n  title RequiresRender\n  2025 : Start").unwrap();
+        assert!(matches!(capture_mermaid_image(&session, || None), Err(error) if error.contains("not ready")));
     }
 }

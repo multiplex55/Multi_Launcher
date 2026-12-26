@@ -1,5 +1,15 @@
 # Validation log
 
+## Rendered Mermaid export and Gesture Calendar Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::rendering) | test(diagram::persistence) | test(gesture_query) | test(calendar) | test(utility_host)'`
+
+Run `b21a7c6d-91f6-4d84-8254-133b5fbbb761` passed 409/410, exit 100, after a 9m48s build and 36.017s of tests. The fixture lacked stock-required quoted labels. The corrected fixture adds a negative invalid-source check. Run `2d14a185-b41c-4779-a3dd-8a4b6a7f45cb` passed 410/410, with 11926 skipped, exit 0. Build took 1m28s and tests took 35.679s. Logs `gpui-rendered-mermaid-gesture-calendar-verification.log` and `gpui-rendered-mermaid-gesture-calendar-reverification.log`.
+
+Export distinguishes structural and generic diagrams through the exact accepted renderer. Calendar Open guards prompt authority and uses try_lock. Native, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid source export and Gesture Timer Start/Alarm Set
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_export) | test(diagram::export) | test(diagram::persistence) | test(gesture_query) | test(timer_view) | test(timer_session) | test(external_launch) | test(clipboard_modify)'`
