@@ -1,5 +1,15 @@
 # Validation log
 
+## Calculation Pad dedicated native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(calculation_pad_host) | test(calculation_pad_recovery) | test(utility_host)'`
+
+Elevated run `0fa96a35-bbc5-46d3-9b5d-02a9eb10df9d` passed 18/18, with 2804 skipped, exit 0. Build took 3m39s and tests took 1.069s. Log `gpui-calculation-pad-native-size-reset-verification.log`.
+
+Reset binds the exact current host with separate editor and observer mounts. Factory size is 1080 × 760 with minimum 500 × 380. Editor, recovery and focus are retained. PID28184 still holds the stable executable. Native, visual and formal acceptance and other native owners remain pending.
+
+
+
 ## Settings and XML dedicated native reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(settings_host) | test(xml_host) | test(xml_utility) | test(utility_host) | test(docked_utility_sizes)'`

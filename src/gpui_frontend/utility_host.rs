@@ -233,6 +233,7 @@ struct HostedResetOwner {
 pub(super) enum DedicatedResetHost {
     Settings,
     Xml,
+    CalculationPad,
 }
 
 impl DedicatedResetHost {
@@ -240,6 +241,30 @@ impl DedicatedResetHost {
         match self {
             Self::Settings => settings_host::UTILITY_KEY,
             Self::Xml => "xml-toolkit",
+            Self::CalculationPad => "calculation-pad",
+        }
+    }
+}
+
+struct DedicatedResetOwner {
+    geometry: HostedResetOwner,
+    calculation_pad: Option<calculation_pad_host::HostReceipt>,
+}
+
+impl DedicatedResetOwner {
+    fn matches_current(&self, current: &Self) -> bool {
+        if !self.geometry.mount.is_current()
+            || !self.geometry.mount.matches(&current.geometry.mount)
+            || self.geometry.window.window_id() != current.geometry.window.window_id()
+            || self.geometry.native != current.geometry.native
+        { return false; }
+        match (&self.calculation_pad, &current.calculation_pad) {
+            (Some(issued), Some(current_host)) => calculation_pad_host::reset_receipts_current(
+                &self.geometry.mount, &current.geometry.mount, issued, current_host,
+                current.geometry.window.window_id(),
+            ),
+            (None, None) => true,
+            _ => false,
         }
     }
 }
@@ -3525,6 +3550,10 @@ impl RootWindow {
                 self.schedule_dedicated_native_reset(DedicatedResetHost::Xml, revision, cx);
                 return;
             }
+            "calculation-pad" => {
+                self.schedule_dedicated_native_reset(DedicatedResetHost::CalculationPad, revision, cx);
+                return;
+            }
             _ => {}
         }
         // Each route uses the same type that opened the shell. Hosts with
@@ -3562,7 +3591,7 @@ impl RootWindow {
         }
     }
 
-    fn dedicated_reset_owner(&self, kind: DedicatedResetHost, cx: &App) -> Option<HostedResetOwner> {
+    fn dedicated_reset_owner(&self, kind: DedicatedResetHost, cx: &App) -> Option<DedicatedResetOwner> {
         if self.restart_admission.is_fenced() { return None; }
         match kind {
             DedicatedResetHost::Settings => {
@@ -3573,7 +3602,10 @@ impl RootWindow {
                     || !receipt.is_current(&self.settings_editor)
                     || !self.settings_host.native_host_current(&receipt, host.window.window_id())
                 { return None; }
-                Some(HostedResetOwner { mount: receipt.mount().clone(), window: host.window, native: host.native })
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner { mount: receipt.mount().clone(), window: host.window, native: host.native },
+                    calculation_pad: None,
+                })
             }
             DedicatedResetHost::Xml => {
                 let view = self.xml_view.as_ref()?.read(cx);
@@ -3582,7 +3614,25 @@ impl RootWindow {
                 if !view.open || !view.popout || view.rehosting || view.admission.is_fenced()
                     || !mount.is_current() || !view.is_mounted_in(popup.window.window_id(), true)
                 { return None; }
-                Some(HostedResetOwner { mount, window: popup.window, native: popup.native? })
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner { mount, window: popup.window, native: popup.native? },
+                    calculation_pad: None,
+                })
+            }
+            DedicatedResetHost::CalculationPad => {
+                let host = self.calculation_pad_native_host.get()?;
+                let view = self.calculation_pad_view.as_ref()?.read(cx);
+                let receipt = view.native_host_receipt()?;
+                let geometry = host.geometry.as_ref()?;
+                if !view.open || view.presentation() != calculation_pad_host::Presentation::Popout
+                    || view.transition_pending() || !host.current(&receipt, host.window.window_id())
+                    || view.host_window().window_id() != host.window.window_id()
+                    || view.native_window() != Some(host.native) || !geometry.receipt.is_current()
+                { return None; }
+                Some(DedicatedResetOwner {
+                    geometry: HostedResetOwner { mount: geometry.receipt.clone(), window: host.window, native: host.native },
+                    calculation_pad: Some(receipt),
+                })
             }
         }
     }
@@ -3591,17 +3641,16 @@ impl RootWindow {
         match kind {
             DedicatedResetHost::Settings => self.settings_host.native_host_mut()?.geometry.as_mut(),
             DedicatedResetHost::Xml => self.xml_popup.as_mut()?.geometry.as_mut(),
+            DedicatedResetHost::CalculationPad => self.calculation_pad_native_host.get_mut()?.geometry.as_mut(),
         }
     }
 
     fn prepare_dedicated_native_reset(
         &mut self, kind: DedicatedResetHost, key: UtilityToolKey, revision: UtilitySizeRevision,
-        owner: &HostedResetOwner, cx: &mut Context<Self>,
+        owner: &DedicatedResetOwner, cx: &mut Context<Self>,
     ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression, (f32, f32), (f32, f32))> {
         let current = self.dedicated_reset_owner(kind, cx)?;
-        if !owner.mount.is_current() || !owner.mount.matches(&current.mount)
-            || owner.window.window_id() != current.window.window_id() || owner.native != current.native
-        { return None; }
+        if !owner.matches_current(&current) { return None; }
         let (client, minimum) = match kind {
             DedicatedResetHost::Settings => (
                 self.settings_host.native_reset_host()?.factory_size(),
@@ -3611,20 +3660,24 @@ impl RootWindow {
                 (xml_utility::DEFAULT_SIZE.width, xml_utility::DEFAULT_SIZE.height),
                 (xml_utility::MIN_SIZE.width, xml_utility::MIN_SIZE.height),
             ),
+            DedicatedResetHost::CalculationPad => (
+                calculation_pad_host::NATIVE_DEFAULT_SIZE, calculation_pad_host::NATIVE_MINIMUM_SIZE,
+            ),
         };
-        let target = checked_geometry_target(owner.native)?;
+        let target = checked_geometry_target(owner.geometry.native)?;
         let geometry = self.dedicated_reset_geometry_mut(kind)?;
-        if geometry.key != key || !geometry.receipt.matches(&owner.mount)
+        if geometry.key != key || !geometry.receipt.matches(&owner.geometry.mount)
             || !geometry._binding.is_live() || geometry._binding.window_handle() != Some(target.hwnd)
         { return None; }
-        if !owner.window.update(cx, |_, window, _| {
-            checked_native_window(window).ok().flatten() == Some(owner.native)
+        if !owner.geometry.window.update(cx, |_, window, _| {
+            checked_native_window(window).ok().flatten() == Some(owner.geometry.native)
         }).unwrap_or(false) { return None; }
         let geometry = self.dedicated_reset_geometry_mut(kind)?;
         if geometry.pending_reset == Some(revision) { geometry.pending_reset = None; }
         match kind {
             DedicatedResetHost::Settings => self.drain_settings_native_geometry(cx, false),
             DedicatedResetHost::Xml => self.drain_xml_native_geometry(cx, false),
+            DedicatedResetHost::CalculationPad => self.drain_calculation_pad_native_geometry(cx, false),
         }
         let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = store.is_current_accepted_native_reset(key, revision);
@@ -3651,10 +3704,7 @@ impl RootWindow {
             );
             drop(suppression);
             let _ = root.update(cx, |root, cx| {
-                if root.dedicated_reset_owner(kind, cx).is_none_or(|current| {
-                    !owner.mount.matches(&current.mount) || owner.window.window_id() != current.window.window_id()
-                        || owner.native != current.native
-                }) { return; }
+                if root.dedicated_reset_owner(kind, cx).is_none_or(|current| !owner.matches_current(&current)) { return; }
                 if let Err(error) = result {
                     match kind {
                         DedicatedResetHost::Settings => {
@@ -3664,6 +3714,13 @@ impl RootWindow {
                         DedicatedResetHost::Xml => root.set_xml_size_error(
                             Some(format!("Could not reset XML Toolkit window size: {error}")), cx,
                         ),
+                        DedicatedResetHost::CalculationPad => {
+                            if let Some(view) = root.calculation_pad_view.clone() {
+                                view.update(cx, |view, cx| view.report_host_message(
+                                    format!("Could not reset Calculation Pad window size: {error}"), cx,
+                                ));
+                            }
+                        }
                     }
                 }
             });

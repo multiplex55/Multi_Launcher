@@ -1,6 +1,9 @@
 //! Checked native presentation for the retained Calculation Pad workspace.
 use super::*;
 
+pub(super) const NATIVE_DEFAULT_SIZE: (f32, f32) = (1080.0, 760.0);
+pub(super) const NATIVE_MINIMUM_SIZE: (f32, f32) = (500.0, 380.0);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Presentation {
     Attached,
@@ -77,6 +80,20 @@ pub(super) fn host_receipt_matches_exact(issued: &HostReceipt, current: &HostRec
         && issued.transition == current.transition
         && issued.presentation == current.presentation
         && issued.window == current.window
+}
+
+/// The observer has its own mount owner. Check it independently from the
+/// editor's native host receipt when a reset is resumed.
+pub(super) fn reset_receipts_current(
+    issued_geometry: &utility_mount::MountReceipt,
+    current_geometry: &utility_mount::MountReceipt,
+    issued_host: &HostReceipt,
+    current_host: &HostReceipt,
+    window: WindowId,
+) -> bool {
+    issued_geometry.is_current()
+        && issued_geometry.matches(current_geometry)
+        && host_receipt_current(issued_host, current_host, window)
 }
 
 pub(super) fn lost_host_waits_for_settlement(
@@ -642,10 +659,7 @@ impl RootWindow {
                     );
                     return;
                 }
-                let window_size = PreferredWindowSize {
-                    width: 1080.0,
-                    height: 760.0,
-                };
+                let window_size = NATIVE_DEFAULT_SIZE;
                 let title = "Calculation Pad";
                 let gesture_guard = editor.read(cx).gesture_worker_guard();
                 cx.spawn(async move |_, cx| {
@@ -659,8 +673,8 @@ impl RootWindow {
                     let root_for_build = root.clone();
                     let receipt_for_build = receipt.clone();
                     let options = cx.update(|app| WindowOptions {
-                        window_bounds: Some(WindowBounds::centered(size(px(window_size.width), px(window_size.height)), app)),
-                        window_min_size: Some(size(px(500.0), px(380.0))),
+                        window_bounds: Some(WindowBounds::centered(size(px(window_size.0), px(window_size.1)), app)),
+                        window_min_size: Some(size(px(NATIVE_MINIMUM_SIZE.0), px(NATIVE_MINIMUM_SIZE.1))),
                         titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
                         show: false,
                         focus: false,
@@ -759,7 +773,8 @@ impl RootWindow {
                         && current_foreground_identity() == Some(receipt.source_native.identity)
                         && !admission.is_fenced();
                     let restored = source_current && checked_geometry_target(candidate_native)
-                        .is_some_and(|target| restore_native_window_geometry(target, geometry, (500, 380), 1.0).is_ok());
+                        .is_some_and(|target| restore_native_window_geometry(target, geometry,
+                            (NATIVE_MINIMUM_SIZE.0 as i32, NATIVE_MINIMUM_SIZE.1 as i32), 1.0).is_ok());
                     let activated = restored
                         && set_native_window_visible(candidate_native, true).is_ok()
                         && current_foreground_identity() == Some(receipt.source_native.identity)
@@ -1095,55 +1110,46 @@ impl RootWindow {
         cx: &mut Context<Self>,
         detach: bool,
     ) {
-        let (receipt, sample) =
-            self.calculation_pad_native_host
-                .get()
-                .map_or((None, None), |host| {
-                    (
-                        Some(host.receipt.clone()),
-                        host.geometry
-                            .as_ref()
-                            .and_then(utility_host::ShellGeometry::take),
-                    )
-                });
-        if detach {
-            if let Some(host) = self.calculation_pad_native_host.get_mut() {
-                host.geometry.take();
+        let Some(host) = self.calculation_pad_native_host.get_mut() else { return; };
+        let receipt = host.receipt.clone();
+        let native = host.native;
+        let sample = host.geometry.as_ref().and_then(utility_host::ShellGeometry::take);
+        let pending_reset = if detach { None } else {
+            host.geometry.as_mut().and_then(utility_host::ShellGeometry::take_ready_reset)
+        };
+        if detach { drop(host.geometry.take()); }
+        if let Some((sample, factory)) = sample {
+            let mut store = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = if store.native_reset_size_is_current(self.calculation_pad_tool_key) {
+                utility_host::reset_factory_outer_size(native, NATIVE_DEFAULT_SIZE)
+            } else {
+                store.effective_native_geometry(self.calculation_pad_tool_key).is_none().then_some(factory).flatten()
+            };
+            let result = store.observe_native_geometry(self.calculation_pad_tool_key, sample, factory);
+            drop(store);
+            match result {
+                Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+                Err(error) => {
+                    if let Some(view) = self.calculation_pad_view.clone() {
+                        let message =
+                            format!("Could not save Calculation Pad window geometry: {error}");
+                        view.update(cx, |view, cx| {
+                            if view.native_host_receipt().is_some_and(|host| {
+                                host_receipt_current(&receipt, &host, receipt.window)
+                            }) {
+                                view.report_host_message(message, cx);
+                            }
+                        });
+                    }
+                }
+                _ => {}
             }
         }
-        let Some((sample, factory)) = sample else {
-            return;
-        };
-        let mut store = self
-            .utility_size_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory = store
-            .effective_native_geometry(self.calculation_pad_tool_key)
-            .is_none()
-            .then_some(factory)
-            .flatten();
-        let result = store.observe_native_geometry(self.calculation_pad_tool_key, sample, factory);
-        drop(store);
-        match result {
-            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
-            Err(error) => {
-                if let Some(view) = self.calculation_pad_view.clone() {
-                    let message =
-                        format!("Could not save Calculation Pad window geometry: {error}");
-                    let current = receipt.as_ref();
-                    view.update(cx, |view, cx| {
-                        if current.is_some_and(|receipt| {
-                            view.native_host_receipt().is_some_and(|host| {
-                                host_receipt_current(receipt, &host, receipt.window)
-                            })
-                        }) {
-                            view.report_host_message(message, cx);
-                        }
-                    });
-                }
-            }
-            _ => {}
+        if let Some(revision) = pending_reset {
+            self.schedule_dedicated_native_reset(utility_host::DedicatedResetHost::CalculationPad, revision, cx);
         }
     }
 }
@@ -1153,7 +1159,7 @@ mod tests {
     use super::{
         FocusTarget, HostReceipt, Presentation, TransitionReceipt, host_receipt_current,
         lost_host_recovery_current, lost_host_waits_for_settlement,
-        positive_dock_ack_current, transition_receipt_current,
+        positive_dock_ack_current, reset_receipts_current, transition_receipt_current,
     };
     use crate::gpui_frontend::{floating_workspace::MountIdentity, utility_mount::MountOwner};
     use gpui_kit::WindowId;
@@ -1167,6 +1173,24 @@ mod tests {
                 thread_id: 3,
             },
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_reset_checks_geometry_and_editor_mounts_independently() {
+        let geometry_owner = MountOwner::default();
+        let editor_owner = MountOwner::default();
+        let geometry = geometry_owner.attach();
+        let editor = editor_owner.attach();
+        assert!(!geometry.matches(&editor));
+        let window = WindowId::from(11);
+        let host = HostReceipt { mount: editor.clone(), transition: 4, presentation: 2, window };
+        assert!(reset_receipts_current(&geometry, &geometry, &host, &host, window));
+        let replacement_geometry = geometry_owner.attach();
+        assert!(!reset_receipts_current(&geometry, &replacement_geometry, &host, &host, window));
+        let host = HostReceipt { mount: editor_owner.attach(), ..host };
+        let replaced_host = HostReceipt { mount: editor_owner.attach(), ..host.clone() };
+        assert!(!reset_receipts_current(&replacement_geometry, &replacement_geometry, &host, &replaced_host, window));
+        assert!(!reset_receipts_current(&replacement_geometry, &replacement_geometry, &replaced_host, &replaced_host, WindowId::from(12)));
     }
 
     #[test]

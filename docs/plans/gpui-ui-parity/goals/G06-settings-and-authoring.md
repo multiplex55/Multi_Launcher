@@ -199,3 +199,7 @@ Clipboard Modify and Calendar Event Editor/Details use shared native reset routi
 ## Settings and XML dedicated native reset
 
 Settings and XML reset bind the exact current shell and XML owner. Settings uses creation-time factory height, retains its draft, avoids activation and handles pending drag. Other native owners remain pending. Focused verification passed 37/37. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#settings-and-xml-dedicated-native-reset)
+
+## Calculation Pad dedicated native reset
+
+Calculation Pad reset binds the exact current host with separate editor and observer mounts. Factory size is 1080 × 760 with minimum 500 × 380. Reset retains editor, recovery and focus. Focused verification passed 18/18. Native, visual and formal acceptance and other native owners remain pending. [Verification](../VALIDATION_LOG.md#calculation-pad-dedicated-native-reset)
