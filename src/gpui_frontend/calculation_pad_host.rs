@@ -304,6 +304,7 @@ impl RootWindow {
         self.calculation_pad_view.as_ref().is_some_and(|current| {
             current.entity_id() == editor.entity_id()
                 && current.read(cx).transition_matches(receipt)
+                && current.read(cx).gesture_open_current(self, cx)
         }) && match receipt.source_mode {
             Presentation::Attached => {
                 self.root_window
@@ -378,11 +379,14 @@ impl RootWindow {
         source_window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let modal = source_window.has_active_dialog(cx);
+        let gesture_current = editor.read(cx).gesture_source_current(self, source_window, cx, modal);
         if !self
             .calculation_pad_view
             .as_ref()
             .is_some_and(|view| view.entity_id() == editor.entity_id())
             || !self.calculation_pad_transition_source_current(&editor, &receipt, cx)
+            || !gesture_current
             || source_window.window_handle().window_id() != receipt.source_window
             || source_window.has_active_dialog(cx)
             || !source_window.is_window_active()
@@ -643,6 +647,7 @@ impl RootWindow {
                     height: 760.0,
                 };
                 let title = "Calculation Pad";
+                let gesture_guard = editor.read(cx).gesture_worker_guard();
                 cx.spawn(async move |_, cx| {
                     let _operation = operation;
                     let geometry = root.update(cx, |root, _| {
@@ -738,7 +743,15 @@ impl RootWindow {
                         return;
                     }
                     let source_current = root.update(cx, |root, cx| {
+                        let gesture_current = gesture_guard.as_ref().is_none_or(|(gesture, lease)| {
+                            gesture.worker_current(&root.root_visibility) && lease.load(Ordering::Acquire)
+                                && root_window.update(cx, |_, window, app| {
+                                    let modal = window.has_active_dialog(app);
+                                    editor_for_task.read(app).gesture_source_current(root, window, app, modal)
+                                }).unwrap_or(false)
+                        });
                         root.calculation_pad_transition_source_current(&editor_for_task, &receipt, cx)
+                            && gesture_current
                             && root.root_window.is_some_and(|root| root.window_id() == receipt.source_window)
                             && root.native_window == Some(receipt.source_native)
                     }).unwrap_or(false)
@@ -757,6 +770,8 @@ impl RootWindow {
                             Some(receipt.source_native.identity),
                             &|| {
                                 transition_guard.load(Ordering::Acquire) == receipt.transition
+                                    && gesture_guard.as_ref().is_none_or(|(gesture, lease)|
+                                        lease.load(Ordering::Acquire) && gesture.worker_current(&visibility))
                                     && visibility.request_revision.load(Ordering::Acquire) == receipt.source_visibility_revision
                                     && current_foreground_identity() == Some(receipt.source_native.identity)
                                     && native_window_is_valid(receipt.source_native)
@@ -784,6 +799,8 @@ impl RootWindow {
                     let liveness = Arc::new(AtomicBool::new(true));
                     let committed = root.update(cx, |root, cx| {
                         let source_current = root.calculation_pad_transition_owner_current(&editor_for_task, &receipt, cx)
+                            && editor_for_task.read(cx).gesture_open_current(root, cx)
+                            && gesture_guard.as_ref().is_none_or(|(gesture, _)| gesture.worker_current(&visibility))
                             && root.root_window.is_some_and(|root| root.window_id() == receipt.source_window)
                             && root.native_window == Some(receipt.source_native)
                             && visibility.request_revision.load(Ordering::Acquire) == receipt.source_visibility_revision
@@ -874,8 +891,16 @@ impl RootWindow {
                         Ok(committed_receipt)
                     }).ok().and_then(Result::ok);
                     if let Some(host_receipt) = committed {
+                        let gesture_settled = gesture_guard.as_ref().is_none_or(|(gesture, _)| {
+                            root.update(cx, |root, cx| gesture.current(root, cx)
+                                && root.calculation_pad_native_host_is_current(&host_receipt, candidate_window.window_id(), candidate_native)
+                                && current_foreground_identity() == Some(candidate_native.identity)).unwrap_or(false)
+                        });
                         let _ = update_kit_window_content(candidate_window, &editor_for_task, cx, |view, window, cx| {
-                            if window.window_handle().window_id() == candidate_window.window_id() {
+                            if window.window_handle().window_id() == candidate_window.window_id()
+                                && (gesture_guard.is_none() || gesture_settled && window.is_window_active()
+                                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && !context_stack_has_primary(&window.context_stack(), "PopupMenu")) {
                                 view.finish_popout_mount(&host_receipt, focus, window, cx);
                             }
                         });

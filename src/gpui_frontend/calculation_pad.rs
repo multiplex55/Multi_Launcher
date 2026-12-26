@@ -98,6 +98,15 @@ struct HostAuthorityReceipt {
     host_epoch_guard: Arc<AtomicU64>,
 }
 
+struct GesturePadOpen {
+    receipt: gesture_query::GestureCalculationPadReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    owner: EntityId,
+    mount: utility_mount::MountReceipt,
+}
+
 impl HostAuthorityReceipt {
     fn worker_current(&self, visibility: &RootVisibility, admission: &RestartAdmission) -> bool {
         if !self.mount.is_current()
@@ -1102,6 +1111,44 @@ pub(super) fn current_provider(
         .any(|(name, row)| name == "calculator" && row == *action)
 }
 
+fn gesture_calculation_pad_row_current(
+    results: &LauncherSearchResults, query: &str, row: &LauncherSearchResult, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let (_, filters) = multi_launcher::common::query::split_action_filters(query);
+    results.resolve_result(generation, 0, query).is_some_and(|first| first == *row
+        && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "calculator")
+        && current_provider(query, &first.action, enabled, caps)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&first.action), &filters))
+}
+
+fn gesture_pad_mount_current(issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
+    issued.is_current() && issued.matches(current)
+}
+
+fn observe_gesture_pad_dock(
+    receipt: gesture_query::GestureCalculationPadReceipt, root: WeakEntity<RootWindow>,
+    view: Entity<CalculationPadView>, mount: floating_workspace::MountIdentity, native: NativeWindow,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, app| {
+        let modal = window.has_active_dialog(app);
+        let Some(root) = root.upgrade() else { return; };
+        let root = root.read(app);
+        if !receipt.current(root, app) || !window.is_window_active() || modal
+            || window.has_active_prompt() || checked_native_window(window).ok().flatten() != Some(native)
+            || current_foreground_identity() != Some(native.identity)
+            || !root.calculation_pad_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+            || !root.floating_workspace.is_mounted(floating_workspace::CALCULATION_PAD_WINDOW, mount)
+            || !view.read(app).floating_mount_is_current(mount) { return; }
+        if root.floating_workspace.focused_window() != Some(floating_workspace::CALCULATION_PAD_WINDOW)
+            || !view.read(app).owns_floating_focus(window, app) {
+            tracing::debug!("Gesture Calculation Pad dock focus did not settle");
+        }
+    });
+}
+
 pub(super) struct CalculationPadView {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -1120,6 +1167,7 @@ pub(super) struct CalculationPadView {
     admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    gesture_open: Option<GesturePadOpen>,
     editor: Entity<TextareaState>,
     source_colors: SourceSyntaxColors,
     floating_body_scroll: ScrollHandle,
@@ -1428,6 +1476,7 @@ impl CalculationPadView {
             admission,
             owner,
             mount,
+            gesture_open: None,
             editor,
             source_colors,
             floating_body_scroll: ScrollHandle::new(),
@@ -1691,6 +1740,13 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reopen_attached_with_focus(host, native, true, window, cx);
+    }
+
+    fn reopen_attached_with_focus(
+        &mut self, host: AnyWindowHandle, native: Option<NativeWindow>, focus: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if self.open {
             return;
         }
@@ -1719,8 +1775,65 @@ impl CalculationPadView {
             }
             self.set_editor_from_session(window, cx);
         }
-        self.editor.focus_handle(cx).focus(window, cx);
+        if focus { self.editor.focus_handle(cx).focus(window, cx); }
         cx.notify();
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| {
+            gesture_pad_mount_current(&open.mount, &self.mount)
+                && root.calculation_pad_view.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+                && open.receipt.current(root, cx)
+        })
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && open.focus_lease.load(Ordering::Acquire) && root.root_window.is_some_and(|host| host.window_id() == open.source.host.window_id())
+                && window.window_handle().window_id() == open.source.host.window_id()
+                && root.native_window == Some(open.source.native)
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && json_utility::native_host_current(&root.root_visibility, open.source.revision, Some(open.source.native), false)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn gesture_worker_guard(&self) -> Option<(gesture_query::GestureCalculationPadReceipt, Arc<AtomicBool>)> {
+        self.gesture_open.as_ref().map(|open| (open.receipt.clone(), Arc::clone(&open.focus_lease)))
+    }
+
+    pub(super) fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) || self.transition_pending
+            || self.presentation != calculation_pad_host::Presentation::Attached { return; }
+        let mount = self.floating_mount_identity();
+        self.open = false;
+        self.owner.retire();
+        self.host_epoch_guard.fetch_add(1, Ordering::AcqRel);
+        let root = self.root.clone();
+        let owner = open.owner;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.calculation_pad_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+                    && root.floating_workspace.is_mounted(floating_workspace::CALCULATION_PAD_WINDOW, mount) {
+                    root.floating_workspace.unmount(floating_workspace::CALCULATION_PAD_WINDOW);
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn finish_gesture_attached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.gesture_open.take() {
+            self.focus_content(window, cx);
+            observe_gesture_pad_dock(open.receipt, self.root.clone(), cx.entity().clone(),
+                self.floating_mount_identity(), open.source.native, window);
+            cx.notify();
+        }
     }
 
     pub(super) fn preferred_size(&self) -> PreferredWindowSize {
@@ -2151,6 +2264,7 @@ impl CalculationPadView {
         self.pending_presentation = None;
         self.transition_guard.fetch_add(1, Ordering::AcqRel);
         self.message = Some(message.into());
+        self.rollback_gesture_open(cx);
         cx.notify();
     }
 
@@ -2404,6 +2518,7 @@ impl CalculationPadView {
             .then_some(host_receipt.clone());
         self.native_host_liveness = host_liveness.map(|live| (host_receipt.clone(), live));
         self.host_epoch_guard.fetch_add(1, Ordering::AcqRel);
+        self.gesture_open = None;
         self.message = (!prepared.transfer_state).then(|| {
             "Calculation Pad recovered its document, but transient text history, selection, or input scroll could not be transferred.".to_owned()
         });
@@ -6766,6 +6881,152 @@ impl Render for CalculationPadView {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_calculation_pad_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "calculator")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_calculation_pad_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_calculation_pad(&mut self, receipt: gesture_query::GestureCalculationPadReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let host = window.window_handle();
+        let source = utility_host::ColdUtilityOrigin { host, native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        if !receipt.current(self, cx) || self.root_window.is_none_or(|root| root.window_id() != host.window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility, source.revision, Some(native), false) { return; }
+        let existing = self.calculation_pad_view.clone();
+        if let Some(view) = &existing {
+            let pad = view.read(cx);
+            if pad.transition_pending || pad.gesture_open.is_some() { return; }
+            if pad.open && pad.presentation == calculation_pad_host::Presentation::Popout {
+                let Some(host_receipt) = pad.native_host_receipt() else { return; };
+                let Some(target) = self.calculation_pad_native_host.current(&host_receipt, host_receipt.window)
+                    .map(|host| (host.window, host.native)) else { return; };
+                let view = view.clone();
+                let Some(permit) = self.restart_admission.admit() else { return; };
+                if self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+                    receipt.claim_admitted(&self.root_visibility))).flatten() != Some(true) { return; }
+                let lease = Arc::new(AtomicBool::new(true));
+                let blur = Arc::clone(&lease);
+                let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+                let root = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let _permit = permit;
+                    let _focus_guard = focus_guard;
+                    let (target_window, target_native) = target;
+                    let source_current = |root: &RootWindow, cx: &mut Context<RootWindow>| {
+                        receipt.current(root, cx) && lease.load(Ordering::Acquire)
+                            && root.calculation_pad_native_host_is_current(&host_receipt, host_receipt.window, target_native)
+                            && root.calculation_pad_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                            && source.host.update(cx, |_, window, app| {
+                                let modal = window.has_active_dialog(app);
+                                !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                                    && window.is_window_active() && source.focus.is_focused(window)
+                                    && checked_native_window(window).ok().flatten() == Some(native)
+                                    && current_foreground_identity() == Some(native.identity)
+                                    && root.external_owner_is_current(Some(&source.focus), window, app)
+                            }).unwrap_or(false)
+                    };
+                    let before = root.update(cx, |root, cx| source_current(root, cx)).unwrap_or(false);
+                    let target_clear = update_kit_window_content(target_window, &view, cx, |pad, window, cx| {
+                        let contexts = window.context_stack();
+                        !window.has_active_dialog(cx) && !window.has_active_prompt()
+                            && !context_stack_has_primary(&contexts, "PopupMenu")
+                            && !context_stack_has_primary(&contexts, "Dialog")
+                            && !context_stack_has_primary(&contexts, "AlertDialog")
+                            && checked_native_window(window).ok().flatten() == Some(target_native)
+                            && pad.native_host_receipt().is_some_and(|live| calculation_pad_host::host_receipt_matches_exact(&host_receipt, &live))
+                    }).unwrap_or(false);
+                    if !before || !target_clear || set_native_window_visible(target_native, true).is_err()
+                        || !root.update(cx, |root, cx| source_current(root, cx)).unwrap_or(false) { return; }
+                    let visibility = cx.update(|app| root.upgrade().map(|root| root.read(app).root_visibility.clone()));
+                    let Some(visibility) = visibility else { return; };
+                    let guard = Arc::new(AtomicU64::new(1));
+                    if !activate_for_secondary_window_if(&guard, 1, target_native, Some(native.identity), &||
+                        lease.load(Ordering::Acquire) && receipt.worker_current(&visibility)
+                            && current_foreground_identity() == Some(native.identity) && native_window_is_valid(target_native)) { return; }
+                    let settled = root.update(cx, |root, cx| receipt.current(root, cx)
+                        && root.calculation_pad_native_host_is_current(&host_receipt, host_receipt.window, target_native)
+                        && root.calculation_pad_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())).unwrap_or(false);
+                    if !settled || current_foreground_identity() != Some(target_native.identity) { return; }
+                    let _ = update_kit_window_content(target_window, &view, cx, |pad, window, cx| {
+                        let contexts = window.context_stack();
+                        let clear = window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                            && !context_stack_has_primary(&contexts, "PopupMenu")
+                            && !context_stack_has_primary(&contexts, "Dialog")
+                            && !context_stack_has_primary(&contexts, "AlertDialog")
+                            && current_foreground_identity() == Some(target_native.identity)
+                            && checked_native_window(window).ok().flatten() == Some(target_native)
+                            && pad.open && !pad.transition_pending && pad.presentation == calculation_pad_host::Presentation::Popout
+                            && pad.host.window_id() == target_window.window_id() && pad.native == Some(target_native)
+                            && pad.native_host_receipt().is_some_and(|live| calculation_pad_host::host_receipt_matches_exact(&host_receipt, &live));
+                        if clear && !pad.owns_floating_focus(window, cx) {
+                            pad.focus_content(window, cx);
+                        }
+                    });
+                }).detach();
+                return;
+            }
+            if pad.open && (pad.presentation != calculation_pad_host::Presentation::Attached || pad.host.window_id() != host.window_id()
+                || pad.native != Some(native) || !pad.mount.is_current()
+                || !self.floating_workspace.is_mounted(floating_workspace::CALCULATION_PAD_WINDOW, pad.floating_mount_identity())) { return; }
+        }
+        let was_open = existing.as_ref().is_some_and(|view| view.read(cx).open);
+        if !was_open && (self.calculation_pad_native_host.get().is_some() || !self.calculation_pad_retiring_windows.is_empty()
+            || self.floating_workspace.mounted_identity(floating_workspace::CALCULATION_PAD_WINDOW).is_some()) { return; }
+        let Some(_permit) = self.restart_admission.admit() else { return; };
+        if self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
+            receipt.claim_admitted(&self.root_visibility))).flatten() != Some(true) { return; }
+        if was_open {
+            self.open_calculation_pad(window, cx);
+            if let Some(view) = existing {
+                let mount = view.read(cx).floating_mount_identity();
+                observe_gesture_pad_dock(receipt, cx.entity().downgrade(), view, mount, native, window);
+            }
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = Arc::clone(&lease);
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let view = existing.unwrap_or_else(|| {
+            let root = cx.entity().downgrade();
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let data = self.app_data_root.clone();
+            let view = cx.new(|cx| CalculationPadView::new(window, cx, root, Some(native), visibility, admission, data));
+            self.calculation_pad_view = Some(view.clone());
+            view
+        });
+        let owner = view.entity_id();
+        let mount = view.update(cx, |pad, cx| {
+            if !pad.open { pad.reopen_attached_with_focus(host, Some(native), false, window, cx); }
+            pad.gesture_open = Some(GesturePadOpen { receipt, source: source.clone(), focus_lease: lease,
+                _focus_guard: focus_guard, owner, mount: pad.mount.clone() });
+            pad.floating_mount_identity()
+        });
+        self.floating_workspace.mount(floating_workspace::CALCULATION_PAD_WINDOW, mount);
+        let restore_popout = self.utility_presentations.preference(self.calculation_pad_tool_key)
+            == Some(multi_launcher::settings::RememberedPresentation::Popout);
+        window.defer(cx, move |window, app| {
+            let _ = view.update(app, |pad, cx| {
+                let modal = window.has_active_dialog(cx);
+                if pad.root.upgrade().is_some_and(|root| pad.gesture_source_current(root.read(cx), window, cx, modal)) {
+                    pad.begin_recovery_explicit_open(restore_popout, window, cx);
+                } else { pad.rollback_gesture_open(cx); }
+            });
+        });
+        cx.notify();
+    }
+
     pub(super) fn open_calculation_pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let created = self.calculation_pad_view.is_none();
         let view = if let Some(view) = &self.calculation_pad_view {
@@ -7146,6 +7407,57 @@ mod tests {
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
     use std::sync::{Arc, atomic::AtomicU64};
+
+    #[::core::prelude::v1::test]
+    fn gesture_pad_requires_exact_published_opener_and_effective_filters() {
+        use super::{gesture_calculation_pad_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use std::collections::HashMap;
+        let action = multi_launcher::plugins_builtin::CalculatorPlugin::default().search("calc pad").remove(0);
+        let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("calculator".into()),
+            display_label: None, hide_description: false };
+        for query in ["calc pad", "  CaLc PaD  ", "kind:calc calc pad"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 4;
+            results.actions.push(row.clone());
+            assert!(gesture_calculation_pad_row_current(&results, query, &row, 4, None, None));
+            assert!(!gesture_calculation_pad_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_calculation_pad_row_current(&results, query, &row, 4, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("calculator".into(), Vec::new())]);
+            assert!(!gesture_calculation_pad_row_current(&results, query, &row, 4, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_calculation_pad_row_current(&results, query, &forged, 4, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions = vec![forged.clone(), row.clone()];
+            assert!(!gesture_calculation_pad_row_current(&results, query, &forged, 4, None, None));
+            assert!(!gesture_calculation_pad_row_current(&results, query, &row, 4, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Provider("unit_convert".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_calculation_pad_row_current(&results, query, &forged, 4, None, None));
+        }
+        for query in ["calc list", "calc pad extra", "= 1 + 2", "calc pad !id:calc:pad"] {
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 4;
+            results.actions.push(row.clone());
+            assert!(!gesture_calculation_pad_row_current(&results, query, &row, 4, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_pad_rollback_cannot_own_a_replaced_mount() {
+        let owner = super::utility_mount::MountOwner::default();
+        let issued = owner.attach();
+        assert!(super::gesture_pad_mount_current(&issued, &issued));
+        let replacement = owner.attach();
+        assert!(!super::gesture_pad_mount_current(&issued, &replacement));
+        assert!(super::gesture_pad_mount_current(&replacement, &replacement));
+        owner.retire();
+        assert!(!super::gesture_pad_mount_current(&replacement, &replacement));
+    }
 
     fn attached_host_authority(mount: &super::utility_mount::MountReceipt) -> HostAuthorityReceipt {
         HostAuthorityReceipt {

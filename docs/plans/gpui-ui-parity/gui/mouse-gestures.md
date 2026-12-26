@@ -214,3 +214,7 @@ Exact Gesture Password Open avoids generation and copying. Native sidebar focus/
 ## Gesture Convert Panel Open
 
 Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. No explicit conversion or clipboard action is performed. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)
+
+## Calculation Pad Gesture Open
+
+Exact Calculation Pad Gesture Open uses retained editor and recovery authority. Focused verification covers warm focus and rollback when settlement fails. No evaluation or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#calculation-pad-exact-gesture-open)

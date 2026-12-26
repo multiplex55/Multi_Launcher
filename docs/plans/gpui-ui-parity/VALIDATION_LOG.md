@@ -1,5 +1,15 @@
 # Validation log
 
+## Calculation Pad exact Gesture Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(gesture_query) | test(calculation_pad_host) | test(calculation_pad_recovery) | test(calculation_pad::tests) | test(calculator_search)'`
+
+Initial verification passed 63/63. After review corrections the elevated run `52b865da-3260-4ef6-9388-f1318bb9a154` passed 63/63, with 12429 skipped, exit 0. Build took 2m22s and tests took 3.631s. Log `gpui-gesture-calculation-pad-open-reverification.log`.
+
+Exact Gesture Open preserves retained editor and recovery authority. Warm focus and failed-settlement rollback are covered without evaluation or clipboard effects. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Visual Canvas height and Gesture Convert Panel Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(convert_panel) | test(gesture_query) | test(search_providers)'`

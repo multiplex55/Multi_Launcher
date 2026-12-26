@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Calculation Pad exact Gesture Open
+
+P0.11/P0.18 Calculation Pad Gesture Open uses retained editor and recovery authority. Source review covers warm focus and rollback when settlement fails. No evaluation or clipboard action is requested. Focused verification passed 63/63 after review corrections. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#calculation-pad-exact-gesture-open)
+
 ## Visual Canvas height and Gesture Convert Panel Open
 
 Visual Canvas height retains range, layout and scroll. Convert Panel Gesture Open uses stock raw-prefix rank-zero behavior. This scope performs no explicit conversion or clipboard action. Focused verification passed 417/417. Native nested scrolling/camera and dock focus, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#visual-canvas-height-and-gesture-convert-panel-open)

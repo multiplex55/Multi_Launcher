@@ -765,6 +765,10 @@ impl CalculationPadView {
                 }
                 settled = true;
                 let source_current = view.recovery.owns(operation, view.session.as_ref())
+                    && (view.gesture_open.is_none() || {
+                        let modal = window.has_active_dialog(cx);
+                        view.root.upgrade().is_some_and(|root| view.gesture_source_current(root.read(cx), window, cx, modal))
+                    })
                     && !view.editor.read(cx).has_active_composition()
                     && view
                         .session
@@ -833,6 +837,18 @@ impl CalculationPadView {
                     view.recovery.set_error(
                         "the Pad window changed before the saved source could be restored",
                     );
+                    if !view.transition_pending
+                        && view.gesture_open.as_ref().is_some_and(|open| open.mount.matches(&mount))
+                    {
+                        if mount.is_current() && mount.matches(&view.mount)
+                            && view.host.window_id() == host.window_id()
+                            && view.presentation_epoch == presentation_epoch
+                        {
+                            view.rollback_gesture_open(cx);
+                        } else {
+                            view.gesture_open = None;
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -847,10 +863,22 @@ impl CalculationPadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.gesture_open.is_some() {
+            let modal = window.has_active_dialog(cx);
+            let current = self.root.upgrade().is_some_and(|root| self.gesture_source_current(root.read(cx), window, cx, modal));
+            if !current {
+                self.rollback_gesture_open(cx);
+                return;
+            }
+        }
         if restore_popout && self.presentation == calculation_pad_host::Presentation::Attached {
             self.request_transition(calculation_pad_host::Presentation::Popout, window, cx);
+            if self.gesture_open.is_some() && !self.transition_pending {
+                self.rollback_gesture_open(cx);
+            }
         } else {
             self.load_format_if_missing(cx);
+            self.finish_gesture_attached(window, cx);
         }
     }
 

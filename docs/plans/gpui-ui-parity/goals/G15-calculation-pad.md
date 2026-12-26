@@ -72,3 +72,7 @@ The main pad, reference surface, all four companions, specialized settings, and 
 ## Calculator membership checkpoint
 
 Calculator Enabled is checked independently of the retained Calculation Pad workspace and DropCalc. Initial, queued and terminal Search obey effective membership. Retirement clears stale queued, history and Quick Tools authority while an already accepted history append drains the existing worker lane. Re-enable uses a fresh membership revision. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calculator-membership-and-gesture-cheat-sheet-and-recent-cards)
+
+## Calculation Pad exact Gesture Open
+
+P0.11/P0.18 exact Gesture Open preserves the retained editor and recovery authority. Source review covers warm focus and rollback when settlement fails. No evaluation or clipboard action is requested. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#calculation-pad-exact-gesture-open)
