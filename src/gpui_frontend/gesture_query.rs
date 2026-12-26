@@ -144,6 +144,7 @@ enum FirstRoute {
     ProviderAssociation(ExternalCommand, external_launch::AssociationKind, super::search_providers::AssociationAuthority, ProviderSettingsWitness),
     Indexed(ExternalCommand, super::indexed_applications::LaunchAuthority),
     Process(super::process_search::Authority),
+    WindowSwitch(super::window_search::SwitchAuthority, ProviderSettingsWitness),
     Omni {
         source: multi_launcher::plugins::omni_search::OmniSource,
         projection: Arc<super::omni_search::Projection>,
@@ -224,6 +225,46 @@ pub(super) struct GestureClipboardReceipt {
     action: Action,
     claim: Arc<AtomicBool>,
     snippet_origin: Option<GestureSnippetOrigin>,
+}
+
+#[derive(Clone)]
+pub(super) struct GestureWindowReceipt {
+    request: Request,
+    turn: invocation::Turn,
+    generation: u64,
+    generation_signal: Arc<AtomicU64>,
+    activation_epoch: u64,
+    activation_signal: Arc<AtomicU64>,
+    settings: ProviderSettingsWitness,
+    query: String,
+    action: Action,
+}
+
+impl GestureWindowReceipt {
+    fn current_at_generation(&self, generation: u64) -> bool {
+        gesture_omni_identity_current(self.generation_signal.load(Ordering::Acquire) == generation,
+            self.activation_signal.load(Ordering::Acquire) == self.activation_epoch,
+            self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
+            && self.settings.current()
+    }
+    pub(super) fn current(&self) -> bool { self.current_at_generation(self.generation) }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
+        self.query == query && self.action == *action && self.current()
+    }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureWindowSettlement> {
+        let generation = owned_query_change_generation(self.generation, &self.query, previous, next, entered, self.current())?;
+        Some(GestureWindowSettlement { receipt: self.clone(), generation })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureWindowSettlement {
+    receipt: GestureWindowReceipt,
+    generation: u64,
+}
+
+impl GestureWindowSettlement {
+    pub(super) fn current(&self) -> bool { self.receipt.current_at_generation(self.generation) }
 }
 
 /// The foreground observation belongs to this release and its root revision.
@@ -914,17 +955,32 @@ impl RootWindow {
 
     #[cfg(windows)]
     pub(super) fn take_gesture_query_execution(&mut self, query: &str) -> Option<PendingExecution> {
-        self.gesture_query_execute.take().filter(|execution| {
+        let execution = self.gesture_query_execute.take().filter(|execution| {
             execution.query == query && execution.generation_before_change == self.launcher_results.generation
                 && execution.activation_epoch == self.search_command_epoch
-        })
+        });
+        self.window_search.expect_gesture_query(execution.as_ref().map(|_| query));
+        execution
     }
 
     #[cfg(windows)]
-    pub(super) fn schedule_gesture_query_execution(&self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
+    pub(super) fn schedule_gesture_query_execution(&mut self, execution: PendingExecution, terminal: bool, cx: &mut Context<Self>) {
+        if !terminal && super::window_search::query_is_windows(&execution.query) {
+            let query = execution.query.clone();
+            self.window_search.defer_gesture(execution, &query, self.launcher_results.generation);
+            return;
+        }
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "windows") {
+                if !self.window_search_membership_enabled() || self.plugin_membership_uncertain
+                    || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) { return None; }
+                let authority = self.window_search.gesture_switch_authority(self.launcher_results.generation, &row)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::WindowSwitch(authority, settings)));
+            }
             if row.action.action.starts_with("snippet:run:") {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1011,15 +1067,26 @@ impl RootWindow {
             let route = indexed_first_route(&row, self.indexed_applications.snapshot.as_ref(), indexed)?;
             Some((row, route))
         });
-        let Some((row, route)) = first else { return; };
-        let Some(window) = self.root_window else { return; };
+        let Some((row, route)) = first else { self.finish_window_gesture_dispatch(); return; };
+        let Some(window) = self.root_window else { self.finish_window_gesture_dispatch(); return; };
         let result = FirstResult { execution, generation: self.launcher_results.generation, row, route };
         let root = cx.entity();
         cx.defer(move |app| {
-            let _ = update_kit_window_content(window, &root, app, |root, window, cx| {
+            let updated = update_kit_window_content(window, &root, app, |root, window, cx| {
                 root.activate_gesture_first_result(result, window, cx);
+                root.finish_window_gesture_dispatch();
             });
+            if updated.is_err() {
+                let _ = root.update(app, |root, _| root.finish_window_gesture_dispatch());
+            }
         });
+    }
+
+    #[cfg(windows)]
+    fn finish_window_gesture_dispatch(&mut self) {
+        if self.window_search.finish_gesture_dispatch() {
+            self.root_visibility.notify_window_search();
+        }
     }
 
     #[cfg(windows)]
@@ -1095,6 +1162,18 @@ impl RootWindow {
                     &query, &row.action, enabled.as_deref(), self.enabled_capabilities.as_ref()) {
                     self.start_gesture_process_switch(row.action, authority, query, request, turn, window, cx);
                 }
+            }
+            FirstRoute::WindowSwitch(authority, settings) => {
+                if !settings.current() || !self.window_search_membership_enabled() || self.plugin_membership_uncertain
+                    || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+                    || self.external_launch.operation_pending()
+                    || !self.window_search.gesture_switch_current(&authority, generation, &row)
+                    || !authority.target_current() { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureWindowReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone() };
+                self.start_gesture_window_switch(row.action, authority, query, receipt, window, cx);
             }
             FirstRoute::ProviderAssociation(command, kind, authority, settings) => {
                 let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
@@ -1183,7 +1262,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

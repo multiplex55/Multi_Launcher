@@ -2800,6 +2800,39 @@ where
     deserialize_bounded_vec::<D, _, MAX_VISUAL_PRESET_COMPONENTS>(deserializer)
 }
 
+/// Returns whether the proposed frame is a viable parent candidate.
+pub fn visual_frame_can_parent(
+    scene: &VisualScene,
+    child: VisualObjectId,
+    parent: VisualObjectId,
+) -> bool {
+    if child == parent {
+        return false;
+    }
+    if !scene.objects.iter().any(|object| {
+        object.id == parent
+            && matches!(
+                &object.kind,
+                VisualObjectKind::Container { .. } | VisualObjectKind::Swimlane { .. }
+            )
+    }) {
+        return false;
+    }
+    let mut current = Some(parent);
+    let mut depth = 0usize;
+    while let Some(id) = current {
+        if id == child {
+            return false;
+        }
+        depth += 1;
+        if depth > MAX_VISUAL_CONTAINMENT_DEPTH {
+            return false;
+        }
+        current = scene.parent_by_child.get(&id).copied();
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

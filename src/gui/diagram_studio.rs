@@ -6689,7 +6689,7 @@ impl DiagramStudioDialog {
         }
         if self.visual_membership_target.is_some_and(|target| {
             self.visual_selection
-                .is_none_or(|child| !visual_frame_can_parent(scene, child, target))
+                .is_none_or(|child| !crate::diagram::visual_frame_can_parent(scene, child, target))
         }) {
             self.visual_membership_target = None;
         }
@@ -11204,7 +11204,7 @@ impl DiagramStudioDialog {
                                                 &candidate.kind,
                                                 VisualObjectKind::Container { .. }
                                                     | VisualObjectKind::Swimlane { .. }
-                                            ) && visual_frame_can_parent(scene, selected_id, candidate.id)
+                                            ) && crate::diagram::visual_frame_can_parent(scene, selected_id, candidate.id)
                                         }) {
                                             let _response = ui.selectable_value(
                                                 &mut parent_target,
@@ -13231,38 +13231,6 @@ fn visual_group_roots(
                 .collect()
         },
     )
-}
-
-fn visual_frame_can_parent(
-    scene: &VisualScene,
-    child: VisualObjectId,
-    parent: VisualObjectId,
-) -> bool {
-    if child == parent {
-        return false;
-    }
-    if !scene.objects.iter().any(|object| {
-        object.id == parent
-            && matches!(
-                &object.kind,
-                VisualObjectKind::Container { .. } | VisualObjectKind::Swimlane { .. }
-            )
-    }) {
-        return false;
-    }
-    let mut current = Some(parent);
-    let mut depth = 0usize;
-    while let Some(id) = current {
-        if id == child {
-            return false;
-        }
-        depth += 1;
-        if depth > crate::diagram::MAX_VISUAL_CONTAINMENT_DEPTH {
-            return false;
-        }
-        current = scene.parent_by_child.get(&id).copied();
-    }
-    true
 }
 
 #[cfg(test)]

@@ -49,6 +49,52 @@ pub(super) struct Owner {
     deferred_search_update: bool,
     deferred_desktop_update: bool,
     pending: Option<SearchRequest>,
+    next_gesture_query: Option<String>,
+    #[cfg(windows)]
+    gesture: Option<(SearchRequest, super::gesture_query::PendingExecution)>,
+    #[cfg(windows)]
+    gesture_dispatch_pending: bool,
+    switch_births: HashMap<usize, (WindowOperationRow, u64, u64)>,
+}
+
+#[derive(Clone)]
+pub(super) struct SwitchAuthority {
+    row: WindowOperationRow,
+    birth: u64,
+    catalog: Arc<WindowSwitchCatalog>,
+    catalog_generation: u64,
+    owner: Arc<AtomicU64>,
+    epoch: u64,
+}
+
+impl SwitchAuthority {
+    pub(super) fn row(&self) -> WindowOperationRow { self.row.clone() }
+    pub(super) fn live(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == self.epoch && self.catalog_generation != 0
+            && self.catalog.window_catalog().generation() == self.catalog_generation
+    }
+    pub(super) fn target_current(&self) -> bool {
+        self.live() && self.target_exists() && self.live()
+    }
+    pub(super) fn target_exists(&self) -> bool {
+        let native = self.row.identity.native;
+        gesture_switch_target_matches(&self.row.identity, self.birth,
+            multi_launcher::window_catalog::current_switch_identity(native.hwnd).as_ref(),
+            multi_launcher::window_catalog::process_creation_filetime(native.pid))
+    }
+}
+
+fn gesture_switch_target_matches(expected: &multi_launcher::window_catalog::WindowSwitchIdentity, birth: u64,
+    observed: Option<&multi_launcher::window_catalog::WindowSwitchIdentity>, observed_birth: Option<u64>) -> bool {
+    observed == Some(expected) && dashboard_birth_matches(Some(birth), observed_birth)
+}
+
+fn gesture_switch_row<'a>(rows: &'a HashMap<usize, WindowOperationRow>, result: &LauncherSearchResult) -> Option<&'a WindowOperationRow> {
+    if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows") { return None; }
+    let row = rows.get(&0)?;
+    (row.operation == WindowOperation::Switch && row.identity.native.pid != std::process::id()
+        && row_matches_action(row, &result.action)
+        && rows.values().filter(|candidate| candidate.action == row.action).count() == 1).then_some(row)
 }
 
 /// A terminal publication from the shared discovery worker, independent of Search.
@@ -144,7 +190,78 @@ impl SearchRequest {
     }
 }
 
+#[cfg(any(test, windows))]
+fn discard_owned_gesture<T>(pending: &mut Option<(SearchRequest, T)>, rejected: &SearchRequest) -> bool {
+    if !pending.as_ref().is_some_and(|(request, _)| request == rejected) { return false; }
+    pending.take();
+    true
+}
+
+#[cfg(any(test, windows))]
+fn release_gesture_wake(discarded: bool, newer_pending: bool, deferred: &mut bool) -> bool {
+    discarded && !newer_pending && std::mem::take(deferred)
+}
+
 impl Owner {
+    #[cfg(windows)]
+    pub(super) fn expect_gesture_query(&mut self, query: Option<&str>) {
+        self.next_gesture_query = query.filter(|query| query_is_windows(query)).map(str::to_owned);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&mut self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64) {
+        if let Some(request) = self.quick_tool_request(query, generation) {
+            self.gesture = Some((request, execution));
+        }
+    }
+
+    #[cfg(windows)]
+    fn take_gesture_publication(&mut self, request: &SearchRequest, query: &str, terminal: u64) -> Option<super::gesture_query::PendingExecution> {
+        if !self.gesture.as_ref().is_some_and(|(owned, _)| owned == request
+            && Arc::ptr_eq(&owned.owner, &self.epoch)
+            && owned.matches_publication(query, owned.provisional, self.epoch.load(Ordering::Acquire), terminal)) {
+            return None;
+        }
+        self.gesture_dispatch_pending = true;
+        self.gesture.take().map(|(_, execution)| execution)
+    }
+
+    pub(super) fn gesture_pending(&self) -> bool {
+        #[cfg(windows)]
+        { self.gesture.is_some() || self.gesture_dispatch_pending }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish_gesture_dispatch(&mut self) -> bool {
+        if !std::mem::take(&mut self.gesture_dispatch_pending) { return false; }
+        self.take_deferred_search_if_idle()
+    }
+
+    fn take_deferred_search_if_idle(&mut self) -> bool {
+        if self.pending.is_some() || self.gesture_pending() { return false; }
+        std::mem::take(&mut self.deferred_search_update)
+    }
+
+    pub(super) fn gesture_switch_authority(&self, generation: u64, result: &LauncherSearchResult) -> Option<SwitchAuthority> {
+        if self.generation != generation { return None; }
+        let row = gesture_switch_row(&self.rows, result)?;
+        let (born_row, birth, catalog_generation) = self.switch_births.get(&row.identity.native.hwnd)?;
+        if born_row != row || *birth == 0 { return None; }
+        let authority = SwitchAuthority { row: row.clone(), birth: *birth,
+            catalog: self.catalog.as_ref()?.clone(), catalog_generation: *catalog_generation,
+            owner: self.epoch.clone(), epoch: self.epoch.load(Ordering::Acquire) };
+        authority.live().then_some(authority)
+    }
+
+    pub(super) fn gesture_switch_current(&self, authority: &SwitchAuthority, generation: u64, result: &LauncherSearchResult) -> bool {
+        self.generation == generation && Arc::ptr_eq(&self.epoch, &authority.owner) && authority.live()
+            && self.catalog.as_ref().is_some_and(|catalog| Arc::ptr_eq(catalog, &authority.catalog))
+            && gesture_switch_row(&self.rows, result) == Some(&authority.row)
+            && self.switch_births.get(&authority.row.identity.native.hwnd).is_some_and(|(row, birth, generation)|
+                row == &authority.row && *birth == authority.birth && *generation == authority.catalog_generation)
+    }
     pub(super) fn dashboard_epoch(&self) -> Arc<AtomicU64> { self.epoch.clone() }
     pub(super) fn quick_tool_request(&self, query: &str, generation: u64) -> Option<SearchRequest> {
         self.pending.as_ref().filter(|request| request.query == query && request.provisional == generation
@@ -154,6 +271,18 @@ impl Owner {
     fn take_quick_tool_request(&mut self, query: &str, generation: u64) -> Option<SearchRequest> {
         self.quick_tool_request(query, generation)?;
         self.pending.take()
+    }
+
+    fn reject_publication(&mut self, rejected: &SearchRequest) -> bool {
+        if self.pending.as_ref() == Some(rejected) { self.pending = None; }
+        #[cfg(windows)]
+        {
+            let discarded = discard_owned_gesture(&mut self.gesture, rejected);
+            let newer_pending = self.pending.is_some() || self.gesture_pending();
+            return release_gesture_wake(discarded, newer_pending, &mut self.deferred_search_update);
+        }
+        #[cfg(not(windows))]
+        { false }
     }
 
     pub(super) fn quick_tool_switch_current(&self, request: &SearchRequest, terminal: u64,
@@ -204,6 +333,13 @@ impl Owner {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.rows.clear();
         self.pending = None;
+        self.switch_births.clear();
+        #[cfg(windows)]
+        {
+            if self.gesture_pending() { self.deferred_search_update = false; }
+            self.gesture = None;
+            self.gesture_dispatch_pending = false;
+        }
     }
 
     fn retire_membership(&mut self) {
@@ -323,6 +459,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if !self.window_search_membership_enabled() { return; }
+        let capture_gesture = self.window_search.next_gesture_query.take().as_deref() == Some(query.as_str());
         let names: Vec<_> = self
             .search_catalog
             .providers
@@ -356,13 +493,15 @@ impl RootWindow {
         let task_visibility = self.root_visibility.clone();
         let task = cx.background_executor().spawn(async move {
             let (filtered, _) = multi_launcher::common::query::split_action_filters(&task_query);
-            let rows = catalog
-                .search_operations_if_current(&filtered, || {
-                    task_epoch.load(Ordering::Acquire) == epoch
-                        && task_visibility.active.load(Ordering::Acquire)
-                        && task_visibility.visible.load(Ordering::Acquire)
-                })
-                .into_iter()
+            let current = || task_epoch.load(Ordering::Acquire) == epoch
+                && task_visibility.active.load(Ordering::Acquire)
+                && task_visibility.visible.load(Ordering::Acquire);
+            // A gesture waits for a fresh terminal snapshot on the worker.
+            let rows = if capture_gesture {
+                catalog.resolve_operations_if_current(&filtered, &current).map(|(_, rows)| rows).unwrap_or_default()
+            } else {
+                catalog.search_operations_if_current(&filtered, &current)
+            }.into_iter()
                 .filter(|row| row.identity.native.pid != std::process::id())
                 .collect::<Vec<_>>();
             let routed = super::search_providers::search_routed(
@@ -375,11 +514,26 @@ impl RootWindow {
                 .into_iter()
                 .filter(|row| routed.iter().any(|(_, action)| action == &row.action))
                 .collect::<Vec<_>>();
-            (rows, routed)
+            // Search scoring can reorder the stock rows. Capture each Switch
+            // before publication, then bind only the actual displayed rank zero.
+            let generation = catalog.window_catalog().generation();
+            let mut births = HashMap::new();
+            let switch_births: HashMap<_, _> = rows.iter().filter_map(|row| {
+                if !capture_gesture { return None; }
+                if row.operation != WindowOperation::Switch || generation == 0 { return None; }
+                let native = row.identity.native;
+                let birth = (*births.entry(native.pid).or_insert_with(||
+                    multi_launcher::window_catalog::process_creation_filetime(native.pid)))?;
+                (birth != 0
+                    && multi_launcher::window_catalog::current_switch_identity(native.hwnd).as_ref() == Some(&row.identity))
+                    .then(|| (native.hwnd, (row.clone(), birth, generation)))
+            }).collect();
+            let switch_births = if catalog.window_catalog().generation() == generation { switch_births } else { HashMap::new() };
+            (rows, routed, switch_births)
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (rows, routed) = task.await;
+            let (rows, routed, switch_births) = task.await;
             let accepted = owner.update(cx, |root, cx| {
                 if !Arc::ptr_eq(&publication_epoch, &root.window_search.epoch) || !publication_current(
                     epoch,
@@ -394,6 +548,10 @@ impl RootWindow {
                     root.restart_admission.is_fenced(),
                     root.window_search_membership_enabled(),
                 ) {
+                    let rejected = SearchRequest { query: query.clone(), provisional: generation, epoch, owner: publication_epoch.clone() };
+                    if root.window_search.reject_publication(&rejected) {
+                        root.root_visibility.notify_window_search();
+                    }
                     return None;
                 }
                 let request = root.window_search.take_quick_tool_request(&query, generation);
@@ -402,6 +560,7 @@ impl RootWindow {
                 all.splice(insert_at..insert_at, routed);
                 root.publish_launcher_provider_results(query.clone(), all, false, cx);
                 root.window_search.generation = root.launcher_results.generation;
+                root.window_search.switch_births = switch_births;
                 root.window_search.rows = root.launcher_results.actions.iter().enumerate()
                     .filter_map(|(index, result)| {
                         if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows") { return None; }
@@ -410,7 +569,18 @@ impl RootWindow {
                         matches.next().is_none().then(|| (index, row.clone()))
                     }).collect();
                 cx.notify();
-                request.and_then(|request| root.claim_quick_tool_window_publication(request, &query, generation, epoch, provisional_unselected, cx))
+                #[cfg(windows)]
+                if let Some(execution) = request.as_ref().and_then(|request|
+                    root.window_search.take_gesture_publication(request, &query, root.launcher_results.generation))
+                {
+                    root.schedule_gesture_query_execution(execution, true, cx);
+                }
+                let quick_tool = request.and_then(|request| root.claim_quick_tool_window_publication(request, &query, generation, epoch, provisional_unselected, cx));
+                #[cfg(windows)]
+                if !root.external_launch.window_catalog_pending() && root.window_search.take_deferred_search_if_idle() {
+                    root.root_visibility.notify_window_search();
+                }
+                quick_tool
             });
             if let Ok(Some(request)) = accepted {
                 if let Some(root) = owner.upgrade() {
@@ -544,6 +714,83 @@ mod tests {
     use super::{SnapshotPlugin, action_is_operation, enabled, publication_current, query_is_windows, row_matches_action};
     use multi_launcher::actions::Action;
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn rejected_publication_discards_only_its_own_gesture_and_wake() {
+        let mut owner = super::Owner::default();
+        let request = super::SearchRequest { query: "win editor".into(), provisional: 5, epoch: 0, owner: owner.epoch.clone() };
+        let newer = super::SearchRequest { provisional: 7, epoch: 1, ..request.clone() };
+        let foreign = super::SearchRequest { owner: Default::default(), ..request.clone() };
+        let other_query = super::SearchRequest { query: "win other".into(), ..request.clone() };
+        let other_generation = super::SearchRequest { provisional: 6, ..request.clone() };
+        let other_epoch = super::SearchRequest { epoch: 1, ..request.clone() };
+        let mut gesture = Some((newer.clone(), ()));
+        assert!(!super::discard_owned_gesture(&mut gesture, &request));
+        assert!(!super::discard_owned_gesture(&mut gesture, &foreign));
+        let mut exact = Some((request.clone(), ()));
+        for mismatch in [&foreign, &other_query, &other_generation, &other_epoch] {
+            assert!(!super::discard_owned_gesture(&mut exact, mismatch));
+        }
+        assert!(super::discard_owned_gesture(&mut exact, &request));
+        assert_eq!(gesture.as_ref().map(|(request, _)| request), Some(&newer));
+        owner.pending = Some(newer.clone());
+        owner.defer_update(true);
+        assert!(!owner.reject_publication(&request));
+        assert_eq!(owner.pending.as_ref(), Some(&newer));
+        assert!(!owner.take_deferred_search_if_idle());
+        assert!(!owner.reject_publication(&newer));
+        assert!(owner.pending.is_none());
+        assert!(owner.take_deferred_search_if_idle());
+        assert!(!owner.take_deferred_search_if_idle());
+        assert!(super::discard_owned_gesture(&mut gesture, &newer));
+        assert!(!super::discard_owned_gesture(&mut gesture, &newer));
+        let mut deferred = true;
+        assert!(!super::release_gesture_wake(false, false, &mut deferred));
+        assert!(!super::release_gesture_wake(true, true, &mut deferred));
+        assert!(deferred);
+        assert!(super::release_gesture_wake(true, false, &mut deferred));
+        assert!(!deferred);
+        assert!(!super::release_gesture_wake(true, false, &mut deferred));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_switch_requires_rank_zero_unique_window_switch_and_exact_target() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let descriptor = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7, executable: None, process_path: None, class_name: None };
+        let identity = WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+            descriptor: WindowTargetIdentity::from_descriptor(&descriptor) };
+        let action = Action { label: "Switch to Editor".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None };
+        let row = WindowOperationRow { operation: WindowOperation::Switch, action: action.clone(),
+            identity: identity.clone(), published_title: descriptor.title };
+        let mut result = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("windows".into()),
+            display_label: None, hide_description: false };
+        let mut rows = HashMap::from([(1, row.clone())]);
+        assert!(super::gesture_switch_row(&rows, &result).is_none());
+        rows.insert(0, row.clone());
+        assert!(super::gesture_switch_row(&rows, &result).is_none()); // Ambiguous action.
+        rows.remove(&1);
+        assert_eq!(super::gesture_switch_row(&rows, &result), Some(&row));
+        result.origin = LauncherResultOrigin::Provider("other".into());
+        assert!(super::gesture_switch_row(&rows, &result).is_none());
+        result.origin = LauncherResultOrigin::Provider("windows".into());
+        result.action.label.push('!');
+        assert!(super::gesture_switch_row(&rows, &result).is_none());
+        let mut close = row.clone();
+        close.operation = WindowOperation::Close;
+        close.action.label = "Close Editor".into();
+        close.action.action = "window:close:42".into();
+        result.action = close.action.clone();
+        rows.insert(0, close);
+        assert!(super::gesture_switch_row(&rows, &result).is_none());
+        assert!(super::gesture_switch_target_matches(&identity, 123, Some(&identity), Some(123)));
+        let mut reused = identity.clone();
+        reused.native.tid += 1;
+        assert!(!super::gesture_switch_target_matches(&identity, 123, Some(&reused), Some(123)));
+        assert!(!super::gesture_switch_target_matches(&identity, 123, Some(&identity), Some(124)));
+        assert!(!super::gesture_switch_target_matches(&identity, 123, None, Some(123)));
+    }
 
     #[::core::prelude::v1::test]
     fn dashboard_switch_requires_exact_unique_native_row() {

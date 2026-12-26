@@ -141,3 +141,7 @@ Primitive double-click opens a clipped inline text field. Enter commits, Escape 
 ## Visual Object picker
 
 The picker exposes stable object selection for overlapping and off-screen artwork through the existing selection and Properties owners. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)
+
+## Visual frame membership
+
+Frame assignment, reparenting and detachment stage the selected objects and use the existing SetParent and undo owners. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)

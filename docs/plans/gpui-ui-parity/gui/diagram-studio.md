@@ -76,3 +76,7 @@ Double-click a primitive to edit its label in the canvas. Enter commits, Escape 
 ## Visual Object picker
 
 Choose an object by its stable identity to select it when artwork overlaps or lies outside the viewport. Properties uses the existing checked document owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)
+
+## Visual frame membership
+
+Assign selected objects to a frame, reparent them or detach them through the existing document transaction. Undo restores the previous parent relationships. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)

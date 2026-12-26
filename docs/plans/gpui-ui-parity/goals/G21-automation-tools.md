@@ -134,3 +134,7 @@ Rank-zero named Snippet Run admits plain text and automatic date, time and clipb
 ## Prompted Gesture Snippet Run
 
 The planned extension reuses the snippet field prompt and protected system context for exact named Gesture results. Title fallback and stale prompt feedback corrections remain under review. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)
+
+## Gesture Window Search Switch
+
+Direct Gesture Window Search Switch binds rank-zero results and checks native target identity, visibility and asynchronous cleanup. Source review, focused verification and native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)

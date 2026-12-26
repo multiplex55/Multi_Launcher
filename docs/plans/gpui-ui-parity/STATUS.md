@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Visual frame membership and Gesture Window Search Switch
+
+G17 frame assignment, reparenting and detachment use staged selection and the existing SetParent and undo owners. G21 direct Gesture Window Search Switch checks rank zero, native target identity and visibility through asynchronous settlement. Frame staging clears on primary changes and preserves same-primary selection. Focused verification passed 427/427. [Verification](VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch) Native, visual and formal acceptance remain pending. Elevated inspection still confirms PID28184 holds the stable executable.
+
 ## Visual Object picker and prompted Gesture Snippet Run
 
 G17 adds a Visual Object picker for stable-ID selection of overlapping or off-screen objects. G21 extends named Gesture Snippet Run toward prompted and window-title templates. Title fallback and stale prompt feedback corrections passed source review. Focused verification passed 767/767. Native acceptance remains pending. [Verification](VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run) Elevated inspection confirms PID28184 still holds the stable executable.

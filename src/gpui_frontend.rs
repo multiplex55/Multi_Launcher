@@ -22301,7 +22301,7 @@ enum RootVisibilityRequest {
     QuickNotesTemplateQuery(quick_notes::NoteTemplatesQueryReveal),
     HideAfterExternalLaunch(u64),
     HideAfterPaste(paste_sequences::runtime::HideRequest),
-    HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
+    HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
     HideAfterClipboardUndo(u64, ForegroundIdentity, u64, Arc<str>, Arc<AtomicBool>, Option<FocusHandle>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
 }
@@ -22887,7 +22887,7 @@ impl RootVisibilityRequest {
                 reveal.is_current(revision, current_foreground_identity()) && !newer_pending
             }
             Self::HideAfterPaste(request) => request.edge_current(revision, visible, newer_pending),
-            Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _)
+            Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
                 | Self::HideAfterClipboardUndo(expected, _, _, _, _, _, _) => {
                 *expected == revision && visible && !newer_pending
@@ -22896,7 +22896,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::DesignerQuery(_) | Self::RadialSaved(_) | Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -23059,9 +23059,9 @@ impl RootVisibility {
         }
     }
 
-    fn request_window_switch_hide(&self, revision: u64, target: ForegroundIdentity, query: &str) -> bool {
+    fn request_window_switch_hide(&self, revision: u64, target: ForegroundIdentity, query: &str, current: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> bool {
         if current_foreground_identity() != Some(target) { return false; }
-        self.queue_visible(RootVisibilityRequest::HideAfterWindowSwitch(revision, target, Arc::from(query)))
+        self.queue_visible(RootVisibilityRequest::HideAfterWindowSwitch(revision, target, Arc::from(query), current))
     }
 
     fn request_external_hide(&self, revision: u64) -> bool {
@@ -23095,7 +23095,7 @@ impl RootVisibility {
             let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_)))
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
                     | RootVisibilityRequest::HideAfterPaste(_)
-                    | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _)
+                    | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _) | RootVisibilityRequest::HideAfterPaste(_)))
                 && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
@@ -23275,8 +23275,8 @@ impl RootVisibility {
                 if !lease.load(Ordering::Acquire) || current_foreground_identity() != Some(*root) { return None; }
                 false
             }
-            RootVisibilityRequest::HideAfterWindowSwitch(_, target, _) => {
-                if current_foreground_identity() != Some(*target) { return None; }
+            RootVisibilityRequest::HideAfterWindowSwitch(_, target, _, current) => {
+                if current_foreground_identity() != Some(*target) || current.as_ref().is_some_and(|current| !current()) { return None; }
                 false
             }
         };
@@ -25752,7 +25752,7 @@ pub(crate) fn run_foundation_window(
                             if root.root_visibility.visible.load(Ordering::Acquire)
                                 && (window_query || desktop_query)
                             {
-                                if root.external_launch.window_catalog_pending() {
+                                if root.external_launch.window_catalog_pending() || root.window_search.gesture_pending() {
                                     if window_query { root.window_search.defer_update(true); }
                                     if desktop_query { root.window_search.defer_update(false); }
                                 } else if window_query || root.virtual_desktop_windows_changed(&query) {
@@ -25854,12 +25854,13 @@ pub(crate) fn run_foundation_window(
                         restart_admission_for_hotkey.is_fenced(),
                     ) && native_window_is_valid(NativeWindow { identity: request.source() }) && gesture_destination_available);
                     let switch_hide = requested_visible.as_ref().and_then(|request| match request {
-                        RootVisibilityRequest::HideAfterWindowSwitch(_, target, query) => Some((*target, Arc::clone(query))),
+                        RootVisibilityRequest::HideAfterWindowSwitch(_, target, query, current) => Some((*target, Arc::clone(query), current.clone())),
                         _ => None,
                     });
-                    let switch_query_current = switch_hide.as_ref().is_none_or(|(_, expected)| {
+                    let switch_query_current = switch_hide.as_ref().is_none_or(|(_, expected, current)| {
                         update_kit_window_content(root_window, &root_view, &mut *cx,
-                            |root, _, cx| root.query.read(cx).value().as_str() == expected.as_ref(),
+                            |root, _, cx| root.query.read(cx).value().as_str() == expected.as_ref()
+                                && current.as_ref().is_none_or(|current| current()),
                         ).unwrap_or(false)
                     });
                     let close_current = requested_visible.as_ref().is_none_or(|request| {
@@ -26887,12 +26888,12 @@ pub(crate) fn run_foundation_window(
                     let show_request_is_current = desired_visible
                         && foreground
                             .is_some_and(|captured| Some(captured) == foreground_before_transition);
-                    if let Some((target, ref expected_query)) = switch_hide {
+                    if let Some((target, ref expected_query, ref current)) = switch_hide {
                         let current_query = update_kit_window_content(
                             root_window, &root_view, &mut *cx,
                             |root, _, cx| root.query.read(cx).value().to_string(),
                         ).ok();
-                        if !window_switch_hide_is_current(
+                        if current.as_ref().is_some_and(|current| !current()) || !window_switch_hide_is_current(
                             target, current_foreground_identity(), Some(expected_query.as_ref()), current_query.as_deref(),
                         ) {
                             visibility.revert_if_current(revision, false);
@@ -34289,7 +34290,7 @@ mod tests {
         assert!(super::window_switch_hide_is_current(target, Some(target), Some(""), Some("")));
         assert!(!super::window_switch_hide_is_current(target, Some(other), Some(""), Some("")));
         assert!(!super::window_switch_hide_is_current(target, Some(target), Some(""), Some("new")));
-        let request = super::RootVisibilityRequest::HideAfterWindowSwitch(5, target, Arc::from(""));
+        let request = super::RootVisibilityRequest::HideAfterWindowSwitch(5, target, Arc::from(""), None);
         assert!(request.is_current(5, true, false));
         assert!(!request.is_current(6, true, false));
         assert!(request.superseded_by_hotkey(|| true));

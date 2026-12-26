@@ -12,6 +12,7 @@ use multi_launcher::diagram::{
     VisualAlign, VisualDistribution, MAX_VISUAL_TRANSACTION_OPERATIONS,
     visual_canvas_align_selection, visual_canvas_distribute_selection, visual_canvas_resolve_membership,
     visual_canvas_marquee_selection,
+    visual_frame_can_parent,
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
@@ -203,7 +204,7 @@ impl DiagramStudio {
             || self.visual.selected != selection { return; }
         match effect {
             Ok(VisualClipboardEffect::Select(selected)) => {
-                self.visual.primary = selected.last().copied();
+                self.visual.set_primary(selected.last().copied());
                 self.visual.selected = selected;
             }
             Ok(VisualClipboardEffect::Copied) => { self.visual.last_paste = None; self.message = None; }
@@ -220,7 +221,7 @@ impl DiagramStudio {
                 match result {
                     Ok(outcome) => {
                         self.visual.last_paste = Some((text, count));
-                        self.visual.primary = outcome.created_objects.last().copied();
+                        self.visual.set_primary(outcome.created_objects.last().copied());
                         self.visual.selected = outcome.created_objects.into_iter().collect();
                         self.message = None;
                         self.publish_viewer(cx);
@@ -238,7 +239,7 @@ impl DiagramStudio {
         self.visual_apply(&[VisualOperation::DeleteSelection(ids)], cx);
         self.visual.selected.retain(|id| self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .is_some_and(|scene| scene.objects.iter().any(|object| object.id == *id)));
-        self.visual.primary = self.visual.selected.last().copied();
+        self.visual.set_primary(self.visual.selected.last().copied());
     }
 
     pub(super) fn visual_viewer_snapshot(&self) -> Option<VisualViewerSnapshot> {
@@ -255,6 +256,7 @@ impl DiagramStudio {
 }
 
 pub(super) struct CanvasState {
+    frame_target: Option<FrameMembershipRequest>,
     selected: BTreeSet<VisualObjectId>,
     primary: Option<VisualObjectId>,
     selected_preset: Option<VisualPresetId>,
@@ -273,7 +275,7 @@ pub(super) struct CanvasState {
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
-            selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
+            frame_target: None, selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
             bounds: Rc::new(Cell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
@@ -467,6 +469,32 @@ fn object_picker_label(object: &VisualObject) -> String {
         let ellipsis = if chars.next().is_some() { "…" } else { "" };
         format!("{kind} — {excerpt}{ellipsis} #{id}")
     }
+}
+
+#[derive(Clone)]
+struct FrameMembershipRequest {
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: Option<u64>,
+    child: VisualObjectId,
+    original: Option<VisualObjectId>,
+    target: Option<VisualObjectId>,
+}
+
+fn frame_membership_operation(
+    scene: &VisualScene,
+    child: VisualObjectId,
+    original: Option<VisualObjectId>,
+    target: Option<VisualObjectId>,
+) -> Option<VisualOperation> {
+    if child == TITLE_OBJECT_ID || original == target
+        || scene.parent_by_child.get(&child).copied() != original
+        || !scene.objects.iter().any(|object| object.id == child && !matches!(object.kind, VisualObjectKind::Connector { .. }))
+        || target.is_some_and(|parent| !visual_frame_can_parent(scene, child, parent))
+    {
+        return None;
+    }
+    Some(VisualOperation::SetParent { child, parent: target })
 }
 
 fn inline_label_decision(key: &str, modified: bool, composing: bool) -> Option<bool> {
@@ -731,11 +759,19 @@ impl CanvasState {
         self.drag.is_some() || self.minimap.is_some() || self.marquee.is_some() || self.properties.is_some() || self.inline.is_some()
     }
 
+    fn set_primary(&mut self, primary: Option<VisualObjectId>) {
+        if self.primary != primary {
+            self.frame_target = None;
+            self.primary = primary;
+        }
+    }
+
     pub(super) fn cancel_edit(&mut self) {
         self.cancel_drag();
         self.properties = None;
+        self.frame_target = None;
         self.selected.clear();
-        self.primary = None;
+        self.set_primary(None);
     }
 }
 
@@ -1093,7 +1129,7 @@ impl DiagramStudio {
             }
         });
         self.visual.selected = BTreeSet::from([object.id]);
-        self.visual.primary = Some(object.id);
+        self.visual.set_primary(Some(object.id));
         self.visual.inline = Some(InlineLabel { token, mount: self.mount.clone(), identity: self.identity.clone(),
             revision, original: object, label, field, rect: Some(rect), _blur: Some(blur) });
         focus.focus(window, cx);
@@ -1207,7 +1243,7 @@ impl DiagramStudio {
                     self.visual.properties = None;
                     if let Some(preset) = outcome.created_presets.last().copied() { self.visual.selected_preset = Some(preset); }
                     if !outcome.created_objects.is_empty() {
-                        self.visual.primary = outcome.created_objects.last().copied();
+                        self.visual.set_primary(outcome.created_objects.last().copied());
                         self.visual.selected = outcome.created_objects.into_iter().collect();
                     }
                     self.message = None;
@@ -1252,6 +1288,95 @@ impl DiagramStudio {
         self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values });
     }
 
+    fn current_frame_operation(&self, request: &FrameMembershipRequest, window: &mut Window, cx: &mut Context<Self>) -> Option<VisualOperation> {
+        if window.has_active_prompt()
+            || !self.visual_current(&request.mount, &request.identity, request.revision, window, cx)
+            || self.visual.template_interaction_blocked()
+            || self.visual.primary != Some(request.child)
+            || self.visual.selected != BTreeSet::from([request.child])
+        {
+            return None;
+        }
+        let scene = self.document.as_ref()?.visual_scene()?;
+        frame_membership_operation(scene, request.child, request.original, request.target)
+    }
+
+    fn visual_frame_membership(&self, locked: bool, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let child = self.visual.primary.filter(|id| self.visual.selected.len() == 1 && self.visual.selected.contains(id))?;
+        let scene = self.document.as_ref()?.visual_scene()?;
+        if child == TITLE_OBJECT_ID || scene.objects.iter().find(|object| object.id == child)
+            .is_none_or(|object| matches!(object.kind, VisualObjectKind::Connector { .. }))
+        {
+            return None;
+        }
+        let original = scene.parent_by_child.get(&child).copied();
+        let request = FrameMembershipRequest {
+            mount: mount.clone(), identity: identity.clone(), revision, child, original, target: None,
+        };
+        let rows: Vec<_> = scene.objects.iter().filter(|object| {
+            Some(object.id) != original
+                && matches!(object.kind, VisualObjectKind::Container { .. } | VisualObjectKind::Swimlane { .. })
+                && visual_frame_can_parent(scene, child, object.id)
+        }).map(|object| (object.id, object_picker_label(object))).collect();
+        let staged = self.visual.frame_target.as_ref().filter(|candidate| {
+            candidate.mount.matches(mount) && candidate.identity == *identity && candidate.revision == revision
+                && candidate.child == child && candidate.original == original
+                && rows.iter().any(|(id, _)| Some(*id) == candidate.target)
+        }).cloned();
+        let label = original.map_or_else(|| "Frame: None".to_owned(), |id| format!("Frame: #{}", id.get()));
+        let target_label = staged.as_ref().and_then(|candidate| candidate.target)
+            .map_or_else(|| "Choose parent frame".to_owned(), |id| format!("Parent target: #{}", id.get()));
+        let blocked = locked || self.visual.template_interaction_blocked();
+        let owner = cx.weak_entity();
+        let menu_request = request.clone();
+        let selected_target = staged.as_ref().and_then(|candidate| candidate.target);
+        let picker = Button::new("diagram-visual-frame-membership").label(target_label)
+            .disabled(blocked || rows.is_empty())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, label) in &rows {
+                    let candidate = FrameMembershipRequest { target: Some(*id), ..menu_request.clone() };
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(Some(*id) == selected_target)
+                        .on_click(move |_, window, app| {
+                            let owner = owner.clone();
+                            let candidate = candidate.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = owner.update(app, |studio, cx| {
+                                    if studio.current_frame_operation(&candidate, window, cx).is_some() {
+                                        studio.visual.frame_target = Some(candidate);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }));
+                }
+                menu
+            });
+        Some(div().flex().items_center().gap_1().child(label).child(picker)
+            .child(Button::new("diagram-visual-frame-assign").label("Assign / reparent")
+                .disabled(blocked || staged.is_none())
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    let Some(candidate) = staged.as_ref() else { return; };
+                    if studio.visual.frame_target.as_ref().is_none_or(|current| {
+                        !current.mount.matches(&candidate.mount) || current.identity != candidate.identity
+                            || current.revision != candidate.revision || current.child != candidate.child
+                            || current.original != candidate.original || current.target != candidate.target
+                    }) { return; }
+                    let Some(operation) = studio.current_frame_operation(candidate, window, cx) else { return; };
+                    studio.visual.frame_target = None;
+                    studio.visual_apply(&[operation], cx);
+                    cx.notify();
+                })))
+            .child(Button::new("diagram-visual-frame-detach").label("Detach from frame")
+                .disabled(blocked || original.is_none())
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    let Some(operation) = studio.current_frame_operation(&request, window, cx) else { return; };
+                    studio.visual.frame_target = None;
+                    studio.visual_apply(&[operation], cx);
+                    cx.notify();
+                }))))
+    }
+
     fn visual_object_picker(&self, locked: bool, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, cx: &Context<Self>) -> impl IntoElement {
         let rows = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.objects.iter().map(|object| (object.id, object_picker_label(object))).collect::<Vec<_>>())
@@ -1289,7 +1414,7 @@ impl DiagramStudio {
                                     .is_some_and(|scene| scene.objects.iter().any(|object| object.id == id));
                                 if !exists { return; }
                                 studio.visual.selected = BTreeSet::from([id]);
-                                studio.visual.primary = Some(id);
+                                studio.visual.set_primary(Some(id));
                                 studio.open_visual_properties(id, window, cx);
                                 cx.notify();
                             });
@@ -1404,7 +1529,7 @@ impl DiagramStudio {
         });
         match self.document.as_mut().unwrap().apply_visual_transaction(&[operation]) {
             Ok(outcome) => {
-                self.visual.primary = outcome.created_objects.last().copied();
+                self.visual.set_primary(outcome.created_objects.last().copied());
                 self.visual.selected = outcome.created_objects.into_iter().collect();
                 self.message = None;
             }
@@ -1528,7 +1653,7 @@ impl DiagramStudio {
                                 if let Some(mut drag) = studio.visual.marquee.take() {
                                     update_marquee(&mut drag, point(event.position));
                                     studio.visual.selected = marquee_selection_result(&drag);
-                                    studio.visual.primary = marquee_primary(&drag, &studio.visual.selected);
+                                    studio.visual.set_primary(marquee_primary(&drag, &studio.visual.selected));
                                 }
                             } else { studio.visual.marquee = None; }
                             cx.notify(); return;
@@ -1636,7 +1761,7 @@ impl DiagramStudio {
                             }
                             InlineTarget::Properties => {
                                 studio.visual.selected = BTreeSet::from([id]);
-                                studio.visual.primary = Some(id);
+                                studio.visual.set_primary(Some(id));
                                 studio.open_visual_properties(id, window, cx);
                                 cx.notify();
                                 return;
@@ -1706,19 +1831,18 @@ impl DiagramStudio {
                 studio.visual.properties = None;
                 if !event.modifiers.shift {
                     studio.visual.selected.clear();
-                    studio.visual.primary = None;
                 }
                 if let CanvasHit::Object(id) = hit {
                     if event.modifiers.shift && studio.visual.selected.contains(&id) {
                         studio.visual.selected.remove(&id);
                         if studio.visual.primary == Some(id) {
-                            studio.visual.primary = studio.visual.selected.last().copied();
+                            studio.visual.set_primary(studio.visual.selected.last().copied());
                         }
                         cx.notify();
                         return;
                     }
                     studio.visual.selected.insert(id);
-                    studio.visual.primary = Some(id);
+                    studio.visual.set_primary(Some(id));
                     let Some(membership) = multi_launcher::diagram::visual_canvas_resolve_membership(scene, &studio.visual.selected) else { return; };
                     let objects: Vec<_> = scene.objects.iter().filter(|object| membership.expanded.contains(&object.id)
                         && !matches!(object.kind, VisualObjectKind::Connector { .. })).cloned().collect();
@@ -1731,6 +1855,8 @@ impl DiagramStudio {
                         start, current: start, objects, connector: None, endpoint: None,
                         transform: Some(TransformDrag { mode: VisualTransformMode::Translate, mapping: map, selection }),
                     }, window, cx);
+                } else if !event.modifiers.shift {
+                    studio.visual.set_primary(None);
                 }
                 cx.notify();
             }));
@@ -1801,7 +1927,8 @@ impl DiagramStudio {
                 cx.notify();
             })));
         }
-        tools = tools.child(self.visual_object_picker(locked, &mount, &identity, revision, cx));
+        tools = tools.child(self.visual_object_picker(locked, &mount, &identity, revision, cx))
+            .when_some(self.visual_frame_membership(locked, &mount, &identity, revision, cx), |tools, menu| tools.child(menu));
         let presets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.presets.iter().map(|preset| (preset.id, preset.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
         let selected_preset = self.visual.selected_preset;
@@ -1968,7 +2095,7 @@ impl DiagramStudio {
                             if !ids.is_empty() {
                                 studio.visual_apply(&[VisualOperation::DeleteSelection(ids)], cx);
                                 studio.visual.selected.clear();
-                                studio.visual.primary = None;
+                                studio.visual.set_primary(None);
                             }
                         }
                         _ => {}
@@ -2028,6 +2155,62 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn staged_frame_target_clears_on_primary_change_and_edit_cancel() {
+        let (document, _) = route_test_document();
+        let mut ids = document.visual_scene().unwrap().objects.iter()
+            .filter(|object| matches!(object.kind, VisualObjectKind::Primitive { .. }))
+            .map(|object| object.id);
+        let (first, second) = (ids.next().unwrap(), ids.next().unwrap());
+        let mount_owner = utility_mount::MountOwner::default();
+        let candidate = FrameMembershipRequest {
+            mount: mount_owner.attach(),
+            identity: RenderDocumentIdentity::fresh(),
+            revision: document.visual_revision(),
+            child: first,
+            original: None,
+            target: Some(second),
+        };
+        let mut canvas = CanvasState::default();
+        canvas.set_primary(Some(first));
+        canvas.frame_target = Some(candidate.clone());
+        canvas.set_primary(Some(first));
+        assert!(canvas.frame_target.is_some());
+        canvas.set_primary(Some(second));
+        canvas.set_primary(Some(first));
+        assert!(canvas.frame_target.is_none());
+        canvas.frame_target = Some(candidate);
+        canvas.cancel_edit();
+        assert!(canvas.frame_target.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn frame_membership_rejects_stale_parent_and_cycles_and_uses_one_undo() {
+        let (mut document, connector) = route_test_document();
+        let frame = || VisualOperation::AddObject(VisualObjectDraft {
+            layer_id: DEFAULT_LAYER_ID,
+            transform: VisualTransform::default(),
+            style: VisualStyle::default(),
+            kind: VisualObjectKind::Container { label: "Frame".into() },
+        });
+        let ids = document.apply_visual_transaction(&[frame(), frame()]).unwrap().created_objects;
+        let (child, parent) = (ids[0], ids[1]);
+        let scene = document.visual_scene().unwrap();
+        assert!(frame_membership_operation(scene, connector, None, Some(parent)).is_none());
+        assert!(frame_membership_operation(scene, child, None, Some(child)).is_none());
+        let assign = frame_membership_operation(scene, child, None, Some(parent)).unwrap();
+        document.apply_visual_transaction(&[assign]).unwrap();
+        let scene = document.visual_scene().unwrap();
+        assert_eq!(scene.parent_by_child.get(&child), Some(&parent));
+        assert!(frame_membership_operation(scene, parent, None, Some(child)).is_none());
+        assert!(frame_membership_operation(scene, child, None, Some(parent)).is_none());
+        let detach = frame_membership_operation(scene, child, Some(parent), None).unwrap();
+        document.apply_visual_transaction(&[detach]).unwrap();
+        assert!(!document.visual_scene().unwrap().parent_by_child.contains_key(&child));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().parent_by_child.get(&child), Some(&parent));
+    }
 
     #[::core::prelude::v1::test]
     fn visual_object_picker_disambiguates_duplicate_labels_by_stable_id() {

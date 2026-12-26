@@ -1,5 +1,14 @@
 # Validation log
 
+## Visual frame membership and Gesture Window Search Switch
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(window_search) | test(window_activation) | test(window_catalog) | test(external_launch)'`
+
+Elevated run `052a0530-5c46-4534-bd1b-fdf849ab883f` passed 427/427, with 11879 skipped, exit 0. Build took 11m53s and tests took 32.413s. Log `gpui-frame-membership-gesture-window-switch-verification.log`.
+
+Frame staging clears on actual primary selection changes and preserves same-primary selection. Assign and detach use one shared undo transaction. Gesture Window Search Switch checks rank-zero authority, target birth and visibility through asynchronous cleanup. No live native switch was performed. Native, visual and formal acceptance remain pending.
+
+
 ## Visual Object picker and prompted Gesture Snippet Run
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(visual_canvas) | test(visual_diagram) | test(visual_scene) | test(gesture_query) | test(snippet_prompt) | test(snippets) | test(snippet_fill) | test(clipboard_modify) | test(external_launch)'`

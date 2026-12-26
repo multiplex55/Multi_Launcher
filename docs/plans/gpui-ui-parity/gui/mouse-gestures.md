@@ -62,3 +62,7 @@ Exact rank-zero named Snippet Run supports plain text and automatic date, time a
 ## Prompted Gesture Snippet Run
 
 Named Gesture results can open the shared field prompt or use protected window-title context. Source review cleared the title fallback and stale prompt feedback corrections. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-object-picker-and-prompted-gesture-snippet-run)
+
+## Gesture Window Search Switch
+
+Direct Window Search Switch is in progress. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#visual-frame-membership-and-gesture-window-search-switch)
