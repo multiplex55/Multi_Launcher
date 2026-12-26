@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Group authoring and Gesture Stopwatch commands
+
+Mermaid Group Add/label and grouped Gesture Stopwatch commands are implemented. Focused verification passed 379/379. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-group-authoring-and-gesture-stopwatch-commands)
+
 ## Flowchart edge authoring and Gesture Virtual Desktop Switch
 
 Flowchart Add Edge and Edge Properties and Gesture Virtual Desktop Switch are implemented. Focused verification passed 368/368. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#flowchart-edge-authoring-and-gesture-virtual-desktop-switch)

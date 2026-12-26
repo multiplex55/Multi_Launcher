@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Group authoring and Gesture Stopwatch commands
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::model) | test(mermaid_graph) | test(gesture_query) | test(stopwatch) | test(external_launch)'`
+
+Elevated run `f1a1a276-334b-45bc-9bfa-08c7de59a9ed` passed 379/379, with 12005 skipped, exit 0. Build took 11m40s and tests took 31.252s. Log `gpui-mermaid-groups-gesture-stopwatch-verification.log`.
+
+Group Add and label editing preserve stock ID and label. Stopwatch stale fallback excludes Gesture. Effects used fake or disposable data. PID28184 still holds the stable executable. Native, visual and formal acceptance remain pending.
+
+
+
 ## Flowchart edge authoring and Gesture Virtual Desktop Switch
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(gesture_query) | test(virtual_desktop_search) | test(external_launch) | test(checked_virtual_desktop)'`

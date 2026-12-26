@@ -93,6 +93,68 @@ impl SearchRow {
             && self.action.action == other.action.action
             && self.action.args == other.action.args
     }
+
+    fn gesture_operation(&self, command: &TimerCommand) -> Option<GestureOperation> {
+        if self.action.args.is_some() || self.command().as_ref() != Some(command) { return None; }
+        let (operation, id) = operation(&self.action)?;
+        match (operation, id, self.watch, command) {
+            (Operation::Start, None, None, TimerCommand::StopwatchStart(name)) => Some(GestureOperation::Start(name.clone())),
+            (Operation::Show, Some(id), Some(watch), TimerCommand::StopwatchShow(_)) if watch.id == id => Some(GestureOperation::Show(watch)),
+            (Operation::Pause, Some(id), Some(watch), TimerCommand::StopwatchPause(_)) if watch.id == id && !watch.paused => Some(GestureOperation::Pause(watch)),
+            (Operation::Resume, Some(id), Some(watch), TimerCommand::StopwatchResume(_)) if watch.id == id && watch.paused => Some(GestureOperation::Resume(watch)),
+            (Operation::Stop, Some(id), Some(watch), TimerCommand::StopwatchStop(_)) if watch.id == id => Some(GestureOperation::Stop(watch)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GestureOperation {
+    Start(String),
+    Show(WatchIdentity),
+    Pause(WatchIdentity),
+    Resume(WatchIdentity),
+    Stop(WatchIdentity),
+}
+
+pub(super) fn gesture_ui_ready(active: bool, query_focused: bool, dialog: bool, prompt: bool, menu: bool) -> bool {
+    active && query_focused && !dialog && !prompt && !menu
+}
+
+/// Keep the store lock, state check, and one-shot claim at the stopwatch owner.
+pub(super) fn execute_gesture(
+    entry: &SearchRow, command: &TimerCommand, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    execute_gesture_with(entry, command, current, |operation| {
+    use multi_launcher::plugins::stopwatch::{self, DashboardStopwatchAction, StopwatchMutation};
+    match operation {
+        GestureOperation::Start(name) => stopwatch::start_stopwatch_if(&name, current, claim),
+        GestureOperation::Show(watch) => {
+            anyhow::ensure!(stopwatch::confirm_stopwatch_if(watch.id, watch.generation, watch.paused, current, claim), "Stopwatch changed");
+            Ok(())
+        }
+        op => {
+            let (watch, action) = match op {
+                GestureOperation::Pause(watch) => (watch, DashboardStopwatchAction::Pause),
+                GestureOperation::Resume(watch) => (watch, DashboardStopwatchAction::Resume),
+                GestureOperation::Stop(watch) => (watch, DashboardStopwatchAction::Stop),
+                _ => anyhow::bail!("Invalid Stopwatch gesture"),
+            };
+            anyhow::ensure!(stopwatch::checked_stopwatch_action_if(watch.id, watch.generation, watch.paused, action, current, claim)
+                == StopwatchMutation::Updated, "Stopwatch changed");
+            Ok(())
+        }
+    }
+    })
+}
+
+fn execute_gesture_with(
+    entry: &SearchRow, command: &TimerCommand, current: &dyn Fn() -> bool,
+    apply: impl FnOnce(GestureOperation) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let operation = entry.gesture_operation(command).ok_or_else(|| anyhow::anyhow!("Invalid Stopwatch gesture"))?;
+    anyhow::ensure!(current(), "Stopwatch request changed");
+    apply(operation)
 }
 
 /// Isolated Designer snapshot. Elapsed labels may advance while identities stay current.
@@ -495,6 +557,19 @@ fn enabled(
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "stopwatch")
 }
 
+fn gesture_published_row(
+    results: &super::LauncherSearchResults, query: &str, row: &LauncherSearchResult, generation: u64,
+    plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<SearchRow> {
+    if !enabled(plugins, caps) { return None; }
+    let selected = results.resolve_result(generation, 0, query)?;
+    if selected != *row { return None; }
+    let LauncherResultOrigin::StopwatchSearch(entry) = &selected.origin else { return None; };
+    if entry.action != selected.action || !typed_action_matches(query, &entry.action)
+        || entry.gesture_operation(&entry.command()?).is_none() { return None; }
+    Some(entry.clone())
+}
+
 /// Route stock actions only while Stopwatch Search is admitted, then bind each
 /// row to the watch snapshot that makes its operation current.
 pub(super) fn routed_rows(
@@ -541,6 +616,16 @@ pub(super) fn routed_stock_rows(
 }
 
 impl RootWindow {
+    pub(super) fn gesture_stopwatch_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<SearchRow> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "stopwatch")
+            || self.query.read(cx).value().as_str() != query { return None; }
+        let entry = gesture_published_row(&self.launcher_results, query, row, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())?;
+        if !self.stopwatch_search_selection_current(&entry, query, generation, 0, cx) { return None; }
+        Some(entry)
+    }
+
     pub(super) fn stopwatch_search_rows_for_publication(
         &self,
         query: &str,
@@ -823,6 +908,91 @@ mod tests {
             generation,
             paused,
         }
+    }
+
+    #[test]
+    fn gesture_requires_exact_first_admitted_row_and_live_watch_state() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        let watches = [watch(5, 3, false), watch(6, 4, true)];
+        let entry = project("sw show", &[action("Sprint (00:00:05.00)", "stopwatch:show:5")], &watches).remove(0);
+        let row = LauncherSearchResult { action: entry.action.clone(), origin: LauncherResultOrigin::StopwatchSearch(entry),
+            display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        results.query = "sw show".into();
+        results.generation = 4;
+        results.actions = vec![row.clone(), row.clone()];
+        assert!(super::gesture_published_row(&results, "sw show", &row, 4, None, None).is_some());
+        assert!(super::gesture_published_row(&results, "sw show", &row, 3, None, None).is_none());
+        assert!(super::gesture_published_row(&results, "sw pause", &row, 4, None, None).is_none());
+        let mut changed = row.clone();
+        changed.action.label.push('!');
+        assert!(super::gesture_published_row(&results, "sw show", &changed, 4, None, None).is_none());
+        changed.origin = LauncherResultOrigin::Saved;
+        results.actions[0] = changed.clone();
+        assert!(super::gesture_published_row(&results, "sw show", &row, 4, None, None).is_none());
+        assert!(super::gesture_published_row(&results, "sw show", &changed, 4, None, None).is_none());
+        results.actions[0] = row.clone();
+        let denied = HashSet::new();
+        let caps = HashMap::from([("stopwatch".to_owned(), Vec::new())]);
+        assert!(super::gesture_published_row(&results, "sw show", &row, 4, Some(&denied), None).is_none());
+        assert!(super::gesture_published_row(&results, "sw show", &row, 4, None, Some(&caps)).is_none());
+
+        for (query, command) in [("sw pause 6", "stopwatch:pause:6"), ("sw resume 5", "stopwatch:resume:5"),
+            ("sw stop 99", "stopwatch:stop:99")] {
+            let entry = project(query, &[action("fixture", command)], &watches).remove(0);
+            assert!(entry.gesture_operation(&entry.command().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn gesture_stopwatch_fake_owner_checks_each_exact_state_and_one_shot() {
+        use super::{GestureOperation, TimerCommand};
+        use std::cell::{Cell, RefCell};
+        let store = RefCell::new(HashMap::<u64, WatchIdentity>::new());
+        let current = Cell::new(true);
+        let run = |query: &str, label: &str, payload: &str| {
+            let watches = store.borrow().values().copied().collect::<Vec<_>>();
+            let entry = project(query, &[action(label, payload)], &watches).remove(0);
+            let command = entry.command().unwrap();
+            let claimed = Cell::new(false);
+            let invoke = || super::execute_gesture_with(&entry, &command, &|| current.get(), |op| {
+                let mut watches = store.borrow_mut();
+                let expected = match &op { GestureOperation::Start(_) => None,
+                    GestureOperation::Show(w) | GestureOperation::Pause(w) | GestureOperation::Resume(w) | GestureOperation::Stop(w) => Some(*w) };
+                anyhow::ensure!(expected.is_none_or(|w| watches.get(&w.id) == Some(&w)), "stale watch");
+                anyhow::ensure!(!claimed.replace(true) && current.get(), "revoked");
+                match op {
+                    GestureOperation::Start(_) => { watches.insert(5, watch(5, 0, false)); }
+                    GestureOperation::Show(_) => {}
+                    GestureOperation::Pause(mut w) => { w.paused = true; w.generation += 1; watches.insert(w.id, w); }
+                    GestureOperation::Resume(mut w) => { w.paused = false; w.generation += 1; watches.insert(w.id, w); }
+                    GestureOperation::Stop(w) => { watches.remove(&w.id); }
+                }
+                Ok(())
+            });
+            assert!(invoke().is_ok());
+            assert!(invoke().is_err());
+        };
+        run("sw start Sprint", "Start stopwatch Sprint", "stopwatch:start:Sprint");
+        run("sw show 5", "Sprint (00:00:01.00)", "stopwatch:show:5");
+        run("sw pause 5", "Pause stopwatch 5", "stopwatch:pause:5");
+        run("sw resume 5", "Resume stopwatch 5", "stopwatch:resume:5");
+        run("sw stop 5", "Stop stopwatch 5", "stopwatch:stop:5");
+        assert!(store.borrow().is_empty());
+        let entry = project("sw start Test", &[action("Start stopwatch Test", "stopwatch:start:Test")], &[]).remove(0);
+        current.set(false);
+        assert!(super::execute_gesture_with(&entry, &TimerCommand::StopwatchStart("Test".into()), &|| current.get(),
+            |_| panic!("revoked request reached owner")).is_err());
+    }
+
+    #[test]
+    fn gesture_stopwatch_rejects_late_focus_prompt_dialog_and_menu() {
+        assert!(super::gesture_ui_ready(true, true, false, false, false));
+        assert!(!super::gesture_ui_ready(false, true, false, false, false));
+        assert!(!super::gesture_ui_ready(true, false, false, false, false));
+        assert!(!super::gesture_ui_ready(true, true, true, false, false));
+        assert!(!super::gesture_ui_ready(true, true, false, true, false));
+        assert!(!super::gesture_ui_ready(true, true, false, false, true));
     }
 
     #[test]

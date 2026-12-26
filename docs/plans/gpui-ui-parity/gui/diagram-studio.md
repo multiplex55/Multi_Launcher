@@ -144,3 +144,7 @@ Flowchart Add Node and Node Properties use exact placement with a fallback. Nati
 ## Flowchart edge authoring
 
 Flowchart Add Edge and Edge Properties use the shared document owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#flowchart-edge-authoring-and-gesture-virtual-desktop-switch)
+
+## Mermaid Group authoring
+
+Mermaid Group Add and label editing preserve the stock ID and label. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-group-authoring-and-gesture-stopwatch-commands)

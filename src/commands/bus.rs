@@ -339,6 +339,27 @@ impl CommandBus {
         preferences: LauncherRunPreferences,
         result: anyhow::Result<()>,
     ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter | ActivationSource::RadialRelease) {
+            return Err(CommandError::new("launcher", "Invalid checked Stopwatch Search activation"));
+        }
+        self.complete_stopwatch_action(command, action, source, preferences, result)
+    }
+
+    /// Complete the exact Stopwatch action after a checked Gesture effect.
+    pub fn complete_checked_gesture_stopwatch_action(
+        &self, command: super::TimerCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if source != ActivationSource::Gesture {
+            return Err(CommandError::new("launcher", "Invalid Stopwatch Gesture activation"));
+        }
+        self.complete_stopwatch_action(command, action, source, preferences, result)
+    }
+
+    fn complete_stopwatch_action(
+        &self, command: super::TimerCommand, action: &Action, source: ActivationSource,
+        preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
         use super::TimerCommand;
         if !matches!(
             command,
@@ -347,8 +368,7 @@ impl CommandBus {
                 | TimerCommand::StopwatchPause(_)
                 | TimerCommand::StopwatchResume(_)
                 | TimerCommand::StopwatchStop(_)
-        ) || !matches!(source, ActivationSource::Click | ActivationSource::Enter | ActivationSource::RadialRelease)
-            || action.desc != "Stopwatch"
+        ) || action.desc != "Stopwatch"
             || action.args.is_some()
             || super::parse_action(action).ok() != Some(Command::Timer(command.clone()))
         {
@@ -1229,6 +1249,14 @@ mod tests {
             let outcome = CommandBus.complete_checked_stopwatch_search_action(
                 command.clone(), &action, ActivationSource::Enter, preferences, Ok(()),
             ).unwrap();
+            assert_eq!(CommandBus.complete_checked_gesture_stopwatch_action(
+                command.clone(), &action, ActivationSource::Gesture, preferences, Ok(())).unwrap(), outcome);
+            assert!(CommandBus.complete_checked_stopwatch_search_action(
+                command.clone(), &action, ActivationSource::Gesture, preferences, Ok(())).is_err());
+            assert!(CommandBus.complete_checked_gesture_stopwatch_action(
+                command.clone(), &action, ActivationSource::Enter, preferences, Ok(())).is_err());
+            assert!(CommandBus.complete_checked_gesture_stopwatch_action(
+                command.clone(), &action, ActivationSource::Gesture, preferences, Err(anyhow::anyhow!("stale"))).is_err());
             assert_eq!(outcome.history, HistoryPolicy::Record);
             assert_eq!(outcome.toasts, [ToastPolicy::Launched(label.into())]);
             assert_eq!(outcome.query, QueryPolicy::Keep);

@@ -579,6 +579,23 @@ fn validate_position(position: Position) -> Result<(), GraphValidationError> {
     Ok(())
 }
 
+pub fn next_mermaid_group(graph: &DiagramDocument) -> Result<GroupId, String> {
+    if graph.groups.len() >= MAX_DIAGRAM_GROUPS {
+        return Err("The Mermaid flowchart has reached the group limit.".into());
+    }
+    (1..=MAX_DIAGRAM_GROUPS + 1)
+        .find_map(|index| {
+            let candidate = GroupId::new(format!("Group{index}")).ok()?;
+            (!graph.groups.iter().any(|group| group.id == candidate)
+                && !graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.id.as_str() == candidate.as_str()))
+            .then_some(candidate)
+        })
+        .ok_or_else(|| "Could not allocate a unique group ID.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

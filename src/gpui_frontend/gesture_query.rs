@@ -144,6 +144,7 @@ enum FirstRoute {
     TodoOpen(super::todo_view::TodoSearchEntry, ProviderSettingsWitness),
     FileSearch(super::file_search::ScopedReceipt, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
+    Stopwatch(super::stopwatch_search::SearchRow, ProviderSettingsWitness),
     Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     UnitConvert(String, ProviderSettingsWitness),
     BaseConvert(String, ProviderSettingsWitness),
@@ -501,6 +502,26 @@ impl GestureTimerReceipt {
 pub(super) struct GestureTimerSettlement { receipt: GestureTimerReceipt, generation: u64 }
 impl GestureTimerSettlement {
     pub(super) fn current(&self) -> bool { self.receipt.current_at_generation(self.generation) }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureStopwatchReceipt(GestureTimerReceipt);
+impl GestureStopwatchReceipt {
+    pub(super) fn identity_current(&self) -> bool { self.0.identity_current() }
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool { self.0.current(guard) }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool { self.0.matches(query, action) }
+    pub(super) fn ui_current(&self, root: &RootWindow, entry: &super::stopwatch_search::SearchRow, cx: &App) -> bool {
+        root.native_window == Some(self.0.request.root)
+            && root.gesture_stopwatch_current(&self.0.query, &self.0.row, self.0.generation, cx).as_ref() == Some(entry)
+    }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureTimerSettlement> {
+        self.0.acknowledge_query_change(previous, next, entered)
+    }
+    pub(super) fn acknowledge_refresh(&self, entered: bool) -> Option<GestureTimerSettlement> {
+        (entered && self.identity_current()).then(|| GestureTimerSettlement {
+            receipt: self.0.clone(), generation: self.0.generation.wrapping_add(1).max(1),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1369,6 +1390,12 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::StopwatchSearch(_)) {
+                let entry = self.gesture_stopwatch_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Stopwatch(entry, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "calculator") {
                 let scalar = self.calculator_gesture_copy_current(&execution.query, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1681,6 +1708,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() };
                 self.start_gesture_timer(row.action, command, query, receipt, window, cx);
             }
+            FirstRoute::Stopwatch(entry, settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || self.gesture_stopwatch_current(&query, &row, generation, cx).as_ref() != Some(&entry) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureStopwatchReceipt(GestureTimerReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row });
+                self.start_gesture_stopwatch(entry, query, generation, activation_epoch, receipt, window, cx);
+            }
             FirstRoute::Calculator(scalar, settings) => {
                 if !settings.current() || self.calculator_gesture_copy_current(&query, generation, cx).as_ref() != Some(&scalar) { return; }
                 let activation_epoch = self.claim_search_command_epoch();
@@ -1920,7 +1956,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

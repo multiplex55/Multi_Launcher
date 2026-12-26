@@ -1,7 +1,8 @@
 use super::*;
 use multi_launcher::diagram::{
-    DiagramDocument, EdgeId, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MermaidColor,
-    MermaidNodeStyle, NodeId, NodeShape, SceneError, SceneMetrics, ScenePoint, build_scene, next_mermaid_node,
+    DiagramDocument, EdgeId, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
+    MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MermaidColor, MermaidNodeStyle, NodeId, NodeShape,
+    SceneError, SceneMetrics, ScenePoint, build_scene, next_mermaid_group, next_mermaid_node,
 };
 
 #[derive(Default)]
@@ -14,6 +15,7 @@ pub(super) struct GraphPanel {
 enum GraphElement {
     Node(NodeId),
     Edge(EdgeId),
+    Group(GroupId),
 }
 
 impl GraphElement {
@@ -21,6 +23,7 @@ impl GraphElement {
         match self {
             Self::Node(id) => format!("Node {}", id.as_str()),
             Self::Edge(id) => format!("Edge #{}", id.get()),
+            Self::Group(id) => format!("Group {}", id.as_str()),
         }
     }
 
@@ -28,6 +31,7 @@ impl GraphElement {
         match self {
             Self::Node(id) => graph.nodes.iter().any(|node| &node.id == id),
             Self::Edge(id) => graph.edges.iter().any(|edge| &edge.id == id),
+            Self::Group(id) => graph.groups.iter().any(|group| &group.id == id),
         }
     }
 }
@@ -43,6 +47,7 @@ struct GraphDraft {
 enum DraftFields {
     Node { colors: [Entity<InputState>; 3], shape: NodeShape, group: Option<GroupId> },
     Edge { from: NodeId, to: NodeId },
+    Group,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +57,11 @@ fn default_edge_operation(graph: &DiagramDocument) -> Option<GraphOperation> {
     if graph.edges.len() >= MAX_DIAGRAM_EDGES { return None; }
     let [from, to, ..] = graph.nodes.as_slice() else { return None; };
     Some(GraphOperation::AddEdge { from: from.id.clone(), to: to.id.clone(), label: None })
+}
+
+fn new_group_operation(graph: &DiagramDocument) -> Result<(GraphElement, GraphOperation), String> {
+    let id = next_mermaid_group(graph)?;
+    Ok((GraphElement::Group(id.clone()), GraphOperation::AddGroup { id, label: "New group".into() }))
 }
 
 fn edge_operations(id: EdgeId, label: String, from: NodeId, to: NodeId) -> [GraphOperation; 2] {
@@ -111,6 +121,10 @@ impl GraphDraft {
                 let edge = graph.edges.iter().find(|edge| &edge.id == id)?;
                 (edge.label.clone().unwrap_or_default(), DraftFields::Edge { from: edge.from.clone(), to: edge.to.clone() })
             }
+            GraphElement::Group(id) => {
+                let group = graph.groups.iter().find(|group| &group.id == id)?;
+                (group.label.clone(), DraftFields::Group)
+            }
         };
         let label = cx.new(|cx| InputState::new(window, cx).character_limit(MAX_LABEL_BYTES).default_value(text));
         Some(Self { receipt: Rc::new(()), revision, element: element.clone(), label, fields })
@@ -119,7 +133,7 @@ impl GraphDraft {
     fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
         let colors: &[Entity<InputState>] = match &self.fields {
             DraftFields::Node { colors, .. } => colors,
-            DraftFields::Edge { .. } => &[],
+            DraftFields::Edge { .. } | DraftFields::Group => &[],
         };
         std::iter::once(&self.label).chain(colors)
     }
@@ -133,6 +147,9 @@ impl GraphDraft {
             }
             (GraphElement::Edge(id), DraftFields::Edge { from, to }) => {
                 Ok(Vec::from(edge_operations(*id, label, from.clone(), to.clone())))
+            }
+            (GraphElement::Group(id), DraftFields::Group) => {
+                Ok(vec![GraphOperation::SetGroupLabel { id: id.clone(), label }])
             }
             _ => Err("The graph property draft no longer matches its selection.".into()),
         }
@@ -233,11 +250,13 @@ impl DiagramStudio {
         let controls = div().flex().flex_wrap().gap_1();
         let Some((revision, graph)) = self.native_graph() else {
             return controls.child(Button::new("diagram-mermaid-add-node").label("Add node").disabled(true))
-                .child(Button::new("diagram-mermaid-add-edge").label("Add edge").disabled(true));
+                .child(Button::new("diagram-mermaid-add-edge").label("Add edge").disabled(true))
+                .child(Button::new("diagram-mermaid-add-group").label("Add group").disabled(true));
         };
         let receipt = self.graph_receipt(revision);
         let add_receipt = receipt.clone();
         let edge_receipt = receipt.clone();
+        let group_receipt = receipt.clone();
         let locked = locked || !self.mermaid_graph_rehost_ready(cx) || self.source.read(cx).has_active_composition();
         let selected = self.mermaid_graph.selected.as_ref();
         let mut rows = vec![(GraphChoice::Select(None), "None".to_owned(), selected.is_none())];
@@ -252,12 +271,20 @@ impl DiagramStudio {
             let label = format!("{} · {} → {}", element.label(), edge.from.as_str(), edge.to.as_str());
             (GraphChoice::Select(Some(element)), label, checked)
         }));
+        rows.extend(graph.groups.iter().map(|group| {
+            let element = GraphElement::Group(group.id.clone());
+            let checked = selected == Some(&element);
+            (GraphChoice::Select(Some(element.clone())), element.label(), checked)
+        }));
         controls.child(Button::new("diagram-mermaid-add-node").label("Add node")
             .disabled(locked || graph.nodes.len() >= MAX_DIAGRAM_NODES)
             .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_node(&add_receipt, window, cx))))
             .child(Button::new("diagram-mermaid-add-edge").label("Add edge")
                 .disabled(locked || default_edge_operation(graph).is_none())
                 .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_edge(&edge_receipt, window, cx))))
+            .child(Button::new("diagram-mermaid-add-group").label("Add group")
+                .disabled(locked || graph.groups.len() >= MAX_DIAGRAM_GROUPS)
+                .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))))
             .child(self.graph_picker("diagram-mermaid-select-element", selected.map_or("Selection: None".into(), GraphElement::label),
                 rows, receipt, None, locked, cx))
     }
@@ -379,6 +406,7 @@ impl DiagramStudio {
                         receipt.clone(), Some(token.clone()), actions_locked, cx));
                 }
             }
+            DraftFields::Group => {}
         }
         let cancel_receipt = receipt.clone();
         let cancel_token = token.clone();
@@ -430,6 +458,15 @@ impl DiagramStudio {
         self.apply_mermaid_graph_transaction(&[operation], None, window, cx);
     }
 
+    fn add_mermaid_group(&mut self, receipt: &GraphReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.current(self, window, cx) { return; }
+        let Some((_, graph)) = self.native_graph() else { return; };
+        match new_group_operation(graph) {
+            Ok((element, operation)) => self.apply_mermaid_graph_transaction(&[operation], Some(element), window, cx),
+            Err(error) => { self.message = Some(error); cx.notify(); }
+        }
+    }
+
     fn apply_mermaid_properties(&mut self, receipt: &GraphReceipt, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.current(self, window, cx) { return; }
         let Some(draft) = self.current_graph_draft(Some(token), receipt.revision) else { return; };
@@ -467,7 +504,10 @@ impl DiagramStudio {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagramDocumentController, GraphOperation, MermaidColor, NodeShape, NodeValues, default_edge_operation, edge_operations, next_mermaid_node, node_placement_center};
+    use super::{
+        DiagramDocumentController, GraphElement, GraphOperation, MermaidColor, NodeShape, NodeValues,
+        default_edge_operation, edge_operations, new_group_operation, next_mermaid_node, node_placement_center,
+    };
     use multi_launcher::diagram::{NodePosition, Position, ScenePoint};
 
     #[test]
@@ -565,5 +605,37 @@ mod tests {
         let clear = edge_operations(added.id, String::new(), third.clone(), third);
         assert!(document.apply_transaction(&clear).unwrap());
         assert!(document.session().unwrap().current_graph().unwrap().edges.iter().find(|edge| edge.id == added.id).unwrap().label.is_none());
+    }
+
+    #[test]
+    fn mermaid_graph_add_group_uses_shared_namespace_and_exact_label_history() {
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart TD\nGroup1[\"Node\"]\nsubgraph Group2[\"Existing\"]\nA[\"Member\"]\nend\n").unwrap();
+        let graph = document.session().unwrap().current_graph().unwrap();
+        let (element, add) = new_group_operation(graph).unwrap();
+        let GraphElement::Group(group) = &element else { panic!("Expected group selection") };
+        assert_eq!(group.as_str(), "Group3");
+        assert!(!element.exists(graph));
+        let original_group = graph.groups[0].clone();
+        let mut at_limit = graph.clone();
+        at_limit.groups.resize(super::MAX_DIAGRAM_GROUPS, original_group.clone());
+        assert!(new_group_operation(&at_limit).is_err());
+        assert!(document.apply_transaction(&[add]).unwrap());
+        let graph = document.session().unwrap().current_graph().unwrap();
+        assert!(element.exists(graph));
+        assert_eq!(graph.groups.last().unwrap().label, "New group");
+        let before = document.session().unwrap().draft().to_owned();
+        let depth = document.session().unwrap().undo_depth();
+        let edit = GraphOperation::SetGroupLabel { id: group.clone(), label: "東京".into() };
+        assert!(document.apply_transaction(&[edit]).unwrap());
+        let graph = document.session().unwrap().current_graph().unwrap();
+        assert_eq!(graph.groups.iter().find(|candidate| &candidate.id == group).unwrap().label, "東京");
+        assert_eq!(graph.groups[0], original_group);
+        assert!(graph.nodes.iter().any(|node| node.group.as_ref() == Some(&original_group.id)));
+        assert_eq!(document.session().unwrap().undo_depth(), depth + 1);
+        assert!(document.undo().unwrap());
+        assert_eq!(document.session().unwrap().draft(), before);
+        assert!(document.redo().unwrap());
+        assert!(document.session().unwrap().draft().contains("東京"));
     }
 }

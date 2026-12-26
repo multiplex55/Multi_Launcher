@@ -8236,7 +8236,7 @@ impl DiagramStudioDialog {
                         && pending.is_none()
                         && let Some(graph) = graph
                     {
-                        match next_group_id(graph) {
+                        match crate::diagram::next_mermaid_group(graph) {
                             Ok(id) => {
                                 *pending = Some(PendingMutation::Transaction {
                                     operations: vec![GraphOperation::AddGroup {
@@ -14588,20 +14588,6 @@ fn shape_label(shape: NodeShape) -> &'static str {
         NodeShape::Rounded => "Rounded",
         NodeShape::Diamond => "Diamond",
     }
-}
-
-fn next_group_id(graph: &DiagramDocument) -> Result<GroupId, String> {
-    (1..=MAX_DIAGRAM_GROUPS + 1)
-        .find_map(|index| {
-            let candidate = GroupId::new(format!("Group{index}")).ok()?;
-            (!graph.groups.iter().any(|group| group.id == candidate)
-                && !graph
-                    .nodes
-                    .iter()
-                    .any(|node| node.id.as_str() == candidate.as_str()))
-            .then_some(candidate)
-        })
-        .ok_or_else(|| "Could not allocate a unique group ID.".into())
 }
 
 fn removal_operations(
