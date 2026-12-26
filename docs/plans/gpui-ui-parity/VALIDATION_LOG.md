@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Show preview and Markdown cold Gesture Pop Out
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(markdown_studio) | test(gesture_query) | test(utility_host)'`
+
+Elevated run `9da9e2e4-e966-4eb7-a475-ec3ec46392e3` passed 409/409, with 12055 skipped, exit 0. Build took 3m38s and tests took 32.282s. Log `gpui-mermaid-show-preview-markdown-popout-verification.log`.
+
+The scoped matrix and rollback model cover cold Markdown Gesture Pop Out lease repair. Native, visual and formal acceptance remain pending.
+
+
+
 ## Diagram source Tab/Shift+Tab and Gesture Date Studio Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(source_indent) | test(diagram::document) | test(gesture_query) | test(date_search) | test(date_time_studio) | test(utility_host)'`

@@ -2065,6 +2065,33 @@ mod tests {
         assert!(!markdown_gesture_restore_current(1, Some(1), false));
     }
 
+    #[::core::prelude::v1::test]
+    fn gesture_markdown_rollback_preserves_a_reused_dirty_document() {
+        use super::{markdown_gesture_restore_current, utility_mount};
+        use std::sync::{Arc, Mutex};
+        let previous = Arc::new(Mutex::new(MarkdownDocument::new()));
+        {
+            let mut document = previous.lock().unwrap();
+            assert!(document.replace_source("# first").unwrap());
+            assert!(document.replace_source("# é🦀 draft").unwrap());
+        }
+        let history = {
+            let document = previous.lock().unwrap();
+            (document.undo_depth(), document.redo_depth())
+        };
+        let candidate = previous.clone();
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        owner.retire();
+        assert!(markdown_gesture_restore_current(1, Some(1), !mount.is_current()));
+        assert!(!markdown_gesture_restore_current(1, Some(2), !mount.is_current()));
+        assert!(Arc::ptr_eq(&previous, &candidate));
+        let document = previous.lock().unwrap();
+        assert!(document.is_dirty());
+        assert_eq!(document.source(), Some("# é🦀 draft"));
+        assert_eq!((document.undo_depth(), document.redo_depth()), history);
+    }
+
     #[test]
     fn markdown_mount_snapshot_preserves_dirty_unicode_draft_and_selection() {
         use super::MarkdownSourceState;
@@ -2269,8 +2296,34 @@ impl RootWindow {
             view.gesture_open = Some(GestureMarkdownOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
             view.mount.clone()
         });
-        self.start_hosted_rehost::<Studio>(true, None, mount, None, Some(source), cx);
-        drop(permit);
+        // The caller still leases the root Window. The cold host checks that
+        // window through its handle, so defer until the caller releases it.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.markdown_studio_popup.is_none()
+                    && root.markdown_studio.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let studio = view.read(app);
+                        studio.rehosting && studio.mounted(source.host.window_id(), false) && studio.native == Some(source.native)
+                            && mount.matches(&studio.mount)
+                            && studio.provisional_open.as_ref().is_some_and(|open| open.owner == view.entity_id() && open.mount.matches(&mount))
+                            && studio.gesture_open.is_some() && studio.gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<Studio>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |studio, cx| {
+                    if mount.is_current() && mount.matches(&studio.mount) && !studio.popout
+                        && studio.provisional_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !studio.rehosting) {
+                        studio.rehosting = false;
+                        studio.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
         cx.notify();
     }
 

@@ -182,7 +182,7 @@ impl NavigationReceipt {
     fn current(&self, studio: &DiagramStudio, window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
         self.mount.is_current() && studio.mount.matches(&self.mount) && studio.native == self.native
             && studio.host.window_id() == self.host && window.window_handle().window_id() == self.host
-            && studio.mode != ViewMode::Source && !studio.busy() && !studio.pending()
+            && !studio.mode.is_source() && !studio.busy() && !studio.pending()
             && !window.has_active_prompt() && studio.input_owner_current(window, cx)
             && studio.preview.lifecycle() == self.lifecycle
             && studio.preview.structural_view().is_some_and(|(key, _, _, _)| *key == self.source)
@@ -334,7 +334,7 @@ impl DiagramStudio {
         if self.editor_camera.drag.as_ref().is_some_and(|drag| !drag.graph.document_current(self, cx)) {
             self.editor_camera.drag = None;
         }
-        if !self.open || self.mode == ViewMode::Source {
+        if !self.open || self.mode.is_source() {
             self.editor_camera.retire_viewport();
             return;
         }
@@ -353,7 +353,7 @@ impl DiagramStudio {
             let (key, image) = task.await;
             let _ = owner.update(cx, |studio, cx| {
                 let current = studio.open && mount.is_current() && studio.mount.matches(&mount)
-                    && studio.mode != ViewMode::Source && studio.preview.lifecycle() == key.lifecycle
+                    && !studio.mode.is_source() && studio.preview.lifecycle() == key.lifecycle
                     && studio.preview.structural_view().is_some_and(|(source, _, _, _)| *source == key.source);
                 studio.editor_camera.complete(key, image, current);
                 studio.refresh_editor_camera(cx);
@@ -378,7 +378,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn editor_camera_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.preview_focus.is_focused(window) || self.mode == ViewMode::Source { return false; }
+        if !self.preview_focus.is_focused(window) || self.mode.is_source() { return false; }
         if event.keystroke.key == "escape" && self.editor_camera.drag.take().is_some() {
             self.refresh_editor_camera(cx);
             cx.notify();
@@ -482,7 +482,7 @@ impl DiagramStudio {
                 let _ = measure_owner.update(app, |studio, cx| {
                     if studio.editor_camera.measure_nonce.get() == nonce && studio.mount.matches(&measure_receipt.mount)
                         && studio.host.window_id() == measure_receipt.host
-                        && window.window_handle().window_id() == measure_receipt.host && studio.mode != ViewMode::Source
+                        && window.window_handle().window_id() == measure_receipt.host && !studio.mode.is_source()
                         && studio.preview.lifecycle() == measure_receipt.lifecycle
                         && studio.preview.structural_view().is_some_and(|(source, _, _, _)| *source == measure_receipt.source)
                         && studio.editor_camera.viewport != Some(clip)

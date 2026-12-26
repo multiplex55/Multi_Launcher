@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Show preview and Markdown cold Gesture Pop Out
+
+G17 Mermaid Show preview and G21 Markdown cold Gesture Pop Out lease repair are implemented. The matrix and rollback model cover the repair. Focused verification passed 409/409. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)
+
 ## Diagram source Tab/Shift+Tab and Gesture Date Studio Open
 
 G17 source Tab and Shift+Tab follow the stock pinned-tab selection replacement and Shift+Tab removal behavior. G21 exact Date Studio Open is implemented. Focused verification passed 395/395. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-source-tabshifttab-and-gesture-date-studio-open)

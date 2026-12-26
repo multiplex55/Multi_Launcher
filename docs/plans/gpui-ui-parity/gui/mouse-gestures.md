@@ -182,3 +182,7 @@ Gesture Markdown Studio Open retains the draft and selection. Native, visual and
 ## Gesture Date Studio Open
 
 Exact Gesture Date Studio Open uses checked admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-source-tabshifttab-and-gesture-date-studio-open)
+
+## Markdown cold Gesture Pop Out
+
+Cold Markdown Gesture Pop Out lease repair covers the matrix and rollback model. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)

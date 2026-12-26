@@ -196,3 +196,7 @@ Duplicate Recent Diagram uses the stock parent and filename with exact no-clobbe
 ## Diagram source Tab/Shift+Tab
 
 Source Tab replaces the selection with the stock pinned tab. Shift+Tab removes indentation. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-source-tabshifttab-and-gesture-date-studio-open)
+
+## Mermaid Show preview
+
+Mermaid Show preview uses the shared preview owner. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-show-preview-and-markdown-cold-gesture-pop-out)

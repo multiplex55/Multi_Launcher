@@ -33,11 +33,56 @@ const KEY: &str = "diagram-studio";
 pub(super) const CLOSE_REQUIRED: &str =
     "Save or close Diagram Studio before quitting or restarting Multi Launcher.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ViewMode {
+    Source { restore: PreviewMode },
+    Visual,
+    #[default]
+    Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewMode {
+    Visual,
+    Split,
+}
+
+#[derive(Clone, Copy)]
+enum ViewAction {
     Source,
     Split,
     Visual,
+    ShowPreview,
+}
+
+impl ViewMode {
+    fn is_source(self) -> bool { matches!(self, Self::Source { .. }) }
+
+    fn apply(self, action: ViewAction) -> Self {
+        match action {
+            ViewAction::Source => match self {
+                Self::Source { .. } => self,
+                Self::Visual => Self::Source { restore: PreviewMode::Visual },
+                Self::Split => Self::Source { restore: PreviewMode::Split },
+            },
+            ViewAction::Split => Self::Split,
+            ViewAction::Visual => Self::Visual,
+            ViewAction::ShowPreview => match self {
+                Self::Source { restore: PreviewMode::Visual } => Self::Visual,
+                Self::Source { restore: PreviewMode::Split } => Self::Split,
+                mode => mode,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ViewModeReceipt {
+    mount: utility_mount::MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    identity: RenderDocumentIdentity,
+    mode: ViewMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -375,6 +420,21 @@ impl DiagramStudio {
                 self.source.focus_handle(cx).focus(window, cx);
             }
         }
+    }
+
+    fn change_view_mode(&mut self, action: ViewAction, receipt: &ViewModeReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.mount.is_current() || !self.mount.matches(&receipt.mount) || self.host.window_id() != receipt.host
+            || window.window_handle().window_id() != receipt.host || self.native != receipt.native
+            || self.identity != receipt.identity || self.mode != receipt.mode || self.busy() || self.pending()
+            || self.inline_label_active() || self.visual.connector_tool_active() || self.visual.template_interaction_blocked()
+            || self.editor_camera.structural_capture_active() || window.has_active_prompt() || !self.input_owner_current(window, cx)
+            || self.source.read(cx).has_active_composition() || !self.mermaid_graph_rehost_ready(cx)
+            || !self.mermaid_colors_rehost_ready(cx) || !self.recent_search_rehost_ready(cx)
+            || self.document.as_ref().and_then(DiagramDocumentController::session).is_none()
+        { return; }
+        self.mode = self.mode.apply(action);
+        self.focus_host(window, cx);
+        cx.notify();
     }
 
     fn input_owner_current(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -1061,10 +1121,12 @@ impl Render for DiagramStudio {
                 menu
             });
         let modes = [
-            ("diagram-source-mode", "Source", ViewMode::Source),
-            ("diagram-split-mode", "Split", ViewMode::Split),
-            ("diagram-visual-mode", "Visual", ViewMode::Visual),
+            ("diagram-source-mode", "Source", ViewAction::Source),
+            ("diagram-split-mode", "Split", ViewAction::Split),
+            ("diagram-visual-mode", "Visual", ViewAction::Visual),
         ];
+        let view_receipt = ViewModeReceipt { mount: self.mount.clone(), host: self.host.window_id(), native: self.native,
+            identity: self.identity.clone(), mode: self.mode };
         let toolbar = div()
             .flex()
             .flex_wrap()
@@ -1086,19 +1148,29 @@ impl Render for DiagramStudio {
                         })),
                 )
             })
-            .children(modes.map(|(id, label, mode)| {
+            .children(modes.map(|(id, label, action)| {
+                let receipt = view_receipt.clone();
+                let selected = match action {
+                    ViewAction::Source => self.mode.is_source(),
+                    ViewAction::Split => self.mode == ViewMode::Split,
+                    ViewAction::Visual => self.mode == ViewMode::Visual,
+                    ViewAction::ShowPreview => false,
+                };
                 Button::new(id)
                     .label(label)
-                    .selected(self.mode == mode)
+                    .selected(selected)
                     .disabled(locked || !is_mermaid)
                     .on_click(cx.listener(move |studio, _, window, cx| {
-                        if studio.input_owner_current(window, cx) {
-                            studio.mode = mode;
-                            studio.focus_host(window, cx);
-                            cx.notify();
-                        }
+                        studio.change_view_mode(action, &receipt, window, cx);
                     }))
             }))
+            .when(is_mermaid && self.mode.is_source(), |row| {
+                let receipt = view_receipt.clone();
+                row.child(Button::new("diagram-show-preview").label("Show preview").disabled(locked)
+                    .on_click(cx.listener(move |studio, _, window, cx| {
+                        studio.change_view_mode(ViewAction::ShowPreview, &receipt, window, cx);
+                    })))
+            })
             .child(
                 Button::new("diagram-studio-undo")
                     .label("Undo")
@@ -1182,7 +1254,7 @@ impl Render for DiagramStudio {
                         .child(Textarea::new(&self.source).disabled(locked).h_full())),
             );
         }
-        if is_mermaid && self.mode != ViewMode::Source {
+        if is_mermaid && !self.mode.is_source() {
             let frame = self.preview.frame();
             panes = panes.child(
                 div()
@@ -1286,9 +1358,32 @@ impl Render for DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::{DiagramDocumentController, MermaidFile, PreparedMermaidImport, TransitionDecision, TransitionOutcome, accept_prepared_mermaid_import, mermaid_import_target};
+    use super::{PreviewMode, ViewAction, ViewMode};
     use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::{ActivationSource, Command, DialogCommand, parse_command};
+
+    #[::core::prelude::v1::test]
+    fn mermaid_view_mode_transition_matrix_restores_the_last_preview() {
+        use ViewMode::{Source, Split, Visual};
+        let source_split = Source { restore: PreviewMode::Split };
+        let source_visual = Source { restore: PreviewMode::Visual };
+        assert_eq!(ViewMode::default(), Split);
+        let actions = [ViewAction::Source, ViewAction::Split, ViewAction::Visual, ViewAction::ShowPreview];
+        for (before, expected) in [
+            (Split, [source_split, Split, Visual, Split]),
+            (Visual, [source_visual, Split, Visual, Visual]),
+            (source_split, [source_split, Split, Visual, Split]),
+            (source_visual, [source_visual, Split, Visual, Visual]),
+        ] {
+            for (action, after) in actions.into_iter().zip(expected) {
+                assert_eq!(before.apply(action), after);
+            }
+        }
+        assert_eq!(Visual.apply(ViewAction::Source).apply(ViewAction::Source).apply(ViewAction::ShowPreview), Visual);
+        assert_eq!(Visual.apply(ViewAction::Source).apply(ViewAction::Split).apply(ViewAction::Source)
+            .apply(ViewAction::ShowPreview), Split);
+    }
 
     #[test]
     fn diagram_studio_typed_action_uses_the_installed_dialog_route() {
