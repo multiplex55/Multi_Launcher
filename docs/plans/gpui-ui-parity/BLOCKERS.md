@@ -46,3 +46,5 @@ Do not classify normal compiler errors or one failing migration test as a final 
 ### File Operations recovery and MkMacro prompt readback
 
 Elevated inspection confirmed PID 28184 still running the exact stable executable. Ownership remains unknown and the process was preserved. No native rebuild or replay was attempted. Native receipt recovery and prompt UI remain pending. Establish ownership or obtain an available stable executable slot before native verification. Interrupted preview and Discard now have focused automated evidence. Native receipt recovery, interrupted Discard and prompt/write UI remain pending. [Latest receipt](VALIDATION_LOG.md#interrupted-file-operations-and-mkmacro-clipboard-write) [Validation receipts](VALIDATION_LOG.md#file-operations-recovery-and-mkmacro-clipboardprompt-drafts).
+
+[User-requested configuration pause after Calculation Pad sizing](../execution/standalone/gpui-ui-parity/stalls/20261226T220400Z.md) · No active build or native replay.
