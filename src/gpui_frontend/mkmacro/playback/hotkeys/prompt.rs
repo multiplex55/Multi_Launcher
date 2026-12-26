@@ -1,5 +1,6 @@
 //! A separate input window keeps the originating hotkey and target bound to one request.
 use super::*;
+use utility_host::{MacroChildKind, MacroGeometry};
 use super::super::super::invocation_parameters::Field;
 use multi_launcher::mkmacro::invocation_prompt::CheckedPromptLease;
 use multi_launcher::mkmacro::{MkInvocationValues, MkParameterInputKind, MkValueType, prepare_parameters};
@@ -11,6 +12,8 @@ pub(in crate::gpui_frontend::mkmacro::playback) struct Host {
     lease: CheckedPromptLease,
     window: AnyWindowHandle,
     closed: Subscription,
+    mount: utility_mount::MountReceipt,
+    geometry: Option<MacroGeometry>,
 }
 
 struct Pane {
@@ -24,7 +27,7 @@ struct Pane {
 }
 
 impl Host {
-    pub(super) fn open(mut edge: Edge, flight: Flight, lease: CheckedPromptLease,
+    pub(super) fn open(launcher: &RootWindow, mut edge: Edge, flight: Flight, lease: CheckedPromptLease,
         cx: &mut Context<RootWindow>) -> Result<Self, String> {
         let origin = edge.origin.filter(|origin| origin.process_id != std::process::id())
             .ok_or("The original external window is unavailable.")?;
@@ -39,9 +42,11 @@ impl Host {
         let token = Arc::new(());
         let local = token.clone();
         let root = cx.entity().downgrade();
+        let kind = MacroChildKind::Parameters;
+        let (client, minimum) = kind.sizes();
         let (window, pane) = gpui_kit::open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(480.), px(380.)), cx)),
-            window_min_size: Some(size(px(260.), px(160.))),
+            window_bounds: Some(WindowBounds::centered(size(px(client.0), px(client.1)), cx)),
+            window_min_size: Some(size(px(minimum.0), px(minimum.1))),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             show: false, focus: false, ..Default::default()
         }, cx, move |window, app| {
@@ -68,21 +73,32 @@ impl Host {
                     .unwrap_or_else(|| pane.focus.clone());
                 (native, focus)
             };
-            super::super::super::runtime_prompt::prepare_native(native)?;
+            super::super::super::runtime_prompt::prepare_native(launcher, kind, native)?;
             set_native_window_visible(native, true)?;
             activate_native_window(native)?;
             if current_foreground_identity() != Some(native.identity) {
                 return Err("Could not activate macro parameters.".to_owned());
             }
             focus.focus(window, app);
-            Ok(())
+            Ok(native)
         }).map_err(|error| error.to_string()).and_then(|result| result);
-        if let Err(error) = shown {
-            drop(closed);
-            let _ = window.update(cx, |_, window, _| window.remove_window());
-            return Err(error);
-        }
-        Ok(Self { token, edge, flight, lease, window, closed })
+        let native = match shown {
+            Ok(native) => native,
+            Err(error) => {
+                drop(closed);
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+                return Err(error);
+            }
+        };
+        let mount = utility_mount::MountOwner::default().attach();
+        let geometry = match MacroGeometry::attach(launcher, kind, native, mount.clone(), mount.clone()) {
+            Ok(geometry) => Some(geometry),
+            Err(error) => {
+                tracing::warn!(%error, "could not observe Macro parameters geometry");
+                None
+            }
+        };
+        Ok(Self { token, edge, flight, lease, window, closed, mount, geometry })
     }
 
     fn matches(&self, token: &Arc<()>) -> bool {
@@ -114,6 +130,20 @@ impl Host {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn mkmacro_parameters_geometry(&self) -> Option<(&MacroGeometry, AnyWindowHandle)> {
+        let host = self.mkmacro_playback.hotkey_prompt.as_ref()?;
+        let geometry = host.geometry.as_ref()?;
+        (host.current_route(&self.mkmacro_playback.lifetime.hotkeys)
+            && geometry.current(MacroChildKind::Parameters, &host.mount, &host.mount))
+            .then_some((geometry, host.window))
+    }
+
+    pub(in crate::gpui_frontend) fn with_mkmacro_parameters_geometry<R>(
+        &mut self, f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        Some(f(&mut self.mkmacro_playback.hotkey_prompt.as_mut()?.geometry))
+    }
+
     fn cancel_hotkey_prompt(&mut self, token: &Arc<()>) {
         if self.mkmacro_playback.hotkey_prompt.as_ref().is_some_and(|host| Arc::ptr_eq(&host.token, token)) {
             self.mkmacro_playback.hotkey_prompt = None;

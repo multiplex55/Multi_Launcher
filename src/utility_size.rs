@@ -267,7 +267,14 @@ impl UtilitySizeStore {
         self.accepted_reset_revision(key) == Some(revision)
             && !self.reset_revisions.contains_key(&key)
             && self.native_reset_size_is_current(key)
-            && self.native_reset_sequences.get(&key).is_some_and(|(reset, _)| *reset == revision)
+            && self.native_reset_sequence(key, revision).is_some()
+    }
+
+    /// Restore-only windows compare local resize events against this sequence
+    /// without publishing their geometry. The sequence alone does not authorize a reset.
+    pub fn native_reset_sequence(&self, key: UtilityToolKey, revision: UtilitySizeRevision) -> Option<u64> {
+        let &(issued, sequence) = self.native_reset_sequences.get(&key)?;
+        (issued == revision).then_some(sequence)
     }
 
     /// Whether an unacknowledged or accepted reset still owns the native size.
@@ -565,6 +572,7 @@ mod tests {
         let mut store = UtilitySizeStore::new(path, workers.clone(), UtilityDialogSizes::default());
         let reset = store.reset(key, 10).unwrap();
         assert!(!store.is_current_accepted_native_reset(key, reset));
+        assert_eq!(store.native_reset_sequence(key, reset), Some(10));
         store.set_preferred_size(key, PreferredWindowSize::new(800.0, 600.0).unwrap()).unwrap();
         let moved = PhysicalWindowRect { left: -800, top: 40, right: 200, bottom: 740 };
         let factory = PreferredWindowSize::new(1192.0, 806.0).unwrap();
@@ -592,6 +600,8 @@ mod tests {
         }, Some(factory)).unwrap();
         assert!(!store.is_current_accepted_native_reset(key, reset));
         let next_reset = store.reset(key, 14).unwrap();
+        assert_eq!(store.native_reset_sequence(key, reset), None);
+        assert_eq!(store.native_reset_sequence(key, next_reset), Some(14));
         assert!(!store.is_current_accepted_native_reset(key, reset));
         assert!(!store.is_current_accepted_native_reset(key, next_reset));
         wait_for_revision(&mut store, key, next_reset);

@@ -642,7 +642,7 @@ impl RootWindow {
                     Ok(lease) => lease,
                     Err(error) => { self.launcher_search_error = Some(error.to_string()); return; }
                 };
-                match prompt::Host::open(edge, flight, lease, cx) {
+                match prompt::Host::open(self, edge, flight, lease, cx) {
                     Ok(host) => self.mkmacro_playback.hotkey_prompt = Some(host),
                     Err(error) => self.launcher_search_error = Some(error),
                 }

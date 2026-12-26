@@ -59,6 +59,12 @@ impl Field {
     ];
     const MARGINS: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
 
+    // Kit labels default to their call site. Scope each repeated label,
+    // unit and input to the field, even when optional rows appear.
+    fn row_id(self) -> (&'static str, usize) {
+        ("print-layout-field", self as usize)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Width => "Width",
@@ -212,6 +218,7 @@ impl LayoutControls {
 
     fn number(&self, field: Field) -> impl IntoElement {
         div()
+            .id(field.row_id())
             .flex()
             .items_center()
             .gap_1()
@@ -341,6 +348,7 @@ impl LayoutControls {
             )
             .children([Field::Title, Field::Header, Field::Footer].map(|field| {
                 div()
+                    .id(field.row_id())
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -356,6 +364,15 @@ impl LayoutControls {
 #[cfg(test)]
 mod tests {
     use super::{Field, LayoutControls, MarginChoice, Orientation, PaperChoice};
+
+    #[test]
+    fn print_layout_field_scopes_are_unique_with_custom_paper_and_margins() {
+        let ids = Field::ALL.map(Field::row_id);
+        assert_eq!(ids.into_iter().collect::<std::collections::HashSet<_>>().len(), Field::ALL.len());
+        for field in [Field::Body, Field::Code, Field::Title, Field::Header, Field::Footer] {
+            assert_eq!(ids[field as usize], field.row_id());
+        }
+    }
 
     #[test]
     fn print_layout_controls_apply_custom_values_and_reject_invalid_geometry() {

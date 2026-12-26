@@ -299,16 +299,26 @@ impl PadChildKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MacroChildKind { StepSearch, WindowPicker, LauncherPicker }
+pub(super) enum MacroChildKind { StepSearch, WindowPicker, LauncherPicker, Annotation, Parameters, RuntimePrompt }
 
 impl MacroChildKind {
-    const ALL: [Self; 3] = [Self::StepSearch, Self::WindowPicker, Self::LauncherPicker];
+    const ALL: [Self; 6] = [
+        Self::StepSearch, Self::WindowPicker, Self::LauncherPicker,
+        Self::Annotation, Self::Parameters, Self::RuntimePrompt,
+    ];
+
+    fn restore_only(self) -> bool {
+        matches!(self, Self::Parameters | Self::RuntimePrompt)
+    }
 
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::StepSearch => "mkmacro-step-search",
             Self::WindowPicker => "mkmacro-window-picker",
             Self::LauncherPicker => "mkmacro-launcher-picker",
+            Self::Annotation => "mkmacro-recording-annotation",
+            Self::Parameters => "mkmacro-parameters",
+            Self::RuntimePrompt => "mkmacro-runtime-prompt",
         }
     }
 
@@ -317,6 +327,10 @@ impl MacroChildKind {
             Self::StepSearch => ((820., 540.), (320., 220.)),
             Self::WindowPicker => ((720., 600.), (320., 240.)),
             Self::LauncherPicker => ((680., 600.), (320., 240.)),
+            Self::Annotation => ((420., 180.), (280., 140.)),
+            Self::Parameters => ((460., 440.), (360., 240.)),
+            // The runtime prompt has no stock minimum. Native placement requires positive dimensions.
+            Self::RuntimePrompt => ((420., 150.), (1., 1.)),
         }
     }
 }
@@ -324,8 +338,13 @@ impl MacroChildKind {
 pub(super) struct MacroGeometry {
     shell: ShellGeometry,
     kind: MacroChildKind,
+    last_resize: Option<u64>,
     parent: utility_mount::MountReceipt,
     store: Arc<Mutex<UtilitySizeStore>>,
+}
+
+fn prompt_reset_current(last_resize: Option<u64>, reset: Option<u64>) -> bool {
+    reset.is_some_and(|reset| last_resize.is_none_or(|resize| resize <= reset))
 }
 
 fn rebind_step_search_mount(
@@ -343,11 +362,12 @@ fn rebind_step_search_mount(
 }
 
 impl MacroGeometry {
-    pub(super) fn rebind_step_search_parent(
+    pub(super) fn rebind_manager_parent(
         &mut self, previous: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
         child: &utility_mount::MountReceipt,
     ) {
-        if self.kind == MacroChildKind::StepSearch && child.is_current() && self.shell.receipt.matches(child) {
+        if matches!(self.kind, MacroChildKind::StepSearch | MacroChildKind::Annotation)
+            && child.is_current() && self.shell.receipt.matches(child) {
             rebind_step_search_mount(&mut self.parent, previous, current, &mut self.shell.pending_reset);
         }
     }
@@ -364,13 +384,16 @@ impl MacroGeometry {
             store.effective_native_geometry(key)
         };
         let minimum = kind.sizes().1;
-        if let Some(saved) = saved
+        if !kind.restore_only() && let Some(saved) = saved
             && let Err(error) = restore_native_window_geometry(target, Some(saved), (minimum.0 as i32, minimum.1 as i32), 1.)
         {
             tracing::warn!(%error, utility = kind.key(), "could not restore Macro child geometry");
         }
         let shell = ShellGeometry::attach(native, key, mount, root.hash_geometry_sequence.clone(), root.hash_wake_signal.clone())?;
-        Ok(Self { shell, kind, parent, store: root.utility_size_store.clone() })
+        if kind == MacroChildKind::Parameters {
+            shell._binding.set_maximum_client_size(720, 720);
+        }
+        Ok(Self { shell, kind, parent, last_resize: None, store: root.utility_size_store.clone() })
     }
 
     pub(super) fn current(&self, kind: MacroChildKind, parent: &utility_mount::MountReceipt, mount: &utility_mount::MountReceipt) -> bool {
@@ -378,14 +401,19 @@ impl MacroGeometry {
             && self.shell.receipt.is_current() && self.shell.receipt.matches(mount)
     }
 
-    fn save(&self) -> bool {
-        self.shell.take().is_some_and(|sample| save_child_geometry(
-            &self.store, self.kind.key(), self.kind.sizes().0, self.shell.native, sample,
-        ))
+    fn save(&mut self) -> bool {
+        let Some(sample) = self.shell.take() else { return false; };
+        if self.kind.restore_only() {
+            // Stock prompts read outer size only. Observe local resize ordering
+            // without saving their location or turning it into a preference.
+            self.last_resize = self.last_resize.max(sample.0.size_sequence);
+            return false;
+        }
+        save_child_geometry(&self.store, self.kind.key(), self.kind.sizes().0, self.shell.native, sample)
     }
 
     pub(super) fn retire<T: 'static>(slot: &mut Option<Self>, root: WeakEntity<RootWindow>, cx: &mut Context<T>) {
-        if let Some(geometry) = slot.take() && geometry.save() {
+        if let Some(mut geometry) = slot.take() && geometry.save() {
             cx.defer(move |app| {
                 let _ = root.update(app, |root, cx| root.start_utility_size_ack_poll(cx));
             });
@@ -4035,12 +4063,19 @@ impl RootWindow {
     }
 
     fn with_macro_geometry<R>(
-        &self, kind: MacroChildKind, cx: &mut Context<Self>,
+        &mut self, kind: MacroChildKind, cx: &mut Context<Self>,
         f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
     ) -> Option<R> {
         match kind {
             MacroChildKind::StepSearch => self.with_mkmacro_find_geometry(cx, f),
-            _ => self.with_mkmacro_picker_geometry(kind, cx, f),
+            MacroChildKind::Annotation => self.with_mkmacro_annotation_geometry(cx, f),
+            MacroChildKind::WindowPicker | MacroChildKind::LauncherPicker => self.with_mkmacro_picker_geometry(kind, cx, f),
+            #[cfg(windows)]
+            MacroChildKind::Parameters => self.with_mkmacro_parameters_geometry(f),
+            #[cfg(windows)]
+            MacroChildKind::RuntimePrompt => self.with_mkmacro_runtime_geometry(f),
+            #[cfg(not(windows))]
+            _ => None,
         }
     }
 
@@ -4112,7 +4147,14 @@ impl RootWindow {
             DedicatedResetHost::MacroChild(kind) => {
                 let (geometry, window) = match kind {
                     MacroChildKind::StepSearch => self.mkmacro_find_geometry(cx)?,
-                    _ => self.mkmacro_picker_geometry(kind, cx)?,
+                    MacroChildKind::Annotation => self.mkmacro_annotation_geometry(cx)?,
+                    MacroChildKind::WindowPicker | MacroChildKind::LauncherPicker => self.mkmacro_picker_geometry(kind, cx)?,
+                    #[cfg(windows)]
+                    MacroChildKind::Parameters => self.mkmacro_parameters_geometry()?,
+                    #[cfg(windows)]
+                    MacroChildKind::RuntimePrompt => self.mkmacro_runtime_geometry(cx)?,
+                    #[cfg(not(windows))]
+                    _ => return None,
                 };
                 Some(DedicatedResetOwner {
                     geometry: HostedResetOwner {
@@ -4238,8 +4280,13 @@ impl RootWindow {
         }
         let store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = store.is_current_accepted_native_reset(key, revision);
+        let sequence = store.native_reset_sequence(key, revision);
         drop(store);
         if !current { return None; }
+        if let DedicatedResetHost::MacroChild(child) = kind && child.restore_only() {
+            let last_resize = self.with_macro_geometry(child, cx, |slot| slot.as_ref().map(|g| g.last_resize))??;
+            if !prompt_reset_current(last_resize, sequence) { return None; }
+        }
         let suppression = self.with_dedicated_reset_geometry(kind, cx, |geometry| geometry.prepare_reset(revision))??;
         Some((target, suppression, client, minimum))
     }
@@ -6579,7 +6626,7 @@ mod tests {
                 size: Some(bounds), size_sequence: Some(sequence),
             }, None))
         };
-        for (index, kind) in MacroChildKind::ALL.into_iter().enumerate() {
+        for (index, kind) in MacroChildKind::ALL.into_iter().filter(|kind| !kind.restore_only()).enumerate() {
             let key = UtilityToolKey::parse(kind.key()).unwrap();
             let width = 700 + index as i32 * 20;
             assert!(save(kind, 4, 650));
@@ -6588,12 +6635,24 @@ mod tests {
             assert!(save(kind, 8, width));
             assert!(!save(kind, 7, 680));
         }
-        for (index, kind) in MacroChildKind::ALL.into_iter().enumerate() {
+        for (index, kind) in MacroChildKind::ALL.into_iter().filter(|kind| !kind.restore_only()).enumerate() {
             let key = UtilityToolKey::parse(kind.key()).unwrap();
             let saved = store.lock().unwrap().effective_native_geometry(key).unwrap();
             assert_eq!(saved.size.width, 700. + index as f32 * 20.);
         }
         workers.join_all();
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_native_child_prompts_only_restore_and_preserve_later_resizes() {
+        use super::{MacroChildKind, prompt_reset_current};
+        let restore_only = MacroChildKind::ALL.into_iter().filter(|kind| kind.restore_only()).collect::<Vec<_>>();
+        assert_eq!(restore_only, [MacroChildKind::Parameters, MacroChildKind::RuntimePrompt]);
+        assert!(prompt_reset_current(None, Some(10)));
+        assert!(prompt_reset_current(Some(9), Some(10)));
+        assert!(!prompt_reset_current(Some(11), Some(10)));
+        assert!(!prompt_reset_current(None, None));
+        assert!(prompt_reset_current(Some(11), Some(12)));
     }
 
     #[::core::prelude::v1::test]
@@ -6603,6 +6662,9 @@ mod tests {
             ("mkmacro-step-search", (820., 540.), (320., 220.)),
             ("mkmacro-window-picker", (720., 600.), (320., 240.)),
             ("mkmacro-launcher-picker", (680., 600.), (320., 240.)),
+            ("mkmacro-recording-annotation", (420., 180.), (280., 140.)),
+            ("mkmacro-parameters", (460., 440.), (360., 240.)),
+            ("mkmacro-runtime-prompt", (420., 150.), (1., 1.)),
         ];
         for (kind, (name, factory, minimum)) in MacroChildKind::ALL.into_iter().zip(stock) {
             let key = UtilityToolKey::parse(name).unwrap();

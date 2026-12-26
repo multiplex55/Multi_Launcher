@@ -623,7 +623,10 @@ impl Render for PrintPreview {
                                     page.scene
                                         .warnings
                                         .iter()
-                                        .map(|warning| Label::new(warning.message.clone())),
+                                        .enumerate()
+                                        .map(|(index, warning)| {
+                                            Label::new(warning.message.clone()).id(("print-warning", index))
+                                        }),
                                 ),
                         )
                     })
@@ -680,7 +683,7 @@ impl Render for PrintPreview {
             )
             .child(Label::new("%"));
         div()
-            .id("note-print-preview")
+            .id(("note-print-preview", cx.entity_id()))
             .track_focus(&self.focus)
             .size_full()
             .p_2()
@@ -705,7 +708,7 @@ impl Render for PrintPreview {
             )
             .child(self.render_pdf_controls(cx))
             .children(printer)
-            .children(self.host_error.clone().map(Label::new))
+            .children(self.host_error.clone().map(|text| Label::new(text).id("print-host-error")))
             .child(
                 div()
                     .flex()
@@ -724,7 +727,7 @@ impl Render for PrintPreview {
                             .child(page_controls)
                             .children(warnings)
                             .children(self.waiting.then(|| Label::new("Preparing preview…")))
-                            .children(self.error.clone().map(Label::new))
+                            .children(self.error.clone().map(|text| Label::new(text).id("print-layout-error")))
                             .child(
                                 div()
                                     .id("note-print-scroll")

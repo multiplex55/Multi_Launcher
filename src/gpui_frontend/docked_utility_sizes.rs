@@ -45,6 +45,7 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         mkmacro::CATALOG_KEY => "mkmacro-action-catalog",
         mkmacro::EDITOR_KEY => "mkmacro-action-editor",
         FloatingWindowKey::MkMacroStepSearch => utility_host::MacroChildKind::StepSearch.key(),
+        FloatingWindowKey::MkMacroRecordingAnnotation => utility_host::MacroChildKind::Annotation.key(),
         file_search_preview::FLOATING_KEY => "file-preview",
         FloatingWindowKey::MultiManager => "multi-manager",
         FloatingWindowKey::MultiManagerPaths => "multi-manager-settings",
@@ -166,6 +167,7 @@ mod tests {
     fn mkmacro_picker_attached_size_tracks_only_the_rendered_slot() {
         use utility_host::MacroChildKind::*;
         let picker = FloatingWindowKey::MkMacroWindowPicker;
+        assert_eq!(utility_key(FloatingWindowKey::MkMacroRecordingAnnotation).unwrap().as_str(), "mkmacro-recording-annotation");
         assert!(attached_key(picker, None).is_none());
         assert_eq!(attached_key(picker, Some(WindowPicker)).unwrap().as_str(), "mkmacro-window-picker");
         assert_eq!(attached_key(picker, Some(LauncherPicker)).unwrap().as_str(), "mkmacro-launcher-picker");

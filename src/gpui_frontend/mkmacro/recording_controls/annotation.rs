@@ -1,4 +1,5 @@
 use super::*;
+use utility_host::{MacroChildKind, MacroGeometry};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::mkmacro::runtime::RecordingAnnotation;
 
@@ -49,7 +50,52 @@ impl Session {
     }
 }
 
+impl RootWindow {
+    fn mount_mkmacro_annotation(&mut self, mount: MountIdentity) {
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+            self.seed_macro_child_size(KEY, MacroChildKind::Annotation);
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_annotation_geometry<'a>(
+        &self, app: &'a App,
+    ) -> Option<(&'a MacroGeometry, AnyWindowHandle)> {
+        let manager = self.mkmacro.as_ref()?;
+        let parent = manager.read(app);
+        let session = parent.recording_controls.annotation.as_ref()?;
+        let pane = session.pane.read(app);
+        let geometry = pane.geometry.as_ref()?;
+        (parent.owns_annotation(session.pane.entity_id()) && !parent.rehosting
+            && pane.native && !pane.transitioning && pane.manager.upgrade()?.entity_id() == manager.entity_id()
+            && geometry.current(MacroChildKind::Annotation, &parent.mount, &pane.window_mount))
+            .then_some((geometry, pane.host))
+    }
+
+    pub(in crate::gpui_frontend) fn with_mkmacro_annotation_geometry<R>(
+        &self, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        let pane = self.mkmacro.as_ref()?.read(cx).recording_controls.annotation.as_ref()?.pane.clone();
+        Some(pane.update(cx, |pane, _| f(&mut pane.geometry)))
+    }
+}
+
 impl Manager {
+    pub(in crate::gpui_frontend::mkmacro) fn rebind_annotation_geometry(
+        &self, previous: &utility_mount::MountReceipt, cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.recording_controls.annotation else { return; };
+        if !self.owns_annotation(session.pane.entity_id()) { return; }
+        let manager = cx.entity_id();
+        session.pane.update(cx, |pane, _| {
+            if pane.native && pane.manager.upgrade().is_some_and(|owner| owner.entity_id() == manager)
+                && let Some(geometry) = &mut pane.geometry
+            {
+                geometry.rebind_manager_parent(previous, &self.mount, &pane.window_mount);
+            }
+        });
+    }
+
     pub(in crate::gpui_frontend::mkmacro) fn attached_annotation_blocks_manager(
         &self,
         cx: &App,
@@ -316,6 +362,7 @@ impl Manager {
         let Some(session) = self.recording_controls.annotation.take() else {
             return;
         };
+        session.pane.update(cx, |pane, cx| MacroGeometry::retire(&mut pane.geometry, pane.root.clone(), cx));
         let pane = session.pane.read(cx);
         let host = pane.native.then_some(pane.host);
         let root = pane.root.clone();
@@ -365,6 +412,7 @@ struct Pane {
     host: AnyWindowHandle,
     window_owner: utility_mount::MountOwner,
     window_mount: utility_mount::MountReceipt,
+    geometry: Option<MacroGeometry>,
     native: bool,
     transitioning: bool,
     collapsed: bool,
@@ -392,6 +440,7 @@ impl Pane {
             root,
             host: window.window_handle(),
             window_mount: window_owner.attach(),
+            geometry: None,
             window_owner,
             native: false,
             transitioning: false,
@@ -449,6 +498,7 @@ impl Pane {
                 })
             })
             .map_err(|error| format!("Could not transfer the recording annotation: {error:?}"))?;
+        MacroGeometry::retire(&mut self.geometry, self.root.clone(), cx);
         self._input_subscription = Self::observe_input(&target, cx);
         self.input = target;
         self.host = window.window_handle();
@@ -521,7 +571,7 @@ impl Pane {
                         cx,
                     );
                     if let Some((_, mount)) = root.attached_mkmacro_annotation(cx) {
-                        root.floating_workspace.mount(KEY, mount);
+                        root.mount_mkmacro_annotation(mount);
                         root.floating_workspace.raise(KEY);
                     }
                     cx.notify();
@@ -561,6 +611,7 @@ impl Pane {
         if !manager.update(cx, |manager, cx| manager.finish_annotation(id, note, cx)) {
             return;
         }
+        MacroGeometry::retire(&mut self.geometry, self.root.clone(), cx);
         self.window_owner.retire();
         let root = self.root.clone();
         let native = self.native;
@@ -627,7 +678,7 @@ fn reveal(pane: &Entity<Pane>, source: &mut Window, app: &mut App) {
     if !view.native {
         let _ = root.update(app, |root, cx| {
             if let Some((_, current)) = root.attached_mkmacro_annotation(cx) {
-                root.floating_workspace.mount(KEY, current);
+                root.mount_mkmacro_annotation(current);
                 root.floating_workspace.raise(KEY);
                 cx.notify();
             }
@@ -702,7 +753,22 @@ fn open_native(pane: &Entity<Pane>, app: &mut App) -> Result<(), String> {
     let opening_failure = failure.clone();
     let (host, _) = gpui_kit::open_window(options, app, move |window, app| {
         view.update(app, |pane, cx| {
-            *opening_failure.borrow_mut() = pane.adopt(true, window, cx).err();
+            let result = (|| -> Result<(), String> {
+                let native = checked_native_window(window)?.ok_or("Missing Recording Annotation window.")?;
+                let root = pane.root.upgrade().ok_or("The launcher has closed.")?;
+                let manager = pane.manager.upgrade().ok_or("The macro manager has closed.")?;
+                let parent = manager.read(cx).mount.clone();
+                if !parent.is_current() || !manager.read(cx).owns_annotation(cx.entity_id()) {
+                    return Err("The recording annotation changed.".into());
+                }
+                pane.adopt(true, window, cx)?;
+                match MacroGeometry::attach(root.read(cx), MacroChildKind::Annotation, native, pane.window_mount.clone(), parent) {
+                    Ok(geometry) => pane.geometry = Some(geometry),
+                    Err(error) => tracing::warn!(%error, "could not observe recording annotation geometry"),
+                }
+                Ok(())
+            })();
+            *opening_failure.borrow_mut() = result.err();
         });
         if opening_failure.borrow().is_none() {
             window.set_window_title(TITLE);

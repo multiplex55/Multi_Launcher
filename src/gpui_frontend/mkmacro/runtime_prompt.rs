@@ -3,10 +3,19 @@ use super::*;
 use multi_launcher::mkmacro::{PendingPrompt, PromptResponse, RuntimeState};
 use utility_mount::{MountOwner, MountReceipt};
 
-const CLIENT: (f32, f32) = (420., 150.);
-const MINIMUM: (i32, i32) = (220, 110);
+use utility_host::{MacroChildKind, MacroGeometry};
 
-pub(super) fn prepare_native(native: NativeWindow) -> Result<(), String> {
+fn prompt_client(
+    kind: MacroChildKind, preferred: Option<PreferredWindowSize>, chrome: (f32, f32),
+) -> (f32, f32) {
+    let (factory, minimum) = kind.sizes();
+    let Some(size) = preferred else { return factory; };
+    let maximum = if kind == MacroChildKind::Parameters { 720. } else { f32::MAX };
+    ((size.width - chrome.0).clamp(minimum.0, maximum),
+        (size.height - chrome.1).clamp(minimum.1, maximum))
+}
+
+pub(super) fn prepare_native(root: &RootWindow, kind: MacroChildKind, native: NativeWindow) -> Result<(), String> {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
@@ -15,10 +24,22 @@ pub(super) fn prepare_native(native: NativeWindow) -> Result<(), String> {
         },
     };
     let target = checked_geometry_target(native).ok_or("Missing prompt window.")?;
-    let geometry = native_window_metrics(target, 1.)?
-        .and_then(|metrics| utility_host::default_popup_geometry(metrics, CLIENT))
+    let key = UtilityToolKey::parse(kind.key()).map_err(|_| "Unregistered Macro prompt size.")?;
+    let preferred = match root.utility_size_store.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner).preference(key)
+    {
+        multi_launcher::settings::UtilitySizePreference::Preferred(size) => Some(size),
+        _ => None,
+    };
+    let metrics = native_window_metrics(target, 1.)?.ok_or("Could not measure the macro prompt.")?;
+    let chrome = (
+        (metrics.outer.width() - metrics.client_width).max(0) as f32 / metrics.scale_factor,
+        (metrics.outer.height() - metrics.client_height).max(0) as f32 / metrics.scale_factor,
+    );
+    let geometry = utility_host::default_popup_geometry(metrics, prompt_client(kind, preferred, chrome))
         .ok_or("Could not measure the macro prompt.")?;
-    restore_native_window_geometry(target, Some(geometry), MINIMUM, 1.)?;
+    let minimum = kind.sizes().1;
+    restore_native_window_geometry(target, Some(geometry), (minimum.0 as i32, minimum.1 as i32), 1.)?;
     if !native_window_is_valid(native) {
         return Err("The macro prompt window changed.".into());
     }
@@ -60,6 +81,7 @@ pub(super) struct Host {
     window: AnyWindowHandle,
     pane: Entity<Pane>,
     closed: Subscription,
+    geometry: Option<MacroGeometry>,
 }
 
 impl Host {
@@ -73,6 +95,7 @@ impl Host {
     }
 
     fn open(
+        launcher: &RootWindow,
         run: u64,
         pending: PendingPrompt,
         cx: &mut Context<RootWindow>,
@@ -81,9 +104,10 @@ impl Host {
         let instance = Instance { run, request: pending.request.id, mount: owner.attach() };
         let local = instance.clone();
         let title = pending.request.title.clone();
+        let kind = MacroChildKind::RuntimePrompt;
+        let (client, _) = kind.sizes();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(CLIENT.0), px(CLIENT.1)), cx)),
-            window_min_size: Some(size(px(MINIMUM.0 as f32), px(MINIMUM.1 as f32))),
+            window_bounds: Some(WindowBounds::centered(size(px(client.0), px(client.1)), cx)),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             show: false,
             focus: false,
@@ -129,11 +153,11 @@ impl Host {
                 }
             });
         });
-        let host = Self { owner, instance, window, pane, closed };
+        let mut host = Self { owner, instance, window, pane, closed, geometry: None };
         let shown = window.update(cx, |_, window, app| {
             let pane = host.pane.read(app);
             let native = pane.native.ok_or("Missing native macro prompt.")?;
-            prepare_native(native)?;
+            prepare_native(launcher, kind, native)?;
             if !pane.live() || !pane.current(window) {
                 return Err("The macro prompt was withdrawn.".to_owned());
             }
@@ -141,17 +165,42 @@ impl Host {
             set_native_window_visible(native, true)?;
             activate_native_window(native)?;
             focus.focus(window, app);
-            Ok(())
+            Ok(native)
         }).map_err(|error| error.to_string()).and_then(|result| result);
-        if let Err(error) = shown {
-            host.retire(cx);
-            return Err(error);
+        let native = match shown {
+            Ok(native) => native,
+            Err(error) => {
+                host.retire(cx);
+                return Err(error);
+            }
+        };
+        let mount = host.instance.mount.clone();
+        match MacroGeometry::attach(launcher, kind, native, mount.clone(), mount) {
+            Ok(geometry) => host.geometry = Some(geometry),
+            Err(error) => tracing::warn!(%error, "could not observe macro prompt geometry"),
         }
         Ok(host)
     }
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn mkmacro_runtime_geometry(&self, app: &App) -> Option<(&MacroGeometry, AnyWindowHandle)> {
+        let host = self.mkmacro_playback.prompt.as_ref()?;
+        let pane = host.pane.read(app);
+        let geometry = host.geometry.as_ref()?;
+        let mount = &host.instance.mount;
+        (self.mkmacro_playback.active_id() == Some(host.instance.run)
+            && pane.live() && host.instance.owns(&pane.instance) && pane.host == host.window
+            && geometry.current(MacroChildKind::RuntimePrompt, mount, mount))
+            .then_some((geometry, host.window))
+    }
+
+    pub(in crate::gpui_frontend) fn with_mkmacro_runtime_geometry<R>(
+        &mut self, f: impl FnOnce(&mut Option<MacroGeometry>) -> R,
+    ) -> Option<R> {
+        Some(f(&mut self.mkmacro_playback.prompt.as_mut()?.geometry))
+    }
+
     pub(in crate::gpui_frontend) fn drain_mkmacro_prompt(&mut self, cx: &mut Context<Self>) {
         let playback = &mut self.mkmacro_playback;
         let run = playback.active_id();
@@ -169,8 +218,8 @@ impl RootWindow {
             pending.respond(PromptResponse::Cancelled);
             return;
         };
-        match Host::open(run, pending, cx) {
-            Ok(host) => playback.prompt = Some(host),
+        match Host::open(self, run, pending, cx) {
+            Ok(host) => self.mkmacro_playback.prompt = Some(host),
             Err(error) => tracing::warn!(%error, "could not present the macro input prompt"),
         }
     }
@@ -273,6 +322,21 @@ impl Render for Pane {
 mod tests {
     use super::*;
     use multi_launcher::mkmacro::{PromptBackend, PromptRequest, RunControl};
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_prompt_clients_use_distinct_factories_and_convert_outer_sizes_once() {
+        let chrome = (16., 40.);
+        let parameters = MacroChildKind::Parameters;
+        let runtime = MacroChildKind::RuntimePrompt;
+        assert_eq!(prompt_client(parameters, None, chrome), (460., 440.));
+        assert_eq!(prompt_client(runtime, None, chrome), (420., 150.));
+        let preferred = Some(PreferredWindowSize { width: 540., height: 400. });
+        assert_eq!(prompt_client(parameters, preferred, chrome), (524., 360.));
+        assert_eq!(prompt_client(runtime, preferred, chrome), (524., 360.));
+        let wide = Some(PreferredWindowSize { width: 940., height: 220. });
+        assert_eq!(prompt_client(parameters, wide, chrome), (720., 240.));
+        assert_eq!(prompt_client(runtime, wide, chrome), (924., 180.));
+    }
 
     #[::core::prelude::v1::test]
     fn prompt_close_requires_exact_live_mount_run_and_request() {

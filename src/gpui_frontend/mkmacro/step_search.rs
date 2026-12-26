@@ -84,7 +84,7 @@ impl Find {
             if pane.native && pane.manager.upgrade().is_some_and(|owner| owner.entity_id() == manager)
                 && let Some(geometry) = &mut pane.geometry
             {
-                geometry.rebind_step_search_parent(previous, current, &pane.window_mount);
+                geometry.rebind_manager_parent(previous, current, &pane.window_mount);
             }
         });
     }

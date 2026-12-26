@@ -398,6 +398,6 @@ impl PrintPreview {
                         cx.notify();
                     }))
             }))
-            .children(self.printer.status.clone().map(Label::new))
+            .children(self.printer.status.clone().map(|text| Label::new(text).id("print-printer-status")))
     }
 }

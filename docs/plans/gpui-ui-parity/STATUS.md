@@ -1,5 +1,14 @@
 # GPUI parity continuation status
 
+## Macro prompts and print accessibility
+
+On `feat/gpui-ui-parity` after verified GitLab parent `07b1dbc44`, Macro Parameters and Runtime Prompt have native restore and reset handling. Recording Annotation tracks attached and native sizing. Export / Print includes a fix for the duplicate accessibility node crash. Focused verification passed 40/40. [Verification](VALIDATION_LOG.md#g06-macro-prompts-and-print-accessibility)
+
+Windows replay verified both Note Editors reset together while preserving independent drafts, followed by Dock and separate saves. Settings wheel input stayed within the utility list. UI Automation focus readback remains open. [Note Editor replay](VALIDATION_LOG.md#g06-note-editor-windows-sizing-replay)
+
+The corrected Print candidate opened with accessibility active and retained a changed margin through Dock, Pop Out and live reset. Fix hidden numeric values for paper and text, then replay. Macro child and prompt replay remains open. Manual Macro Run parameters remain inline. The stock resizable screen-recording setup remains a separate gap from the GPUI compact controller. Gesture Ignore Window Picker still has no GPUI host. Visual and formal acceptance remain open.
+
+
 ## Macro picker and Markdown print sizing
 
 On `feat/gpui-ui-parity` after verified GitLab parent `58390aa3`, Macro Step Search, Window Picker, Launcher Picker and Note Editor and Markdown Studio Export / Print have size persistence and live reset handling. Focused verification passed 66/66. [Verification](VALIDATION_LOG.md#g06-macro-picker-and-markdown-print-sizing)

@@ -1116,6 +1116,7 @@ impl Manager {
         self.native = native;
         let previous = std::mem::replace(&mut self.mount, self.owner.attach());
         self.find.rebind_geometry_parent(&previous, &self.mount, cx);
+        self.rebind_annotation_geometry(&previous, cx);
     }
 
     pub(super) fn retire(&mut self) {

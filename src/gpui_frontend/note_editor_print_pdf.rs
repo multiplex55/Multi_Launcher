@@ -279,6 +279,6 @@ impl PrintPreview {
                             ),
                     )
             }))
-            .children(self.pdf.status.clone().map(Label::new))
+            .children(self.pdf.status.clone().map(|text| Label::new(text).id("print-pdf-status")))
     }
 }
