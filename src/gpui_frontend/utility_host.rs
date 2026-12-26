@@ -3798,6 +3798,9 @@ impl RootWindow {
     pub(super) fn diagram_studio_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.cold_utility_origin_retained(origin, true, cx)
     }
+    pub(super) fn mouse_settings_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.cold_utility_origin_retained(origin, true, cx)
+    }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
@@ -4932,7 +4935,7 @@ impl RootWindow {
                 let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
                 let cold_target_clear = |cx: &mut AsyncApp| {
-                    if cold_origin.is_none() || !matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio) { return true; }
+                    if cold_origin.is_none() || !matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings) { return true; }
                     native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         !target.has_active_dialog(app) && !target.has_active_prompt()
@@ -5030,10 +5033,10 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio), cx)
+                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings), cx)
                         }).unwrap_or(false));
                 }
-                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio) {
+                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()

@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Structural Mermaid Inspector/Canvas and Gesture Mouse Settings Open
+
+The Inspector/Canvas split applies to structural Mermaid only, with independent ratio and scroll and a 300px stacked canvas. Exact two-alias Mouse Settings Gesture Open retains the mouse draft and section. Focused verification passed 418/418. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)
+
 ## Mermaid Source/Preview splitter and Gesture Diagram Studio Open
 
 G17 Mermaid Source/Preview splitter follows stock outer geometry and ratio. G21 exact Diagram Studio Gesture Open preserves the distinct Viewer origin. Focused verification passed 356/356. Native pointer rebind, popup, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)

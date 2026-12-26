@@ -1,5 +1,15 @@
 # Validation log
 
+## Structural Mermaid Inspector/Canvas split and Gesture Mouse Settings Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(mouse_settings) | test(gesture_query) | test(search_providers) | test(utility_host)'`
+
+Elevated run `b33a970a-3eb4-42a7-9a96-8f9f9bf10d96` passed 418/418, with 12058 skipped, exit 0. Build took 3m52s and tests took 32.655s. Log `gpui-mermaid-inspector-split-gesture-mouse-settings-verification.log`.
+
+Structural-only Inspector/Canvas retains independent ratio and scroll and a 300px stacked canvas. Exact two-alias Mouse Settings Open retains the mouse draft and section. PID28184 still holds the stable executable. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending.
+
+
+
 ## Mermaid Source/Preview splitter and Gesture Diagram Studio Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(gesture_query) | test(utility_host)'`

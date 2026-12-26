@@ -277,3 +277,7 @@ The Help guide uses bounded scrolling. Native scroll, focus and staged editor ch
 ## Mermaid Source/Preview splitter
 
 Source/Preview splitter follows stock outer geometry and ratio. Native pointer rebind, popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)
+
+## Structural Mermaid Inspector/Canvas split
+
+The structural-only split retains independent ratio and scroll and a 300px stacked canvas. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)

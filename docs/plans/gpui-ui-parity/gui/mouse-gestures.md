@@ -198,3 +198,7 @@ Clipboard History and Modify cold Pop Out bind cancellation to the exact live ed
 ## Gesture Diagram Studio Open
 
 Exact Diagram Studio Gesture Open preserves the distinct Viewer origin. Native pointer rebind, popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-sourcepreview-splitter-and-gesture-diagram-studio-open)
+
+## Gesture Mouse Settings Open
+
+Exact two-alias Mouse Settings Open retains the mouse draft and section. Native nested divider/scroll, both Gesture aliases and cold popup, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-mermaid-inspectorcanvas-split-and-gesture-mouse-settings-open)

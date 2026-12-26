@@ -25,6 +25,45 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 2160.,
 };
 
+fn gesture_mouse_settings_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    let action = if effective.eq_ignore_ascii_case("mouse settings") { "mouse:settings" }
+        else if effective.eq_ignore_ascii_case("mouse click settings") { "mouse:click:settings" } else { return false; };
+    let plugin = multi_launcher::plugins::mouse::MousePlugin;
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "mouse")
+        && row.action.action == action && row.action.args.is_none()
+        && search_providers::search_routed([&plugin as &dyn multi_launcher::plugin::Plugin], &effective, enabled, caps)
+            .iter().any(|(name, current)| name == "mouse" && current == &row.action)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+struct GestureMouseOpen {
+    receipt: gesture_query::GestureMouseSettingsReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    owner: EntityId,
+    mount: MountReceipt,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+fn mouse_gesture_rollback_current<T: PartialEq>(owner: T, current: Option<T>, mount_owned: bool, popup_conflict: bool) -> bool {
+    current == Some(owner) && mount_owned && !popup_conflict
+}
+
+fn mouse_gesture_popup_current(panel: &Panel, mount: &MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<Panel>) -> bool {
+    let contexts = window.context_stack();
+    mount.is_current() && mount.matches(&panel.mount) && panel.open && !panel.pending && !panel.rehosting && panel.gesture_open.is_none()
+        && panel.popout && panel.host == window.window_handle().window_id() && panel.native == Some(native)
+        && checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native)
+        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+        && !context_stack_has_primary(&contexts, "AlertDialog")
+}
+
 #[derive(Clone)]
 pub(super) struct Draft {
     baseline: CoordinateToolPreferences,
@@ -302,6 +341,7 @@ pub(super) struct Panel {
     open: bool,
     session_error: Option<String>,
     host_error: Option<String>,
+    gesture_open: Option<GestureMouseOpen>,
 }
 impl EventEmitter<Action> for Panel {}
 impl Panel {
@@ -381,7 +421,92 @@ impl Panel {
             ready,
             session_error: None,
             host_error: None,
+            gesture_open: None,
         }
+    }
+
+    pub(super) fn has_gesture_open(&self) -> bool { self.gesture_open.is_some() }
+
+    fn mounted_for_gesture(&self, host: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host == host && self.popout == popout
+    }
+
+    fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_some_and(|open| self.open && self.mount.is_current()
+            && open.mount.is_current() && open.mount.matches(&self.mount)
+            && root.mouse_settings.work.is_none()
+            && root.mouse_settings.view.as_ref().is_some_and(|view| view.entity_id() == open.owner)
+            && open.receipt.current(root, cx))
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_some_and(|open| {
+            let staged_host_current = if self.popout {
+                self.host != open.source.host.window_id() && root.mouse_settings.popup.as_ref().is_some_and(|popup|
+                    popup.window.window_id() == self.host && popup.native == self.native)
+            } else {
+                self.host == open.source.host.window_id() && self.native == Some(open.source.native)
+            };
+            self.rehosting && !self.pending && staged_host_current && !modal && !window.has_active_prompt()
+                && !root.root_menu_or_dialog_open(&window.context_stack()) && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity) && window.is_window_active()
+                && open.source.focus.is_focused(window) && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn gesture_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open_current(root, cx) && self.rehosting && self.popout && !self.pending
+            && self.native.is_some_and(|native| native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)
+                && root.mouse_settings.popup.as_ref().is_some_and(|popup| popup.window.window_id() == self.host && popup.native == Some(native)))
+    }
+
+    pub(super) fn replace_gesture_mount(&mut self, previous: &MountReceipt) {
+        if let Some(open) = self.gesture_open.as_mut() && open.mount.matches(previous) && self.mount.is_current() {
+            open.mount = self.mount.clone();
+        }
+    }
+
+    pub(super) fn settle_gesture_open(&mut self, cx: &mut Context<Self>) {
+        if self.gesture_open.is_none() { return; }
+        if self.popout { self.gesture_open = None; }
+        else { self.rollback_gesture_open(cx); }
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.gesture_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) { return; }
+        let host = self.host;
+        let native = self.native;
+        self.shutdown(cx);
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owned = root.mouse_settings.view.as_ref().is_some_and(|view| {
+                    let panel = view.read(cx);
+                    !panel.open && !retired.is_current() && retired.matches(&panel.mount)
+                });
+                let popup_conflict = root.mouse_settings.popup.as_ref().is_some_and(|popup|
+                    popup.window.window_id() != host || popup.native != native);
+                if !mouse_gesture_rollback_current(open.owner, root.mouse_settings.view.as_ref().map(|view| view.entity_id()), owned, popup_conflict) { return; }
+                root.mouse_settings.retire();
+                root.floating_workspace.unmount(KEY);
+                if let Some(popup) = root.mouse_settings.popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.mouse_settings.retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.mouse_settings.retiring.retain(|item| item.window.window_id() != host));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     pub(super) fn mount(&self) -> Option<floating_workspace::MountIdentity> {
         self.mount
@@ -886,6 +1011,133 @@ impl Host {
     }
 }
 impl RootWindow {
+    pub(super) fn gesture_mouse_settings_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "mouse")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_mouse_settings_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_mouse_settings(&mut self, receipt: gesture_query::GestureMouseSettingsReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.current(self, cx) || !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility,
+                self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.mouse_settings.view.clone();
+        if let Some(popup) = &self.mouse_settings.popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || state.pending || state.has_gesture_open() || !state.mounted_for_gesture(popup.window.window_id(), true) { return; }
+            let mount = state.mount.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |panel, window, cx|
+                mouse_gesture_popup_current(panel, &mount, target, window, cx)).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx)
+                || !self.mouse_settings.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.mouse_settings.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.mouse_settings_source_retained(&source, cx)
+                    && root.mouse_settings.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.mouse_settings.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |panel, window, cx| {
+                    if mouse_gesture_popup_current(panel, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { <Panel as HostedUtility>::focus(panel, window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if self.mouse_settings.work.is_some() || existing.as_ref().is_some_and(|view| {
+            let panel = view.read(cx);
+            panel.pending || panel.rehosting || panel.has_gesture_open() || !panel.mounted_for_gesture(window.window_handle().window_id(), false)
+                || panel.mount().is_none_or(|mount| !self.floating_workspace.is_mounted(KEY, mount))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        let Some(view) = self.ensure_mouse_settings(window, cx) else { return; };
+        if existing.is_some() {
+            self.floating_workspace.raise(KEY);
+            self.focus_mouse_settings(false, window, cx);
+            cx.notify();
+            return;
+        }
+        let popout = UtilityToolKey::parse("mouse-settings").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        if !popout {
+            let Some(mount) = view.read(cx).mount() else { return; };
+            self.floating_workspace.mount_at_initial_position(KEY, mount, Some((16., 16.)));
+            self.floating_workspace.raise(KEY);
+            self.focus_mouse_settings(false, window, cx);
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |panel, cx| {
+            panel.rehosting = true;
+            panel.gesture_open = Some(GestureMouseOpen { receipt, source: source.clone(), owner: cx.entity().entity_id(),
+                mount: panel.mount.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            panel.mount.clone()
+        });
+        // The root Window is leased by the caller until this returns.
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let _ = root.update(cx, |root, cx| {
+                let current = mount.is_current() && root.mouse_settings.popup.is_none()
+                    && root.mouse_settings.view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && source.host.update(cx, |_, window, app| {
+                        let modal = window.has_active_dialog(app);
+                        let panel = view.read(app);
+                        panel.rehosting && panel.mounted_for_gesture(source.host.window_id(), false) && panel.native == Some(source.native)
+                            && mount.matches(&panel.mount) && panel.gesture_source_current(root, window, app, modal)
+                    }).unwrap_or(false);
+                if current {
+                    root.start_hosted_rehost::<Panel>(true, None, mount.clone(), None, Some(source), cx);
+                }
+                view.update(cx, |panel, cx| {
+                    if mount.is_current() && mount.matches(&panel.mount) && !panel.popout
+                        && panel.gesture_open.as_ref().is_some_and(|open| open.owner == cx.entity().entity_id() && open.mount.matches(&mount))
+                        && (!current || !panel.rehosting) {
+                        panel.rehosting = false;
+                        panel.rollback_gesture_open(cx);
+                    }
+                });
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn open_mouse_settings_from_request(
         &mut self,
         request: settings_navigation::MouseOpenRequest,
@@ -963,30 +1215,12 @@ impl RootWindow {
         self.floating_workspace.unmount(KEY);
     }
 
-    pub(super) fn open_mouse_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.floating_workspace_host_is_current()
-            || !window.is_window_active()
-            || window.has_active_prompt()
-            || window.has_active_dialog(cx)
-        {
-            return false;
-        }
-        let Some(_permit) = self.restart_admission.admit() else {
-            return false;
-        };
-        if self.mouse_settings.popup.is_some() {
-            if self.mouse_settings.view.as_ref().is_none_or(|view| {
-                let view = view.read(cx);
-                !view.mount.is_current() || view.pending || view.rehosting || !view.open
-            }) { return false; }
-            self.reveal_hosted_popup::<Panel>(window, cx);
-            return true;
-        }
+    fn ensure_mouse_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<Panel>> {
         let view = if let Some(view) = &self.mouse_settings.view {
             view.clone()
         } else {
             if self.mouse_settings.work.is_some() {
-                return false;
+                return None;
             }
             let initial = self
                 .coordinate_hud_probe_controller
@@ -1060,6 +1294,30 @@ impl RootWindow {
             }));
             view
         };
+        Some(view)
+    }
+
+    pub(super) fn open_mouse_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.floating_workspace_host_is_current()
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let Some(_permit) = self.restart_admission.admit() else {
+            return false;
+        };
+        if self.mouse_settings.view.as_ref().is_some_and(|view| view.read(cx).has_gesture_open()) { return false; }
+        if self.mouse_settings.popup.is_some() {
+            if self.mouse_settings.view.as_ref().is_none_or(|view| {
+                let view = view.read(cx);
+                !view.mount.is_current() || view.pending || view.rehosting || !view.open
+            }) { return false; }
+            self.reveal_hosted_popup::<Panel>(window, cx);
+            return true;
+        }
+        let Some(view) = self.ensure_mouse_settings(window, cx) else { return false; };
         let Some(mount) = view.read(cx).mount() else {
             return false;
         };
@@ -1533,6 +1791,13 @@ impl HostedUtility for Panel {
     fn rehosting(&self) -> bool {
         self.rehosting
     }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        !self.has_gesture_open() || self.gesture_source_current(root, window, cx, modal)
+    }
+    fn transfer_requires_activation(&self) -> bool { self.has_gesture_open() }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        !self.has_gesture_open() || self.gesture_commit_current(root, cx)
+    }
     fn fenced(&self) -> bool {
         self.pending
     }
@@ -1555,7 +1820,9 @@ impl HostedUtility for Panel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.mount.clone();
         self.mount = self.owner.attach();
+        self.replace_gesture_mount(&previous);
         self.host = host.window_id();
         self.host_handle = host;
         self.native = native;
@@ -1566,6 +1833,7 @@ impl HostedUtility for Panel {
     }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
+        if !value { self.settle_gesture_open(cx); }
         cx.notify();
     }
     fn set_error(&mut self, value: Option<String>) {
@@ -1589,6 +1857,7 @@ impl HostedUtility for Panel {
         }
     }
     fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.gesture_open = None;
         self.open = false;
         self.owner.retire();
         cx.notify();
@@ -1603,6 +1872,60 @@ mod tests {
         claim_work, external_launch, settle_apply, CoordinateToolPreferences, Draft, Field, Mode,
         MountOwner, RestartAdmission, SessionModes,
     };
+
+    #[::core::prelude::v1::test]
+    fn gesture_mouse_settings_requires_exact_stock_first_row_and_provider() {
+        use super::{gesture_mouse_settings_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::{plugin::Plugin, plugins::mouse::MousePlugin};
+        use std::collections::{HashMap, HashSet};
+        for query in ["mouse settings", "  Mouse  Settings\t", "mouse click settings", "kind:mouse mouse click settings"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: MousePlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("mouse".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 4;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_mouse_settings_row_current(&results, query, &row, 4, None, None));
+            assert!(!gesture_mouse_settings_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_mouse_settings_row_current(&results, query, &row, 4, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("mouse".into(), Vec::new())]);
+            assert!(!gesture_mouse_settings_row_current(&results, query, &row, 4, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_mouse_settings_row_current(&results, query, &forged, 4, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_mouse_settings_row_current(&results, query, &forged, 4, None, None));
+            forged = row.clone();
+            forged.action.args = Some("unexpected".into());
+            results.actions[0] = forged.clone();
+            assert!(!gesture_mouse_settings_row_current(&results, query, &forged, 4, None, None));
+            results.actions[0] = row.clone();
+            assert!(!gesture_mouse_settings_row_current(&results, &format!("{query} extra"), &row, 4, None, None));
+        }
+        for query in ["mouse", "mouse click", "mouse click toggle", "mouse coords copy", "!kind:mouse mouse settings"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: MousePlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("mouse".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 4;
+            results.actions.push(row.clone());
+            assert!(!gesture_mouse_settings_row_current(&results, query, &row, 4, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_mouse_settings_rollback_preserves_newer_owner() {
+        use super::mouse_gesture_rollback_current;
+        assert!(mouse_gesture_rollback_current(1, Some(1), true, false));
+        assert!(!mouse_gesture_rollback_current(1, Some(2), true, false));
+        assert!(!mouse_gesture_rollback_current(1, Some(1), false, false));
+        assert!(!mouse_gesture_rollback_current(1, Some(1), true, true));
+        assert!(!mouse_gesture_rollback_current(1, None, true, false));
+    }
 
     #[test]
     fn worker_claim_requires_current_mount_and_unfenced_admission_once() {

@@ -650,7 +650,7 @@ impl DiagramStudio {
         let draft = self.mermaid_graph.draft.as_ref()?;
         let current = self.native_graph();
         let stale = current.is_none_or(|(revision, _)| revision != draft.revision);
-        let mut panel = div().id("diagram-mermaid-graph-properties").flex().flex_col().gap_1().max_h(px(180.)).overflow_y_scroll()
+        let mut panel = div().id("diagram-mermaid-graph-properties").flex().flex_col().gap_1()
             .child(Label::new(draft.element.label()));
         let Some((revision, graph)) = current else {
             return Some(panel.child(Label::new("Resolve the current Mermaid source before editing graph properties.")));

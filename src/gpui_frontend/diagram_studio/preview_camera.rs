@@ -435,7 +435,7 @@ impl DiagramStudio {
         true
     }
 
-    pub(super) fn structural_editor_preview(&self, locked: bool, cx: &Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn structural_editor_preview(&self, locked: bool, stacked: bool, cx: &Context<Self>) -> Option<impl IntoElement> {
         let (source, fallback, scene, base_mapping) = self.preview.structural_view()?;
         let receipt = self.structural_navigation_receipt(source);
         let display = fallback.image.clone();
@@ -579,8 +579,12 @@ impl DiagramStudio {
             })));
         }
         controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)));
-        Some(div().flex().flex_col().flex_1().min_h_0().child(controls).child(
-            div().id("diagram-structural-preview").aria_label("Mermaid canvas").flex_1().min_h_0().min_w_0().child(canvas)
+        Some(div().flex().flex_col().flex_1().min_h_0()
+            .when(stacked, |view| view.flex_auto().flex_shrink_0())
+            .child(controls).child(
+            div().id("diagram-structural-preview").aria_label("Mermaid canvas").flex_1().min_h_0().min_w_0()
+                .when(stacked, |canvas| canvas.min_h(px(super::source_split::STACKED_CANVAS_MIN_HEIGHT)).flex_shrink_0())
+                .child(canvas)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
                     if studio.editor_camera.drag.is_some() { return; }
                     studio.editor_camera.selection_press = None;

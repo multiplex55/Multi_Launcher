@@ -175,6 +175,7 @@ pub(super) struct DiagramStudio {
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
     help: document_templates::HelpState,
     source_split: source_split_view::SplitView,
+    inspector_split: source_split_view::SplitView,
     recents: recents::RecentDiagrams,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -314,6 +315,7 @@ impl DiagramStudio {
             template_preset: None,
             help: document_templates::HelpState::default(),
             source_split: source_split_view::SplitView::default(),
+            inspector_split: source_split_view::SplitView::inspector(),
             recents,
             open: true,
             popout: false,
@@ -1377,11 +1379,14 @@ impl Render for DiagramStudio {
                     .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))),
             );
         let split_enabled = is_mermaid && self.mode == ViewMode::Split;
-        let split_panes = match self.source_split_layout(split_enabled, window, cx) {
+        let split_panes = match self.split_layout(source_split::SplitSpec::SourcePreview, split_enabled, window, cx) {
             source_split::Layout::Wide(panes) => Some(panes),
             source_split::Layout::Stacked => None,
         };
         let split_frame = source_split_view::Frame::default();
+        let inspector_enabled = is_mermaid && !self.mode.is_source() && self.preview.structural_view().is_some();
+        let inspector_layout = self.split_layout(source_split::SplitSpec::InspectorCanvas, inspector_enabled, window, cx);
+        let inspector_frame = source_split_view::Frame::default();
         let mut panes = div().relative().flex().flex_1().min_h_0().min_w_0()
             .when(split_panes.is_none(), |panes| panes.gap_2());
         if let Some(name) = visual_document {
@@ -1420,7 +1425,7 @@ impl Render for DiagramStudio {
                         .child(Textarea::new(&self.source).disabled(locked).h_full()));
             panes = panes.child(source_pane);
             if let Some(split) = split_panes {
-                panes = panes.child(self.source_split_grip(split, split_frame.clone(), cx));
+                panes = panes.child(self.split_grip(source_split::SplitSpec::SourcePreview, split, split_frame.clone(), cx));
             }
         }
         if is_mermaid && !self.mode.is_source() {
@@ -1454,7 +1459,9 @@ impl Render for DiagramStudio {
                         pane.when(stale, |pane| {
                             pane.child(Label::new("Showing last good preview"))
                         })
-                        .when_some(self.structural_editor_preview(locked, cx), |pane, editor| pane.child(editor))
+                        .when_some(self.structural_editor_preview(locked, matches!(inspector_layout, source_split::Layout::Stacked), cx), |pane, editor| {
+                            pane.child(self.structural_workspace(editor, inspector_layout, inspector_frame.clone(), locked, cx))
+                        })
                         .when(self.preview.structural_view().is_none(), |pane| pane.child(
                             div()
                                 .id("diagram-studio-preview-scroll")
@@ -1471,7 +1478,7 @@ impl Render for DiagramStudio {
             );
         }
         if split_enabled {
-            panes = panes.child(self.source_split_measurement(split_panes, split_frame, cx));
+            panes = panes.child(self.split_measurement(source_split::SplitSpec::SourcePreview, split_panes, split_frame, cx));
         }
         div()
             .size_full()
@@ -1484,7 +1491,6 @@ impl Render for DiagramStudio {
             .child(toolbar)
             .when_some(self.recent_diagrams_panel(locked, cx), |panel, recents| panel.child(recents))
             .when_some(self.drawio_export_panel(locked, cx), |panel, review| panel.child(review))
-            .when_some(self.mermaid_graph_panel(locked, cx), |panel, properties| panel.child(properties))
             .when(self.pending(), |panel| {
                 panel.child(
                     div()

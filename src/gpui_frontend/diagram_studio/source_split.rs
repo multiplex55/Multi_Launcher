@@ -1,10 +1,29 @@
-//! Source and preview pane geometry for the Mermaid Split view.
+//! Pane geometry for the outer Source/Preview and inner Inspector/Canvas splits.
 
 pub(super) const DIVIDER_WIDTH: f32 = 8.0;
-const SOURCE_MIN: f32 = 280.0;
-const PREVIEW_MIN: f32 = 340.0;
-const WIDE_MIN: f32 = 860.0;
-const DEFAULT_RATIO: f32 = 0.42;
+pub(super) const STACKED_CANVAS_MIN_HEIGHT: f32 = 300.0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplitSpec {
+    SourcePreview,
+    InspectorCanvas,
+}
+
+impl SplitSpec {
+    fn limits(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::SourcePreview => (860.0, 280.0, 340.0, 0.42),
+            Self::InspectorCanvas => (460.0, 180.0, 220.0, 0.38),
+        }
+    }
+
+    fn validated_ratio(self, ratio: f32, width: f32) -> f32 {
+        let (_, first_min, second_min, default_ratio) = self.limits();
+        let content = width - DIVIDER_WIDTH;
+        if !width.is_finite() || content < first_min + second_min { return default_ratio; }
+        let ratio = if ratio.is_finite() { ratio } else { default_ratio };
+        ratio.clamp(first_min / content, 1.0 - second_min / content)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Panes {
@@ -18,15 +37,6 @@ pub(super) struct Panes {
 pub(super) enum Layout {
     Stacked,
     Wide(Panes),
-}
-
-fn validated_ratio(ratio: f32, width: f32) -> f32 {
-    let content = width - DIVIDER_WIDTH;
-    if !width.is_finite() || content < SOURCE_MIN + PREVIEW_MIN {
-        return DEFAULT_RATIO;
-    }
-    let ratio = if ratio.is_finite() { ratio } else { DEFAULT_RATIO };
-    ratio.clamp(SOURCE_MIN / content, 1.0 - PREVIEW_MIN / content)
 }
 
 fn panes(width: f32, ratio: f32) -> Panes {
@@ -51,28 +61,33 @@ struct Capture<Owner> {
 /// The owner is an application receipt. The caller checks it before moving or
 /// releasing the divider. A canceled capture leaves the committed ratio intact.
 pub(super) struct SourceSplit<Owner> {
+    spec: SplitSpec,
     ratio: f32,
     capture: Option<Capture<Owner>>,
 }
 
 impl<Owner> Default for SourceSplit<Owner> {
     fn default() -> Self {
-        Self { ratio: DEFAULT_RATIO, capture: None }
+        Self::new(SplitSpec::SourcePreview)
     }
 }
 
 impl<Owner> SourceSplit<Owner> {
+    pub(super) fn new(spec: SplitSpec) -> Self {
+        Self { spec, ratio: spec.limits().3, capture: None }
+    }
+
     /// Wide layouts adopt the stock minimum widths. Stacked layouts retain the
     /// last wide ratio and retire any divider capture.
     pub(super) fn layout(&mut self, width: f32) -> Layout {
-        if !width.is_finite() || width < WIDE_MIN {
+        if !width.is_finite() || width < self.spec.limits().0 {
             self.cancel();
             return Layout::Stacked;
         }
         if self.capture.as_ref().is_some_and(|capture| capture.width != width) {
             self.cancel();
         }
-        self.ratio = validated_ratio(self.ratio, width);
+        self.ratio = self.spec.validated_ratio(self.ratio, width);
         Layout::Wide(panes(width, self.capture.as_ref().map_or(self.ratio, |capture| capture.ratio)))
     }
 
@@ -81,13 +96,13 @@ impl<Owner> SourceSplit<Owner> {
     pub(super) fn begin(&mut self, owner: Owner, painted: Panes, splitter_left: f32, press_x: f32) -> bool {
         if self.capture.is_some() || !splitter_left.is_finite() || !painted.width.is_finite()
             || !press_x.is_finite() || press_x < splitter_left || press_x > splitter_left + DIVIDER_WIDTH
-            || painted.width < WIDE_MIN || painted != panes(painted.width, validated_ratio(self.ratio, painted.width))
+            || painted.width < self.spec.limits().0 || painted != panes(painted.width, self.spec.validated_ratio(self.ratio, painted.width))
         {
             return false;
         }
         let content_left = splitter_left - painted.source;
         if !content_left.is_finite() { return false; }
-        self.ratio = validated_ratio(self.ratio, painted.width);
+        self.ratio = self.spec.validated_ratio(self.ratio, painted.width);
         self.capture = Some(Capture { owner, width: painted.width, content_left, press_x, moved: false,
             ratio: self.ratio });
         true
@@ -112,7 +127,7 @@ impl<Owner> SourceSplit<Owner> {
             self.cancel();
             return false;
         }
-        capture.ratio = validated_ratio(ratio, width);
+        capture.ratio = self.spec.validated_ratio(ratio, width);
         true
     }
 
@@ -133,6 +148,9 @@ impl<Owner> SourceSplit<Owner> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SOURCE_MIN: f32 = 280.0;
+    const PREVIEW_MIN: f32 = 340.0;
+    const DEFAULT_RATIO: f32 = 0.42;
 
     fn wide(split: &mut SourceSplit<u64>, width: f32) -> Panes {
         let Layout::Wide(panes) = split.layout(width) else { panic!("expected wide layout"); };
@@ -205,11 +223,30 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn ratio_validation_matches_stock_fallback_and_minima() {
-        assert_eq!(validated_ratio(f32::NAN, 1000.0), DEFAULT_RATIO);
-        assert_eq!(validated_ratio(f32::INFINITY, 1000.0), DEFAULT_RATIO);
-        assert_eq!(validated_ratio(0.2, 500.0), DEFAULT_RATIO);
-        assert_eq!(validated_ratio(0.2, f32::INFINITY), DEFAULT_RATIO);
-        assert_eq!(validated_ratio(-10.0, 1000.0), SOURCE_MIN / 992.0);
-        assert_eq!(validated_ratio(10.0, 1000.0), 1.0 - PREVIEW_MIN / 992.0);
+        let validate = |ratio, width| SplitSpec::SourcePreview.validated_ratio(ratio, width);
+        assert_eq!(validate(f32::NAN, 1000.0), DEFAULT_RATIO);
+        assert_eq!(validate(f32::INFINITY, 1000.0), DEFAULT_RATIO);
+        assert_eq!(validate(0.2, 500.0), DEFAULT_RATIO);
+        assert_eq!(validate(0.2, f32::INFINITY), DEFAULT_RATIO);
+        assert_eq!(validate(-10.0, 1000.0), SOURCE_MIN / 992.0);
+        assert_eq!(validate(10.0, 1000.0), 1.0 - PREVIEW_MIN / 992.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn inspector_has_independent_threshold_ratio_and_minima() {
+        let mut outer = SourceSplit::<u64>::default();
+        let mut inner = SourceSplit::<u64>::new(SplitSpec::InspectorCanvas);
+        assert_eq!(inner.layout(459.99), Layout::Stacked);
+        let Layout::Wide(initial) = inner.layout(460.0) else { panic!("expected wide inspector"); };
+        assert!(close(initial.source, 180.0));
+        assert!(inner.begin(1, initial, initial.source, initial.source + 4.0));
+        assert!(inner.finish(460.0, 1000.0, true));
+        let Layout::Wide(adjusted) = inner.layout(460.0) else { panic!("expected wide inspector"); };
+        assert!(close(adjusted.preview, 220.0));
+        assert_eq!(inner.layout(400.0), Layout::Stacked);
+        assert_eq!(inner.layout(460.0), Layout::Wide(adjusted));
+        let Layout::Wide(outer_panes) = outer.layout(1000.0) else { panic!("expected wide source"); };
+        assert!(close(outer_panes.source, 992.0 * DEFAULT_RATIO));
+        assert_eq!(SplitSpec::InspectorCanvas.validated_ratio(-1.0, 1000.0), 180.0 / 992.0);
     }
 }
