@@ -401,6 +401,10 @@ impl DiagramStudio {
     }
 
     pub(super) fn busy(&self) -> bool {
+        self.recents.duplicating() || self.busy_without_recent_duplicate()
+    }
+
+    fn busy_without_recent_duplicate(&self) -> bool {
         self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running()
             || self.drawio_export.running() || self.mermaid_import.is_some()
     }
@@ -521,6 +525,7 @@ impl DiagramStudio {
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.mermaid_import = None;
+        self.recents.retire_duplicate();
         self.visual_export.cancel();
         self.drawio_export.retire();
         self.retire_visual_assets(cx);

@@ -28,6 +28,72 @@ const KEY: &str = "markdown-studio";
 pub(super) const CLOSE_REQUIRED: &str =
     "Save or close Markdown Studio before quitting or restarting Multi Launcher.";
 
+pub(super) fn provider_is_current(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let plugin = multi_launcher::plugins::markdown_studio::MarkdownStudioPlugin;
+    search_providers::search_routed([&plugin as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
+        .iter().any(|(name, row)| name == "markdown_studio" && row == action)
+}
+
+fn gesture_markdown_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
+    generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    results.resolve_result(generation, 0, query).is_some_and(|row| row == *expected
+        && matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "markdown_studio")
+        && row.action.action == "markdown:studio" && row.action.args.is_none()
+        && provider_is_current(&effective, &row.action, enabled, caps)
+        && multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters))
+}
+
+struct GestureMarkdownOpen {
+    receipt: gesture_query::GestureMarkdownOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+}
+
+struct ProvisionalMarkdownOpen {
+    owner: EntityId,
+    previous: Option<Entity<Studio>>,
+    mount: utility_mount::MountReceipt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkdownSourceState {
+    value: String,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+}
+
+impl MarkdownSourceState {
+    fn capture(input: &TextareaState) -> Self {
+        Self { value: input.value().to_string(), selection: input.selected_range(), reversed: input.is_selection_reversed() }
+    }
+
+    fn restore(self, input: &mut TextareaState, window: &mut Window, cx: &mut Context<TextareaState>) {
+        input.set_value(self.value, window, cx);
+        input.set_selected_range_with_direction(self.selection, self.reversed, cx);
+    }
+}
+
+fn markdown_gesture_popup_allowed(mounted: bool, native: bool, idle: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && idle && !modal && !prompt && !menu
+}
+
+fn markdown_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
+fn markdown_gesture_popup_current(view: &Studio, mount: &utility_mount::MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<Studio>) -> bool {
+    let contexts = window.context_stack();
+    markdown_gesture_popup_allowed(mount.is_current() && mount.matches(&view.mount) && !view.rehosting && view.mounted(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native), view.gesture_idle(cx),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Edit,
@@ -85,6 +151,8 @@ pub(super) struct Studio {
     pub(super) admission: Arc<RestartAdmission>,
     mount_owner: utility_mount::MountOwner,
     pub(super) mount: utility_mount::MountReceipt,
+    gesture_open: Option<GestureMarkdownOpen>,
+    provisional_open: Option<ProvisionalMarkdownOpen>,
     document: Option<MarkdownDocument>,
     document_epoch: u64,
     source: Entity<TextareaState>,
@@ -136,6 +204,8 @@ impl Studio {
             admission,
             mount_owner,
             mount,
+            gesture_open: None,
+            provisional_open: None,
             document: Some(MarkdownDocument::new()),
             document_epoch: 1,
             source,
@@ -908,21 +978,20 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         self.sync_source(cx);
-        let previous = self.source.read(cx);
-        let value = previous.value();
-        let selection = previous.selected_range();
-        let reversed = previous.is_selection_reversed();
+        let source = MarkdownSourceState::capture(self.source.read(cx));
         self.source = cx.new(|cx| TextareaState::new(window, cx));
         self.source.update(cx, |input, cx| {
-            input.set_value(value, window, cx);
-            input.set_selected_range_with_direction(selection, reversed, cx);
+            source.restore(input, window, cx);
         });
         self.source_subscription = Self::observe_source(&self.source, cx);
         self._source_observer = Self::observe_source_state(&self.source, cx);
         self.host = host;
         self.native = native;
         self.mount = self.mount_owner.attach();
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.mount.clone(); }
         self.authoring_menu = None;
         self.table_context_cache = None;
         self.invalidate_print_parent(cx);
@@ -930,6 +999,79 @@ impl Studio {
 
     pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
         self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
+    }
+
+    fn gesture_idle(&self, cx: &App) -> bool {
+        self.document.as_ref().is_some_and(|document| document.pending_transition().is_none()
+            && ((!self.open && document.source().is_none()) || document.source() == Some(self.source.read(cx).value().as_str())))
+            && !self.admission.is_fenced() && self.export.is_none() && self.print_preview.is_none()
+            && self.authoring_menu.is_none() && {
+                let source = self.source.read(cx);
+                source.preflight_transfer_to(source).is_ok()
+            }
+    }
+
+    pub(super) fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.mount)
+                && root.markdown_studio.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    pub(super) fn gesture_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_open_current(root, cx) && self.gesture_open.as_ref().is_none_or(|open| {
+            !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
+                && self.rehosting && self.gesture_idle(cx) && open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && open.source.host.window_id() == window.window_handle().window_id()
+                && checked_native_window(window).ok().flatten() == Some(open.source.native)
+                && current_foreground_identity() == Some(open.source.native.identity)
+                && window.is_window_active() && open.source.focus.is_focused(window)
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)
+        })
+    }
+
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if value || self.provisional_open.is_none() { return; }
+        if self.popout {
+            self.gesture_open = None;
+            self.provisional_open = None;
+        } else {
+            self.rollback_gesture_open(cx);
+        }
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.mount) { return; }
+        let host = self.host.window_id();
+        let native = self.native;
+        self.shutdown(cx);
+        let retired = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.markdown_studio.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.mount)
+                });
+                if !markdown_gesture_restore_current(open.owner, root.markdown_studio.as_ref().map(|view| view.entity_id()), owns) { return; }
+                root.markdown_studio = open.previous;
+                root.floating_workspace.unmount(FLOATING_KEY);
+                if root.markdown_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.markdown_studio_popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.markdown_studio_retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.markdown_studio_retiring.retain(|item| item.window.window_id() != host));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn owns_focus(&self, window: &Window, cx: &App) -> bool {
@@ -1036,6 +1178,8 @@ impl Studio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.gesture_open = None;
+        self.provisional_open = None;
         self.cancel_export();
         self.close_print_preview(cx);
         self.mount_owner.retire();
@@ -1874,6 +2018,72 @@ mod tests {
     use multi_launcher::markdown_studio::{MarkdownDocument, MarkdownTransitionDecision};
 
     #[test]
+    fn gesture_markdown_requires_exact_first_stock_row_and_routed_membership() {
+        use super::{gesture_markdown_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::markdown_studio::MarkdownStudioPlugin;
+        use std::collections::{HashMap, HashSet};
+        for query in ["markdown studio", "  Markdown Studio\t", "kind:markdown markdown studio"] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let row = LauncherSearchResult { action: MarkdownStudioPlugin.search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("markdown_studio".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 3;
+            results.actions = vec![row.clone(), row.clone()];
+            assert!(gesture_markdown_row_current(&results, query, &row, 3, None, None));
+            assert!(!gesture_markdown_row_current(&results, query, &row, 2, None, None));
+            assert!(!gesture_markdown_row_current(&results, "markdown studio help", &row, 3, None, None));
+            assert!(!gesture_markdown_row_current(&results, query, &row, 3, Some(&HashSet::new()), None));
+            let caps = HashMap::from([("markdown_studio".into(), Vec::new())]);
+            assert!(!gesture_markdown_row_current(&results, query, &row, 3, None, Some(&caps)));
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert!(!gesture_markdown_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert!(!gesture_markdown_row_current(&results, query, &forged, 3, None, None));
+            forged = row.clone();
+            forged.action.action = "markdown:export".into();
+            results.actions[0] = forged.clone();
+            assert!(!gesture_markdown_row_current(&results, query, &forged, 3, None, None));
+        }
+    }
+
+    #[test]
+    fn gesture_markdown_requires_idle_unblocked_target_and_exact_rollback_owner() {
+        use super::{markdown_gesture_popup_allowed, markdown_gesture_restore_current};
+        assert!(markdown_gesture_popup_allowed(true, true, true, false, false, false));
+        for flags in [(false, true, true, false, false, false), (true, false, true, false, false, false),
+            (true, true, false, false, false, false), (true, true, true, true, false, false),
+            (true, true, true, false, true, false), (true, true, true, false, false, true)] {
+            assert!(!markdown_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4, flags.5));
+        }
+        assert!(markdown_gesture_restore_current(1, Some(1), true));
+        assert!(!markdown_gesture_restore_current(1, Some(2), true));
+        assert!(!markdown_gesture_restore_current(1, Some(1), false));
+    }
+
+    #[test]
+    fn markdown_mount_snapshot_preserves_dirty_unicode_draft_and_selection() {
+        use super::MarkdownSourceState;
+        let mut document = MarkdownDocument::new();
+        assert!(document.replace_source("# é🦀 draft").unwrap());
+        let history = document.undo_depth();
+        let source = MarkdownSourceState { value: document.source().unwrap().into(), selection: 2..8, reversed: true };
+        let destination = source.clone();
+        let restored = destination.clone();
+        assert_eq!(restored, source);
+        assert!(restored.value.is_char_boundary(restored.selection.start));
+        assert!(restored.value.is_char_boundary(restored.selection.end));
+        assert!(restored.reversed);
+        assert!(document.is_dirty());
+        assert_eq!(document.source(), Some(restored.value.as_str()));
+        assert_eq!(document.undo_depth(), history);
+    }
+
+    #[test]
     fn markdown_studio_preview_decodes_only_bounded_document_relative_assets() {
         use multi_launcher::markdown_studio::StudioLocalAssets;
 
@@ -1949,6 +2159,121 @@ mod tests {
 }
 
 impl RootWindow {
+    pub(super) fn gesture_markdown_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
+        !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "markdown_studio")
+            && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            && self.query.read(cx).value().as_str() == query
+            && gesture_markdown_row_current(&self.launcher_results, query, row, generation,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_gesture_markdown(&mut self, receipt: gesture_query::GestureMarkdownOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.current(self, cx) || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx)
+            || !json_utility::native_host_current(&self.root_visibility,
+                self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.markdown_studio.clone();
+        if let Some(popup) = &self.markdown_studio_popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if state.rehosting || !state.gesture_idle(cx) || !state.mounted(popup.window.window_id(), true) { return; }
+            let mount = state.mount.clone();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx|
+                markdown_gesture_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx)
+                || !self.markdown_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.markdown_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let guard = Arc::new(AtomicU64::new(1));
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.markdown_source_retained(&source, cx)
+                    && root.markdown_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.markdown_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if markdown_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) { view.focus_host(window, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.gesture_open.is_some() || !view.gesture_idle(cx)
+                || (view.open && !view.mounted(window.window_handle().window_id(), false))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        if let Some(view) = existing.as_ref().filter(|view| view.read(cx).open) {
+            view.update(cx, |view, cx| view.focus_host(window, cx));
+            self.raise_markdown_studio_workspace(window, cx);
+            cx.notify();
+            return;
+        }
+        let popout = multi_launcher::settings::UtilityToolKey::parse(KEY).ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        let retained = existing.as_ref().is_some_and(|view| view.read(cx).document.as_ref().and_then(|doc| doc.source()).is_some());
+        let view = if retained { existing.as_ref().unwrap().clone() } else {
+            let root = cx.weak_entity();
+            let admission = self.restart_admission.clone();
+            cx.new(|cx| Studio::new(root, admission, Some(native), window, cx))
+        };
+        if retained {
+            view.update(cx, |view, cx| {
+                view.open = true;
+                view.popout = false;
+                view.preview_work.reopen();
+                view.replace_mount(source.host, Some(native), window, cx);
+            });
+        }
+        self.markdown_studio = Some(view.clone());
+        if !popout {
+            self.raise_markdown_studio_workspace(window, cx);
+            view.update(cx, |view, cx| view.focus_host(window, cx));
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let mount = view.update(cx, |view, cx| {
+            view.rehosting = true;
+            view.provisional_open = Some(ProvisionalMarkdownOpen { owner: cx.entity().entity_id(), previous: existing, mount: view.mount.clone() });
+            view.gesture_open = Some(GestureMarkdownOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard });
+            view.mount.clone()
+        });
+        self.start_hosted_rehost::<Studio>(true, None, mount, None, Some(source), cx);
+        drop(permit);
+        cx.notify();
+    }
+
     pub(super) fn open_markdown_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() {
             return;

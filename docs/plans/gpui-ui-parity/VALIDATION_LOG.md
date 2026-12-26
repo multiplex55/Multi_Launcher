@@ -1,5 +1,15 @@
 # Validation log
 
+## Duplicate Recent Diagram and Gesture Markdown Studio Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::persistence) | test(diagram::recents) | test(gesture_query) | test(markdown_studio) | test(utility_host)'`
+
+Initial build exited 101 with E0282 at recents.rs:436. An explicit staging result type corrected the error. Elevated run `b5a0be58-2528-4c08-b8e2-b17ee481aa44` passed 395/395, with 12060 skipped, exit 0. Build took 17m45s and tests took 31.498s. Logs `gpui-diagram-duplicate-gesture-markdown-verification.log` and `gpui-diagram-duplicate-gesture-markdown-reverification.log`.
+
+Duplicate uses stock parent and filename with exact no-clobber bytes. Markdown retains draft and selection. No production effects were performed. Native, visual and formal acceptance remain pending.
+
+
+
 ## Diagram Recents and Gesture XML Toolkit Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::recents) | test(diagram::document) | test(gesture_query) | test(xml_host) | test(xml_utility)'`

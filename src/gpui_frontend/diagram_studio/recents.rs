@@ -1,6 +1,9 @@
 //! Profile-scoped recent diagrams. File operations are serialized outside the UI thread.
 use super::*;
-use multi_launcher::diagram::{DiagramAuthoringKind, PendingDiagramTransition, RecentDiagramIndex};
+use multi_launcher::diagram::{
+    DiagramAuthoringKind, PendingDiagramTransition, RecentDiagramIndex, StagedSavedDiagramDuplicate,
+    stage_saved_diagram_duplicate,
+};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
@@ -259,6 +262,7 @@ pub(super) struct RecentDiagrams {
     search: Entity<InputState>,
     _observe: Subscription,
     _subscription: RecentSubscription,
+    duplicate: Option<Arc<AtomicBool>>,
 }
 
 impl RecentDiagrams {
@@ -275,8 +279,39 @@ impl RecentDiagrams {
                 if view.update(cx, |_, cx| cx.notify()).is_err() { break; }
             }
         }).detach();
-        Self { service, expanded: false, search, _observe: observe, _subscription: subscription }
+        Self { service, expanded: false, search, _observe: observe, _subscription: subscription, duplicate: None }
     }
+
+    pub(super) fn duplicating(&self) -> bool { self.duplicate.is_some() }
+
+    pub(super) fn retire_duplicate(&mut self) {
+        if let Some(token) = self.duplicate.take() { token.store(true, Ordering::Release); }
+    }
+
+    fn owns_duplicate(&self, token: &Arc<AtomicBool>) -> bool {
+        self.duplicate.as_ref().is_some_and(|active| Arc::ptr_eq(active, token))
+    }
+
+    fn complete_duplicate(&mut self, token: &Arc<AtomicBool>) -> bool {
+        if !self.owns_duplicate(token) { return false; }
+        self.duplicate = None;
+        true
+    }
+}
+
+fn duplicate_authorized(active: Option<&Arc<AtomicBool>>, token: &Arc<AtomicBool>, row_current: bool, host_current: bool) -> bool {
+    active.is_some_and(|active| Arc::ptr_eq(active, token))
+        && !token.load(Ordering::Acquire) && row_current && host_current
+}
+
+fn duplicate_picker_directory<'a>(active: Option<&'a Path>, index_path: &'a Path) -> Option<&'a Path> {
+    active.and_then(Path::parent).filter(|directory| directory.is_dir())
+        .or_else(|| index_path.parent().filter(|directory| directory.is_dir()))
+}
+
+fn duplicate_suggestion(source: &Path) -> String {
+    let stem = source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("diagram");
+    format!("{stem}-copy.mld")
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -286,6 +321,7 @@ struct DocumentBasis {
     kind: DiagramAuthoringKind,
     revision: u64,
     source: Option<Rc<str>>,
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -304,6 +340,10 @@ impl DiagramStudio {
     pub(super) fn recent_service(&self) -> Arc<RecentService> { self.recents.service.clone() }
 
     pub(super) fn record_accepted_recent_open(&self, path: PathBuf, cx: &mut Context<Self>) {
+        self.record_accepted_recent_path(path, "opened", cx);
+    }
+
+    fn record_accepted_recent_path(&self, path: PathBuf, action: &'static str, cx: &mut Context<Self>) {
         let service = self.recents.service.clone();
         if service.queue_paths(vec![path]) {
             let mount = self.mount.clone();
@@ -315,7 +355,7 @@ impl DiagramStudio {
                 if let Some(error) = task.await {
                     let _ = view.update(cx, |studio, cx| {
                         if studio.open && studio.mount.matches(&mount) {
-                            let notice = format!("The document opened, but recents could not be saved: {error}");
+                            let notice = format!("The document was {action}, but recents could not be saved: {error}");
                             studio.message = Some(studio.message.take().map_or_else(|| notice.clone(), |message| format!("{message}\n{notice}")));
                             cx.notify();
                         }
@@ -342,7 +382,7 @@ impl DiagramStudio {
     }
 
     fn recent_basis(&self, cx: &App) -> Option<DocumentBasis> {
-        if !self.open || self.busy() || self.pending() || self.visual.template_interaction_blocked()
+        if !self.open || self.busy_without_recent_duplicate() || self.pending() || self.visual.template_interaction_blocked()
             || self.editor_camera.structural_capture_active() || !self.recent_search_rehost_ready(cx)
             || self.source.read(cx).has_active_composition() || !self.mermaid_graph_rehost_ready(cx)
             || !self.mermaid_colors_rehost_ready(cx) { return None; }
@@ -356,18 +396,87 @@ impl DiagramStudio {
             }
             DiagramAuthoringKind::Visual => (document.visual_revision()?, None),
         };
-        Some(DocumentBasis { identity: self.identity.clone(), editor: self.source.clone(), kind, revision, source })
+        Some(DocumentBasis { identity: self.identity.clone(), editor: self.source.clone(), kind, revision, source,
+            path: document.path().map(Path::to_path_buf) })
     }
 
-    fn open_recent_diagram(&mut self, row: &RecentRow, window: &mut Window, cx: &mut Context<Self>) {
+    fn recent_row_current(&self, row: &RecentRow, window: &mut Window, cx: &App) -> bool {
         if !row.mount.is_current() || !self.mount.matches(&row.mount) || self.host.window_id() != row.host
             || window.window_handle().window_id() != row.host || self.native != row.native
             || self.recents.search != row.search || self.recents.search.read(cx).value().as_str() != row.query
             || !self.recents.expanded || self.recent_basis(cx).as_ref() != Some(&row.basis)
-            || !self.input_owner_current(window, cx) || window.has_active_prompt() { return; }
-        let snapshot = self.recents.service.snapshot();
-        if !snapshot.contains_row(row.generation, &row.query, &row.path) { return; }
+            || window.has_active_prompt() { return false; }
+        self.recents.service.snapshot().contains_row(row.generation, &row.query, &row.path)
+    }
+
+    fn open_recent_diagram(&mut self, row: &RecentRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recents.duplicating() || !self.input_owner_current(window, cx) || !self.recent_row_current(row, window, cx) { return; }
         self.file_action_with_target(FileAction::Open, None, Some(row.path.clone()), window, cx);
+    }
+
+    fn duplicate_recent_diagram(&mut self, row: &RecentRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recents.duplicating() || !self.input_owner_current(window, cx) || !self.recent_row_current(row, window, cx) { return; }
+        let (Some(native), Some(permit)) = (self.native, self.admission.admit()) else { return; };
+        let mut picker = rfd::FileDialog::new().set_parent(&*window)
+            .add_filter("Diagram Studio document", &[NATIVE_EXTENSION]).set_file_name(duplicate_suggestion(&row.path));
+        if let Some(directory) = duplicate_picker_directory(row.basis.path.as_deref(), &self.recents.service.path) {
+            picker = picker.set_directory(directory);
+        }
+        let source = row.path.clone();
+        let native_path = row.basis.path.clone();
+        let row = row.clone();
+        let host = self.host;
+        let token = Arc::new(AtomicBool::new(false));
+        let worker_token = token.clone();
+        let mount = row.mount.clone();
+        let admission = self.admission.clone();
+        self.recents.duplicate = Some(token.clone());
+        let task = cx.background_executor().spawn(async move {
+            let current = || mount.is_current() && native_window_is_valid(native)
+                && !worker_token.load(Ordering::Acquire) && !admission.is_fenced();
+            let result: Result<Option<StagedSavedDiagramDuplicate>, String> = (|| {
+                if !current() || current_foreground_identity() != Some(native.identity) { return Ok(None); }
+                let Some(path) = picker.save_file().filter(|_| current()) else { return Ok(None); };
+                let path = multi_launcher::notes_markdown::publication::ensure_extension(path, NATIVE_EXTENSION);
+                let staged = stage_saved_diagram_duplicate(&source, &path, native_path.as_deref())
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(staged).filter(|_| current()))
+            })();
+            (result, permit)
+        });
+        cx.spawn(async move |view, cx| {
+            let (staged, _permit) = task.await;
+            let updated = host.update(cx, |_, window, app| {
+                let _ = view.update(app, |studio, cx| {
+                    let row_current = studio.recent_row_current(&row, window, cx);
+                    let host_current = studio.input_owner_current(window, cx) && native_window_is_valid(native);
+                    let authorized = duplicate_authorized(studio.recents.duplicate.as_ref(), &token, row_current, host_current);
+                    if !studio.recents.complete_duplicate(&token) { return; }
+                    if authorized {
+                        match staged {
+                            Ok(Some(staged)) => match staged.publish() {
+                                Ok((path, _)) => {
+                                    studio.message = Some(format!("Duplicated {} to {}. The active document was not changed.", row.path.display(), path.display()));
+                                    studio.record_accepted_recent_path(path, "copied", cx);
+                                }
+                                Err(error) => studio.message = Some(format!("Could not duplicate {}: {error}", row.path.display())),
+                            },
+                            Err(error) => studio.message = Some(format!("Could not duplicate {}: {error}", row.path.display())),
+                            Ok(None) => {}
+                        }
+                    } else if studio.open && studio.mount.matches(&row.mount) {
+                        studio.message = Some("The recent diagram or its active owner changed; no copy was written.".into());
+                    }
+                    cx.notify();
+                });
+            });
+            if updated.is_err() {
+                let _ = view.update(cx, |studio, cx| {
+                    if studio.recents.complete_duplicate(&token) { cx.notify(); }
+                });
+            }
+        }).detach();
+        cx.notify();
     }
 
     pub(super) fn recent_diagrams_toggle(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -409,10 +518,15 @@ impl DiagramStudio {
                 let row = basis.clone().map(|basis| RecentRow { mount: self.mount.clone(), host: self.host.window_id(),
                     native: self.native, basis, search: self.recents.search.clone(), query: query.clone(),
                     generation: snapshot.generation, path: path.clone() });
+                let open_row = row.clone();
                 rows = rows.child(div().flex().items_center().gap_1()
                     .child(Button::new(SharedString::from(format!("diagram-recent-open:{}", path.display()))).label("Open").disabled(locked || snapshot.updating || row.is_none())
                         .on_click(cx.listener(move |studio, _, window, cx| {
-                            if let Some(row) = &row { studio.open_recent_diagram(row, window, cx); }
+                            if let Some(row) = &open_row { studio.open_recent_diagram(row, window, cx); }
+                        })))
+                    .child(Button::new(SharedString::from(format!("diagram-recent-duplicate:{}", path.display()))).label("Duplicate…").disabled(locked || snapshot.updating || row.is_none())
+                        .on_click(cx.listener(move |studio, _, window, cx| {
+                            if let Some(row) = &row { studio.duplicate_recent_diagram(row, window, cx); }
                         })))
                     .child(Label::new(path.display().to_string())));
             }
@@ -443,6 +557,30 @@ mod tests {
         document.replace_source(source).unwrap();
         document.save_as(path).unwrap();
         document
+    }
+
+    #[::core::prelude::v1::test]
+    fn duplicate_picker_uses_active_directory_or_profile_and_selected_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("profile");
+        let active_directory = directory.path().join("active");
+        let selected_directory = directory.path().join("selected");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::create_dir(&active_directory).unwrap();
+        std::fs::create_dir(&selected_directory).unwrap();
+        let index = profile.join("diagram-recents.json");
+        let active = active_directory.join("active.mld");
+        let selected = selected_directory.join("café.version.mld");
+        assert_eq!(duplicate_picker_directory(Some(&active), &index), Some(active_directory.as_path()));
+        let missing = directory.path().join("missing").join("active.mld");
+        assert_eq!(duplicate_picker_directory(Some(&missing), &index), Some(profile.as_path()));
+        assert_eq!(duplicate_picker_directory(None, &index), Some(profile.as_path()));
+        assert_eq!(duplicate_picker_directory(None, &missing), None);
+        assert_eq!(duplicate_suggestion(&selected), "café.version-copy.mld");
+        assert_eq!(duplicate_suggestion(Path::new("")), "diagram-copy.mld");
+        let chosen = multi_launcher::notes_markdown::publication::ensure_extension(
+            selected_directory.join("chosen.txt"), NATIVE_EXTENSION);
+        assert_eq!(chosen, selected_directory.join("chosen.mld"));
     }
 
     #[::core::prelude::v1::test]
@@ -557,6 +695,37 @@ mod tests {
         service.record_paths(effects.saved.take().into_iter().collect());
         assert!(effects.accepted_open(false).is_none());
         assert_eq!(service.snapshot().index.unwrap().paths(), [first]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn duplicate_rejects_retired_owner_and_stale_row_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("saved.mld");
+        let destination = directory.path().join("copy.mld");
+        let mut document = saved_document(&source, "flowchart TD\nA --> B\n");
+        document.replace_source("flowchart LR\nC --> D\n").unwrap();
+        let revision = document.session().unwrap().revision();
+        let draft = document.session().unwrap().draft().to_owned();
+        let service = RecentService::for_path(directory.path().join("diagram-recents.json"));
+        service.record_paths(vec![source.clone()]);
+        let snapshot = service.snapshot();
+        let token = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        let staged = stage_saved_diagram_duplicate(&source, &destination, document.path()).unwrap();
+        assert!(duplicate_authorized(Some(&token), &token, snapshot.contains_row(snapshot.generation, "", &source), true));
+        assert!(!duplicate_authorized(Some(&other), &token, true, true));
+        assert!(!duplicate_authorized(Some(&token), &token, true, false));
+        service.record_paths(vec![directory.path().join("other.mld")]);
+        let row_current = service.snapshot().contains_row(snapshot.generation, "", &source);
+        assert!(!duplicate_authorized(Some(&token), &token, row_current, true));
+        token.store(true, Ordering::Release);
+        assert!(!duplicate_authorized(Some(&token), &token, true, true));
+        drop(staged);
+        assert!(!destination.exists());
+        assert_eq!(document.path(), Some(source.as_path()));
+        assert_eq!(document.session().unwrap().revision(), revision);
+        assert_eq!(document.session().unwrap().draft(), draft);
+        assert!(document.is_dirty());
     }
 
     #[derive(Default)]

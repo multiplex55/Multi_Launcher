@@ -188,3 +188,7 @@ Legacy Mermaid Preview recovery uses the checked codec state. Native, visual and
 ## Diagram Recents
 
 Diagram Recents record Open after accepted mount, with independent durable saves and shared subscribers and path IDs. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)
+
+## Duplicate Recent Diagram
+
+Duplicate Recent Diagram uses the stock parent and filename with exact no-clobber bytes. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#duplicate-recent-diagram-and-gesture-markdown-studio-open)

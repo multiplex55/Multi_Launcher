@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Duplicate Recent Diagram and Gesture Markdown Studio Open
+
+Duplicate Recent Diagram and Gesture Markdown Studio Open are implemented. Focused verification passed 395/395. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#duplicate-recent-diagram-and-gesture-markdown-studio-open)
+
 ## Diagram Recents and Gesture XML Toolkit Open
 
 Diagram Recents load/filter/record/open and Gesture XML Toolkit Open are implemented. Focused verification passed 342/342. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)

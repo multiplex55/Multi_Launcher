@@ -895,14 +895,72 @@ pub(crate) fn duplicate_saved_document(
     source: &Path,
     destination: &Path,
 ) -> Result<[u8; 32], DiagramPersistenceError> {
+    stage_saved_diagram_duplicate(source, destination, None)?.publish().map(|(_, digest)| digest)
+}
+
+/// A validated saved document staged beside its pinned destination. Dropping it
+/// before publication removes the temporary file.
+pub struct StagedSavedDiagramDuplicate {
+    file: StagedUnoccupiedFile,
+    source: PathBuf,
+    resolved_source: PathBuf,
+}
+
+impl StagedSavedDiagramDuplicate {
+    pub fn publish(self) -> Result<(PathBuf, [u8; 32]), DiagramPersistenceError> {
+        if resolve_duplicate_source(&self.source)? != self.resolved_source {
+            return Err(DiagramPersistenceError::Io {
+                operation: "verify copy source",
+                path: self.source,
+                source: io::Error::other("the selected source changed while preparing the copy"),
+            });
+        }
+        let path = self.file.destination().to_path_buf();
+        let digest = self.file.publish()?;
+        Ok((path, digest))
+    }
+}
+
+/// Read the bounded saved file and validate its format before staging its exact
+/// bytes. The destination parent is resolved before the read and rechecked at
+/// staging and publication.
+pub fn stage_saved_diagram_duplicate(
+    source: &Path,
+    destination: &Path,
+    native: Option<&Path>,
+) -> Result<StagedSavedDiagramDuplicate, DiagramPersistenceError> {
     ensure_mld_extension(destination)?;
+    for protected in native.into_iter().chain(std::iter::once(source)) {
+        if same_export_destination(protected, destination).map_err(|source| DiagramPersistenceError::Io {
+            operation: "compare copy destination", path: destination.to_path_buf(), source,
+        })? {
+            return Err(DiagramPersistenceError::OccupiedPath(destination.to_path_buf()));
+        }
+    }
+    let parent = resolve_export_parent(destination)?;
+    ensure_unoccupied_at(&parent.destination, destination)?;
+    let resolved_source = resolve_duplicate_source(source)?;
     let bytes = read_required(source)?;
     decode_document(&bytes).map_err(|source_error| DiagramPersistenceError::Codec {
         operation: "validate for copy",
         path: source.to_path_buf(),
         source: source_error,
     })?;
-    publish_unoccupied_bytes(destination, &bytes)
+    if resolve_duplicate_source(source)? != resolved_source {
+        return Err(DiagramPersistenceError::Io {
+            operation: "verify copy source", path: source.to_path_buf(),
+            source: io::Error::other("the selected source changed while preparing the copy"),
+        });
+    }
+    let file = stage_unoccupied_file(parent.destination, destination.to_path_buf(),
+        Some((parent.requested_parent, parent.resolved_parent)), &bytes)?;
+    Ok(StagedSavedDiagramDuplicate { file, source: source.to_path_buf(), resolved_source })
+}
+
+fn resolve_duplicate_source(path: &Path) -> Result<PathBuf, DiagramPersistenceError> {
+    fs::canonicalize(path).map_err(|source| DiagramPersistenceError::Io {
+        operation: "resolve copy source", path: path.to_path_buf(), source,
+    })
 }
 
 fn ensure_mld_extension(path: &Path) -> Result<(), DiagramPersistenceError> {
@@ -1325,6 +1383,62 @@ mod tests {
         assert_eq!(source_document.session().unwrap().revision(), revision);
         assert_eq!(source_document.path(), Some(source.as_path()));
         assert_eq!(fs::read(&source).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn saved_duplicate_stages_validated_disk_bytes_and_rejects_late_collision() {
+        use super::stage_saved_diagram_duplicate;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("saved.mld");
+        let destination = directory.path().join("copy.mld");
+        let mut active = DiagramDocumentController::new();
+        active.replace_source("flowchart TD\nA[\"Saved\"]\n").unwrap();
+        active.save_as(&source).unwrap();
+        let saved_bytes = fs::read(&source).unwrap();
+        active.replace_source("flowchart LR\nB[\"Unsaved\"]\n").unwrap();
+        let revision = active.session().unwrap().revision();
+        let draft = active.session().unwrap().draft().to_owned();
+
+        let staged = stage_saved_diagram_duplicate(&source, &destination, active.path()).unwrap();
+        assert!(!destination.exists());
+        fs::write(&destination, b"late occupant").unwrap();
+        assert!(matches!(staged.publish(), Err(DiagramPersistenceError::OccupiedPath(path)) if path == destination));
+        assert_eq!(fs::read(&destination).unwrap(), b"late occupant");
+        fs::remove_file(&destination).unwrap();
+
+        let staged = stage_saved_diagram_duplicate(&source, &destination, active.path()).unwrap();
+        let (published, _) = staged.publish().unwrap();
+        assert_eq!(published, destination);
+        assert_eq!(fs::read(&destination).unwrap(), saved_bytes);
+        assert_eq!(fs::read(&source).unwrap(), saved_bytes);
+        assert_eq!(active.path(), Some(source.as_path()));
+        assert!(active.is_dirty());
+        assert_eq!(active.session().unwrap().revision(), revision);
+        assert_eq!(active.session().unwrap().draft(), draft);
+        assert!(active.pending_transition().is_none());
+    }
+
+    #[test]
+    fn saved_duplicate_rejects_invalid_source_and_changed_parent_without_publication() {
+        use super::stage_saved_diagram_duplicate;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.mld");
+        let destination = directory.path().join("copy.mld");
+        fs::write(&source, b"not a native diagram").unwrap();
+        assert!(stage_saved_diagram_duplicate(&source, &destination, None).is_err());
+        assert!(!destination.exists());
+        fs::write(&source, vec![b' '; MAX_DIAGRAM_DOCUMENT_BYTES + 1]).unwrap();
+        assert!(matches!(stage_saved_diagram_duplicate(&source, &destination, None),
+            Err(DiagramPersistenceError::Oversized { .. })));
+        assert!(!destination.exists());
+
+        fs::remove_file(&source).unwrap();
+        let mut document = DiagramDocumentController::new();
+        document.save_as(&source).unwrap();
+        let mut staged = stage_saved_diagram_duplicate(&source, &destination, None).unwrap();
+        staged.file.verified_parent.as_mut().unwrap().0 = directory.path().join("missing-parent");
+        assert!(staged.publish().is_err());
+        assert!(!destination.exists());
     }
 
     #[test]

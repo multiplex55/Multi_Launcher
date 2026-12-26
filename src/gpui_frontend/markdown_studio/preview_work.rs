@@ -105,6 +105,10 @@ impl Queue {
         self.wanted.fetch_add(1, Ordering::AcqRel);
         self.pending = None;
     }
+
+    pub(super) fn reopen(&mut self) {
+        self.closed = false;
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +149,21 @@ mod tests {
         assert!(!queue.finish(running.revision));
         queue.request("late refresh".into(), None);
         assert!(queue.start().is_none());
+    }
+
+    #[test]
+    fn markdown_preview_reopen_keeps_old_worker_revoked() {
+        let mut queue = Queue::default();
+        queue.request("old draft".into(), None);
+        let old = queue.start().unwrap();
+        queue.close();
+        queue.reopen();
+        queue.request("retained draft".into(), None);
+        assert!(old.cancelled());
+        assert!(queue.start().is_none());
+        assert!(!queue.finish(old.revision));
+        let retained = queue.start().unwrap();
+        assert_eq!(retained.source, "retained draft");
+        assert!(queue.finish(retained.revision));
     }
 }

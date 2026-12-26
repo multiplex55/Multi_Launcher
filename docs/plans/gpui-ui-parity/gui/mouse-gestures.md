@@ -174,3 +174,7 @@ Gesture Regex Tester Open uses checked editor admission. Native, visual and form
 ## Gesture XML Toolkit Open
 
 Gesture XML Toolkit Open uses checked admission without file, schema or clipboard effects. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#diagram-recents-and-gesture-xml-toolkit-open)
+
+## Gesture Markdown Studio Open
+
+Gesture Markdown Studio Open retains the draft and selection. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#duplicate-recent-diagram-and-gesture-markdown-studio-open)

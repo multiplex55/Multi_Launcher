@@ -1658,6 +1658,13 @@ impl HostedUtility for Studio {
             cx.notify();
         }
     }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.gesture_source_current(root, window, cx, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open_current(root, cx) && (self.popout == false || root.markdown_studio_popup.as_ref().is_some_and(|popup|
+            popup.native == self.native && self.mounted(popup.window.window_id(), true)))
+    }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         if let Some(view) = root.markdown_studio.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         root.floating_workspace.unmount(STUDIO_FLOATING_KEY);
@@ -1672,7 +1679,7 @@ impl HostedUtility for Studio {
     fn mounted(&self, id: WindowId, popout: bool) -> bool { Studio::mounted(self, id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.set_hosted_rehosting(value, cx); }
     fn set_error(&mut self, value: Option<String>) { self.message = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
     fn after_dock(&mut self, _: &mut Window, _: &mut Context<Self>) {}
@@ -3777,6 +3784,9 @@ impl RootWindow {
     pub(super) fn regex_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.cold_utility_origin_retained(origin, true, cx)
     }
+    pub(super) fn markdown_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.cold_utility_origin_retained(origin, true, cx)
+    }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
@@ -4910,7 +4920,16 @@ impl RootWindow {
                     origin.source_current(root, cx)).unwrap_or(false));
                 let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
-                if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, activation_source, cx) {
+                let cold_target_clear = |cx: &mut AsyncApp| {
+                    if cold_origin.is_none() || T::KIND != utility_mount::UtilityKind::MarkdownStudio { return true; }
+                    native.is_some_and(|native| window.update(cx, |_, target, app| {
+                        let contexts = target.context_stack();
+                        !target.has_active_dialog(app) && !target.has_active_prompt()
+                            && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                            && !context_stack_has_primary(&contexts, "AlertDialog") && checked_native_window(target).ok().flatten() == Some(native)
+                    }).unwrap_or(false))
+                };
+                if installed && transfer_ready && inherited_ready && cold_ready && cold_target_clear(cx) && hosted_source_current(&root, &workspace, activation_source, cx) {
                     if let Some(native) = native {
                         if mounted_receipt.is_current() && native_window_is_valid(native) {
                             displayed = match set_native_window_visible(native, true) {
@@ -4923,6 +4942,10 @@ impl RootWindow {
                                     false
                                 }
                             };
+                            if displayed && !cold_target_clear(cx) {
+                                let _ = set_native_window_visible(native, false);
+                                displayed = false;
+                            }
                             if displayed
                                 && T::KIND == utility_mount::UtilityKind::MkMacroRecordingReview
                                 && !hosted_source_current(&root, &workspace, activation_source, cx)
@@ -4996,10 +5019,10 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex), cx)
+                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio), cx)
                         }).unwrap_or(false));
                 }
-                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex) {
+                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()
