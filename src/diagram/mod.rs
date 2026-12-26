@@ -35,9 +35,10 @@ pub use codec::{
     MAX_VISUAL_DOCUMENT_TITLE_BYTES, decode_session, encode_session,
 };
 pub(crate) use conversion::mermaid_visual_copy;
+pub use conversion::{MermaidVisualCopyError, MermaidVisualCopySnapshot};
 pub use document::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, DiagramSourceCopy,
-    DiagramSourceCopyOrigin, PendingDiagramTransition, TransitionDecision, TransitionOutcome,
+    DiagramSourceCopyOrigin, PendingDiagramTransition, PreparedMermaidImport, TransitionDecision, TransitionOutcome,
 };
 pub use drawio::{
     DrawioExportResult, DrawioImportResult, DrawioIssue, DrawioReport, DrawioWireError,
@@ -121,7 +122,7 @@ pub(crate) use persistence::{
     DrawioFileError, duplicate_saved_document, publish_drawio_export, publish_visual_document_copy,
     read_drawio_xml_source,
 };
-pub use persistence::{DrawioCopyDestination, DrawioExportDestination, DrawioImportSource, PublishedDrawioFile, StagedDrawioExport};
+pub use persistence::{VisualCopyDestination, DrawioExportDestination, DrawioImportSource, PublishedDrawioFile, StagedDrawioExport};
 pub(crate) use recents::RecentDiagramIndex;
 pub use rendering::{
     DiagramFamily, DiagramRenderError, DiagramRenderOutput, RasterImage, RasterSize,

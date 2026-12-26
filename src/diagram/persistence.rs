@@ -754,16 +754,31 @@ impl DrawioImportSource {
     }
 }
 
-pub struct DrawioCopyDestination {
+pub struct VisualCopyDestination {
     path: PathBuf,
     parent: ResolvedExportParent,
 }
 
-impl DrawioCopyDestination {
-    pub fn prepare(path: &Path, source: &DrawioImportSource, native: Option<&Path>) -> Result<Self, String> {
+impl VisualCopyDestination {
+    pub fn prepare_drawio_copy(path: &Path, source: &DrawioImportSource, native: Option<&Path>) -> Result<Self, String> {
         let mut path = path.to_path_buf();
         if !has_extension(&path, "mld") { path.set_extension("mld"); }
         source.check_copy_destination(&path, native)?;
+        Self::resolve(path)
+    }
+
+    pub fn prepare_mermaid_copy(path: &Path, native: Option<&Path>) -> Result<Self, String> {
+        let mut path = path.to_path_buf();
+        if !has_extension(&path, "mld") { path.set_extension("mld"); }
+        if let Some(native) = native {
+            if same_export_destination(native, &path).map_err(|error| error.to_string())? {
+                return Err(format!("The copy destination aliases the active Diagram document: {}", path.display()));
+            }
+        }
+        Self::resolve(path)
+    }
+
+    fn resolve(path: PathBuf) -> Result<Self, String> {
         let parent = resolve_export_parent(&path).map_err(|error| error.to_string())?;
         ensure_unoccupied_at(&parent.destination, &path).map_err(|error| error.to_string())?;
         Ok(Self { path, parent })
@@ -1123,7 +1138,7 @@ mod tests {
 
     #[test]
     fn reviewed_drawio_import_copy_preserves_source_and_opens_through_dirty_transition() {
-        use super::{DrawioCopyDestination, DrawioImportSource};
+        use super::{VisualCopyDestination, DrawioImportSource};
         use crate::diagram::{DiagramAuthoringKind, TransitionDecision, TransitionOutcome, export_drawio_xml, import_drawio_xml};
         let folder = tempfile::tempdir().unwrap();
         let selected = folder.path().join("source.drawio");
@@ -1134,16 +1149,16 @@ mod tests {
         fs::write(&native, b"active bytes").unwrap();
         let (source, bytes) = DrawioImportSource::read(&selected).unwrap();
         assert!(source.check_copy_destination(&selected, Some(&native)).is_err());
-        assert!(DrawioCopyDestination::prepare(&native, &source, Some(&native)).is_err());
+        assert!(VisualCopyDestination::prepare_drawio_copy(&native, &source, Some(&native)).is_err());
         let candidate = import_drawio_xml(&bytes).unwrap().document;
 
         let late = folder.path().join("late.mld");
-        let staged = DrawioCopyDestination::prepare(&late, &source, Some(&native)).unwrap()
+        let staged = VisualCopyDestination::prepare_drawio_copy(&late, &source, Some(&native)).unwrap()
             .stage_if_current(&candidate, || true).unwrap().unwrap();
         fs::write(&late, b"occupied").unwrap();
         assert!(staged.publish().is_err());
         assert_eq!(fs::read(&late).unwrap(), b"occupied");
-        let staged = DrawioCopyDestination::prepare(&copy, &source, Some(&native)).unwrap()
+        let staged = VisualCopyDestination::prepare_drawio_copy(&copy, &source, Some(&native)).unwrap()
             .stage_if_current(&candidate, || true).unwrap().unwrap();
         assert!(!copy.exists());
         let receipt = staged.publish().unwrap();
@@ -1262,6 +1277,8 @@ mod tests {
 
     #[test]
     fn mermaid_visual_copy_persistence_is_atomic_no_clobber_and_preserves_saved_bytes() {
+        use super::VisualCopyDestination;
+        use crate::diagram::MermaidVisualCopySnapshot;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.mld");
         let duplicate = directory.path().join("duplicate.mld");
@@ -1292,6 +1309,22 @@ mod tests {
             publish_visual_document_copy(&visual_copy, &VisualDiagramDocument::new()),
             Err(DiagramPersistenceError::OccupiedPath(path)) if path == visual_copy
         ));
+
+        let staged_path = directory.path().join("staged.mld");
+        let revision = source_document.session().unwrap().revision();
+        let converted = MermaidVisualCopySnapshot::capture(source_document.session().unwrap()).unwrap().convert().unwrap();
+        assert!(VisualCopyDestination::prepare_mermaid_copy(&source, Some(&source)).is_err());
+        assert!(VisualCopyDestination::prepare_mermaid_copy(&staged_path, Some(&source)).unwrap()
+            .stage_if_current(&converted, || false).unwrap().is_none());
+        assert!(!staged_path.exists());
+        let staged = VisualCopyDestination::prepare_mermaid_copy(&staged_path, Some(&source)).unwrap()
+            .stage_if_current(&converted, || true).unwrap().unwrap();
+        assert!(!staged_path.exists());
+        staged.publish().unwrap();
+        assert!(matches!(DiagramDocumentStore.open(&staged_path).unwrap().document, super::super::codec::DiagramFileDocument::Visual(_)));
+        assert_eq!(source_document.session().unwrap().revision(), revision);
+        assert_eq!(source_document.path(), Some(source.as_path()));
+        assert_eq!(fs::read(&source).unwrap(), original_bytes);
     }
 
     #[test]

@@ -79,11 +79,15 @@ impl RootWindow {
                         let _ = append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
                     })
                 });
-                Some((write, generation))
+                #[cfg(windows)]
+                let gesture = root.calculator_search.take_gesture_publication(&issued, &pending.query, generation);
+                #[cfg(not(windows))]
+                let gesture = ();
+                Some((write, generation, gesture))
             });
             // Publication claims the write. Keep the lane and restart permit until it
             // finishes so even an immediate history query observes the accepted entry.
-            if let Ok(Some((write, generation))) = accepted {
+            if let Ok(Some((write, generation, gesture))) = accepted {
                 if let Some(write) = write { write.await; }
                 if let Some(root) = owner.upgrade() {
                     let host = cx.update(|app| root.read(app).root_window);
@@ -94,6 +98,16 @@ impl RootWindow {
                             }
                         });
                     }
+                    #[cfg(windows)]
+                    let _ = root.update(cx, |root, cx| {
+                        if let Some(execution) = gesture {
+                            if root.calculator_gesture_copy_current(&issued.query, generation, cx).is_some() {
+                                root.schedule_gesture_query_execution(execution, true, cx);
+                            }
+                        }
+                    });
+                    #[cfg(not(windows))]
+                    let _ = gesture;
                 }
             }
             let _ = owner.update(cx, |root, cx| {
@@ -117,6 +131,8 @@ pub(super) struct SearchOwner {
     pub pending: Option<PendingSearch>,
     history: Option<HistoryReceipt>,
     membership_revision: u64,
+    #[cfg(windows)]
+    gesture: Option<(SearchRequest, super::gesture_query::PendingExecution)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +143,23 @@ struct SearchRequest {
 }
 
 impl SearchOwner {
+    #[cfg(windows)]
+    pub(super) fn defer_gesture(&mut self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64)
+        -> Result<(), super::gesture_query::PendingExecution> {
+        let request = self.active_request.as_ref().filter(|r| self.active_current(r) && r.query == query && r.generation == generation)
+            .cloned().or_else(|| self.pending.as_ref().filter(|p| self.pending_current(p) && p.query == query && p.generation == generation)
+                .map(|p| SearchRequest { query: p.query.clone(), generation: p.generation, membership_revision: p.membership_revision }));
+        let Some(request) = request else { return Err(execution); };
+        self.gesture = Some((request, execution));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn take_gesture_publication(&mut self, issued: &SearchRequest, query: &str, terminal: u64) -> Option<super::gesture_query::PendingExecution> {
+        if !self.active_current(issued) || issued.query != query || terminal != issued.generation.wrapping_add(1).max(1) { return None; }
+        take_owned_gesture(&mut self.gesture, issued)
+    }
+
     pub(super) fn owns_request(&self, query: &str, generation: u64) -> bool {
         self.active_request.as_ref().is_some_and(|issued| self.active_current(issued) && issued.generation == generation && issued.query == query)
             || self.pending.as_ref().is_some_and(|pending| self.pending_current(pending) && pending.generation == generation && pending.query == query)
@@ -140,6 +173,8 @@ impl SearchOwner {
         self.membership_revision = self.membership_revision.wrapping_add(1);
         self.pending = None;
         self.retire_history();
+        #[cfg(windows)]
+        { self.gesture = None; }
         // An admitted evaluation or accepted history append owns the active
         // lane until its completion; no replacement worker can overtake it.
     }
@@ -160,10 +195,18 @@ impl SearchOwner {
 
     fn finish(&mut self, issued: &SearchRequest) -> bool {
         if self.active_request.as_ref() != Some(issued) { return false; }
+        #[cfg(windows)]
+        { take_owned_gesture(&mut self.gesture, issued); }
         self.active = false;
         self.active_request = None;
         true
     }
+}
+
+#[cfg(any(test, windows))]
+fn take_owned_gesture<T>(pending: &mut Option<(SearchRequest, T)>, issued: &SearchRequest) -> Option<T> {
+    if !pending.as_ref().is_some_and(|(owner, _)| owner == issued) { return None; }
+    pending.take().map(|(_, execution)| execution)
 }
 
 #[cfg(test)]
@@ -524,6 +567,27 @@ pub(super) struct ScalarResult {
     pub expression: Option<String>,
 }
 
+fn gesture_published_scalar(
+    results: &super::LauncherSearchResults, query: &str, action: &Action, generation: u64, save_on_enter: bool,
+) -> Option<ScalarResult> {
+    let row = results.resolve_result(generation, 0, query)?;
+    if !matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "calculator") || row.action != *action { return None; }
+    let scalar = classify("calculator", query, action)?;
+    (scalar.expression.is_some() == save_on_enter).then_some(scalar)
+}
+
+impl RootWindow {
+    pub(super) fn calculator_gesture_copy_current(&self, query: &str, generation: u64, cx: &super::Context<Self>) -> Option<ScalarResult> {
+        if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if !enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) { return None; }
+        let row = self.launcher_results.resolve_result(generation, 0, query)?;
+        gesture_published_scalar(&self.launcher_results, query, &row.action, generation,
+            configured_calculator(self.search_catalog.calculator_settings.as_ref()).save_on_enter())
+    }
+}
+
 pub(super) fn scalar_expression(query: &str) -> Option<String> {
     let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
     let expression = filtered.trim().strip_prefix('=')?.trim();
@@ -612,6 +676,42 @@ mod tests {
     use super::{classify, classify_dropcalc, explicit_dropcalc_copy, scalar_expression};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::ActivationSource;
+
+    #[test]
+    fn gesture_scalar_requires_exact_first_terminal_calculator_and_save_mode() {
+        use super::{gesture_published_scalar, super::{LauncherResultOrigin, LauncherSearchResults}};
+        let query = "= 6 * 7";
+        for save in [false, true] {
+            let output = super::run_search(query, Some(serde_json::json!({"save_on_enter": save})), None, None);
+            let action = output.rows[0].1.clone();
+            let mut results = LauncherSearchResults::default();
+            results.replace_test_actions(query.into(), vec![action.clone(), action.clone()], Default::default(), 10);
+            results.actions[0].origin = LauncherResultOrigin::Provider("calculator".into());
+            results.actions[1].origin = LauncherResultOrigin::Provider("calculator".into());
+            let generation = results.generation;
+            assert_eq!(gesture_published_scalar(&results, query, &action, generation, save).unwrap().result, "42");
+            assert!(gesture_published_scalar(&results, query, &action, generation, !save).is_none());
+            assert!(gesture_published_scalar(&results, "= 7 * 6", &action, generation, save).is_none());
+            assert!(gesture_published_scalar(&results, query, &action, generation.wrapping_add(1), save).is_none());
+            let mut forged = action.clone();
+            forged.desc = "DropCalc".into();
+            assert!(gesture_published_scalar(&results, query, &forged, generation, save).is_none());
+            results.actions[0].origin = LauncherResultOrigin::Provider("dropcalc".into());
+            assert!(gesture_published_scalar(&results, query, &action, generation, save).is_none());
+        }
+    }
+
+    #[test]
+    fn gesture_waiter_consumes_only_its_exact_request_once() {
+        use super::{SearchRequest, take_owned_gesture};
+        let old = SearchRequest { generation: 4, query: "= 6 * 7".into(), membership_revision: 2 };
+        let newer = SearchRequest { generation: 5, ..old.clone() };
+        let mut pending = Some((newer.clone(), "new"));
+        assert_eq!(take_owned_gesture(&mut pending, &old), None);
+        assert_eq!(take_owned_gesture(&mut pending, &SearchRequest { membership_revision: 3, ..newer.clone() }), None);
+        assert_eq!(take_owned_gesture(&mut pending, &newer), Some("new"));
+        assert_eq!(take_owned_gesture(&mut pending, &newer), None);
+    }
 
     #[::core::prelude::v1::test]
     fn radial_projection_is_read_only_and_retains_exact_scalar_mode() {

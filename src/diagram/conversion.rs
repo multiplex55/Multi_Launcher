@@ -1,6 +1,6 @@
 //! Explicit, nondestructive conversions between Diagram authoring modes.
 
-use super::model::{NodeId, NodeShape};
+use super::model::{DiagramDocument, NodeId, NodeShape};
 use super::scene::{SceneError, SceneMetrics, ScenePoint, build_scene};
 use super::session::DiagramSession;
 use super::visual::{
@@ -51,6 +51,32 @@ pub fn mermaid_visual_copy(
     let graph = session
         .current_graph()
         .ok_or(MermaidVisualCopyError::NotCurrentNativeFlowchart)?;
+    convert_current_graph(graph)
+}
+
+/// An immutable native graph captured from a current Mermaid session.
+pub struct MermaidVisualCopySnapshot {
+    graph: DiagramDocument,
+    revision: u64,
+}
+
+impl MermaidVisualCopySnapshot {
+    pub fn capture(session: &DiagramSession) -> Result<Self, MermaidVisualCopyError> {
+        let graph = session.current_graph().ok_or(MermaidVisualCopyError::NotCurrentNativeFlowchart)?;
+        if !graph.groups.is_empty() || graph.nodes.iter().any(|node| node.group.is_some()) {
+            return Err(MermaidVisualCopyError::GroupedFlowchartUnsupported);
+        }
+        Ok(Self { graph: graph.clone(), revision: session.revision() })
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+
+    pub fn convert(self) -> Result<VisualDiagramDocument, MermaidVisualCopyError> {
+        convert_current_graph(&self.graph)
+    }
+}
+
+fn convert_current_graph(graph: &DiagramDocument) -> Result<VisualDiagramDocument, MermaidVisualCopyError> {
     graph
         .validate()
         .map_err(|error| MermaidVisualCopyError::Scene(SceneError::InvalidGraph(error)))?;
@@ -209,7 +235,7 @@ fn anchors_between(from: ScenePoint, to: ScenePoint) -> (VisualAnchor, VisualAnc
 
 #[cfg(test)]
 mod tests {
-    use super::{MermaidVisualCopyError, mermaid_visual_copy};
+    use super::{MermaidVisualCopyError, MermaidVisualCopySnapshot, mermaid_visual_copy};
     use crate::diagram::{
         DiagramSession, VisualConnectorDirection, VisualObjectKind, VisualPrimitiveShape,
     };
@@ -218,6 +244,23 @@ mod tests {
         let mut session = DiagramSession::new();
         session.replace_source(source).expect("set Mermaid source");
         session
+    }
+
+    #[test]
+    fn mermaid_visual_copy_snapshot_freezes_current_graph_without_aliasing_source_history() {
+        let mut session = session("flowchart TD\nA[\"Captured\"] --> B\n");
+        let snapshot = MermaidVisualCopySnapshot::capture(&session).unwrap();
+        assert_eq!(snapshot.revision(), session.revision());
+        session.replace_source("flowchart TD\nA --> [\n").unwrap();
+        assert!(matches!(MermaidVisualCopySnapshot::capture(&session), Err(MermaidVisualCopyError::NotCurrentNativeFlowchart)));
+        let revision = session.revision();
+        let source = session.draft().to_owned();
+        let visual = snapshot.convert().unwrap();
+        assert!(visual.scene().objects.iter().any(|object| {
+            object.owned_label.as_ref().is_some_and(|label| label.text == "Captured")
+        }));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.draft(), source);
     }
 
     #[test]

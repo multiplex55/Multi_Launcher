@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid import and Convert Visual Copy and Gesture Calculator Copy
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::document) | test(diagram::conversion) | test(diagram::persistence) | test(gesture_query) | test(calculator_search) | test(external_launch) | test(calc_history) | test(actions::calc)' `
+
+Elevated run `3f57c42d-93f1-4d05-b375-fff4fb494a5f` passed 390/390, with 11961 skipped, exit 0. Build took 22m12s and tests took 30.722s. After the strict late prompt correction, the bin-only filter covered external_launch, gesture_query and calculator_search. Run `1b6fb7c7-bd4a-4277-ab45-5a2a9534131b` passed 109/109, with 2558 skipped, exit 0. Build took 3m57s and tests took 5.943s. Logs `gpui-mermaid-import-gesture-calculator-verification.log` and `gpui-mermaid-import-gesture-calculator-reverification.log`.
+
+Calculator preserves stock history-before-copy ordering when save-on-enter is enabled, including refused stamped writes. Native, visual and formal acceptance remain pending.
+
+
+
 ## Drawio reviewed import and Gesture File Search Start
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(drawio) | test(diagram::document) | test(diagram::persistence) | test(gesture_query) | test(file_search) | test(utility_host)'`

@@ -36,6 +36,20 @@ pub enum DiagramAuthoringKind {
     Visual,
 }
 
+/// Bounded file read and parsed candidate, with no effect on a live controller.
+pub struct PreparedMermaidImport {
+    file: MermaidFile,
+    candidate: DiagramSession,
+}
+
+impl PreparedMermaidImport {
+    pub fn read(file: MermaidFile) -> Result<Self, DiagramDocumentError> {
+        let source = DiagramDocumentStore.read_mermaid(&file)?;
+        let candidate = DiagramSession::from_fresh_source(source)?;
+        Ok(Self { file, candidate })
+    }
+}
+
 /// A bounded exact Mermaid source copied into an untitled Diagram document.
 /// It is an in-memory handoff; constructing or applying it performs no IO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,13 +631,22 @@ impl DiagramDocumentController {
             return Ok(outcome);
         }
 
-        let source = self.store.read_mermaid(&file)?;
-        let candidate = DiagramSession::from_fresh_source(source)?;
+        self.apply_prepared_mermaid_import(PreparedMermaidImport::read(file)?)
+    }
+
+    pub fn apply_prepared_mermaid_import(
+        &mut self,
+        prepared: PreparedMermaidImport,
+    ) -> Result<TransitionOutcome, DiagramDocumentError> {
+        let requested = PendingDiagramTransition::ImportMermaid(prepared.file);
+        if let Some(outcome) = self.repeat_or_reject_pending(&requested)? {
+            return Ok(outcome);
+        }
         if self.is_dirty() {
             self.pending = Some(requested);
             return Ok(TransitionOutcome::DecisionRequired);
         }
-        self.active = Some(ActiveDocument::untitled(candidate, None));
+        self.active = Some(ActiveDocument::untitled(prepared.candidate, None));
         Ok(TransitionOutcome::Applied)
     }
 

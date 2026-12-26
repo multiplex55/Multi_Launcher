@@ -57,6 +57,10 @@ fn gesture_copy_visibility_current(visibility: &super::RootVisibility) -> bool {
     { let _ = visibility; false }
 }
 
+fn gesture_copy_rejects_hide_prompt(provider: &str) -> bool {
+    provider == "calculator"
+}
+
 fn claim_gesture_copy_without_visibility_request(visibility: &super::RootVisibility, claim: impl FnOnce() -> bool) -> bool {
     #[cfg(windows)]
     { visibility.claim_without_visibility_request(claim) == Some(true) }
@@ -95,6 +99,26 @@ fn checked_ip_gesture_copy_with(
     checked_copy_payload_with(action, text, current, copy)
 }
 
+fn checked_calculator_gesture_copy_with(
+    action: &Action, query: &str, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool, claim_history: impl FnOnce() -> bool,
+    append: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    let scalar = super::calculator_search::classify("calculator", query, action)
+        .ok_or_else(|| anyhow::anyhow!("Invalid Calculator gesture copy."))?;
+    anyhow::ensure!(source == ActivationSource::Gesture && scalar.result == text && !text.contains('\0'),
+        "Invalid Calculator gesture copy.");
+    anyhow::ensure!(current(), "The Calculator result was superseded.");
+    if let Some(expression) = scalar.expression.as_deref() {
+        // Save on Enter uses the stock best-effort history-before-copy order.
+        anyhow::ensure!(claim_history(), "The Calculator result was superseded.");
+        let _ = append(expression, text);
+    }
+    anyhow::ensure!(current(), "The Calculator result was superseded.");
+    copy(text, &current).map_err(anyhow::Error::msg)
+}
+
 fn checked_copy_payload_with(
     action: &Action, text: &str, current: impl Fn() -> bool,
     copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
@@ -116,7 +140,7 @@ fn provider_copy_surface_current(provider: &str, dashboard: bool, ordinary: impl
 
 #[cfg(test)]
 mod provider_copy_surface_tests {
-    use super::provider_copy_surface_current;
+    use super::{gesture_copy_rejects_hide_prompt, provider_copy_surface_current};
 
     #[test]
     fn favorite_copy_requires_dashboard_and_ordinary_copy_requires_search() {
@@ -125,6 +149,13 @@ mod provider_copy_surface_tests {
         assert!(!provider_copy_surface_current("timestamp", true, || panic!("search gate")));
         assert!(!provider_copy_surface_current("timestamp", false, || false));
         assert!(provider_copy_surface_current("timestamp", false, || true));
+    }
+
+    #[test]
+    fn calculator_gesture_copy_uses_strict_hide_prompt_policy() {
+        assert!(gesture_copy_rejects_hide_prompt("calculator"));
+        assert!(!gesture_copy_rejects_hide_prompt("timestamp"));
+        assert!(!gesture_copy_rejects_hide_prompt("ip"));
     }
 }
 
@@ -2441,13 +2472,16 @@ fn execute_request(
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
-                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip")
+                && gesture.as_ref().is_none_or(|receipt| matches!(*provider, "timestamp" | "ip" | "calculator")
                     && receipt.matches(&request.query, &request.action))
                 && authority();
             let current = || live() && (gesture.is_none() || gesture_copy_visibility_current(&guard.visibility));
             let source = if *provider == "dashboard_favorite" && request.source == ActivationSource::Dashboard {
                 ActivationSource::Click
             } else { request.source };
+            // Save on Enter commits the history entry first. Its gate remains owned
+            // by this invocation while the independently stamped clipboard is acquired.
+            let history_entered = AtomicBool::new(false);
             let copy = |text: &str, current: &dyn Fn() -> bool| {
                 let entered = AtomicBool::new(false);
                 let claim = || {
@@ -2455,7 +2489,8 @@ fn execute_request(
                     if !entered.load(Ordering::Acquire) {
                         // The queue lock serializes the gesture claim with visibility
                         // publication. `live` deliberately does not acquire that lock.
-                        let claim = || guard.effect_gate.claim(live)
+                        let claim = || (history_entered.load(Ordering::Acquire) && guard.effect_gate.is_entered()
+                            || guard.effect_gate.claim(live))
                             && gesture.as_ref().is_none_or(|receipt| receipt.claim());
                         let claimed = if gesture.is_some() {
                             claim_gesture_copy_without_visibility_request(&guard.visibility, claim)
@@ -2473,16 +2508,34 @@ fn execute_request(
                 match *provider {
                     "timestamp" => checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy),
                     "ip" => checked_ip_gesture_copy_with(&request.action, source, text, current, copy),
+                    "calculator" => checked_calculator_gesture_copy_with(&request.action, &request.query, source, text, current, || {
+                        let claimed = claim_gesture_copy_without_visibility_request(&guard.visibility, || guard.effect_gate.claim(live));
+                        if claimed { history_entered.store(true, Ordering::Release); }
+                        claimed
+                    }, |expression, result| multi_launcher::plugins::calc_history::append_entry(
+                        multi_launcher::plugins::calc_history::CALC_HISTORY_FILE,
+                        multi_launcher::plugins::calc_history::CalcHistoryEntry { expr: expression.to_owned(), result: result.to_owned() },
+                        multi_launcher::plugins::calc_history::MAX_ENTRIES,
+                    ), copy),
                     _ => Err(anyhow::anyhow!("Invalid gesture copy provider.")),
                 }
             } else {
                 checked_provider_copy_with(&request.action, source, text, current, copy)
             };
-            CommandBus.complete_checked_clipboard_text(text.clone(), &request.action, request.source, effect,
-                multi_launcher::commands::LauncherRunPreferences {
-                    clear_query_after_run: request.settings.clear_query_after_run,
-                    hide_after_run: request.settings.hide_after_run, refocus: true,
-                })
+            let preferences = multi_launcher::commands::LauncherRunPreferences {
+                clear_query_after_run: request.settings.clear_query_after_run,
+                hide_after_run: request.settings.hide_after_run, refocus: true,
+            };
+            if *provider == "calculator" && gesture.is_some() {
+                let scalar = super::calculator_search::classify("calculator", &request.query, &request.action)
+                    .ok_or_else(|| CommandError::new("calculator", "Invalid checked Calculator result"))?;
+                CommandBus.complete_checked_calculator_result(
+                    multi_launcher::commands::CalculatorCommand::CopyResult { result: scalar.result, expression: scalar.expression },
+                    &request.action, request.source, effect, preferences,
+                )
+            } else {
+                CommandBus.complete_checked_clipboard_text(text.clone(), &request.action, request.source, effect, preferences)
+            }
         }
         RunCommand::KeysSearch { target, guard, generation, generation_signal, input_epoch, input_epoch_signal } => {
             let command = multi_launcher::commands::parse_action(&request.action)
@@ -3522,6 +3575,10 @@ impl RootWindow {
                     "timestamp" => self.timestamp_gesture_copy_current(&request.query, &request.action, generation, cx).as_deref() == Some(text),
                     "ip" => self.ip_gesture_copy_current(&request.query, &request.action, generation, cx)
                         .is_some_and(|authority| authority.value() == text),
+                    "calculator" => self.calculator_gesture_copy_current(&request.query, generation, cx)
+                        .is_some_and(|scalar| scalar.result == text)
+                        && self.launcher_results.resolve_result(generation, 0, &request.query)
+                            .is_some_and(|row| row.action == request.action),
                     _ => false,
                 },
             None => request.source != ActivationSource::Gesture,
@@ -3556,6 +3613,33 @@ impl RootWindow {
             generation_signal: self.launcher_results.generation_signal.clone(), input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(),
         }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_calculator_copy(
+        &mut self, action: Action, scalar: super::calculator_search::ScalarResult, query: String,
+        gesture: super::gesture_query::GestureClipboardReceipt, revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.dashboard_body_owned(cx)
+            || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !gesture.matches(&query, &action)
+            || self.calculator_gesture_copy_current(&query, self.launcher_results.generation, cx).as_ref() != Some(&scalar)
+            || !self.launcher_results.resolve_result(self.launcher_results.generation, 0, &query).is_some_and(|row| row.action == action)
+        { return; }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if !self.root_visibility.is_current_visible_revision(revision, native)
+            || self.root_visibility.has_current_visibility_request() { return; }
+        let authority_receipt = gesture.clone();
+        let authority = Arc::new(move || authority_receipt.current());
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(), revision,
+            native, admission: self.restart_admission.clone() };
+        self.start_run(action, RunCommand::CheckedProviderCopy {
+            provider: "calculator", text: scalar.result, authority, guard, gesture: Some(gesture), generation: self.launcher_results.generation,
+            generation_signal: self.launcher_results.generation_signal.clone(), input_epoch: self.search_command_epoch,
+            input_epoch_signal: self.search_command_epoch_signal.clone(),
+        }, query, ActivationSource::Gesture, None, window, cx);
     }
 
     #[cfg(windows)]
@@ -6173,7 +6257,9 @@ impl RootWindow {
                         | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
-                            let timer_gesture = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. });
+                            let strict_gesture_hide = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. })
+                                || matches!(&receipt.request.command, RunCommand::CheckedProviderCopy { provider, gesture: Some(_), .. }
+                                    if gesture_copy_rejects_hide_prompt(provider));
                             let catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>> = match &receipt.request.command {
                                 RunCommand::ClipboardUndo(_, _, Some((_, gesture, catalog))) => {
                                     let catalog = catalog.clone();
@@ -6242,22 +6328,22 @@ impl RootWindow {
                                             && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                                             && root.native_window == Some(native) && window.is_window_active()
                                             && !window.has_active_dialog(cx)
-                                            && (!timer_gesture || !window.has_active_prompt())
+                                            && (!strict_gesture_hide || !window.has_active_prompt())
                                             && root.external_owner_is_current(expected_focus.as_ref(), window, cx)
                                             && !root.restart_admission.is_fenced()
                                             && current_foreground_identity() == Some(native.identity)
                                         {
-                                            if timer_gesture {
-                                                root.root_visibility.request_gesture_timer_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
+                                            if strict_gesture_hide {
+                                                root.root_visibility.request_strict_gesture_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
                                             } else {
                                                 root.root_visibility.request_clipboard_undo_hide(revision, native.identity, expected_generation, &expected_query, lease, expected_focus, catalog_current);
                                             }
                                         }
                                     });
                                 });
-                            } else if timer_gesture {
+                            } else if strict_gesture_hide {
                                 if !window.has_active_prompt() {
-                                    self.root_visibility.request_gesture_timer_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
+                                    self.root_visibility.request_strict_gesture_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
                                 }
                             } else {
                                 self.root_visibility.request_clipboard_undo_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
@@ -6832,6 +6918,52 @@ mod tests {
             }
             assert!(checked_provider_copy_with(&action, ActivationSource::Gesture, value, || true,
                 |_, _| panic!("Generic Copy must reject Gesture")).is_err());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn calculator_gesture_preserves_history_modes_and_stamped_one_shot() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use std::sync::Mutex;
+        struct Backend { changed: bool, calls: Mutex<Vec<String>> }
+        impl ClipboardBackend for Backend {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("Unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("Unexpected unchecked write") }
+            fn write_text_stamped_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if self.changed || !current() { return Ok(false); }
+                self.calls.lock().unwrap().push(format!("copy:{text}"));
+                Ok(true)
+            }
+        }
+        for save in [false, true] {
+            for changed in [false, true] {
+                let action = Action { label: "6 * 7 = 42".into(), desc: "Calculator".into(), action: "calc:42".into(),
+                    args: save.then(|| "6 * 7".into()) };
+                let backend = Backend { changed, calls: Mutex::new(Vec::new()) };
+                let gate = EffectGate::default();
+                let invoke = || {
+                    let history_entered = AtomicBool::new(false);
+                    checked_calculator_gesture_copy_with(&action, "= 6 * 7", ActivationSource::Gesture, "42", || true,
+                        || { let ok = gate.claim(|| true); history_entered.store(ok, Ordering::Release); ok },
+                        |expr, result| { backend.calls.lock().unwrap().push(format!("history:{expr}:{result}")); Ok(()) },
+                        |text, current| copy_at_stamped_write_boundary(&backend, text, &|| current()
+                            && (history_entered.load(Ordering::Acquire) || gate.claim(current))))
+                };
+                assert_eq!(invoke().is_ok(), !changed);
+                let first = backend.calls.lock().unwrap().clone();
+                let mut expected = Vec::new();
+                if save { expected.push("history:6 * 7:42".to_owned()); }
+                if !changed { expected.push("copy:42".to_owned()); }
+                assert_eq!(first, expected);
+                assert!(invoke().is_err());
+                assert_eq!(*backend.calls.lock().unwrap(), first);
+            }
+        }
+        let action = Action { label: "6 * 7 = 42".into(), desc: "Calculator".into(), action: "calc:42".into(), args: Some("6 * 7".into()) };
+        for (source, text, current) in [(ActivationSource::Click, "42", true),
+            (ActivationSource::Gesture, "41", true), (ActivationSource::Gesture, "42", false)] {
+            assert!(checked_calculator_gesture_copy_with(&action, "= 6 * 7", source, text, || current,
+                || panic!("Rejected history"), |_, _| panic!("Rejected append"), |_, _| panic!("Rejected copy")).is_err());
         }
     }
 

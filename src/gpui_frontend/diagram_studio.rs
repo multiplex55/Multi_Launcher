@@ -4,7 +4,7 @@ use super::markdown_studio::fence::{Links, Origin};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::diagram::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, RasterSize,
-    PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
+    MermaidFile, PreparedMermaidImport, PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
 };
 use preview::{Preview, PreviewKey, Request};
 
@@ -36,6 +36,8 @@ enum ViewMode {
 enum FileAction {
     NewVisual,
     Open,
+    ImportMermaid,
+    ConvertMermaidCopy,
     Save,
     SaveAs,
     Resolve(TransitionDecision),
@@ -65,6 +67,7 @@ pub(super) struct DiagramStudio {
     visual: visual_canvas::CanvasState,
     visual_export: visual_export::VisualExport,
     drawio_export: drawio::ExportWorkflow,
+    mermaid_import: Option<Rc<()>>,
     viewer: Option<Entity<viewer::Viewer>>,
     mode: ViewMode,
     template_preset: Option<multi_launcher::diagram::MermaidTheme>,
@@ -192,6 +195,7 @@ impl DiagramStudio {
             visual: visual_canvas::CanvasState::default(),
             visual_export: visual_export::VisualExport::new(window, cx),
             drawio_export: drawio::ExportWorkflow::default(),
+            mermaid_import: None,
             viewer: None,
             mode: ViewMode::Split,
             template_preset: None,
@@ -375,7 +379,8 @@ impl DiagramStudio {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running() || self.drawio_export.running()
+        self.document.is_none() || self.rehosting || self.visual_asset_importing() || self.visual_export.running()
+            || self.drawio_export.running() || self.mermaid_import.is_some()
     }
 
     fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,6 +489,7 @@ impl DiagramStudio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.mermaid_import = None;
         self.visual_export.cancel();
         self.drawio_export.retire();
         self.retire_visual_assets(cx);
@@ -688,8 +694,90 @@ impl DiagramStudio {
         self.file_action_with_reviewed_copy(action, None, window, cx);
     }
 
+    fn start_mermaid_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(native), Some(document)) = (self.native, self.document.as_ref()) else { return; };
+        let Some(expected) = mermaid_import_target(document) else { return; };
+        let Some(permit) = self.admission.admit() else { return; };
+        let mut picker = rfd::FileDialog::new().set_parent(&*window).add_filter("Mermaid source", &["mmd"]);
+        if let Some(directory) = document.path().and_then(std::path::Path::parent) {
+            picker = picker.set_directory(directory);
+        }
+        let token = Rc::new(());
+        self.mermaid_import = Some(token.clone());
+        let host = self.host;
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let identity = self.identity.clone();
+        let admission = self.admission.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let current = || worker_mount.is_current() && native_window_is_valid(native) && !admission.is_fenced();
+            let result = (|| {
+                if !current() || current_foreground_identity() != Some(native.identity) { return Ok(None); }
+                let Some(path) = picker.pick_file().filter(|_| current()) else { return Ok(None); };
+                let prepared = PreparedMermaidImport::read(MermaidFile::new(path)?)?;
+                Ok::<_, DiagramDocumentError>(current().then_some(prepared))
+            })();
+            (result, permit)
+        });
+        cx.spawn(async move |view, cx| {
+            let (prepared, _permit) = worker.await;
+            let updated = host.update(cx, |_, window, app| {
+                let _ = view.update(app, |studio, cx| {
+                    if studio.mermaid_import.as_ref().is_none_or(|active| !Rc::ptr_eq(active, &token)) { return; }
+                    studio.mermaid_import = None;
+                    let source = studio.source.read(cx);
+                    let draft_current = !source.has_active_composition()
+                        && studio.document.as_ref().and_then(DiagramDocumentController::session)
+                            .is_none_or(|session| session.draft() == source.value().as_str());
+                    let owner_current = studio.open && mount.is_current() && studio.mount.matches(&mount)
+                        && studio.host.window_id() == host.window_id() && studio.native == Some(native)
+                        && studio.identity == identity && !studio.busy() && !studio.pending()
+                        && !studio.visual.template_interaction_blocked() && !window.has_active_prompt()
+                        && draft_current && studio.input_owner_current(window, cx);
+                    let outcome = match prepared {
+                        Ok(Some(prepared)) => studio.document.as_mut().map_or(Ok(TransitionOutcome::Cancelled), |document| {
+                            accept_prepared_mermaid_import(document, prepared, expected, owner_current)
+                        }),
+                        Err(error) if owner_current => Err(error),
+                        _ => Ok(TransitionOutcome::Cancelled),
+                    };
+                    match outcome {
+                        Ok(TransitionOutcome::Applied) => {
+                            studio.message = None;
+                            studio.install_document(true, window, cx);
+                        }
+                        Err(error) => studio.message = Some(error.to_string()),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            });
+            if updated.is_err() {
+                let _ = view.update(cx, |studio, cx| {
+                    if studio.mermaid_import.as_ref().is_some_and(|active| Rc::ptr_eq(active, &token)) {
+                        studio.mermaid_import = None;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+        cx.notify();
+    }
+
     fn file_action_with_reviewed_copy(&mut self, action: FileAction, selected: Option<PublishedDrawioFile>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.input_owner_current(window, cx) || !self.settle_visual_properties(cx) || !self.sync_source(cx) {
+        if self.busy() || !self.input_owner_current(window, cx) || !self.settle_visual_properties(cx)
+            || matches!(action, FileAction::ImportMermaid | FileAction::ConvertMermaidCopy) && (self.pending() || window.has_active_prompt()
+                || self.source.read(cx).has_active_composition() || self.visual.template_interaction_blocked())
+            || !self.sync_source(cx)
+        {
+            return;
+        }
+        if action == FileAction::ConvertMermaidCopy {
+            self.start_mermaid_visual_copy(window, cx);
+            return;
+        }
+        if action == FileAction::ImportMermaid {
+            self.start_mermaid_import(window, cx);
             return;
         }
         let Some(native) = self.native else {
@@ -704,14 +792,14 @@ impl DiagramStudio {
         self.publish_viewer(cx);
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
+        let admission = self.admission.clone();
         let host = self.host;
         let choose = selected.is_none() && (matches!(
             action,
             FileAction::Open | FileAction::SaveAs | FileAction::ResolveSaveAs
         ) || action == FileAction::Save && document.path().is_none());
         let picker = choose.then(|| {
-            let mut picker = rfd::FileDialog::new()
-                .set_parent(&*window)
+            let mut picker = rfd::FileDialog::new().set_parent(&*window)
                 .add_filter("Diagram Studio document", &[NATIVE_EXTENSION]);
             if let Some(path) = document.path() {
                 if let Some(directory) = path.parent() {
@@ -727,7 +815,7 @@ impl DiagramStudio {
         });
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
-            let valid = || worker_mount.is_current() && native_window_is_valid(native);
+            let valid = || worker_mount.is_current() && native_window_is_valid(native) && !admission.is_fenced();
             let outcome = if valid() {
                 if let Some(copy) = selected {
                     document.request_open_reviewed_copy(copy)
@@ -812,6 +900,25 @@ fn run_file_action(
         _ => Ok(TransitionOutcome::Cancelled),
     }
 }
+
+fn mermaid_import_target(document: &DiagramDocumentController) -> Option<(DiagramAuthoringKind, u64)> {
+    let kind = document.authoring_kind()?;
+    let revision = document.visual_revision().or_else(|| document.session().map(|session| session.revision()))?;
+    Some((kind, revision))
+}
+
+fn accept_prepared_mermaid_import(
+    document: &mut DiagramDocumentController,
+    prepared: PreparedMermaidImport,
+    expected: (DiagramAuthoringKind, u64),
+    owner_current: bool,
+) -> Result<TransitionOutcome, DiagramDocumentError> {
+    if !owner_current || mermaid_import_target(document) != Some(expected) {
+        return Ok(TransitionOutcome::Cancelled);
+    }
+    document.apply_prepared_mermaid_import(prepared)
+}
+
 impl Render for DiagramStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_drawio_export(cx);
@@ -842,9 +949,12 @@ impl Render for DiagramStudio {
                     ("New Mermaid", None),
                     ("New Visual", Some(FileAction::NewVisual)),
                     ("Open…", Some(FileAction::Open)),
+                    ("Import Mermaid source…", Some(FileAction::ImportMermaid)),
+                    ("Convert to Visual Copy…", Some(FileAction::ConvertMermaidCopy)),
                     ("Save", Some(FileAction::Save)),
                     ("Save As…", Some(FileAction::SaveAs)),
                 ] {
+                    if action == Some(FileAction::ConvertMermaidCopy) && !is_mermaid { continue; }
                     let owner = owner.clone();
                     let menu_mount = menu_mount.clone();
                     let menu_identity = menu_identity.clone();
@@ -1083,6 +1193,7 @@ impl Render for DiagramStudio {
 
 #[cfg(test)]
 mod tests {
+    use super::{DiagramDocumentController, MermaidFile, PreparedMermaidImport, TransitionDecision, TransitionOutcome, accept_prepared_mermaid_import, mermaid_import_target};
     use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::{ActivationSource, Command, DialogCommand, parse_command};
@@ -1104,6 +1215,34 @@ mod tests {
             classify_installed_search_command(&invocation.command, ActivationSource::Click),
             Ok(InstalledSearchRoute::DiagramStudio)
         ));
+    }
+
+    #[test]
+    fn diagram_mermaid_import_selected_path_preserves_malformed_source_and_dirty_transition() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.mmd");
+        let source = "\u{feff}%% 図\r\nflowchart TD\r\nA --> [\r\n";
+        std::fs::write(&path, source).unwrap();
+        let mut document = DiagramDocumentController::new();
+        let live = "flowchart TD\n  A --> B\n";
+        document.replace_source(live).unwrap();
+        let prepare = || PreparedMermaidImport::read(MermaidFile::new(&path).unwrap()).unwrap();
+        let expected = mermaid_import_target(&document).unwrap();
+        assert_eq!(accept_prepared_mermaid_import(&mut document, prepare(), expected, false).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.pending_transition(), None);
+        assert_eq!(document.session().unwrap().draft(), live);
+        assert_eq!(accept_prepared_mermaid_import(&mut document, prepare(), expected, true).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.session().unwrap().draft(), live);
+        assert_eq!(document.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.session().unwrap().draft(), live);
+        document.replace_source("flowchart TD\n  C --> D\n").unwrap();
+        assert_eq!(accept_prepared_mermaid_import(&mut document, prepare(), expected, true).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.session().unwrap().draft(), "flowchart TD\n  C --> D\n");
+        let current = mermaid_import_target(&document).unwrap();
+        assert_eq!(accept_prepared_mermaid_import(&mut document, prepare(), current, true).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Discard).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(document.session().unwrap().draft(), source);
+        assert!(document.path().is_none());
     }
 }
 impl RootWindow {

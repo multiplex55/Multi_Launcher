@@ -2,7 +2,8 @@ use super::*;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use multi_launcher::diagram::{
     DiagramExportFormat, DiagramImageSnapshot, DiagramRenderOutput, DiagramRenderedImageSnapshot, DiagramSession, DiagramSourceSnapshot,
-    DiagramVisualExportOptions, DiagramVisualSnapshot, SceneMetrics, VisualColor, VisualScene,
+    DiagramVisualExportOptions, DiagramVisualSnapshot, MermaidVisualCopySnapshot, SceneMetrics,
+    StagedDiagramExport, StagedDrawioExport, VisualColor, VisualCopyDestination, VisualScene,
     generic_preview_family, prepare_diagram_export_destination, project_visual_scene, same_export_destination, visual_export_warning_summary,
 };
 use std::path::Path;
@@ -71,6 +72,18 @@ enum ExportInput {
     StructuredMermaid(DiagramImageSnapshot),
     RenderedMermaid(DiagramRenderedImageSnapshot),
     Visual { scene: VisualScene, options: DiagramVisualExportOptions },
+    MermaidCopy(MermaidVisualCopySnapshot),
+}
+
+#[derive(Clone, Copy)]
+enum ExportRequest {
+    File(DiagramExportFormat),
+    MermaidCopy,
+}
+
+enum StagedOutput {
+    Export(StagedDiagramExport),
+    Copy(StagedDrawioExport),
 }
 
 fn capture_mermaid_image(
@@ -200,19 +213,39 @@ impl DiagramStudio {
     }
 
     fn start_export(&mut self, format: DiagramExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export_request(ExportRequest::File(format), window, cx);
+    }
+
+    pub(super) fn start_mermaid_visual_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export_request(ExportRequest::MermaidCopy, window, cx);
+    }
+
+    fn start_export_request(&mut self, request: ExportRequest, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_prompt() || self.source.read(cx).has_active_composition()
         {
             return;
         }
         let Some(native) = self.native else { return; };
         let Some(document) = self.document.as_ref() else { return; };
-        let (revision, input, expected_preview) = match format {
-            DiagramExportFormat::Mermaid => {
+        let (revision, input, expected_preview) = match request {
+            ExportRequest::MermaidCopy => {
+                let Some(session) = document.session() else { return; };
+                let snapshot = match MermaidVisualCopySnapshot::capture(session) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.message = Some(format!("Could not prepare a Visual copy: {error}"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                (snapshot.revision(), ExportInput::MermaidCopy(snapshot), None)
+            }
+            ExportRequest::File(DiagramExportFormat::Mermaid) => {
                 let Some(session) = document.session() else { return; };
                 let snapshot = DiagramSourceSnapshot::capture(session);
                 (snapshot.revision(), ExportInput::Source(snapshot), None)
             }
-            DiagramExportFormat::Svg | DiagramExportFormat::Png if document.session().is_some() => {
+            ExportRequest::File(DiagramExportFormat::Svg | DiagramExportFormat::Png) if document.session().is_some() => {
                 let Some(session) = document.session() else { return; };
                 let revision = session.revision();
                 let Some(key) = self.mermaid_preview_key(revision) else { return; };
@@ -227,7 +260,7 @@ impl DiagramStudio {
                 let generic = matches!(input, ExportInput::RenderedMermaid(_));
                 (revision, input, Some((key, generic)))
             }
-            DiagramExportFormat::Svg | DiagramExportFormat::Png => {
+            ExportRequest::File(DiagramExportFormat::Svg | DiagramExportFormat::Png) => {
                 let (Some(revision), Some(scene)) = (document.visual_revision(), document.visual_scene()) else { return; };
                 (revision, ExportInput::Visual { scene: scene.clone(), options: self.visual_export.options }, None)
             }
@@ -235,15 +268,15 @@ impl DiagramStudio {
         let Some(permit) = self.admission.admit() else { return; };
         let native_path = document.path().map(Path::to_path_buf);
         let scale = self.visual_export.options.scale;
-        let extension = format.extension();
-        let format_name = match format {
-            DiagramExportFormat::Mermaid => "Mermaid source",
-            DiagramExportFormat::Svg => "SVG image",
-            DiagramExportFormat::Png => "PNG image",
+        let (extension, format_name, suffix) = match request {
+            ExportRequest::File(DiagramExportFormat::Mermaid) => ("mmd", "Mermaid source", ""),
+            ExportRequest::File(DiagramExportFormat::Svg) => ("svg", "SVG image", ""),
+            ExportRequest::File(DiagramExportFormat::Png) => ("png", "PNG image", ""),
+            ExportRequest::MermaidCopy => (NATIVE_EXTENSION, "Visual copy", "-visual"),
         };
         let stem = native_path.as_deref().and_then(Path::file_stem).and_then(|stem| stem.to_str()).unwrap_or("diagram");
         let mut picker = rfd::FileDialog::new().set_parent(&*window).add_filter(format_name, &[extension])
-            .set_file_name(format!("{stem}.{extension}"));
+            .set_file_name(format!("{stem}{suffix}.{extension}"));
         if let Some(directory) = native_path.as_deref().and_then(Path::parent) { picker = picker.set_directory(directory); }
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
@@ -253,12 +286,27 @@ impl DiagramStudio {
         let worker_cancel = cancel.clone();
         let admission = self.admission.clone();
         self.visual_export.running = Some(cancel.clone());
-        self.message = Some(format!("Exporting {format_name}…"));
+        self.message = Some(match request {
+            ExportRequest::MermaidCopy => "Preparing a Visual copy…".into(),
+            ExportRequest::File(_) => format!("Exporting {format_name}…"),
+        });
         let task = cx.background_executor().spawn(async move {
             let current = || worker_mount.is_current() && native_window_is_valid(native)
                 && !worker_cancel.load(Ordering::Acquire) && !admission.is_fenced();
             let staged = (|| {
                 if !current() || current_foreground_identity() != Some(native.identity) { return Ok(None); }
+                let input = match input {
+                    ExportInput::MermaidCopy(snapshot) => {
+                        let document = snapshot.convert().map_err(|error| format!("Could not prepare a Visual copy: {error}"))?;
+                        if !current() || current_foreground_identity() != Some(native.identity) { return Ok(None); }
+                        let Some(path) = picker.save_file().filter(|_| current()) else { return Ok(None); };
+                        let destination = VisualCopyDestination::prepare_mermaid_copy(&path, native_path.as_deref())?;
+                        if !current() { return Ok(None); }
+                        return destination.stage_if_current(&document, &current).map(|staged| staged.filter(|_| current()).map(StagedOutput::Copy));
+                    }
+                    input => input,
+                };
+                let ExportRequest::File(format) = request else { return Ok(None); };
                 let Some(path) = picker.save_file().filter(|_| current()) else { return Ok(None); };
                 let destination = prepare_diagram_export_destination(format, &path, native_path.as_deref())?;
                 if !current() { return Ok(None); }
@@ -272,8 +320,9 @@ impl DiagramStudio {
                         let snapshot = DiagramVisualSnapshot::capture(revision, Arc::new(projection));
                         destination.stage_if_current(snapshot, format, options, &current)?
                     }
+                    ExportInput::MermaidCopy(_) => return Ok(None),
                 };
-                Ok(staged.filter(|_| current()))
+                Ok(staged.filter(|_| current()).map(StagedOutput::Export))
             })();
             (staged, permit)
         });
@@ -290,7 +339,7 @@ impl DiagramStudio {
                     let document_current = if let Some((expected, generic)) = &expected_preview {
                         source_current() && studio.mermaid_preview_key(revision).as_ref() == Some(expected)
                             && (!*generic || studio.preview.accepted_image(expected).flatten().is_some())
-                    } else if format == DiagramExportFormat::Mermaid {
+                    } else if matches!(request, ExportRequest::File(DiagramExportFormat::Mermaid) | ExportRequest::MermaidCopy) {
                         source_current()
                     } else {
                         studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == Some(revision)
@@ -298,12 +347,14 @@ impl DiagramStudio {
                     let current = studio.open && mount.is_current() && studio.mount.matches(&mount)
                         && studio.identity == identity && studio.native == Some(native)
                         && studio.mounted(window.window_handle().window_id(), studio.popout)
-                        && native_window_is_valid(native) && !studio.admission.is_fenced() && !studio.pending() && !window.has_active_prompt()
+                        && native_window_is_valid(native) && !studio.admission.is_fenced() && !studio.pending()
+                        && !window.has_active_prompt() && !window.has_active_dialog(cx)
                         && document_current;
                     if current {
                         studio.message = if cancel.load(Ordering::Acquire) { None } else {
                             match staged {
-                                Ok(Some(image)) if image.revision == revision => Some(publish_export(image, format_name, studio.document.as_ref().and_then(DiagramDocumentController::path))),
+                                Ok(Some(StagedOutput::Export(image))) if image.revision == revision => Some(publish_export(image, format_name, studio.document.as_ref().and_then(DiagramDocumentController::path))),
+                                Ok(Some(StagedOutput::Copy(copy))) => Some(publish_mermaid_copy(copy, studio.document.as_ref().and_then(DiagramDocumentController::path))),
                                 Ok(_) => None,
                                 Err(error) => Some(error),
                             }
@@ -314,6 +365,20 @@ impl DiagramStudio {
             });
         }).detach();
         cx.notify();
+    }
+}
+
+fn publish_mermaid_copy(copy: StagedDrawioExport, native: Option<&Path>) -> String {
+    if let Some(native) = native {
+        match same_export_destination(native, copy.path()) {
+            Ok(true) => return format!("The copy destination aliases the active Diagram document: {}", copy.path().display()),
+            Err(error) => return error.to_string(),
+            Ok(false) => {}
+        }
+    }
+    match copy.publish() {
+        Ok(copy) => format!("Created a Visual copy at {}. The Mermaid document remains active.", copy.path().display()),
+        Err(error) => error,
     }
 }
 

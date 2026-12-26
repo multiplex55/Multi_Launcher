@@ -174,3 +174,7 @@ Gesture Todo edit Open uses the checked editor route. Native, visual and formal 
 ## Gesture File Search Start
 
 Exact scoped Gesture File Search Start uses checked admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#drawio-reviewed-import-and-gesture-file-search-start)
+
+## Gesture Calculator Copy
+
+P0.18 Gesture Calculator scalar Copy guards the stamped writer and preserves stock history ordering. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-import-and-convert-visual-copy-and-gesture-calculator-copy)

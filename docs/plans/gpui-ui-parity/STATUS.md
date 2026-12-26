@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid import and Convert Visual Copy and Gesture Calculator Copy
+
+G17 .mmd import and Convert Visual Copy and P0.18 Gesture Calculator scalar Copy are implemented. Focused verification passed 390/390 and 109/109 after the late prompt correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-import-and-convert-visual-copy-and-gesture-calculator-copy)
+
 ## Draw.io reviewed import and Gesture File Search Start
 
 Draw.io reviewed import/copy/Open and exact scoped Gesture File Search Start are implemented. Focused verification passed 875/875 after correction. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#drawio-reviewed-import-and-gesture-file-search-start)

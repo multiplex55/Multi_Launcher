@@ -143,6 +143,7 @@ enum FirstRoute {
     TodoOpen(super::todo_view::TodoSearchEntry, ProviderSettingsWitness),
     FileSearch(super::file_search::ScopedReceipt, ProviderSettingsWitness),
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
+    Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     Timestamp(String, ProviderSettingsWitness),
     Ip(super::ip_search::Authority, ProviderSettingsWitness),
     Snippet(multi_launcher::plugins::snippets::SnippetEntry,
@@ -1316,6 +1317,13 @@ impl RootWindow {
             self.file_search_probe.defer_gesture(execution, &query, self.launcher_results.generation);
             return;
         }
+        let execution = if !terminal {
+            let query = execution.query.clone();
+            match self.calculator_search.defer_gesture(execution, &query, self.launcher_results.generation) {
+                Ok(()) => return,
+                Err(execution) => execution,
+            }
+        } else { execution };
         // Wait only for the already-admitted local/cached IP sample. The public
         // network refresh can update Search later and never reexecutes this request.
         let query = execution.query.clone();
@@ -1326,6 +1334,12 @@ impl RootWindow {
         let first = first_live_result(&self.launcher_results, terminal, &execution.query).or_else(|| {
             if !terminal { return None; }
             let row = self.launcher_results.resolve_result(self.launcher_results.generation, 0, &execution.query)?;
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "calculator") {
+                let scalar = self.calculator_gesture_copy_current(&execution.query, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Calculator(scalar, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "file_search") {
                 let receipt = self.gesture_file_search_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1585,6 +1599,15 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() };
                 self.start_gesture_timer(row.action, command, query, receipt, window, cx);
             }
+            FirstRoute::Calculator(scalar, settings) => {
+                if !settings.current() || self.calculator_gesture_copy_current(&query, generation, cx).as_ref() != Some(&scalar) { return; }
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureClipboardReceipt { request, turn, generation, activation_epoch, settings,
+                    generation_signal: self.launcher_results.generation_signal.clone(),
+                    activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), action: row.action.clone(),
+                    claim: Arc::new(AtomicBool::new(false)), snippet_origin: None };
+                self.start_gesture_calculator_copy(row.action, scalar, query, receipt, accepted_revision, window, cx);
+            }
             FirstRoute::Snippet(entry, snapshot, owner, settings) => {
                 if !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
                     || !settings.current() || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -1762,7 +1785,7 @@ impl RootWindow {
                     FirstRoute::Saved(command) => (command, None, None),
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
-                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
+                    FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Calculator(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
                     | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }

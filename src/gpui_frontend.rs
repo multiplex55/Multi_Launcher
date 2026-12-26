@@ -23079,7 +23079,7 @@ impl RootVisibility {
         self.queue_visible(RootVisibilityRequest::HideAfterClipboardUndo(revision, root, generation, Arc::from(query), lease, focus, catalog_current, HidePromptPolicy::Allow))
     }
 
-    fn request_gesture_timer_hide(&self, revision: u64, root: ForegroundIdentity, generation: u64, query: &str, lease: Arc<AtomicBool>, focus: Option<FocusHandle>, catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> bool {
+    fn request_strict_gesture_hide(&self, revision: u64, root: ForegroundIdentity, generation: u64, query: &str, lease: Arc<AtomicBool>, focus: Option<FocusHandle>, catalog_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>) -> bool {
         self.queue_visible(RootVisibilityRequest::HideAfterClipboardUndo(revision, root, generation, Arc::from(query), lease, focus, catalog_current, HidePromptPolicy::Reject))
     }
 

@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::diagram::{
-    DrawioCopyDestination, DrawioExportDestination, DrawioExportResult, DrawioImportResult, DrawioImportSource,
+    VisualCopyDestination, DrawioExportDestination, DrawioExportResult, DrawioImportResult, DrawioImportSource,
     DrawioReport, DrawioWireError, VisualScene, export_drawio_scene, import_drawio_xml, same_export_destination,
 };
 use std::path::Path;
@@ -333,7 +333,7 @@ impl DiagramStudio {
                         Some(destination.stage_reviewed(&candidate)?)
                     }
                     Publication::Copy { source, candidate } => {
-                        let destination = DrawioCopyDestination::prepare(&path, &source, native_path.as_deref())?;
+                        let destination = VisualCopyDestination::prepare_drawio_copy(&path, &source, native_path.as_deref())?;
                         if !current() { return Ok(None); }
                         destination.stage_if_current(&candidate.document, &current)?
                     }
@@ -447,7 +447,7 @@ mod tests {
         assert!(!action.matches(&review_import(source, &bytes).unwrap()));
         let Review::Import { copy, .. } = &mut review else { unreachable!() };
         let Publication::Copy { source, candidate } = &action else { unreachable!() };
-        let receipt = multi_launcher::diagram::DrawioCopyDestination::prepare(&dir.path().join("copy.mld"), source, None)
+        let receipt = multi_launcher::diagram::VisualCopyDestination::prepare_drawio_copy(&dir.path().join("copy.mld"), source, None)
             .unwrap().stage_if_current(&candidate.document, || true).unwrap().unwrap().publish().unwrap();
         *copy = Some(receipt);
         assert!(!action.matches(&review));
