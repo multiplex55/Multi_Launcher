@@ -1,4 +1,8 @@
 # GPUI parity continuation status
+## Mermaid Templates and Gesture Diff Open
+
+Mermaid Templates and Gesture Diff Open are implemented. Focused verification passed 358/358. Child IME/capture and deferred auto compare remain pending native, visual and formal acceptance. [Verification](VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)
+
 ## Mermaid keyboard nudge and Gesture JSON Utility Open
 
 Mermaid keyboard nudge and grouped Gesture JSON Utility Open are implemented. Focused verification passed 346/346. Native, visual and formal acceptance remain pending. [Verification](VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)

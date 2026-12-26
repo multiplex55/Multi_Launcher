@@ -3768,6 +3768,9 @@ impl RootWindow {
     pub(super) fn json_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.cold_utility_origin_retained(origin, true, cx)
     }
+    pub(super) fn diff_source_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.cold_utility_origin_retained(origin, true, cx)
+    }
     pub(super) fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup_if::<T>(window, cx, |_, _| true, |view, window, cx| view.focus(window, cx));
     }
@@ -4987,10 +4990,10 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json), cx)
+                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff), cx)
                         }).unwrap_or(false));
                 }
-                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json) {
+                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()

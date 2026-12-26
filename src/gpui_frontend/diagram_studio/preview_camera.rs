@@ -239,6 +239,14 @@ pub(super) struct EditorCamera {
 }
 
 impl EditorCamera {
+    fn graph_capture(&self) -> GraphCapture {
+        GraphCapture { pan: self.pan.is_some(), node_drag: self.drag.is_some(), pending: self.selection_press.is_some() }
+    }
+
+    pub(super) fn structural_capture_active(&self) -> bool {
+        self.graph_capture().active()
+    }
+
     pub(super) fn retire_viewport(&mut self) {
         self.measure_nonce.set(self.measure_nonce.get().wrapping_add(1));
         self.viewport = None;
@@ -391,8 +399,7 @@ impl DiagramStudio {
         }
         let modifiers = event.keystroke.modifiers;
         let primary = primary_modifier(modifiers, cfg!(target_os = "macos"));
-        let capture = GraphCapture { pan: self.editor_camera.pan.is_some(), node_drag: self.editor_camera.drag.is_some(),
-            pending: self.editor_camera.selection_press.is_some() };
+        let capture = self.editor_camera.graph_capture();
         let shortcut = graph_shortcut_route(event.keystroke.key.as_str(), modifiers, cfg!(target_os = "macos"), capture);
         if shortcut == GraphShortcutRoute::Consume {
             window.prevent_default();
@@ -767,9 +774,13 @@ enum GraphShortcutRoute { Unhandled, Consume, Execute(GraphShortcut) }
 #[derive(Clone, Copy, Default)]
 struct GraphCapture { pan: bool, node_drag: bool, pending: bool }
 
+impl GraphCapture {
+    fn active(self) -> bool { self.pan || self.node_drag || self.pending }
+}
+
 fn graph_shortcut_route(key: &str, modifiers: gpui::Modifiers, macos: bool, capture: GraphCapture) -> GraphShortcutRoute {
     match graph_shortcut(key, modifiers, macos) {
-        Some(_) if capture.pan || capture.node_drag || capture.pending => GraphShortcutRoute::Consume,
+        Some(_) if capture.active() => GraphShortcutRoute::Consume,
         Some(shortcut) => GraphShortcutRoute::Execute(shortcut),
         None => GraphShortcutRoute::Unhandled,
     }

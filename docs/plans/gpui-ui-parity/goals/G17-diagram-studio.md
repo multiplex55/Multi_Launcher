@@ -241,3 +241,7 @@ Mermaid Remove Selection/Select All use the checked selection and undo owner. Na
 ## Mermaid keyboard nudge
 
 Mermaid keyboard nudge uses the current graph sequence. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)
+
+## Mermaid Templates
+
+Mermaid Templates use the shared document owner. Native, visual and formal acceptance remain pending, including child IME/capture and deferred auto compare. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)

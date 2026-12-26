@@ -162,3 +162,7 @@ Gesture Task Manager Open checks capture authority. Native, visual and formal ac
 ## Gesture JSON Utility Open
 
 Grouped Gesture JSON Utility Open uses checked editor admission. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-keyboard-nudge-and-gesture-json-utility-open)
+
+## Gesture Diff Open
+
+Gesture Diff Open uses checked editor admission. Native, visual and formal acceptance remain pending, including child IME/capture and deferred auto compare. Focused verification passed. [Verification](../VALIDATION_LOG.md#mermaid-templates-and-gesture-diff-open)

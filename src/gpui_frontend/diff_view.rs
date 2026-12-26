@@ -134,6 +134,29 @@ pub(super) fn provider_is_current(
         .any(|(_, current)| current == *action)
 }
 
+fn gesture_diff_payload(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult, generation: u64,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<DiffOpenPayload> {
+    let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+    let row = results.resolve_result(generation, 0, query)?;
+    if row != *expected || !matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "diff")
+        || row.action.args.is_some() || !provider_is_current(&effective, &row.action, enabled, caps)
+        || !multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(&row.action), &filters) { return None; }
+    let expected = multi_launcher::diff::query::parse_visible_diff_query(&effective)?.ok()?;
+    let super::Command::Diff(multi_launcher::commands::DiffCommand::Open(payload)) =
+        multi_launcher::commands::parse_action(&row.action).ok()? else { return None; };
+    (payload == expected).then_some(payload)
+}
+
+impl RootWindow {
+    pub(super) fn gesture_diff_open_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<DiffOpenPayload> {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "diff")
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        gesture_diff_payload(&self.launcher_results, query, row, generation, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
 struct LoadedPaths {
     prepared: PreparedPaths,
     comparison: LoadedComparison,
@@ -545,6 +568,58 @@ mod tests {
     }
 
     #[test]
+    fn gesture_diff_requires_exact_ranked_payload_and_routed_query() {
+        use super::{gesture_diff_payload, DiffOpener};
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        use multi_launcher::diff::query::{DiffOpenPayload, parse_visible_diff_query};
+        use multi_launcher::plugin::Plugin;
+        use std::collections::{HashMap, HashSet};
+        for query in ["diff", r#"diff "left file.txt""#, r#"diff "left file.txt" "right file.txt""#,
+            r#"kind:diff diff "left file.txt" "right file.txt""#] {
+            let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+            let expected = parse_visible_diff_query(&effective).unwrap().unwrap();
+            let row = LauncherSearchResult { action: DiffOpener::default().search(&effective).remove(0),
+                origin: LauncherResultOrigin::Provider("diff".into()), display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions = vec![row.clone(), row.clone()];
+            assert_eq!(gesture_diff_payload(&results, query, &row, 7, None, None), Some(expected));
+            assert_eq!(gesture_diff_payload(&results, query, &row, 6, None, None), None);
+            assert_eq!(gesture_diff_payload(&results, "diff other", &row, 7, None, None), None);
+            assert_eq!(gesture_diff_payload(&results, query, &row, 7, Some(&HashSet::new()), None), None);
+            let caps = HashMap::from([("diff".into(), Vec::new())]);
+            assert_eq!(gesture_diff_payload(&results, query, &row, 7, None, Some(&caps)), None);
+            let mut forged = row.clone();
+            forged.display_label = Some("Other".into());
+            assert_eq!(gesture_diff_payload(&results, query, &forged, 7, None, None), None);
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions[0] = forged.clone();
+            assert_eq!(gesture_diff_payload(&results, query, &forged, 7, None, None), None);
+            forged = row.clone();
+            let other = DiffOpenPayload { left: Some("different".into()), right: None };
+            forged.action.action = format!("{}{}", multi_launcher::diff::query::OPEN_PREFIX,
+                multi_launcher::diff::query::encode_payload(&other).unwrap());
+            results.actions[0] = forged.clone();
+            assert_eq!(gesture_diff_payload(&results, query, &forged, 7, None, None), None);
+        }
+    }
+
+    #[test]
+    fn gesture_diff_target_and_rollback_reject_newer_mounts() {
+        use super::{diff_gesture_popup_allowed, diff_gesture_restore_current};
+        assert!(diff_gesture_popup_allowed(true, true, false, false, false));
+        for flags in [(false, true, false, false, false), (true, false, false, false, false),
+            (true, true, true, false, false), (true, true, false, true, false), (true, true, false, false, true)] {
+            assert!(!diff_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4));
+        }
+        assert!(diff_gesture_restore_current(1, Some(1), true));
+        assert!(!diff_gesture_restore_current(1, Some(2), true));
+        assert!(!diff_gesture_restore_current(1, Some(1), false));
+    }
+
+    #[test]
     fn diff_memory_rows_keep_utf8_and_blank_line_offsets() {
         let text = "α\r\n\nβ\n";
         let ranges = line_ranges(text);
@@ -944,6 +1019,8 @@ pub(super) struct DiffView {
     popout: bool,
     rehosting: bool,
     transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
+    gesture_open: Option<GestureDiffOpen>,
+    provisional_open: Option<ProvisionalDiffOpen>,
     pub(super) mount: MountIdentity,
     root: WeakEntity<RootWindow>,
     running: Rc<std::cell::Cell<bool>>,
@@ -967,6 +1044,38 @@ pub(super) struct DiffView {
     folder_operations: folder::Operations,
     watching_folders: bool,
     error: Option<String>,
+}
+
+struct GestureDiffOpen {
+    receipt: gesture_query::GestureDiffOpenReceipt,
+    source: utility_host::ColdUtilityOrigin,
+    focus_lease: Arc<AtomicBool>,
+    _focus_guard: Subscription,
+    payload: DiffOpenPayload,
+}
+
+struct ProvisionalDiffOpen {
+    owner: EntityId,
+    retained: bool,
+    mount: MountReceipt,
+}
+
+fn diff_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
+    current == Some(owner) && retired
+}
+
+fn diff_gesture_popup_allowed(mounted: bool, native: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && !modal && !prompt && !menu
+}
+
+fn diff_gesture_popup_current(view: &DiffView, mount: &MountReceipt, native: NativeWindow,
+    window: &mut Window, cx: &mut Context<DiffView>) -> bool {
+    let contexts = window.context_stack();
+    diff_gesture_popup_allowed(mount.is_current() && mount.matches(&view.receipt) && !view.rehosting
+        && view.is_mounted_in(window.window_handle().window_id(), true),
+        checked_native_window(window).ok().flatten() == Some(native),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
 }
 
 impl DiffView {
@@ -997,9 +1106,12 @@ impl DiffView {
     }
 
     fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let owns_provisional = self.rehosting && self.provisional_open.as_ref()
+            .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.receipt));
         let texts = self.inputs.each_ref().map(|input| input.read(cx).value().to_string());
         let paths = self.path_draft(cx);
         self.receipt = self.owner.attach();
+        if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.receipt.clone(); }
         self.mount = remounted_diff(self.mount, self.receipt.generation());
         self.host = host.window_id();
         self.native = native;
@@ -1108,6 +1220,8 @@ impl DiffView {
             popout: false,
             rehosting: false,
             transfer_source: None,
+            gesture_open: None,
+            provisional_open: None,
             mount,
             root,
             running,
@@ -1136,10 +1250,71 @@ impl DiffView {
         }
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gesture_open.is_some() {
+            if self.rehosting { return; }
+            let contexts = window.context_stack();
+            let valid = self.popout && self.is_mounted_in(window.window_handle().window_id(), true)
+                && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                && !context_stack_has_primary(&contexts, "AlertDialog")
+                && self.native.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                    && current_foreground_identity() == Some(native.identity))
+                && self.root.upgrade().is_some_and(|root| root.update(cx, |root, cx| {
+                    self.gesture_open_current(root, cx) && root.diff_source_retained(&self.gesture_open.as_ref().unwrap().source, cx)
+                }));
+            if !valid { self.rollback_gesture_open(cx); return; }
+            let open = self.gesture_open.take().unwrap();
+            self.provisional_open = None;
+            let bare = open.payload.left.is_none();
+            self.open_payload(open.payload, window, cx);
+            if !bare { return; }
+        }
         if !self.owns_focus(window, cx) {
             self.inputs[0].focus_handle(cx).focus(window, cx);
         }
+    }
+
+    fn gesture_open_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.gesture_open.as_ref().is_none_or(|open| open.receipt.current(root, cx))
+            && self.provisional_open.as_ref().is_none_or(|open| open.mount.is_current() && open.mount.matches(&self.receipt)
+                && root.diff_view.as_ref().is_some_and(|view| view.entity_id() == open.owner))
+    }
+
+    fn rollback_gesture_open(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.provisional_open.take() else { return; };
+        if !open.mount.is_current() || !open.mount.matches(&self.receipt) { return; }
+        let host = self.host;
+        let native = self.native;
+        self.open = false;
+        self.rehosting = false;
+        self.transfer_source = None;
+        self.gesture_open = None;
+        self.owner.retire();
+        let retired = self.receipt.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                let owns = root.diff_view.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open && !retired.is_current() && retired.matches(&view.receipt)
+                });
+                if !diff_gesture_restore_current(open.owner, root.diff_view.as_ref().map(|view| view.entity_id()), owns) { return; }
+                if !open.retained { root.diff_view = None; }
+                if root.diff_host.popup.as_ref().is_some_and(|popup| popup.window.window_id() == host && popup.native == native)
+                    && let Some(popup) = root.diff_host.popup.take() {
+                    let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
+                    root.diff_host.retiring.push(retiring);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if remove_and_wait_for_hash_window(cx, retiring).await {
+                            let _ = weak.update(cx, |root, _| root.diff_host.retiring.retain(|item| item.window.window_id() != retiring.window.window_id()));
+                        }
+                    }).detach();
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
@@ -2180,10 +2355,17 @@ impl HostedUtility for DiffView {
             && host == window.window_handle().window_id() && checked_native_window(window).ok().flatten() == Some(gesture.source)
             && current_foreground_identity() == Some(gesture.source.identity)
             && json_utility::native_host_current(&root.root_visibility, gesture.visibility_revision, Some(gesture.source), popout)
-            && !root.restart_admission.is_fenced())
+            && !root.restart_admission.is_fenced()
+            && self.gesture_open_current(root, cx)
+            && self.gesture_open.as_ref().is_none_or(|open| open.focus_lease.load(Ordering::Acquire)
+                && root.root_window.is_some_and(|root_host| root_host.window_id() == host)
+                && open.source.host.window_id() == host && open.source.focus.is_focused(window) && window.is_window_active()
+                && !root.root_menu_or_dialog_open(&window.context_stack())
+                && root.external_owner_is_current(Some(&open.source.focus), window, cx)))
     }
-    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
         self.open && self.popout && self.rehosting && self.receipt.is_current()
+            && self.gesture_open_current(root, cx)
             && root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == self.host && p.native == self.native)
             && self.native.is_some_and(|n| native_window_is_valid(n) && current_foreground_identity() == Some(n.identity))
     }
@@ -2205,6 +2387,7 @@ impl HostedUtility for DiffView {
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         if !value { self.transfer_source = None; }
+        if !value && !self.popout && self.provisional_open.is_some() { self.rollback_gesture_open(cx); }
         cx.notify();
     }
     fn set_error(&mut self, value: Option<String>) { self.error = value; }
@@ -2224,6 +2407,123 @@ impl HostedUtility for DiffView {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn open_gesture_diff(&mut self, payload: DiffOpenPayload, receipt: gesture_query::GestureDiffOpenReceipt,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        if !receipt.matches_payload(&payload) || !receipt.current(self, cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
+            || !self.external_owner_is_current(Some(&focus), window, cx) || self.diff_host.blocks_close()
+            || folder::mutation_active() { return; }
+        let source = utility_host::ColdUtilityOrigin { host: window.window_handle(), native, focus: focus.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+        let existing = self.diff_view.clone();
+        if let Some(popup) = &self.diff_host.popup {
+            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
+            let state = view.read(cx);
+            if !state.transfer_ready(cx) || !state.is_mounted_in(popup.window.window_id(), true) || !checked_hash_popup_visible(target) { return; }
+            let mount = state.receipt();
+            let popup_window = popup.window;
+            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                diff_gesture_popup_current(view, &mount, target, window, cx)
+            }).unwrap_or(false);
+            if !target_current || !receipt.current(self, cx) || !self.diff_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                || !self.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
+                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+            let Some(permit) = self.restart_admission.admit() else { return; };
+            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                && receipt.claim_admitted()) != Some(true) { return; }
+            let source_dialog_clear = !window.has_active_dialog(cx);
+            let source_window: &Window = &*window;
+            let app: &App = &*cx;
+            let activation = AtomicU64::new(1);
+            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, 1, target, Some(native.identity), &||
+                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
+                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _permit = permit;
+                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.diff_source_retained(&source, cx)
+                    && root.diff_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
+                    && root.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
+                    .unwrap_or(false);
+                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if diff_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+                        && current_foreground_identity() == Some(target.identity) {
+                        let bare = payload.left.is_none();
+                        view.open_payload(payload, window, cx);
+                        if bare { view.focus(window, cx); }
+                    }
+                });
+            }).detach();
+            return;
+        }
+        if existing.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.gesture_open.is_some() || (view.open && (!view.transfer_ready(cx)
+                || !view.is_mounted_in(window.window_handle().window_id(), false) || !self.floating_workspace.is_mounted(KEY, view.mount)))
+        }) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+            && receipt.claim_admitted()) != Some(true) { return; }
+        let fresh = existing.as_ref().is_none_or(|view| !view.read(cx).open);
+        let popout = fresh && UtilityToolKey::parse("diff").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if !popout {
+            let mount = if existing.is_some() { self.attach_retained_diff(window, cx) } else {
+                let owner = self.diff_host.owner.clone();
+                let receipt = owner.attach();
+                let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+                let root = cx.weak_entity();
+                let running = self.diff_running.clone();
+                self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, window, cx)));
+                self.floating_workspace.mount(KEY, mount);
+                Some(mount)
+            };
+            let Some(mount) = mount else { return; };
+            self.raise_floating_workspace_window(KEY, mount, window, cx);
+            if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.open_payload(payload, window, cx)); }
+            cx.notify();
+            return;
+        }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let retained = existing.is_some();
+        let view = if let Some(view) = existing { view } else {
+            let owner = self.diff_host.owner.clone();
+            let mount_receipt = owner.attach();
+            let mount = MountIdentity { generation: mount_receipt.generation(), session_epoch: mount_receipt.owner_identity() };
+            let root = cx.weak_entity();
+            let running = self.diff_running.clone();
+            cx.new(|cx| DiffView::new(mount, owner, mount_receipt, root, running, window, cx))
+        };
+        let mount = view.update(cx, |view, cx| {
+            if retained { view.replace_host(source.host, Some(native), window, cx); }
+            view.open = true;
+            view.popout = false;
+            view.rehosting = true;
+            view.transfer_source = Some((window.window_handle().window_id(), hash_dock::Gesture {
+                source: native, foreground_authorized: true, visibility_revision: source.revision }, false));
+            view.provisional_open = Some(ProvisionalDiffOpen { owner: cx.entity().entity_id(), retained, mount: view.receipt.clone() });
+            view.gesture_open = Some(GestureDiffOpen { receipt, source: source.clone(), focus_lease: lease, _focus_guard: focus_guard, payload });
+            view.receipt.clone()
+        });
+        self.diff_view = Some(view);
+        self.start_hosted_rehost::<DiffView>(true, None, mount, None, Some(source), cx);
+        drop(permit);
+        cx.notify();
+    }
+
     pub(super) fn diff_membership_enabled(&self) -> bool {
         let effective = super::plugin_editor::effective_membership(
             self.enabled_plugins.as_ref(), self.plugin_membership_pending,
@@ -2273,10 +2573,13 @@ impl RootWindow {
         }
         let native = checked_native_window(window).ok().flatten();
         view.update(cx, |view, cx| {
-            view.replace_host(window.window_handle(), native, window, cx);
-            view.popout = false;
+            // An explicit new mount supersedes any provisional cold opener.
+            view.gesture_open = None;
+            view.provisional_open = None;
             view.rehosting = false;
             view.transfer_source = None;
+            view.replace_host(window.window_handle(), native, window, cx);
+            view.popout = false;
             view.open = true;
             cx.notify();
         });

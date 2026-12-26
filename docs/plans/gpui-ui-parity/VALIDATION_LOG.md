@@ -1,5 +1,15 @@
 # Validation log
 
+## Mermaid Templates and Gesture Diff Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(document_templates) | test(diagram::document) | test(gesture_query) | test(diff_view) | test(utility_host)'`
+
+Elevated run `9df3e784-2b50-48aa-9c63-b5c8d1a0c782` passed 358/358, with 12075 skipped, exit 0. Build took 3m48s and tests took 28.665s. Log `gpui-mermaid-templates-gesture-diff-verification.log`.
+
+Disposable fixtures avoided production files. Child IME/capture and deferred auto compare remain pending native, visual and formal acceptance.
+
+
+
 ## Mermaid keyboard nudge and Gesture JSON Utility Open
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(json_utility) | test(utility_host)'`

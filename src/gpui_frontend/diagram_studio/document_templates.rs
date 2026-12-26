@@ -9,6 +9,14 @@ enum Choice {
     Preset(Option<MermaidTheme>),
 }
 
+const PRESETS: [(Option<MermaidTheme>, &str); 5] = [
+    (None, "App default"),
+    (Some(MermaidTheme::Default), "Mermaid default"),
+    (Some(MermaidTheme::Dark), "Dark"),
+    (Some(MermaidTheme::Forest), "Forest"),
+    (Some(MermaidTheme::Neutral), "Neutral"),
+];
+
 fn choices(kind: DiagramAuthoringKind, preset: Option<MermaidTheme>) -> Vec<(String, Choice)> {
     match kind {
         DiagramAuthoringKind::Visual => VisualAuthoringTemplate::ALL.into_iter()
@@ -16,14 +24,35 @@ fn choices(kind: DiagramAuthoringKind, preset: Option<MermaidTheme>) -> Vec<(Str
         DiagramAuthoringKind::Mermaid => {
             let mut choices: Vec<_> = DiagramTemplate::ALL.into_iter()
                 .map(|template| (template.name().to_owned(), Choice::Mermaid(template, preset))).collect();
-            for (theme, label) in [(None, "App default"), (Some(MermaidTheme::Default), "Mermaid default"),
-                (Some(MermaidTheme::Dark), "Dark"), (Some(MermaidTheme::Forest), "Forest"),
-                (Some(MermaidTheme::Neutral), "Neutral")] {
-                let selected = if theme == preset { " ✓" } else { "" };
-                choices.push((format!("Preset for new templates · {label}{selected}"), Choice::Preset(theme)));
+            for (theme, label) in PRESETS {
+                choices.push((label.to_owned(), Choice::Preset(theme)));
             }
             choices
         }
+    }
+}
+
+fn source_is_current(session_source: Option<&str>, editor_source: &str) -> bool {
+    session_source == Some(editor_source)
+}
+
+fn template_style(theme: Option<MermaidTheme>) -> Option<MermaidStyle> {
+    theme.map(|theme| MermaidStyle { theme: Some(theme), ..Default::default() })
+}
+
+#[derive(Clone, Copy)]
+struct TemplateInteraction {
+    source_composing: bool,
+    graph_ready: bool,
+    colors_ready: bool,
+    structural_capture: bool,
+    visual_blocked: bool,
+}
+
+impl TemplateInteraction {
+    fn allows(self, kind: DiagramAuthoringKind) -> bool {
+        !self.source_composing && !self.visual_blocked && (kind != DiagramAuthoringKind::Mermaid
+            || self.graph_ready && self.colors_ready && !self.structural_capture)
     }
 }
 
@@ -32,48 +61,68 @@ struct MenuReceipt {
     mount: utility_mount::MountReceipt,
     identity: RenderDocumentIdentity,
     native: Option<NativeWindow>,
+    host: WindowId,
+    editor: Entity<TextareaState>,
     mode: ViewMode,
     kind: DiagramAuthoringKind,
     revision: u64,
-    source: Option<String>,
+    source: Option<Rc<str>>,
     preset: Option<MermaidTheme>,
 }
 
 impl MenuReceipt {
     fn current(&self, studio: &DiagramStudio, cx: &App) -> bool {
         self.mount.is_current() && self.mount.matches(&studio.mount)
-            && self.identity == studio.identity && self.native == studio.native && self.mode == studio.mode
+            && studio.open && self.identity == studio.identity && self.native == studio.native && self.mode == studio.mode
+            && self.host == studio.host.window_id() && self.editor == studio.source
             && self.preset == studio.template_preset
+            && !studio.busy() && !studio.pending() && studio.template_interaction_allowed(self.kind, cx)
             && studio.document.as_ref().is_some_and(|document| {
                 document.authoring_kind() == Some(self.kind)
                     && match self.kind {
                         DiagramAuthoringKind::Visual => document.visual_revision() == Some(self.revision),
                         DiagramAuthoringKind::Mermaid => document.session().is_some_and(|session|
                             session.revision() == self.revision
-                                && self.source.as_deref() == Some(studio.source.read(cx).value().as_str())),
+                                && self.source.as_deref() == Some(session.draft())
+                                && source_is_current(Some(session.draft()), studio.source.read(cx).value().as_str())),
                     }
             })
     }
 }
 
 impl DiagramStudio {
+    fn template_interaction_allowed(&self, kind: DiagramAuthoringKind, cx: &App) -> bool {
+        TemplateInteraction {
+            source_composing: self.source.read(cx).has_active_composition(),
+            graph_ready: self.mermaid_graph_rehost_ready(cx),
+            colors_ready: self.mermaid_colors_rehost_ready(cx),
+            structural_capture: self.editor_camera.structural_capture_active(),
+            visual_blocked: self.visual.template_interaction_blocked(),
+        }.allows(kind)
+    }
+
     fn template_receipt(&self, cx: &App) -> Option<MenuReceipt> {
-        if self.visual.template_interaction_blocked() || self.source.read(cx).has_active_composition() { return None; }
+        if !self.open || self.busy() || self.pending() { return None; }
         let document = self.document.as_ref()?;
         let kind = document.authoring_kind()?;
+        if !self.template_interaction_allowed(kind, cx) { return None; }
         let revision = match kind {
             DiagramAuthoringKind::Visual => document.visual_revision()?,
-            DiagramAuthoringKind::Mermaid => document.session()?.revision(),
+            DiagramAuthoringKind::Mermaid => {
+                let session = document.session()?;
+                if !source_is_current(Some(session.draft()), self.source.read(cx).value().as_str()) { return None; }
+                session.revision()
+            }
         };
         Some(MenuReceipt { mount: self.mount.clone(), identity: self.identity.clone(), native: self.native,
+            host: self.host.window_id(), editor: self.source.clone(),
             mode: self.mode, kind, revision, preset: self.template_preset,
-            source: (kind == DiagramAuthoringKind::Mermaid).then(|| self.source.read(cx).value().to_string()) })
+            source: (kind == DiagramAuthoringKind::Mermaid).then(|| Rc::<str>::from(self.source.read(cx).value().as_str())) })
     }
 
     fn apply_template_choice(&mut self, receipt: &MenuReceipt, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        if !receipt.current(self, cx) || !self.input_owner_current(window, cx) || window.has_active_prompt()
-            || self.busy() || self.pending() || self.visual.template_interaction_blocked() || self.source.read(cx).has_active_composition()
-            || !self.settle_visual_properties(cx) || !self.sync_source(cx) { return; }
+        if !receipt.current(self, cx) || window.window_handle().window_id() != receipt.host
+            || !self.input_owner_current(window, cx) || window.has_active_prompt() { return; }
         if let Choice::Preset(preset) = choice {
             if receipt.kind == DiagramAuthoringKind::Mermaid {
                 self.template_preset = preset;
@@ -81,10 +130,13 @@ impl DiagramStudio {
             }
             return;
         }
+        // Template selection never creates a source edit. The source observer
+        // owns user edits, and the receipt requires that it has caught up.
+        if !self.settle_visual_properties(cx) { return; }
         let Some(document) = self.document.as_mut() else { return; };
         let result = match choice {
-            Choice::Mermaid(template, theme) if receipt.kind == DiagramAuthoringKind::Mermaid =>
-                document.request_template_with_style(template, theme.map(|theme| MermaidStyle { theme: Some(theme), ..Default::default() })),
+            Choice::Mermaid(template, theme) if receipt.kind == DiagramAuthoringKind::Mermaid && theme == receipt.preset =>
+                document.request_template_with_style(template, template_style(theme)),
             Choice::Visual(template) if receipt.kind == DiagramAuthoringKind::Visual => document.request_visual_template(template),
             _ => return,
         };
@@ -102,9 +154,14 @@ impl DiagramStudio {
             .dropdown_menu(move |mut menu, _, _| {
                 if let Some(receipt) = &receipt {
                     for (label, choice) in choices(receipt.kind, receipt.preset) {
+                        if choice == Choice::Preset(None) {
+                            menu = menu.separator().item(PopupMenuItem::label("Preset for new templates"));
+                        }
                         let receipt = receipt.clone();
                         let owner = owner.clone();
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                        let item = PopupMenuItem::new(label);
+                        let item = if let Choice::Preset(theme) = choice { item.checked(theme == receipt.preset) } else { item };
+                        menu = menu.item(item.on_click(move |_, window, app| {
                             let receipt = receipt.clone();
                             let owner = owner.clone();
                             window.defer(app, move |window, app| {
@@ -122,6 +179,27 @@ impl DiagramStudio {
 mod tests {
     use super::*;
     use multi_launcher::diagram::{DiagramSourceCopy, DiagramSourceCopyOrigin};
+
+    #[::core::prelude::v1::test]
+    fn template_admission_and_late_choice_share_composition_and_capture_guards() {
+        let ready = TemplateInteraction {
+            source_composing: false, graph_ready: true, colors_ready: true,
+            structural_capture: false, visual_blocked: false,
+        };
+        assert!(ready.allows(DiagramAuthoringKind::Mermaid));
+        for changed in [
+            TemplateInteraction { source_composing: true, ..ready },
+            TemplateInteraction { graph_ready: false, ..ready },
+            TemplateInteraction { colors_ready: false, ..ready },
+            TemplateInteraction { structural_capture: true, ..ready },
+            TemplateInteraction { visual_blocked: true, ..ready },
+        ] {
+            assert!(!changed.allows(DiagramAuthoringKind::Mermaid));
+        }
+        assert!(TemplateInteraction { graph_ready: false, colors_ready: false, structural_capture: true, ..ready }
+            .allows(DiagramAuthoringKind::Visual));
+        assert!(!TemplateInteraction { visual_blocked: true, ..ready }.allows(DiagramAuthoringKind::Visual));
+    }
 
     #[::core::prelude::v1::test]
     fn menu_exposes_all_canonical_templates_and_presets() {
@@ -153,6 +231,59 @@ mod tests {
         let source = document.session().unwrap().draft();
         assert!(source.contains("\"theme\":\"dark\""));
         assert!(source.contains("Decision"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn all_template_presets_are_choices_for_future_documents() {
+        for (theme, label) in PRESETS {
+            let menu = choices(DiagramAuthoringKind::Mermaid, theme);
+            for (index, (preset, name)) in PRESETS.into_iter().enumerate() {
+                assert_eq!(menu[DiagramTemplate::ALL.len() + index], (name.to_owned(), Choice::Preset(preset)));
+            }
+            assert!(menu.iter().take(DiagramTemplate::ALL.len()).all(|(_, choice)| {
+                matches!(choice, Choice::Mermaid(_, selected) if *selected == theme)
+            }), "{label}");
+            let mut document = DiagramDocumentController::new();
+            assert_eq!(document.request_template_with_style(DiagramTemplate::Decision, template_style(theme)).unwrap(), TransitionOutcome::Applied);
+            let source = document.session().unwrap().draft();
+            assert_eq!(multi_launcher::diagram::mermaid_source_style(source).unwrap().theme, theme);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_unobserved_source_edit_blocks_template_selection_until_synchronized() {
+        let mut document = DiagramDocumentController::new();
+        let initial = "flowchart TD\nA --> B\n";
+        let edited = "flowchart TD\nA --> C\n";
+        document.replace_source(initial).unwrap();
+        let revision = document.session().unwrap().revision();
+        assert!(!source_is_current(Some(document.session().unwrap().draft()), edited));
+        assert_eq!(document.session().unwrap().revision(), revision);
+        assert!(document.replace_source(edited).unwrap());
+        assert!(source_is_current(Some(document.session().unwrap().draft()), edited));
+        let theme = Some(MermaidTheme::Dark);
+        assert_eq!(document.request_template_with_style(DiagramTemplate::Decision, template_style(theme)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
+        assert_eq!(document.session().unwrap().draft(), edited);
+        assert_eq!(document.request_template_with_style(DiagramTemplate::Decision, template_style(theme)).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Discard).unwrap(), TransitionOutcome::Applied);
+        assert_eq!(multi_launcher::diagram::mermaid_source_style(document.session().unwrap().draft()).unwrap().theme, theme);
+    }
+
+    #[::core::prelude::v1::test]
+    fn saving_a_dirty_document_applies_the_captured_template_theme() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.mld");
+        let mut document = DiagramDocumentController::new();
+        document.replace_source("flowchart TD\nA --> B\n").unwrap();
+        document.save_as(&path).unwrap();
+        let edited = "flowchart TD\nA --> C\n";
+        document.replace_source(edited).unwrap();
+        assert_eq!(document.request_template_with_style(DiagramTemplate::Decision, template_style(Some(MermaidTheme::Dark))).unwrap(), TransitionOutcome::DecisionRequired);
+        assert_eq!(document.resolve_pending(TransitionDecision::Save).unwrap(), TransitionOutcome::Applied);
+        let saved = multi_launcher::diagram::decode_session(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.draft(), edited);
+        assert_eq!(multi_launcher::diagram::mermaid_source_style(document.session().unwrap().draft()).unwrap().theme, Some(MermaidTheme::Dark));
     }
 
     #[::core::prelude::v1::test]
