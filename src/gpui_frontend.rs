@@ -4279,6 +4279,14 @@ enum HashWindowState {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HashNativeResetOwner {
+    view: gpui::EntityId,
+    window: WindowId,
+    native: NativeWindow,
+    stamp: NativeGeometryStamp,
+}
+
 enum BuiltHashMount {
     Docked {
         view: Entity<HashGeneratorWindow>,
@@ -6295,6 +6303,7 @@ fn create_hash_generator_view(
             hash_tool_key,
             native_geometry_sequence,
             native_geometry_binding: None,
+            pending_native_reset: None,
             native_geometry_error,
             size_write_error,
             factory_outer_size,
@@ -10201,42 +10210,100 @@ impl RootWindow {
         let Some(view) = self.hash_window.view().cloned() else {
             return;
         };
-        let sample = view.update(cx, |tool, _| {
+        let (sample, pending_reset, native) = view.update(cx, |tool, _| {
             let sample = tool.take_native_geometry();
+            let pending = if retire_binding { None } else { tool.take_ready_native_reset() };
+            let native = tool.native_window;
             if retire_binding {
                 tool.detach_native_geometry();
             }
-            sample
+            (sample, pending, native)
         });
-        let Some((sample, factory_size)) = sample else {
-            return;
-        };
-        let key = self.hash_tool_key;
-        let mut store = self
-            .utility_size_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let factory_size = store
-            .effective_native_geometry(key)
-            .is_none()
-            .then_some(factory_size)
-            .flatten();
-        match store.observe_native_geometry(key, sample, factory_size) {
-            Ok(Some(_revision)) => {
-                drop(store);
-                self.start_utility_size_ack_poll(cx);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                drop(store);
-                self.set_hash_size_write_error(
-                    Some(format!(
-                        "Could not save Hash Generator window geometry. Move or resize it again to retry. {error}"
-                    )),
-                    cx,
-                );
+        if let Some((sample, factory_size)) = sample {
+            let key = self.hash_tool_key;
+            let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory_size = if store.native_reset_size_is_current(key) {
+                native.and_then(|native| utility_host::reset_factory_outer_size(
+                    native, (HASH_DOCK_FACTORY_SIZE.width, HASH_DOCK_FACTORY_SIZE.height),
+                ))
+            } else {
+                store.effective_native_geometry(key).is_none().then_some(factory_size).flatten()
+            };
+            match store.observe_native_geometry(key, sample, factory_size) {
+                Ok(Some(_revision)) => {
+                    drop(store);
+                    self.start_utility_size_ack_poll(cx);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    drop(store);
+                    self.set_hash_size_write_error(
+                        Some(format!("Could not save Hash Generator window geometry. Move or resize it again to retry. {error}")), cx,
+                    );
+                }
             }
         }
+        if let Some(revision) = pending_reset { self.schedule_hash_native_reset(revision, cx); }
+    }
+
+    fn hash_native_reset_owner(&self, cx: &App) -> Option<HashNativeResetOwner> {
+        if self.restart_admission.is_fenced() || self.hash_rehost_pending.load(Ordering::Acquire) { return None; }
+        let HashWindowState::Popout { mount_generation, window, view } = &self.hash_window else { return None; };
+        let tool = view.read(cx);
+        let native = tool.native_window?;
+        let target = checked_geometry_target(native)?;
+        let binding = tool.native_geometry_binding.as_ref()?;
+        if !tool.is_current_mount() || tool.mode != HashPresentationMode::Popout || tool.hash_tool_key != self.hash_tool_key
+            || tool.mount_generation != *mount_generation || self.hash_mount_generation.load(Ordering::Acquire) != *mount_generation
+            || tool.native_geometry_stamp != (NativeGeometryStamp { session_epoch: tool.session_epoch, mount_generation: *mount_generation })
+            || !Arc::ptr_eq(&tool.session, &self.hash_session) || !binding.is_live() || binding.window_handle() != Some(target.hwnd)
+            || !native_window_is_valid(native)
+        { return None; }
+        Some(HashNativeResetOwner { view: view.entity_id(), window: window.window_id(), native, stamp: tool.native_geometry_stamp })
+    }
+
+    fn prepare_hash_native_reset(
+        &mut self, owner: HashNativeResetOwner, revision: multi_launcher::settings::UtilitySizeRevision, cx: &mut Context<Self>,
+    ) -> Option<(CheckedNativeWindow, multi_launcher::utility_geometry_binding::NativeGeometrySuppression)> {
+        if self.hash_native_reset_owner(cx) != Some(owner) { return None; }
+        let HashWindowState::Popout { window, view, .. } = &self.hash_window else { return None; };
+        let window = *window;
+        let view = view.clone();
+        let target = checked_geometry_target(owner.native)?;
+        if !window.update(cx, |_, window, _| checked_native_window(window).ok().flatten() == Some(owner.native)).unwrap_or(false) {
+            return None;
+        }
+        view.update(cx, |tool, _| {
+            if tool.pending_native_reset == Some(revision) { tool.pending_native_reset = None; }
+        });
+        self.drain_hash_native_geometry(cx, false);
+        let current = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current_accepted_native_reset(self.hash_tool_key, revision);
+        if !current { return None; }
+        let suppression = view.update(cx, |tool, _| tool.prepare_native_reset(revision))?;
+        Some((target, suppression))
+    }
+
+    pub(super) fn schedule_hash_native_reset(&mut self, revision: multi_launcher::settings::UtilitySizeRevision, cx: &mut Context<Self>) {
+        let Some(owner) = self.hash_native_reset_owner(cx) else { return; };
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let prepared = root.update(cx, |root, cx| root.prepare_hash_native_reset(owner, revision, cx)).ok().flatten();
+            let Some((target, suppression)) = prepared else { return; };
+            // SetWindowPos can dispatch into GPUI, so release application borrows first.
+            let result = multi_launcher::utility_geometry_binding::reset_native_window_client_size(
+                target, (HASH_DOCK_FACTORY_SIZE.width, HASH_DOCK_FACTORY_SIZE.height), (HASH_DOCK_MIN_WIDTH, HASH_DOCK_MIN_HEIGHT), 1.0,
+            );
+            drop(suppression);
+            if let Err(error) = result {
+                let _ = root.update(cx, |root, cx| {
+                    if root.hash_native_reset_owner(cx) == Some(owner) {
+                        root.hash_native_geometry_error = Some(format!("Could not reset Hash Generator window size: {error}"));
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     fn native_committed_reset(
@@ -21364,6 +21431,7 @@ struct HashGeneratorWindow {
     hash_tool_key: UtilityToolKey,
     native_geometry_sequence: Arc<AtomicU64>,
     native_geometry_binding: Option<NativeGeometryBinding>,
+    pending_native_reset: Option<multi_launcher::settings::UtilitySizeRevision>,
     native_geometry_error: Option<String>,
     size_write_error: Option<String>,
     factory_outer_size: Option<PreferredWindowSize>,
@@ -21534,7 +21602,27 @@ impl HashGeneratorWindow {
     }
 
     fn detach_native_geometry(&mut self) {
+        self.pending_native_reset = None;
         self.native_geometry_binding.take();
+    }
+
+    fn take_ready_native_reset(&mut self) -> Option<multi_launcher::settings::UtilitySizeRevision> {
+        let binding = self.native_geometry_binding.as_ref()?;
+        if !binding.is_live() { return None; }
+        utility_host::take_ready_hosted_reset(&mut self.pending_native_reset, binding.gesture_active())
+    }
+
+    fn prepare_native_reset(
+        &mut self, revision: multi_launcher::settings::UtilitySizeRevision,
+    ) -> Option<multi_launcher::utility_geometry_binding::NativeGeometrySuppression> {
+        let binding = self.native_geometry_binding.as_ref()?;
+        if !binding.is_live() || !self.is_current_mount() { return None; }
+        if binding.gesture_active() {
+            self.pending_native_reset = Some(revision);
+            return None;
+        }
+        if self.native_geometry_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() { return None; }
+        binding.suppress_programmatic()
     }
 
     fn is_current_mount(&self) -> bool {
@@ -34233,6 +34321,24 @@ mod tests {
         assert!(!hash_mount_identity_matches(5, 4, 7, 7));
         assert!(!hash_mount_identity_matches(4, 4, 8, 7));
         assert!(!hash_mount_identity_matches(0, 0, 7, 7));
+    }
+
+    #[::core::prelude::v1::test]
+    fn hash_native_reset_owner_rejects_replaced_view_window_hwnd_and_session() {
+        use super::{ForegroundIdentity, HashNativeResetOwner, NativeGeometryStamp, NativeWindow};
+        use gpui_kit::{EntityId, WindowId};
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
+        let owner = HashNativeResetOwner {
+            view: EntityId::from(4), window: WindowId::from(5), native,
+            stamp: NativeGeometryStamp { session_epoch: 6, mount_generation: 7 },
+        };
+        assert!(owner == owner);
+        assert!(owner != HashNativeResetOwner { view: EntityId::from(8), ..owner });
+        assert!(owner != HashNativeResetOwner { window: WindowId::from(9), ..owner });
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 10, process_id: 2, thread_id: 3 } };
+        assert!(owner != HashNativeResetOwner { native, ..owner });
+        assert!(owner != HashNativeResetOwner { stamp: NativeGeometryStamp { session_epoch: 8, ..owner.stamp }, ..owner });
+        assert!(owner != HashNativeResetOwner { stamp: NativeGeometryStamp { mount_generation: 9, ..owner.stamp }, ..owner });
     }
 
     #[test]

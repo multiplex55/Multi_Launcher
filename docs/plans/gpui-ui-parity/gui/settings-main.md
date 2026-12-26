@@ -170,3 +170,7 @@ Three exact child kinds bind multi-instance parent, form and observer authority.
 ## Image Viewer native reset
 
 Image Viewer reset binds the exact per-instance key, path and observer. Sibling samples drain before shared reset. Factory size is 620 × 480 with minimum 200 × 160. Focused verification passed 20/20. Native, visual and formal acceptance and remaining owners stay pending. [Verification](../VALIDATION_LOG.md#image-viewer-native-reset)
+
+## Hash Generator native reset
+
+Hash Generator reset covers window sizing through the current native host. Focused verification passed 17/17. Native, visual and formal acceptance and remaining owners are pending. [Verification](../VALIDATION_LOG.md#hash-generator-native-reset)

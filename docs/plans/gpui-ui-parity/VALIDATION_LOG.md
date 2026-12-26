@@ -1,5 +1,23 @@
 # Validation log
 
+## Hash Generator native reset
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(hash_native) | test(hash_host) | test(docked_utility_sizes) | test(utility_host)'`
+
+Elevated run `a40af358-a6ab-41d1-bede-854ef1c05698` passed 17/17, with 2810 skipped, exit 0. Build took 4m29s and tests took 1.055s. Log `gpui-hash-native-size-reset-verification.log`.
+
+Hash Generator reset covers window sizing through the current native host. Native, visual and formal acceptance and remaining owners stay pending. The user requested a clean stop after this checkpoint.
+
+
+
+## Stable replay build
+
+The initial command using `--build-jobs` was rejected immediately. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher --bin multi_launcher_test_fixture` completed with exit 0 in 11m32s. Log `gpui-stable-replay-build-retry.log`.
+
+Launcher SHA-256 `2A5E17C8A0BA0129925308A7FAE53F6AD649F96028021FCC35B4694B6AA32181`. Fixture SHA-256 `6AB0DBF92FCCBD7369AE71CF0220098C862A021C209F53B547DFBA9184327167`. Neither executable was launched. Paired replay and native acceptance remain pending. Hash Generator scoped verification passed 17/17. No executable was launched for native replay.
+
+
+
 ## Image Viewer native reset
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(note_image_viewer) | test(utility_host) | test(docked_utility_sizes)'`

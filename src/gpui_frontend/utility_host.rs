@@ -370,7 +370,7 @@ impl DedicatedResetOwner {
     }
 }
 
-fn take_ready_hosted_reset(
+pub(super) fn take_ready_hosted_reset(
     pending: &mut Option<UtilitySizeRevision>,
     gesture_active: bool,
 ) -> Option<UtilitySizeRevision> {
@@ -3642,6 +3642,10 @@ impl RootWindow {
         revision: UtilitySizeRevision,
         cx: &mut Context<Self>,
     ) {
+        if key == self.hash_tool_key {
+            self.schedule_hash_native_reset(revision, cx);
+            return;
+        }
         if key.as_str() == "image-viewer" {
             self.schedule_note_image_native_reset(key, revision, cx);
             return;

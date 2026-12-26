@@ -1,11 +1,15 @@
 # GPUI parity continuation status
+## Hash Generator native reset
+
+Hash Generator window sizing reset binds the current native host. This checkpoint covers window sizing only. Focused verification passed 17/17. Native, visual and formal acceptance and remaining owners are pending. [Verification](VALIDATION_LOG.md#hash-generator-native-reset)
+
 ## Image Viewer native reset
 
 Image Viewer reset binds the exact per-instance key, path and observer. Sibling samples drain before shared reset. Factory size is 620 × 480 with minimum 200 × 160. Focused verification passed 20/20. Native, visual and formal acceptance and remaining owners stay pending. [Verification](VALIDATION_LOG.md#image-viewer-native-reset)
 
 ## Stable Windows replay slot
 
-Read-only inspection confirmed PID 28184 runs `target/fast-dev/multi_launcher.exe` with `--ui=gpui` in the interactive user session. Its original parent is no longer present. The running launcher was preserved. A fresh stable build and paired native replay remain pending until the launcher exits.
+The authorized launcher PID 28184 was stopped and the exclusive-open check succeeded. The fresh stable build completed successfully. Neither executable was launched for paired replay, so native evidence remains pending. See the [build receipt](VALIDATION_LOG.md#stable-replay-build).
 
 ## Note Editor child forms live native reset
 
