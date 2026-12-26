@@ -218,3 +218,7 @@ Gesture Timer Pause/Resume checks the exact timer occurrence. Native, visual and
 ## Gesture Media control
 
 Gesture Media control checks the actual clip and 1x playback. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-editor-world-space-camera-and-gesture-media-control)
+
+## Gesture Tempfile Create/Open
+
+Gesture Tempfile Create/Open checks raw and filtered effective queries and preserves created bytes. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-canvas-selection-and-gesture-tempfile-createopen)

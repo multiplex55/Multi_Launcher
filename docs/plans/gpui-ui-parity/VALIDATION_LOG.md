@@ -1,5 +1,15 @@
 # Validation log
 
+## Structural canvas selection and Gesture Tempfile Create/Open
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(mermaid_graph) | test(preview_camera) | test(gesture_query) | test(tempfile) | test(external_launch)'`
+
+Elevated run `4b2e3232-8246-40a1-8e6e-eeafdc68906f` passed 444/444, with 11961 skipped, exit 0. Build took 22m25s and tests took 37.323s. Log `gpui-mermaid-selection-gesture-tempfile-verification.log`.
+
+Selection checks the same press and release target and painted map. Tempfile Create/Open checks raw exact and filtered effective queries, preserves created bytes and uses fake shell effects. Native, visual and formal acceptance remain pending.
+
+
+
 ## Structural editor world-space camera and Gesture Media control
 
 `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --lib --bin multi_launcher --no-fail-fast -E 'test(diagram_studio) | test(diagram::export) | test(preview_camera) | test(gesture_query) | test(media_search) | test(external_launch) | test(checked_media)'`

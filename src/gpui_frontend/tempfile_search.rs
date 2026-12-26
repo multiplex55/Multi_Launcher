@@ -111,6 +111,38 @@ pub(super) fn current_open(query: &str, action: &Action, plugins: Option<&HashSe
     enabled(plugins, caps) && search_providers::tempfile_rows(query, plugins, caps).iter().any(|candidate| candidate == action)
         && multi_launcher::plugins::tempfile::open_directory_action("tmp open").as_ref() == Some(action)
 }
+
+impl super::RootWindow {
+    pub(super) fn gesture_tempfile_current(&self, query: &str, row: &super::LauncherSearchResult,
+        generation: u64, cx: &super::App) -> Option<StorageCommand> {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "tempfile")
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || self.query.read(cx).value().as_str() != query { return None; }
+        gesture_published_command(&self.launcher_results, query, row, generation,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+}
+
+fn gesture_published_command(results: &super::LauncherSearchResults, query: &str, row: &super::LauncherSearchResult,
+    generation: u64, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Option<StorageCommand> {
+    let selected = results.resolve_result(generation, 0, query)?;
+    if selected != *row || !matches!(&selected.origin, super::LauncherResultOrigin::Provider(name) if name == "tempfile") { return None; }
+    let command = match parse_action(&selected.action).ok()? { Command::Storage(command) => command, _ => return None };
+    if !gesture_stock_action_matches(query, &selected.action) { return None; }
+    match &command {
+        StorageCommand::TempfileNew(_) if current_create(query, &selected.action, plugins, caps) => Some(command),
+        StorageCommand::TempfileOpen if current_open(query, &selected.action, plugins, caps) => Some(command),
+        _ => None,
+    }
+}
+
+/// Tempfile uses the stock action-filter routing policy. Keep the raw query in
+/// the Gesture receipt while projecting the same input received by TempfileBare.
+pub(super) fn gesture_stock_action_matches(query: &str, action: &Action) -> bool {
+    let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+    multi_launcher::plugins::tempfile::immediate_create_action(&effective)
+        .or_else(|| multi_launcher::plugins::tempfile::open_directory_action(&effective)).as_ref() == Some(action)
+}
 pub(super) fn current_clear(query: &str, action: &Action, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     let (effective_query, _) = multi_launcher::common::query::split_action_filters(query);
     enabled(plugins, caps)
@@ -637,6 +669,52 @@ mod tests {
         assert!(!super::current_open("tmp open", &row, Some(&enabled), Some(&caps)));
         let mut forged = row.clone(); forged.desc.push('!');
         assert!(!super::current_open("tmp open", &forged, Some(&enabled), None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_tempfile_accepts_only_exact_first_stateless_stock_rows() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        for query in ["tmp new", "TMP CREATE café notes", "tmp open", "tmp new café notes !id:unrelated", "tmp open !kind:unrelated"] {
+            let action = super::super::search_providers::tempfile_rows(query, None, None).remove(0);
+            let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("tempfile".into()),
+                display_label: None, hide_description: false };
+            let mut results = LauncherSearchResults::default();
+            results.query = query.into();
+            results.generation = 7;
+            results.actions = vec![row.clone()];
+            assert!(super::gesture_published_command(&results, query, &row, 7, None, None).is_some());
+            assert!(super::gesture_stock_action_matches(query, &row.action));
+            assert!(super::gesture_published_command(&results, &format!("{query} !id:another"), &row, 7, None, None).is_none());
+            assert!(super::gesture_published_command(&results, query, &row, 6, None, None).is_none());
+            assert!(super::gesture_published_command(&results, query, &row, 7, Some(&std::collections::HashSet::new()), None).is_none());
+            let caps = std::collections::HashMap::from([("tempfile".into(), Vec::new())]);
+            assert!(super::gesture_published_command(&results, query, &row, 7, None, Some(&caps)).is_none());
+            let mut forged = row.clone();
+            forged.action.label.push('!');
+            results.actions[0] = forged.clone();
+            assert!(super::gesture_published_command(&results, query, &forged, 7, None, None).is_none());
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            results.actions = vec![forged.clone(), row.clone()];
+            assert!(super::gesture_published_command(&results, query, &row, 7, None, None).is_none());
+            assert!(super::gesture_published_command(&results, query, &forged, 7, None, None).is_none());
+        }
+        let query = "tmp open !id:tempfile:open";
+        let action = multi_launcher::plugins::tempfile::open_directory_action("tmp open").unwrap();
+        let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("tempfile".into()),
+            display_label: None, hide_description: false };
+        let mut results = LauncherSearchResults::default();
+        results.query = query.into(); results.generation = 7; results.actions = vec![row.clone()];
+        assert!(super::gesture_published_command(&results, query, &row, 7, None, None).is_none());
+        for query in ["tmp", "tmp clear", "tmp list", "tmp rm owned", "tmp alias owned new"] {
+            for action in super::super::search_providers::tempfile_rows(query, None, None) {
+                let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("tempfile".into()),
+                    display_label: None, hide_description: false };
+                let mut results = LauncherSearchResults::default();
+                results.query = query.into(); results.generation = 7; results.actions = vec![row.clone()];
+                assert!(super::gesture_published_command(&results, query, &row, 7, None, None).is_none());
+            }
+        }
     }
 
     #[::core::prelude::v1::test]

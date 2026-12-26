@@ -1069,10 +1069,12 @@ pub(super) enum RunCommand {
     Indexed { command: ExternalCommand, authority: super::indexed_applications::LaunchAuthority, root_policy: RootLauncherPolicy },
     Favorite(ExternalCommand),
     FavoriteAssociation { command: ExternalCommand, origin: super::favorite_search::AssociationOrigin, guard: OmniGuard },
-    TempfileCreate { command: multi_launcher::commands::StorageCommand, guard: OmniGuard },
+    TempfileCreate { command: multi_launcher::commands::StorageCommand, guard: OmniGuard,
+        gesture: Option<super::gesture_query::GestureTempfileReceipt> },
     TempfileOpen {
         guard: OmniGuard,
         dashboard: Option<(multi_launcher::actions::tempfiles::ListedTempFile, super::dashboard::TempfilesOrigin)>,
+        gesture: Option<super::gesture_query::GestureTempfileReceipt>,
     },
     TempfileMutation {
         command: multi_launcher::commands::StorageCommand,
@@ -2340,6 +2342,53 @@ fn window_close_outcome(
     }
 }
 
+fn execute_gesture_tempfile(
+    command: &multi_launcher::commands::StorageCommand, guard: &OmniGuard,
+    gesture: &super::gesture_query::GestureTempfileReceipt, request: &Request,
+    preferences: multi_launcher::commands::LauncherRunPreferences,
+) -> Result<CommandOutcome, CommandError> {
+    use multi_launcher::{actions::tempfiles::{self, CreateAndOpenOutcome}, commands::{Command, StorageCommand}};
+    if request.source != ActivationSource::Gesture || !gesture.matches(&request.query, &request.action)
+        || !super::tempfile_search::gesture_stock_action_matches(&request.query, &request.action)
+        || multi_launcher::commands::parse_action(&request.action).ok() != Some(Command::Storage(command.clone())) {
+        return Err(CommandError::new("tempfile", "Invalid checked Tempfile Gesture"));
+    }
+    let current = || gesture.current(guard);
+    let primary = || claim_gesture_copy_without_visibility_request(&guard.visibility, || {
+        gesture.identity_current() && guard.effect_current()
+    });
+    let secondary = || claim_gesture_copy_without_visibility_request(&guard.visibility, || {
+        gesture.secondary().claim(|| gesture.identity_current() && guard.current())
+    });
+    let settled = || guard.receipt_current() && gesture.identity_current()
+        && gesture_copy_visibility_current(&guard.visibility);
+    match command {
+        StorageCommand::TempfileNew(alias) => {
+            let effect = tempfiles::create_scoped_and_open_with_claims(alias.as_deref(), gesture.configured(), &current, &primary, &secondary)
+                .and_then(|outcome| match outcome {
+                    CreateAndOpenOutcome::Opened(path) if !settled() || !gesture.secondary().is_entered() => {
+                        anyhow::bail!("File created and sent to Shell at {}; request superseded", path.display())
+                    }
+                    CreateAndOpenOutcome::Opened(_) => Ok(()),
+                    CreateAndOpenOutcome::Published { path, reason } => {
+                        anyhow::bail!("File created at {} but not opened: {reason:?}", path.display())
+                    }
+                });
+            CommandBus.complete_checked_tempfile_new(command.clone(), &request.action, request.source,
+                request.settings.preserve_command, preferences, effect)
+        }
+        StorageCommand::TempfileOpen => {
+            let effect = tempfiles::open_directory_scoped(gesture.configured(), &current, &secondary, &primary)
+                .and_then(|()| {
+                    anyhow::ensure!(settled() && guard.effect_gate.is_entered(), "Temp directory request superseded");
+                    Ok(())
+                });
+            CommandBus.complete_checked_tempfile_open(&request.action, request.source, preferences, effect)
+        }
+        _ => Err(CommandError::new("tempfile", "Invalid checked Tempfile Gesture")),
+    }
+}
+
 fn execute_request(
     request: &Request,
     host: &mut Host,
@@ -2908,12 +2957,15 @@ fn execute_request(
         RunCommand::FavoriteAssociation { command, guard, origin } => CommandBus.dispatch_external(
             command, &request.action, request.source, None, &mut FavoriteHost { host, association_guard: Some((guard, origin)) },
         ),
-        RunCommand::TempfileOpen { guard, dashboard } => {
+        RunCommand::TempfileOpen { guard, dashboard, gesture } => {
             let preferences = multi_launcher::commands::LauncherRunPreferences {
                     clear_query_after_run: request.settings.clear_query_after_run,
                     hide_after_run: request.settings.hide_after_run, refocus: true,
             };
-            if let Some((row, _)) = dashboard {
+            if let Some(gesture) = gesture {
+                if dashboard.is_some() { return Err(CommandError::new("tempfile", "Invalid checked Tempfile Gesture")); }
+                execute_gesture_tempfile(&multi_launcher::commands::StorageCommand::TempfileOpen, guard, gesture, request, preferences)
+            } else if let Some((row, _)) = dashboard {
                 let effect = open_listed_tempfile(row, &request.action, guard);
                 CommandBus.complete_checked_dashboard_tempfile_open(row, preferences, effect)
             } else {
@@ -2921,7 +2973,13 @@ fn execute_request(
                 CommandBus.complete_checked_tempfile_open(&request.action, request.source, preferences, effect)
             }
         }
-        RunCommand::TempfileCreate { command, guard } => {
+        RunCommand::TempfileCreate { command, guard, gesture } => {
+            if let Some(gesture) = gesture {
+                return execute_gesture_tempfile(command, guard, gesture, request, multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run, refocus: true,
+                });
+            }
             let effect = match command {
                 multi_launcher::commands::StorageCommand::TempfileNew(alias) => {
                     multi_launcher::actions::tempfiles::create_immediate_and_open_with_effect(
@@ -5324,7 +5382,7 @@ impl RootWindow {
     }
 
     pub(super) fn start_tempfile_open(&mut self, action: Action, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run(action, RunCommand::TempfileOpen { guard, dashboard: None }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::TempfileOpen { guard, dashboard: None, gesture: None }, query, source, None, window, cx);
     }
 
     pub(super) fn start_dashboard_tempfile_open(
@@ -5338,14 +5396,35 @@ impl RootWindow {
         let query = self.query.read(cx).value().to_string();
         self.start_run(
             row.action.clone(),
-            RunCommand::TempfileOpen { guard, dashboard: Some((row, origin)) },
+            RunCommand::TempfileOpen { guard, dashboard: Some((row, origin)), gesture: None },
             query, ActivationSource::Dashboard, None, window, cx,
         );
     }
 
     pub(super) fn start_tempfile_create(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
         guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run(action, RunCommand::TempfileCreate { command, guard }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::TempfileCreate { command, guard, gesture: None }, query, source, None, window, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_tempfile(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
+        query: String, gesture: super::gesture_query::GestureTempfileReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(native) = self.native_window else { return; };
+        let guard = OmniGuard { catalog: Arc::new(AtomicBool::new(true)), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), native,
+            admission: self.restart_admission.clone() };
+        if !gesture.matches(&query, &action) || !gesture.current(&guard) || !gesture.ui_current(self, &command, cx)
+            || !super::stopwatch_search::gesture_ui_ready(window.is_window_active(), self.query.focus_handle(cx).is_focused(window),
+                window.has_active_dialog(cx), window.has_active_prompt(), self.root_menu_or_dialog_open(&window.context_stack()))
+            || self.dashboard_body_owned(cx) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        let run = match command {
+            multi_launcher::commands::StorageCommand::TempfileNew(_) => RunCommand::TempfileCreate { command, guard, gesture: Some(gesture) },
+            multi_launcher::commands::StorageCommand::TempfileOpen => RunCommand::TempfileOpen { guard, dashboard: None, gesture: Some(gesture) },
+            _ => return,
+        };
+        self.start_run(action, run, query, ActivationSource::Gesture, None, window, cx);
     }
 
     pub(super) fn start_tempfile_mutation(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
@@ -5797,7 +5876,19 @@ impl RootWindow {
                                 RunCommand::DashboardDocument { guard, origin, .. } => guard.current()
                                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                     && origin.current(root, window, cx),
-                                RunCommand::TempfileOpen { guard, dashboard } => guard.current()
+                                RunCommand::TempfileOpen { guard, gesture: Some(gesture), dashboard: None }
+                                | RunCommand::TempfileCreate { guard, gesture: Some(gesture), .. } => {
+                                    let command = match &request.command {
+                                        RunCommand::TempfileCreate { command, .. } => command.clone(),
+                                        _ => multi_launcher::commands::StorageCommand::TempfileOpen,
+                                    };
+                                    request.source == ActivationSource::Gesture && gesture.current(guard)
+                                        && gesture.matches(&request.query, &request.action) && gesture.ui_current(root, &command, cx)
+                                        && super::stopwatch_search::gesture_ui_ready(window.is_window_active(), root.query.focus_handle(cx).is_focused(window),
+                                            window.has_active_dialog(cx), window.has_active_prompt(), root.root_menu_or_dialog_open(&window.context_stack()))
+                                        && !root.dashboard_body_owned(cx)
+                                }
+                                RunCommand::TempfileOpen { guard, dashboard, .. } => guard.current()
                                     && if let Some((_, origin)) = dashboard {
                                         root.dashboard_tempfile_origin_current(origin, window, cx)
                                     } else {
@@ -6140,6 +6231,15 @@ impl RootWindow {
             RunCommand::BrowserSwitch { delivery, guard }
                 if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered() && delivery.live(guard)
                     && current_foreground_identity() == Some(delivery.target()));
+        let tempfile_gesture_handoff = matches!(&receipt.request.command,
+            RunCommand::TempfileCreate { guard, gesture: Some(gesture), .. }
+            | RunCommand::TempfileOpen { guard, gesture: Some(gesture), dashboard: None }
+                if receipt.request.source == ActivationSource::Gesture && receipt.result.outcome.is_ok()
+                    && guard.effect_gate.is_entered() && guard.receipt_current() && gesture.identity_current()
+                    && gesture.matches(&receipt.request.query, &receipt.request.action)
+                    && self.native_window == Some(guard.native) && gesture_copy_visibility_current(&guard.visibility)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&window.context_stack()));
         let favorite_shell_handoff = matches!(&receipt.request.command,
             RunCommand::FavoriteAssociation { guard, .. }
                 if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered() && guard.receipt_current());
@@ -6409,6 +6509,15 @@ impl RootWindow {
                 && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                 && !window.has_active_dialog(cx)
                 && self.dashboard_timer_origin_current(origin, window, cx),
+            RunCommand::TempfileCreate { guard, gesture: Some(gesture), .. }
+            | RunCommand::TempfileOpen { guard, gesture: Some(gesture), dashboard: None } => {
+                receipt.request.source == ActivationSource::Gesture && self.native_window == Some(guard.native)
+                    && gesture.matches(&receipt.request.query, &receipt.request.action)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && !self.root_menu_or_dialog_open(&window.context_stack())
+                    && (if receipt.result.outcome.is_ok() { tempfile_gesture_handoff }
+                        else { guard.current() && window.is_window_active() })
+            }
             RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } => {
                 let dashboard_open = matches!(&receipt.request.command, RunCommand::TempfileOpen { dashboard: Some(_), .. });
                 receipt.result.outcome.is_ok()
@@ -6493,7 +6602,7 @@ impl RootWindow {
             && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
                 if window.has_active_dialog(cx) || window.has_active_prompt())
             && (local_focus_owned || native_switch_handoff || system_settlement || desktop_gesture_terminal
-                || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff) && !window.is_window_active())) && switch_current;
+                || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff || tempfile_gesture_handoff) && !window.is_window_active())) && switch_current;
         if let RunCommand::DashboardSystem { origin, .. } = &receipt.request.command {
             origin.settle(self);
         }
@@ -6588,6 +6697,12 @@ impl RootWindow {
         };
         let media_gesture_settlement = match (&receipt.request.command, query_to_apply) {
             (RunCommand::MediaSearch { gesture: Some(gesture), guard, .. }, Some(query)) =>
+                gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
+            _ => None,
+        };
+        let tempfile_gesture_settlement = match (&receipt.request.command, query_to_apply) {
+            (RunCommand::TempfileCreate { gesture: Some(gesture), guard, .. }, Some(query))
+            | (RunCommand::TempfileOpen { gesture: Some(gesture), guard, .. }, Some(query)) =>
                 gesture.acknowledge_query_change(&receipt.request.query, query, guard.effect_gate.is_entered()),
             _ => None,
         };
@@ -6705,12 +6820,16 @@ impl RootWindow {
                         | RunCommand::CheckedProviderCopy { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::StopwatchSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::MediaSearch { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::TempfileCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
+                        | RunCommand::TempfileOpen { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerSearchMutation { guard: OmniGuard { lease, .. }, gesture: Some(_), .. }
                         | RunCommand::TimerCreate { guard: OmniGuard { lease, .. }, gesture: Some(_), .. } = &receipt.request.command {
                         if let Some(native) = self.native_window {
                             let strict_gesture_hide = matches!(&receipt.request.command, RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::MediaSearch { gesture: Some(_), .. }
+                                | RunCommand::TempfileCreate { gesture: Some(_), .. }
+                                | RunCommand::TempfileOpen { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. })
                                 || matches!(&receipt.request.command, RunCommand::CheckedProviderCopy { provider, gesture: Some(_), .. }
                                     if gesture_copy_rejects_hide_prompt(provider));
@@ -6768,6 +6887,16 @@ impl RootWindow {
                                         && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
                                             else { gesture.identity_current() }))
                                 }
+                                RunCommand::TempfileCreate { gesture: Some(gesture), guard, .. }
+                                | RunCommand::TempfileOpen { gesture: Some(gesture), guard, .. } => {
+                                    let gesture = gesture.clone();
+                                    let settlement = tempfile_gesture_settlement.clone();
+                                    let query_changed = changed_query.is_some();
+                                    let visibility = guard.visibility.clone();
+                                    Some(Arc::new(move || gesture_copy_visibility_current(&visibility) && gesture.scope_current()
+                                        && if query_changed { settlement.as_ref().is_some_and(|s| s.current()) }
+                                            else { gesture.identity_current() }))
+                                }
                                 RunCommand::StopwatchSearch { gesture: Some(gesture), guard, .. } => {
                                     let gesture = gesture.clone();
                                     let settlement = stopwatch_gesture_settlement.clone();
@@ -6799,6 +6928,8 @@ impl RootWindow {
                                 | RunCommand::TimerCreate { gesture: Some(_), .. }
                                 | RunCommand::TimerSearchMutation { gesture: Some(_), .. }
                                 | RunCommand::MediaSearch { gesture: Some(_), .. }
+                                | RunCommand::TempfileCreate { gesture: Some(_), .. }
+                                | RunCommand::TempfileOpen { gesture: Some(_), .. }
                                 | RunCommand::StopwatchSearch { gesture: Some(_), .. }) && changed_query.is_some() {
                                 let expected_query = changed_query.clone().unwrap_or_default();
                                 let expected_generation = receipt.stamp.generation.wrapping_add(1).max(1);

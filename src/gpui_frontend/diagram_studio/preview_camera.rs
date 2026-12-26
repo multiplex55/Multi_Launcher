@@ -6,6 +6,49 @@ const MAX_ZOOM: f64 = 8.;
 const ZOOM_STEP: f64 = 1.2;
 const KEY_PAN: f64 = 64.;
 
+/// The image and clip actually painted, including the temporary affine fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaintedMapping {
+    raster: CanvasMapping,
+    image: SceneRect,
+    clip: SceneRect,
+}
+
+fn screen_rect(bounds: gpui::Bounds<Pixels>) -> SceneRect {
+    let min = ScenePoint { x: f64::from(bounds.origin.x.as_f32()), y: f64::from(bounds.origin.y.as_f32()) };
+    SceneRect { min, max: ScenePoint { x: min.x + f64::from(bounds.size.width.as_f32()), y: min.y + f64::from(bounds.size.height.as_f32()) } }
+}
+
+impl PaintedMapping {
+    pub(super) fn new(raster: CanvasMapping, image: gpui::Bounds<Pixels>, clip: gpui::Bounds<Pixels>) -> Self {
+        Self { raster, image: screen_rect(image), clip: screen_rect(clip) }
+    }
+
+    pub(super) fn world_to_screen(self, world: ScenePoint) -> ScenePoint {
+        let point = self.raster.world_to_screen(world);
+        let viewport = self.raster.viewport;
+        ScenePoint {
+            x: self.image.min.x + (point.x - viewport.min.x) * self.image.width() / viewport.width(),
+            y: self.image.min.y + (point.y - viewport.min.y) * self.image.height() / viewport.height(),
+        }
+    }
+
+    pub(super) fn contains(self, point: ScenePoint) -> bool {
+        self.clip.contains_point(point)
+    }
+
+    pub(super) fn contains_image(self, point: ScenePoint) -> bool {
+        self.contains(point) && self.image.contains_point(point)
+    }
+
+    pub(super) fn visible_bounds(self) -> Option<gpui::Bounds<Pixels>> {
+        let min = ScenePoint { x: self.clip.min.x.max(self.image.min.x), y: self.clip.min.y.max(self.image.min.y) };
+        let max = ScenePoint { x: self.clip.max.x.min(self.image.max.x), y: self.clip.max.y.min(self.image.max.y) };
+        if max.x <= min.x || max.y <= min.y { return None; }
+        Some(gpui::Bounds::from_corners(gpui::point(px(min.x as f32), px(min.y as f32)), gpui::point(px(max.x as f32), px(max.y as f32))))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct CameraPose {
     center: ScenePoint,
@@ -72,16 +115,16 @@ struct CameraRequest {
 }
 
 impl CameraRequest {
-    fn render(&self) -> Result<preview::Frame, String> {
+    fn render(&self) -> Result<(preview::Frame, CanvasMapping), String> {
         let width = f64::from(self.key.viewport.size.width.as_f32());
         let height = f64::from(self.key.viewport.size.height.as_f32());
         let limit = f64::from(MAX_EXPORT_SIDE);
         let scale = (limit / width.max(height)).min(1.);
         let size = RasterSize::new((width * scale).ceil().clamp(1., limit) as u32, (height * scale).ceil().clamp(1., limit) as u32)
             .map_err(|error| error.to_string())?;
-        let (_, raster) = render_structural_mermaid_view(&self.scene, size, self.key.center, self.key.zoom * scale)
+        let (mapping, raster) = render_structural_mermaid_view(&self.scene, size, self.key.center, self.key.zoom * scale)
             .map_err(|error| error.to_string())?;
-        preview::display_raster(&raster)
+        Ok((preview::display_raster(&raster)?, mapping))
     }
 }
 
@@ -115,6 +158,13 @@ struct MiddlePan {
     _activation: Subscription,
 }
 
+struct SelectionPress {
+    navigation: NavigationReceipt,
+    graph: super::mermaid_graph::GraphPress,
+    token: Rc<()>,
+    _activation: Subscription,
+}
+
 fn pan_from_press(initial: CameraPose, press: gpui::Point<Pixels>, now: gpui::Point<Pixels>) -> CameraPose {
     let mut pose = initial;
     if now != press {
@@ -132,8 +182,9 @@ pub(super) struct EditorCamera {
     wanted: Option<CameraKey>,
     active: Option<CameraKey>,
     pending: Option<CameraRequest>,
-    ready: Option<(CameraKey, preview::Frame)>,
+    ready: Option<(CameraKey, preview::Frame, CanvasMapping)>,
     pan: Option<MiddlePan>,
+    selection_press: Option<SelectionPress>,
 }
 
 impl EditorCamera {
@@ -144,6 +195,7 @@ impl EditorCamera {
         self.pending = None;
         self.ready = None;
         self.pan = None;
+        self.selection_press = None;
     }
 
     pub(super) fn replace_document(&mut self) {
@@ -154,6 +206,7 @@ impl EditorCamera {
 
     pub(super) fn request_fit_for_revision(&mut self, revision: u64) {
         self.pan = None;
+        self.selection_press = None;
         self.pose.change(CameraAction::Fit);
         self.fit_revision = Some(revision);
     }
@@ -172,6 +225,9 @@ impl EditorCamera {
         if self.pan.as_ref().is_some_and(|pan| pan.source != *source || pan.mount != mount || pan.lifecycle != lifecycle) {
             self.pan = None;
         }
+        if self.selection_press.as_ref().is_some_and(|press| press.navigation.source != *source
+            || press.navigation.mount.generation() != mount || press.navigation.lifecycle != lifecycle)
+        { self.selection_press = None; }
         if self.fit_revision.is_none_or(|revision| source.render.accepted_revision >= revision) {
             self.pose.fit(scene.bounds, viewport);
             self.fit_revision = None;
@@ -190,13 +246,13 @@ impl EditorCamera {
         Some(request)
     }
 
-    fn complete(&mut self, key: CameraKey, result: Result<preview::Frame, String>, owner_current: bool) {
+    fn complete(&mut self, key: CameraKey, result: Result<(preview::Frame, CanvasMapping), String>, owner_current: bool) {
         if self.active.as_ref() != Some(&key) { return; }
         self.active = None;
         if owner_current && self.wanted.as_ref() == Some(&key)
-            && let Ok(frame) = result
+            && let Ok((frame, mapping)) = result
         {
-            self.ready = Some((key, frame));
+            self.ready = Some((key, frame, mapping));
         }
     }
 }
@@ -238,6 +294,7 @@ impl DiagramStudio {
 
     fn change_editor_camera(&mut self, action: CameraAction, cx: &mut Context<Self>) {
         self.editor_camera.pan = None;
+        self.editor_camera.selection_press = None;
         self.editor_camera.fit_revision = None;
         self.editor_camera.pose.change(action);
         self.refresh_editor_camera(cx);
@@ -278,15 +335,24 @@ impl DiagramStudio {
         let receipt = self.structural_navigation_receipt(source);
         let display = fallback.image.clone();
         let pose = self.editor_camera.pose;
-        let ready = self.editor_camera.ready.as_ref().filter(|(key, _)| {
+        let graph_receipt = self.native_graph().and_then(|(revision, _)| {
+            super::mermaid_graph::canvas_frame_is_current(self.mermaid_preview_key(revision).as_ref(), source)
+                .then(|| self.graph_receipt(revision))
+        });
+        let selection = graph_receipt.as_ref().map(|_| self.mermaid_canvas_selection());
+        let paint_scene = scene.clone();
+        let ready = self.editor_camera.ready.as_ref().filter(|(key, _, _)| {
             self.editor_camera.wanted.as_ref() == Some(key) && key.lifecycle == receipt.lifecycle
+                && key.source == *source && key.mount == self.mount.generation()
         })
-            .map(|(key, frame)| (key.viewport, frame.image.clone()));
+            .map(|(key, frame, mapping)| (key.viewport, frame.image.clone(), *mapping));
         let owner = cx.weak_entity();
         let measure_nonce = self.editor_camera.measure_nonce.clone();
         let paint_receipt = receipt.clone();
         let painted = Rc::new(Cell::new(None));
         let paint_clip = painted.clone();
+        let painted_mapping = Rc::new(Cell::new(None));
+        let paint_mapping = painted_mapping.clone();
         let width = f64::from(fallback.width);
         let height = f64::from(fallback.height);
         let world_bounds = scene.bounds;
@@ -309,6 +375,7 @@ impl DiagramStudio {
                         && studio.editor_camera.viewport != Some(clip)
                     {
                         studio.editor_camera.pan = None;
+                        studio.editor_camera.selection_press = None;
                         studio.editor_camera.viewport = Some(clip);
                         studio.refresh_editor_camera(cx);
                         cx.notify();
@@ -319,8 +386,11 @@ impl DiagramStudio {
             let move_receipt = paint_receipt.clone();
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, app| {
                 if phase != gpui::DispatchPhase::Capture { return; }
-                let _ = move_owner.update(app, |studio, cx| studio.update_editor_pan(&move_receipt, clip, event.position,
-                    event.pressed_button != Some(MouseButton::Middle), false, window, cx));
+                let _ = move_owner.update(app, |studio, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) { studio.editor_camera.selection_press = None; }
+                    studio.update_editor_pan(&move_receipt, clip, event.position,
+                        event.pressed_button != Some(MouseButton::Middle), false, window, cx);
+                });
             });
             let up_owner = owner.clone();
             let up_receipt = paint_receipt.clone();
@@ -333,23 +403,37 @@ impl DiagramStudio {
             let exit_receipt = paint_receipt.clone();
             window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, window, app| {
                 if phase == gpui::DispatchPhase::Capture {
-                    let _ = exit_owner.update(app, |studio, cx| studio.update_editor_pan(&exit_receipt, clip, gpui::point(px(0.), px(0.)), true, false, window, cx));
+                    let _ = exit_owner.update(app, |studio, cx| {
+                        studio.editor_camera.selection_press = None;
+                        studio.update_editor_pan(&exit_receipt, clip, gpui::point(px(0.), px(0.)), true, false, window, cx);
+                    });
                 }
             });
-            if let Some((viewport, image)) = &ready && *viewport == clip {
-                let _ = window.paint_image(clip, clip, gpui::Corners::default(), image.clone(), 0, false);
+            let painted = if let Some((viewport, image, mapping)) = &ready && *viewport == clip {
+                window.paint_image(clip, clip, gpui::Corners::default(), image.clone(), 0, false)
+                    .is_ok().then_some(PaintedMapping::new(*mapping, clip, clip))
             } else {
                 window.paint_quad(gpui::fill(clip, background));
                 let mut display_pose = pose;
                 if fit_ready { display_pose.fit(world_bounds, clip); }
                 let image_bounds = fallback_image_bounds(base_mapping, display_pose, clip, width, height);
-                let _ = window.paint_image(clip, image_bounds, gpui::Corners::default(), display.clone(), 0, false);
+                window.paint_image(clip, image_bounds, gpui::Corners::default(), display.clone(), 0, false)
+                    .is_ok().then_some(PaintedMapping::new(base_mapping, image_bounds, clip))
+            };
+            paint_mapping.set(painted);
+            if let (Some(mapping), Some(selection)) = (painted, selection.as_ref()) {
+                super::mermaid_graph::paint_graph_selection(&paint_scene, selection, mapping, clip, window);
             }
         }).w_full().h_full();
         let pan_receipt = receipt.clone();
         let focus_receipt = receipt.clone();
         let scroll_receipt = receipt.clone();
         let scroll_clip = painted.clone();
+        let select_receipt = receipt.clone();
+        let down_clip = painted.clone();
+        let down_mapping = painted_mapping.clone();
+        let up_clip = painted.clone();
+        let up_mapping = painted_mapping.clone();
         let mut controls = div().flex().flex_wrap().gap_1();
         for (id, label, action) in [
             ("diagram-structural-zoom-out", "−", CameraAction::Zoom(1. / ZOOM_STEP)),
@@ -366,10 +450,49 @@ impl DiagramStudio {
         controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)));
         Some(div().flex().flex_col().flex_1().min_h_0().child(controls).child(
             div().id("diagram-structural-preview").aria_label("Mermaid canvas").flex_1().min_h_0().min_w_0().child(canvas)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, window, cx| {
-                    if focus_receipt.current(studio, window, cx) { studio.preview_focus.focus(window, cx); }
+                .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
+                    studio.editor_camera.selection_press = None;
+                    if !focus_receipt.current(studio, window, cx) { return; }
+                    studio.preview_focus.focus(window, cx);
+                    if locked { return; }
+                    let Some(graph_receipt) = graph_receipt.as_ref() else { return; };
+                    let Some(mapping) = down_mapping.get() else { return; };
+                    let Some(clip) = down_clip.get() else { return; };
+                    if studio.editor_camera.viewport != Some(clip) { return; }
+                    let position = ScenePoint { x: f64::from(event.position.x.as_f32()), y: f64::from(event.position.y.as_f32()) };
+                    let Some(graph) = studio.begin_mermaid_canvas(graph_receipt, mapping, position, window, cx) else { return; };
+                    let token = Rc::new(());
+                    let watch = token.clone();
+                    let activation = cx.observe_window_activation(window, move |studio, window, cx| {
+                        if !window.is_window_active() && studio.editor_camera.selection_press.as_ref()
+                            .is_some_and(|press| Rc::ptr_eq(&press.token, &watch))
+                        {
+                            studio.editor_camera.selection_press = None;
+                            cx.notify();
+                        }
+                    });
+                    studio.editor_camera.selection_press = Some(SelectionPress {
+                        navigation: focus_receipt.clone(), graph, token, _activation: activation,
+                    });
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |studio, event: &gpui::MouseUpEvent, window, cx| {
+                    let Some(press) = studio.editor_camera.selection_press.take() else { return; };
+                    let Some(mapping) = up_mapping.get() else { return; };
+                    let Some(clip) = up_clip.get() else { return; };
+                    if locked || studio.editor_camera.viewport != Some(clip) || !select_receipt.current(studio, window, cx)
+                        || !press.navigation.current(studio, window, cx)
+                    { return; }
+                    let modifiers = event.modifiers;
+                    let extend = modifiers.shift || if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control };
+                    studio.finish_mermaid_canvas(press.graph, mapping, ScenePoint {
+                        x: f64::from(event.position.x.as_f32()), y: f64::from(event.position.y.as_f32()),
+                    }, extend, window, cx);
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |studio, _, _, _| {
+                    studio.editor_camera.selection_press = None;
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
+                    studio.editor_camera.selection_press = None;
                     let Some(clip) = painted.get().filter(|clip| clip.contains(&event.position)) else { return; };
                     if !pan_receipt.current(studio, window, cx) || studio.editor_camera.viewport != Some(clip)
                         || studio.editor_camera.pan.is_some()
@@ -436,12 +559,32 @@ fn fallback_image_bounds(base: CanvasMapping, pose: CameraPose, clip: gpui::Boun
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraAction, CameraPose, EditorCamera, PreviewKey, fallback_image_bounds, pan_from_press, gpui, px};
+    use super::{CameraAction, CameraPose, EditorCamera, PaintedMapping, PreviewKey, fallback_image_bounds, pan_from_press, gpui, px};
     use multi_launcher::diagram::{
         CanvasMapping, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint,
         SceneRect, build_scene, parse_mermaid, render_structural_mermaid_view,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn painted_fallback_maps_world_points_through_the_actual_image_and_clip() {
+        let bounds = |left, top, right, bottom| gpui::Bounds::from_corners(
+            gpui::point(px(left), px(top)), gpui::point(px(right), px(bottom)),
+        );
+        let raster = CanvasMapping {
+            viewport: SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 80., y: 40. } },
+            clip: SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 80., y: 40. } },
+            center: ScenePoint { x: 10., y: 20. }, zoom: 0.5,
+        };
+        let pose = CameraPose { center: ScenePoint { x: 30., y: 40. }, zoom: 2., fit_next: false };
+        let clip = bounds(30., 40., 278., 188.);
+        let image = fallback_image_bounds(raster, pose, clip, 80., 40.);
+        let mapping = PaintedMapping::new(raster, image, clip);
+        assert_eq!(mapping.world_to_screen(pose.center), ScenePoint { x: 154., y: 114. });
+        assert_eq!(mapping.world_to_screen(ScenePoint { x: 31., y: 41. }), ScenePoint { x: 156., y: 116. });
+        assert!(!mapping.contains(ScenePoint { x: 20., y: 100. }));
+        assert!(mapping.contains_image(ScenePoint { x: 154., y: 114. }));
+    }
 
     #[test]
     fn structural_editor_camera_fit_actual_reset_and_anchored_pan_use_world_units() {

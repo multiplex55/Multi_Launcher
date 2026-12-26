@@ -54,8 +54,31 @@ pub fn open_directory_checked(current: impl Fn() -> bool, before_effect: impl Fn
         |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard))
 }
 
+/// Open the captured stock directory, claiming preparation and Shell entry separately.
+#[cfg(windows)]
+pub fn open_directory_scoped(
+    configured: &Path, current: &dyn Fn() -> bool, prepare: &dyn Fn() -> bool, shell: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    open_directory_checked_with_claims(configured, &crate::plugins::tempfile::storage_dir, current, prepare, shell,
+        |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard))
+}
+
+#[cfg(not(windows))]
+pub fn open_directory_scoped(
+    _configured: &Path, _current: &dyn Fn() -> bool, _prepare: &dyn Fn() -> bool, _shell: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    anyhow::bail!("Checked temp directory open requires Windows")
+}
+
 #[cfg(windows)]
 fn open_directory_checked_with(configured: &Path, configured_now: &dyn Fn() -> PathBuf, current: &dyn Fn() -> bool, before_effect: &dyn Fn() -> bool,
+    launch: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    open_directory_checked_with_claims(configured, configured_now, current, &|| true, before_effect, launch)
+}
+
+#[cfg(windows)]
+fn open_directory_checked_with_claims(configured: &Path, configured_now: &dyn Fn() -> PathBuf,
+    current: &dyn Fn() -> bool, prepare: &dyn Fn() -> bool, before_effect: &dyn Fn() -> bool,
     launch: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>) -> anyhow::Result<()> {
     use crate::archive::transfer_native::{split_local_absolute_path, is_missing_relative_leaf, TransferDirectory};
     let absolute = std::path::absolute(configured)?;
@@ -64,6 +87,7 @@ fn open_directory_checked_with(configured: &Path, configured_now: &dyn Fn() -> P
     anyhow::ensure!(current(), "Temp directory open superseded");
     let root = TransferDirectory::open_root(&root_path).map_err(|e| anyhow::anyhow!("Temp directory unavailable: {e:?}"))?;
     let source_current = || current() && std::path::absolute(configured_now()).ok().as_deref() == Some(absolute.as_path());
+    let prepared = std::cell::Cell::new(false);
     let held = prepare_directory_chain(root, &parts, &source_current, |parent, part| parent.open_child(part), is_missing_relative_leaf,
         |held, index, part| {
             let parent = held.last().unwrap();
@@ -74,6 +98,10 @@ fn open_directory_checked_with(configured: &Path, configured_now: &dyn Fn() -> P
             }.map_err(|e| anyhow::anyhow!("Temp directory cannot be prepared: {e:?}"))?;
             anyhow::ensure!(writable.identity() == parent.identity() && writable.verify_identity().is_ok(), "Temp directory changed");
             anyhow::ensure!(source_current(), "Temp directory open superseded");
+            if !prepared.get() {
+                anyhow::ensure!(prepare() && source_current(), "Temp directory preparation superseded");
+                prepared.set(true);
+            }
             writable.create_directory_if(part, &source_current).map_err(|e| anyhow::anyhow!("Temp directory cannot be created: {:?}", e.error))
         })?;
     let guard = || {
@@ -568,6 +596,40 @@ pub fn create_immediate_and_open_with_effect(
     })
 }
 
+/// Publish in the captured stock directory, then independently claim Shell entry.
+/// A later refusal leaves the published file in place and returns its path.
+pub fn create_scoped_and_open_with_claims(
+    alias: Option<&str>, configured: &Path, current: &dyn Fn() -> bool,
+    write: &dyn Fn() -> bool, shell: &dyn Fn() -> bool,
+) -> anyhow::Result<CreateAndOpenOutcome> {
+    create_and_open_scoped_with(
+        || crate::plugins::tempfile::create_empty_file_scoped(alias, configured, current, write),
+        current, shell,
+        |path, guard| crate::actions::exec::launch_association_if_current(path.as_os_str(), guard),
+    )
+}
+
+fn create_and_open_scoped_with(
+    create: impl FnOnce() -> anyhow::Result<crate::plugins::tempfile::CreatedTempFile>,
+    current: &dyn Fn() -> bool, shell: &dyn Fn() -> bool,
+    launch: impl FnOnce(&Path, &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<CreateAndOpenOutcome> {
+    let created = create()?;
+    let superseded = std::cell::Cell::new(false);
+    let outcome = open_created_with(created, current, |path, guard| {
+        launch(path, &|| {
+            if !guard() { return false; }
+            if !shell() || !current() { superseded.set(true); return false; }
+            true
+        })
+    });
+    Ok(match outcome {
+        CreateAndOpenOutcome::Published { path, reason: PublishedReason::OpenFailed } if superseded.get() =>
+            CreateAndOpenOutcome::Published { path, reason: PublishedReason::Superseded },
+        outcome => outcome,
+    })
+}
+
 pub(super) fn open_created_with(
     created: crate::plugins::tempfile::CreatedTempFile,
     current: &dyn Fn() -> bool,
@@ -714,6 +776,48 @@ pub fn set_alias(path: &str, alias: &str) -> anyhow::Result<()> {
 mod checked_creation_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn scoped_create_and_shell_claims_are_independent_and_keep_published_bytes() {
+        use std::cell::Cell;
+        let root = tempfile::tempdir().unwrap();
+        let writes = Cell::new(0);
+        let shells = Cell::new(0);
+        let live = Cell::new(true);
+        let create = || {
+            writes.set(writes.get() + 1);
+            crate::plugins::tempfile::create_named_file_in(root.path(), "owned", "retained", &|| live.get())
+        };
+        let outcome = create_and_open_scoped_with(create, &|| live.get(), &|| {
+            shells.set(shells.get() + 1); false
+        }, |_, guard| {
+            assert!(!guard());
+            anyhow::bail!("refused before Shell")
+        }).unwrap();
+        let CreateAndOpenOutcome::Published { path, reason: PublishedReason::Superseded } = outcome else { panic!("expected retained file") };
+        assert_eq!(std::fs::read(path).unwrap(), b"retained");
+        assert_eq!(writes.get(), 1);
+        assert_eq!(shells.get(), 1);
+
+        let outcome = create_and_open_scoped_with(|| {
+            let created = create()?;
+            live.set(false);
+            Ok(created)
+        }, &|| live.get(), &|| { shells.set(shells.get() + 1); true }, |_, _| panic!("revoked file launched")).unwrap();
+        let CreateAndOpenOutcome::Published { path, reason: PublishedReason::Superseded } = outcome else { panic!("expected retained file") };
+        assert_eq!(std::fs::read(path).unwrap(), b"retained");
+        assert_eq!(shells.get(), 1);
+        assert!(create_and_open_scoped_with(|| anyhow::bail!("write refused"), &|| true, &|| panic!("unpublished file claimed"),
+            |_, _| panic!("unpublished file launched")).is_err());
+
+        live.set(true);
+        let outcome = create_and_open_scoped_with(create, &|| live.get(), &|| {
+            shells.set(shells.get() + 1); true
+        }, |_, guard| { anyhow::ensure!(guard(), "refused"); Ok(()) }).unwrap();
+        let CreateAndOpenOutcome::Opened(path) = outcome else { panic!("expected opened file") };
+        assert_eq!(std::fs::read(path).unwrap(), b"retained");
+        assert_eq!(shells.get(), 2);
+    }
 
     #[test]
     fn complete_scan_distinguishes_clean_empty_from_disappearing_match() {
@@ -1159,6 +1263,27 @@ mod checked_directory_open_tests {
 #[cfg(all(test, windows))]
 mod checked_open_directory_windows_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[test]
+    fn scoped_directory_preparation_and_shell_are_separately_claimed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing").join("child");
+        let prepares = AtomicUsize::new(0);
+        let shells = AtomicUsize::new(0);
+        assert!(super::open_directory_checked_with_claims(&path, &|| path.clone(), &|| true,
+            &|| { prepares.fetch_add(1, Ordering::SeqCst); false },
+            &|| { shells.fetch_add(1, Ordering::SeqCst); true }, |_, _| panic!("refused preparation launched")).is_err());
+        assert!(!path.exists());
+        assert_eq!(prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(shells.load(Ordering::SeqCst), 0);
+        assert!(super::open_directory_checked_with_claims(&path, &|| path.clone(), &|| true,
+            &|| { prepares.fetch_add(1, Ordering::SeqCst); true },
+            &|| { shells.fetch_add(1, Ordering::SeqCst); false }, |_, guard| {
+                assert!(!guard()); anyhow::bail!("refused Shell")
+            }).is_err());
+        assert!(path.is_dir());
+        assert_eq!(prepares.load(Ordering::SeqCst), 2);
+        assert_eq!(shells.load(Ordering::SeqCst), 1);
+    }
     #[test]
     fn checked_open_directory_owns_nested_and_rejects_changed_path() {
         let root = tempfile::tempdir().unwrap();

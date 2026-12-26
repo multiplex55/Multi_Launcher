@@ -225,3 +225,7 @@ Mermaid Direction preserves positions and selection. Native, visual and formal a
 ## Structural editor world-space camera
 
 Structural editor world-space camera handles current and stale preview lifecycle. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-editor-world-space-camera-and-gesture-media-control)
+
+## Structural canvas selection
+
+Structural canvas selection checks the same press and release target and painted map. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#structural-canvas-selection-and-gesture-tempfile-createopen)

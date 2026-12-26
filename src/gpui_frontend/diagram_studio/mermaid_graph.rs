@@ -1,14 +1,159 @@
 use super::*;
 use multi_launcher::diagram::{
-    DiagramDocument, EdgeId, FlowDirection, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
+    DiagramDocument, DiagramScene, EdgeId, FlowDirection, GraphOperation, GroupId, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_GROUPS,
     MAX_DIAGRAM_NODES, MAX_LABEL_BYTES, MermaidColor, MermaidNodeStyle, NodeId, NodeShape,
-    SceneError, SceneMetrics, ScenePoint, build_scene, next_mermaid_group, next_mermaid_node,
+    SceneError, SceneMetrics, ScenePoint, SceneRect, CubicBezier, build_scene, next_mermaid_group, next_mermaid_node,
 };
+use std::collections::BTreeSet;
+use super::preview_camera::PaintedMapping;
 
 #[derive(Default)]
 pub(super) struct GraphPanel {
-    selected: Option<GraphElement>,
+    selection: GraphSelection,
+    selection_token: Rc<()>,
     draft: Option<GraphDraft>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GraphSelection {
+    primary: Option<GraphElement>,
+    nodes: BTreeSet<NodeId>,
+}
+
+impl GraphSelection {
+    fn pick(&mut self, element: Option<GraphElement>, extend: bool) {
+        match element {
+            Some(GraphElement::Node(id)) if extend => {
+                if self.nodes.remove(&id) {
+                    self.primary = self.nodes.last().cloned().map(GraphElement::Node);
+                } else {
+                    self.nodes.insert(id.clone());
+                    self.primary = Some(GraphElement::Node(id));
+                }
+            }
+            Some(GraphElement::Node(id)) => {
+                self.nodes.clear();
+                self.nodes.insert(id.clone());
+                self.primary = Some(GraphElement::Node(id));
+            }
+            other => {
+                self.nodes.clear();
+                self.primary = other;
+            }
+        }
+    }
+}
+
+fn screen_bounds(rect: SceneRect, mapping: PaintedMapping) -> SceneRect {
+    SceneRect { min: mapping.world_to_screen(rect.min), max: mapping.world_to_screen(rect.max) }
+}
+
+fn expand(rect: SceneRect, padding: f64) -> SceneRect {
+    SceneRect {
+        min: ScenePoint { x: rect.min.x - padding, y: rect.min.y - padding },
+        max: ScenePoint { x: rect.max.x + padding, y: rect.max.y + padding },
+    }
+}
+
+fn curve_points(curve: CubicBezier, mapping: PaintedMapping) -> [ScenePoint; 21] {
+    std::array::from_fn(|index| {
+        let t = index as f64 / 20.;
+        let u = 1. - t;
+        mapping.world_to_screen(ScenePoint {
+            x: curve.start.x * u.powi(3) + 3. * curve.control1.x * u.powi(2) * t + 3. * curve.control2.x * u * t.powi(2) + curve.end.x * t.powi(3),
+            y: curve.start.y * u.powi(3) + 3. * curve.control1.y * u.powi(2) * t + 3. * curve.control2.y * u * t.powi(2) + curve.end.y * t.powi(3),
+        })
+    })
+}
+
+fn points_bounds(points: &[ScenePoint]) -> Option<SceneRect> {
+    let first = *points.first()?;
+    Some(points.iter().skip(1).fold(SceneRect { min: first, max: first }, |bounds, point| SceneRect {
+        min: ScenePoint { x: bounds.min.x.min(point.x), y: bounds.min.y.min(point.y) },
+        max: ScenePoint { x: bounds.max.x.max(point.x), y: bounds.max.y.max(point.y) },
+    }))
+}
+
+fn graph_hit_test(scene: &DiagramScene, mapping: PaintedMapping, point: ScenePoint) -> Option<GraphElement> {
+    if !mapping.contains_image(point) { return None; }
+    // Reverse the paint order so the topmost item receives the click.
+    if let Some(node) = scene.nodes.iter().rev().find(|node| screen_bounds(node.bounds, mapping).contains_point(point)) {
+        return Some(GraphElement::Node(node.id.clone()));
+    }
+    if let Some(edge) = scene.edges.iter().rev().find(|edge| {
+        points_bounds(&curve_points(edge.path, mapping)).is_some_and(|bounds| expand(bounds, 8.).contains_point(point))
+    }) {
+        return Some(GraphElement::Edge(edge.id));
+    }
+    scene.groups.iter().rev().find(|group| expand(screen_bounds(group.label_bounds, mapping), 4.).contains_point(point))
+        .map(|group| GraphElement::Group(group.id.clone()))
+}
+
+fn same_canvas_target(pressed_map: PaintedMapping, pressed: &Option<GraphElement>,
+    released_map: PaintedMapping, released: &Option<GraphElement>,
+) -> bool {
+    pressed_map == released_map && pressed == released
+}
+
+pub(super) struct GraphPress {
+    receipt: GraphReceipt,
+    mapping: PaintedMapping,
+    target: Option<GraphElement>,
+}
+
+pub(super) fn canvas_frame_is_current(expected: Option<&PreviewKey>, painted: &PreviewKey) -> bool {
+    expected == Some(painted)
+}
+
+pub(super) fn paint_graph_selection(scene: &DiagramScene, selection: &GraphSelection, mapping: PaintedMapping,
+    clip: gpui::Bounds<Pixels>, window: &mut Window,
+) {
+    let Some(visible) = mapping.visible_bounds() else { return; };
+    let clip = clip.intersect(&visible);
+    let point = |p: ScenePoint| gpui::point(px(p.x as f32), px(p.y as f32));
+    let rect = |r: SceneRect| {
+        let r = screen_bounds(r, mapping);
+        gpui::Bounds::from_corners(point(r.min), point(r.max))
+    };
+    let color = gpui::rgb(0x326cbe);
+    window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+        for group in &scene.groups {
+            if selection.primary.as_ref() == Some(&GraphElement::Group(group.id.clone())) {
+                window.paint_quad(gpui::quad(rect(group.bounds), px(10.), gpui::transparent_black(), px(2.), color, gpui::BorderStyle::Solid));
+            }
+        }
+        for edge in &scene.edges {
+            if selection.primary.as_ref() != Some(&GraphElement::Edge(edge.id)) { continue; }
+            let points = curve_points(edge.path, mapping);
+            let mut path = gpui::PathBuilder::stroke(px(2.5));
+            path.move_to(point(points[0]));
+            for p in &points[1..] { path.line_to(point(*p)); }
+            if let Ok(path) = path.build() { window.paint_path(path, color); }
+            let arrow = edge.arrowhead;
+            let mut path = gpui::PathBuilder::stroke(px(1.6));
+            path.move_to(point(mapping.world_to_screen(arrow.left)));
+            path.line_to(point(mapping.world_to_screen(arrow.tip)));
+            path.line_to(point(mapping.world_to_screen(arrow.right)));
+            if let Ok(path) = path.build() { window.paint_path(path, color); }
+        }
+        for node in &scene.nodes {
+            if !selection.nodes.contains(&node.id) { continue; }
+            let bounds = screen_bounds(node.bounds, mapping);
+            if node.shape == NodeShape::Diamond {
+                let center = bounds.center();
+                let mut path = gpui::PathBuilder::stroke(px(2.));
+                path.move_to(point(ScenePoint { x: center.x, y: bounds.min.y }));
+                path.line_to(point(ScenePoint { x: bounds.max.x, y: center.y }));
+                path.line_to(point(ScenePoint { x: center.x, y: bounds.max.y }));
+                path.line_to(point(ScenePoint { x: bounds.min.x, y: center.y }));
+                path.close();
+                if let Ok(path) = path.build() { window.paint_path(path, color); }
+            } else {
+                let radius = if node.shape == NodeShape::Rounded { 12. } else { 2. };
+                window.paint_quad(gpui::quad(rect(node.bounds), px(radius), gpui::transparent_black(), px(2.), color, gpui::BorderStyle::Solid));
+            }
+        }
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,14 +310,15 @@ impl GraphDraft {
 }
 
 #[derive(Clone)]
-struct GraphReceipt {
+pub(super) struct GraphReceipt {
     mount: utility_mount::MountReceipt,
     native: Option<NativeWindow>,
     host: WindowId,
     identity: RenderDocumentIdentity,
     editor: Entity<TextareaState>,
     revision: u64,
-    selected: Option<GraphElement>,
+    selection: GraphSelection,
+    selection_token: Rc<()>,
 }
 
 impl GraphReceipt {
@@ -180,7 +326,9 @@ impl GraphReceipt {
         self.mount.is_current() && studio.mount.matches(&self.mount) && studio.host.window_id() == self.host
             && window.window_handle().window_id() == self.host && studio.native == self.native
             && studio.identity == self.identity && studio.source == self.editor
-            && studio.mermaid_graph.selected == self.selected && !studio.busy() && !studio.pending()
+            && studio.mermaid_graph.selection == self.selection && !studio.busy() && !studio.pending()
+            && Rc::ptr_eq(&studio.mermaid_graph.selection_token, &self.selection_token)
+            && !studio.inline_label_active() && !studio.visual.connector_tool_active()
             && !window.has_active_prompt() && studio.input_owner_current(window, cx)
             && studio.mermaid_graph_rehost_ready(cx) && studio.mermaid_colors_rehost_ready(cx)
             && !studio.source.read(cx).has_active_composition()
@@ -201,15 +349,16 @@ enum GraphChoice {
 }
 
 impl DiagramStudio {
-    fn graph_receipt(&self, revision: u64) -> GraphReceipt {
+    pub(super) fn graph_receipt(&self, revision: u64) -> GraphReceipt {
         GraphReceipt {
             mount: self.mount.clone(), native: self.native, host: self.host.window_id(),
             identity: self.identity.clone(), editor: self.source.clone(), revision,
-            selected: self.mermaid_graph.selected.clone(),
+            selection: self.mermaid_graph.selection.clone(),
+            selection_token: self.mermaid_graph.selection_token.clone(),
         }
     }
 
-    fn native_graph(&self) -> Option<(u64, &DiagramDocument)> {
+    pub(super) fn native_graph(&self) -> Option<(u64, &DiagramDocument)> {
         let session = self.document.as_ref()?.session()?;
         Some((session.revision(), session.current_graph()?))
     }
@@ -246,12 +395,15 @@ impl DiagramStudio {
     }
 
     pub(super) fn reconcile_mermaid_graph(&mut self) {
-        if let Some(element) = &self.mermaid_graph.selected
-            && !self.document.as_ref().and_then(DiagramDocumentController::session)
-                .and_then(|session| session.preview_graph()).is_some_and(|graph| element.exists(graph))
-            && !self.busy()
-        {
+        if self.busy() { return; }
+        let graph = self.document.as_ref().and_then(DiagramDocumentController::session)
+            .and_then(|session| session.preview_graph());
+        if self.mermaid_graph.selection.primary.as_ref().is_some_and(|element| !graph.is_some_and(|graph| element.exists(graph))) {
             self.mermaid_graph = GraphPanel::default();
+        } else {
+            let old_len = self.mermaid_graph.selection.nodes.len();
+            self.mermaid_graph.selection.nodes.retain(|id| graph.is_some_and(|graph| graph.nodes.iter().any(|node| &node.id == id)));
+            if self.mermaid_graph.selection.nodes.len() != old_len { self.mermaid_graph.selection_token = Rc::new(()); }
         }
     }
 
@@ -273,7 +425,7 @@ impl DiagramStudio {
             (GraphChoice::Direction { expected: graph.direction, choice }, choice.as_mermaid().to_owned(), choice == graph.direction)
         }).collect();
         let locked = locked || !self.mermaid_graph_rehost_ready(cx) || self.source.read(cx).has_active_composition();
-        let selected = self.mermaid_graph.selected.as_ref();
+        let selected = self.mermaid_graph.selection.primary.as_ref();
         let mut rows = vec![(GraphChoice::Select(None), "None".to_owned(), selected.is_none())];
         rows.extend(graph.nodes.iter().map(|node| {
             let element = GraphElement::Node(node.id.clone());
@@ -329,7 +481,9 @@ impl DiagramStudio {
                                 if !studio.owns_focus(window, cx) || !receipt.current(studio, window, cx) { return; }
                                 match selected {
                                     GraphChoice::Select(id) => {
-                                        if studio.mermaid_graph.selected != id {
+                                        let mut selection = GraphSelection::default();
+                                        selection.pick(id.clone(), false);
+                                        if studio.mermaid_graph.selection != selection {
                                             studio.select_mermaid_element(id, window, cx);
                                         }
                                     }
@@ -370,7 +524,7 @@ impl DiagramStudio {
 
     fn current_graph_draft(&mut self, token: Option<&Rc<()>>, revision: u64) -> Option<&mut GraphDraft> {
         let token = token?;
-        let selected = self.mermaid_graph.selected.as_ref();
+        let selected = self.mermaid_graph.selection.primary.as_ref();
         self.mermaid_graph.draft.as_mut().filter(|draft| {
             Rc::ptr_eq(&draft.receipt, token) && draft.revision == revision
                 && selected == Some(&draft.element)
@@ -394,7 +548,7 @@ impl DiagramStudio {
                 .child(Button::new("diagram-mermaid-graph-reload").label("Reload properties").disabled(actions_locked)
                     .on_click(cx.listener(move |studio, _, window, cx| {
                         if receipt.current(studio, window, cx) && studio.mermaid_graph.draft.as_ref().is_some_and(|draft| Rc::ptr_eq(&draft.receipt, &token)) {
-                            studio.select_mermaid_element(receipt.selected.clone(), window, cx);
+                            studio.reload_mermaid_draft(window, cx);
                             cx.notify();
                         }
                     }))));
@@ -444,7 +598,7 @@ impl DiagramStudio {
                     if cancel_receipt.current(studio, window, cx)
                         && studio.current_graph_draft(Some(&cancel_token), cancel_receipt.revision).is_some()
                     {
-                        studio.select_mermaid_element(cancel_receipt.selected.clone(), window, cx);
+                        studio.reload_mermaid_draft(window, cx);
                         cx.notify();
                     }
                 }))));
@@ -457,8 +611,53 @@ impl DiagramStudio {
             GraphDraft::new(element, graph, revision, window, cx)
         });
         if selected.is_none() || draft.is_some() {
-            self.mermaid_graph = GraphPanel { selected, draft };
+            let mut selection = GraphSelection::default();
+            selection.pick(selected, false);
+            self.mermaid_graph = GraphPanel { selection, selection_token: Rc::new(()), draft };
         }
+    }
+
+    fn reload_mermaid_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.mermaid_graph.selection.primary.as_ref().and_then(|element| {
+            let (revision, graph) = self.native_graph()?;
+            GraphDraft::new(element, graph, revision, window, cx)
+        });
+        if self.mermaid_graph.selection.primary.is_none() || draft.is_some() {
+            self.mermaid_graph.draft = draft;
+        }
+    }
+
+    pub(super) fn mermaid_canvas_selection(&self) -> GraphSelection {
+        self.mermaid_graph.selection.clone()
+    }
+
+    pub(super) fn begin_mermaid_canvas(&self, receipt: &GraphReceipt, mapping: PaintedMapping,
+        point: ScenePoint, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<GraphPress> {
+        if !receipt.current(self, window, cx) || !mapping.contains(point) { return None; }
+        let (source, _, scene, _) = self.preview.structural_view()?;
+        if !canvas_frame_is_current(self.mermaid_preview_key(receipt.revision).as_ref(), source) { return None; }
+        Some(GraphPress { receipt: receipt.clone(), mapping, target: graph_hit_test(scene, mapping, point) })
+    }
+
+    pub(super) fn finish_mermaid_canvas(&mut self, press: GraphPress, mapping: PaintedMapping,
+        point: ScenePoint, extend: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !press.receipt.current(self, window, cx) || !mapping.contains(point) { return; }
+        let Some((source, _, scene, _)) = self.preview.structural_view() else { return; };
+        if !canvas_frame_is_current(self.mermaid_preview_key(press.receipt.revision).as_ref(), source) { return; }
+        let released = graph_hit_test(scene, mapping, point);
+        if !same_canvas_target(press.mapping, &press.target, mapping, &released) { return; }
+        let mut next = self.mermaid_graph.selection.clone();
+        next.pick(press.target, extend);
+        if next.primary != self.mermaid_graph.selection.primary {
+            self.select_mermaid_element(next.primary.clone(), window, cx);
+            if self.mermaid_graph.selection.primary != next.primary { return; }
+        }
+        if next != self.mermaid_graph.selection { self.mermaid_graph.selection_token = Rc::new(()); }
+        self.mermaid_graph.selection = next;
+        self.preview_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn add_mermaid_node(&mut self, receipt: &GraphReceipt, window: &mut Window, cx: &mut Context<Self>) {
@@ -557,9 +756,100 @@ mod tests {
     use super::{
         DIRECTIONS, DiagramDocumentController, FlowDirection, GraphElement, GraphOperation, MermaidColor,
         NodeShape, NodeValues, default_edge_operation, direction_operation, edge_operations, new_group_operation,
-        next_mermaid_node, node_placement_center,
+        next_mermaid_node, node_placement_center, graph_hit_test, canvas_frame_is_current, same_canvas_target, GraphSelection, PaintedMapping, PreviewKey, gpui, px,
     };
-    use multi_launcher::diagram::{NodePosition, Position, ScenePoint};
+    use multi_launcher::diagram::{CanvasMapping, CubicBezier, NodeId, NodePosition, Position, RasterSize, RenderDocumentIdentity, RenderKey, RenderOptions, SceneMetrics, ScenePoint, SceneRect, build_scene, parse_mermaid};
+
+    #[test]
+    fn mermaid_canvas_rejects_a_last_good_frame_from_another_revision_or_document() {
+        let key = PreviewKey {
+            render: RenderKey::new(RenderDocumentIdentity::fresh(), 8, RenderOptions::default()),
+            size: RasterSize::new(960, 720).unwrap(),
+        };
+        let mut older = key.clone();
+        older.render.accepted_revision -= 1;
+        let mut replaced = key.clone();
+        replaced.render.document = RenderDocumentIdentity::fresh();
+        assert!(canvas_frame_is_current(Some(&key), &key));
+        assert!(!canvas_frame_is_current(None, &key));
+        assert!(!canvas_frame_is_current(Some(&key), &older));
+        assert!(!canvas_frame_is_current(Some(&key), &replaced));
+    }
+
+    #[test]
+    fn mermaid_canvas_release_requires_the_pressed_target_and_painted_mapping() {
+        let bounds = |left, top, right, bottom| gpui::Bounds::from_corners(
+            gpui::point(px(left), px(top)), gpui::point(px(right), px(bottom)),
+        );
+        let viewport = SceneRect { min: ScenePoint::default(), max: ScenePoint { x: 200., y: 100. } };
+        let raster = CanvasMapping { viewport, clip: viewport, center: viewport.center(), zoom: 1. };
+        let clip = bounds(0., 0., 200., 100.);
+        let painted = PaintedMapping::new(raster, clip, clip);
+        let repainted = PaintedMapping::new(raster, bounds(10., 0., 210., 100.), clip);
+        let a = Some(GraphElement::Node(NodeId::new("A").unwrap()));
+        let b = Some(GraphElement::Node(NodeId::new("B").unwrap()));
+        assert!(same_canvas_target(painted, &a, painted, &a));
+        assert!(same_canvas_target(painted, &None, painted, &None));
+        assert!(!same_canvas_target(painted, &a, painted, &b));
+        assert!(!same_canvas_target(painted, &a, painted, &None));
+        assert!(!same_canvas_target(painted, &None, painted, &a));
+        assert!(!same_canvas_target(painted, &a, repainted, &a));
+        assert!(!same_canvas_target(painted, &None, repainted, &None));
+    }
+
+    #[test]
+    fn mermaid_canvas_selection_toggles_nodes_and_keeps_stock_primary_order() {
+        let node = |id| GraphElement::Node(NodeId::new(id).unwrap());
+        let graph = parse_mermaid("flowchart TD\nA --> B\nC\n").unwrap();
+        let edge = GraphElement::Edge(graph.edges[0].id);
+        let mut selection = GraphSelection::default();
+        selection.pick(Some(node("C")), false);
+        selection.pick(Some(node("A")), true);
+        selection.pick(Some(node("B")), true);
+        assert_eq!(selection.primary, Some(node("B")));
+        assert_eq!(selection.nodes.iter().map(NodeId::as_str).collect::<Vec<_>>(), ["A", "B", "C"]);
+        selection.pick(Some(node("B")), true);
+        assert_eq!(selection.primary, Some(node("C")));
+        selection.pick(Some(edge.clone()), true);
+        assert_eq!(selection.primary, Some(edge));
+        assert!(selection.nodes.is_empty());
+        selection.pick(Some(node("A")), true);
+        selection.pick(Some(node("A")), true);
+        assert_eq!(selection, GraphSelection::default());
+        selection.pick(Some(node("A")), false);
+        selection.pick(Some(node("C")), true);
+        selection.pick(Some(node("C")), false);
+        assert_eq!(selection.nodes.len(), 1);
+        selection.pick(None, true);
+        assert_eq!(selection, GraphSelection::default());
+    }
+
+    #[test]
+    fn mermaid_canvas_hits_follow_painted_fallback_clip_and_layer_order() {
+        let graph = parse_mermaid("flowchart LR\nsubgraph G[\"Group\"]\nA[\"First\"]\nB[\"Second\"]\nend\nA --> B\nA --> B\n").unwrap();
+        let mut scene = build_scene(&graph, SceneMetrics::default()).unwrap();
+        let point = |x, y| ScenePoint { x, y };
+        let bounds = |x, y, right, bottom| SceneRect { min: point(x, y), max: point(right, bottom) };
+        scene.nodes[0].bounds = bounds(20., 20., 50., 50.);
+        scene.nodes[1].bounds = bounds(35., 35., 65., 65.);
+        scene.groups[0].label_bounds = bounds(70., 70., 100., 90.);
+        for edge in &mut scene.edges {
+            edge.path = CubicBezier { start: point(80., 80.), control1: point(90., 80.), control2: point(110., 80.), end: point(120., 80.) };
+        }
+        let rect = |x, y, right, bottom| gpui::Bounds::from_corners(gpui::point(px(x), px(y)), gpui::point(px(right), px(bottom)));
+        let raster = CanvasMapping { viewport: bounds(0., 0., 200., 160.), clip: bounds(0., 0., 200., 160.), center: point(100., 80.), zoom: 1. };
+        let mapping = PaintedMapping::new(raster, rect(20., 30., 420., 350.), rect(90., 50., 450., 370.));
+        let at = |x, y| mapping.world_to_screen(point(x, y));
+        assert_eq!(at(40., 40.), point(100., 110.));
+        assert_eq!(graph_hit_test(&scene, mapping, at(40., 40.)), Some(GraphElement::Node(scene.nodes[1].id.clone())));
+        assert_eq!(graph_hit_test(&scene, mapping, at(25., 35.)), None);
+        assert_eq!(graph_hit_test(&scene, mapping, at(95., 83.)), Some(GraphElement::Edge(scene.edges[1].id)));
+        assert_eq!(graph_hit_test(&scene, mapping, at(72., 72.)), Some(GraphElement::Group(scene.groups[0].id.clone())));
+        assert_eq!(graph_hit_test(&scene, mapping, at(130., 110.)), None);
+        assert!(mapping.contains(point(440., 360.)));
+        assert!(!mapping.contains_image(point(440., 360.)));
+        assert!(!mapping.contains(point(70., 100.)));
+    }
 
     #[test]
     fn mermaid_direction_checks_current_choice_and_preserves_positions_and_history() {

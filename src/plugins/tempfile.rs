@@ -60,6 +60,25 @@ pub fn create_empty_file_checked(alias: Option<&str>, current: impl Fn() -> bool
     create_file_in(&dir, alias, "", &current)
 }
 
+/// Create only in the captured stock directory. The claim covers preparing the
+/// directory and publishing the file, and remains separate from opening it.
+pub(crate) fn create_empty_file_scoped(
+    alias: Option<&str>, configured: &Path, current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+) -> anyhow::Result<CreatedTempFile> {
+    create_empty_file_scoped_with(alias, configured, &storage_dir, current, claim)
+}
+
+fn create_empty_file_scoped_with(
+    alias: Option<&str>, configured: &Path, configured_now: &dyn Fn() -> PathBuf,
+    current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+) -> anyhow::Result<CreatedTempFile> {
+    if let Some(alias) = alias { validate_alias(alias)?; }
+    let live = || current() && std::path::absolute(configured_now()).ok().as_deref() == Some(configured);
+    anyhow::ensure!(live() && claim() && live(), "Temp file request was superseded");
+    fs::create_dir_all(configured)?;
+    create_file_in(configured, alias, "", &live)
+}
+
 /// Create a new temp file with a specific `alias` and initial `contents`.
 /// The filename is prefixed with `temp_` and suffixed with a number if needed.
 pub fn create_named_file(alias: &str, contents: &str) -> anyhow::Result<PathBuf> {
@@ -414,6 +433,24 @@ impl Plugin for TempfilePlugin {
 mod checked_creation_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn scoped_creation_claims_only_the_captured_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let configured = std::path::absolute(root.path().join("stock")).unwrap();
+        let other = std::path::absolute(root.path().join("other")).unwrap();
+        let claims = Cell::new(0);
+        let claim = || { claims.set(claims.get() + 1); true };
+        assert!(create_empty_file_scoped_with(Some("é"), &configured, &|| other.clone(), &|| true, &claim).is_err());
+        assert_eq!(claims.get(), 0);
+        assert!(create_empty_file_scoped_with(Some("é"), &configured, &|| configured.clone(), &|| true, &|| false).is_err());
+        assert!(!configured.exists());
+        let created = create_empty_file_scoped_with(Some("é"), &configured, &|| configured.clone(), &|| true, &claim).unwrap();
+        assert_eq!(claims.get(), 1);
+        assert_eq!(created.path, configured.join("temp_é.txt"));
+        assert_eq!(fs::read(&created.path).unwrap(), b"");
+        assert!(!other.exists());
+    }
 
     #[test]
     fn immediate_projection_and_numbered_publication_follow_stock() {

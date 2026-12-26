@@ -146,6 +146,7 @@ enum FirstRoute {
     TimerCreate(multi_launcher::commands::TimerCommand, ProviderSettingsWitness),
     TimerMutation(super::timer_search::SearchRow, ProviderSettingsWitness),
     Media(multi_launcher::commands::MediaCommand, ProviderSettingsWitness),
+    Tempfile(multi_launcher::commands::StorageCommand, ProviderSettingsWitness),
     Stopwatch(super::stopwatch_search::SearchRow, ProviderSettingsWitness),
     Calculator(super::calculator_search::ScalarResult, ProviderSettingsWitness),
     UnitConvert(String, ProviderSettingsWitness),
@@ -525,6 +526,37 @@ impl GestureMediaReceipt {
     }
     pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureTimerSettlement> {
         self.0.acknowledge_query_change(previous, next, entered)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GestureTempfileReceipt {
+    receipt: GestureTimerReceipt,
+    configured: std::path::PathBuf,
+    secondary: Arc<external_launch::EffectGate>,
+}
+impl GestureTempfileReceipt {
+    pub(super) fn scope_current(&self) -> bool {
+        std::path::absolute(multi_launcher::plugins::tempfile::storage_dir()).ok().as_deref() == Some(self.configured.as_path())
+    }
+    pub(super) fn identity_current(&self) -> bool {
+        self.receipt.identity_current() && self.scope_current()
+    }
+    pub(super) fn current(&self, guard: &external_launch::OmniGuard) -> bool {
+        self.identity_current() && self.receipt.current(guard)
+    }
+    pub(super) fn matches(&self, query: &str, action: &Action) -> bool {
+        self.identity_current() && self.receipt.matches(query, action)
+    }
+    pub(super) fn ui_current(&self, root: &RootWindow, command: &multi_launcher::commands::StorageCommand, cx: &App) -> bool {
+        root.native_window == Some(self.receipt.request.root)
+            && root.gesture_tempfile_current(&self.receipt.query, &self.receipt.row, self.receipt.generation, cx).as_ref() == Some(command)
+    }
+    pub(super) fn configured(&self) -> &std::path::Path { &self.configured }
+    pub(super) fn secondary(&self) -> &external_launch::EffectGate { &self.secondary }
+    pub(super) fn acknowledge_query_change(&self, previous: &str, next: &str, entered: bool) -> Option<GestureTimerSettlement> {
+        if !self.identity_current() { return None; }
+        self.receipt.acknowledge_query_change(previous, next, entered)
     }
 }
 
@@ -1493,6 +1525,12 @@ impl RootWindow {
                 let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
                 return Some((row, FirstRoute::Media(command, settings)));
             }
+            if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "tempfile") {
+                let command = self.gesture_tempfile_current(&execution.query, &row, self.launcher_results.generation, cx)?;
+                let signal = self.favorite_effect_settings_epoch.clone();
+                let settings = ProviderSettingsWitness { epoch: signal.load(Ordering::Acquire), signal };
+                return Some((row, FirstRoute::Tempfile(command, settings)));
+            }
             if matches!(&row.origin, LauncherResultOrigin::TimerMutation(_)) {
                 let entry = self.gesture_timer_mutation_current(&execution.query, &row, self.launcher_results.generation, cx)?;
                 let signal = self.favorite_effect_settings_epoch.clone();
@@ -1793,6 +1831,19 @@ impl RootWindow {
                     activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() });
                 self.start_gesture_media(row.action, command, query, receipt, window, cx);
             }
+            FirstRoute::Tempfile(command, settings) => {
+                if !settings.current() || self.external_launch.operation_pending()
+                    || self.gesture_tempfile_current(&query, &row, generation, cx).as_ref() != Some(&command) { return; }
+                let Ok(configured) = std::path::absolute(multi_launcher::plugins::tempfile::storage_dir()) else { return; };
+                let activation_epoch = self.claim_search_command_epoch();
+                let receipt = GestureTempfileReceipt {
+                    receipt: GestureTimerReceipt { request, turn, generation, activation_epoch, settings,
+                        generation_signal: self.launcher_results.generation_signal.clone(),
+                        activation_signal: self.search_command_epoch_signal.clone(), query: query.clone(), row: row.clone() },
+                    configured, secondary: Arc::new(external_launch::EffectGate::default()),
+                };
+                self.start_gesture_tempfile(row.action, command, query, receipt, window, cx);
+            }
             FirstRoute::Stopwatch(entry, settings) => {
                 if !settings.current() || self.external_launch.operation_pending()
                     || self.gesture_stopwatch_current(&query, &row, generation, cx).as_ref() != Some(&entry) { return; }
@@ -2051,7 +2102,7 @@ impl RootWindow {
                     FirstRoute::SavedAssociation(command, kind) => (command, None, Some(kind)),
                     FirstRoute::Indexed(command, authority) => (command, Some(authority), None),
                     FirstRoute::Utility | FirstRoute::Clipboard(..) | FirstRoute::ClipboardUndo(..) | FirstRoute::ClipboardOpen(..) | FirstRoute::SnippetsOpen(..) | FirstRoute::SnippetEdit(..) | FirstRoute::NoteOpen(..) | FirstRoute::CalendarOpen(..) | FirstRoute::TodoOpen(..) | FirstRoute::FileSearch(..) | FirstRoute::TimerCreate(..) | FirstRoute::Stopwatch(..) | FirstRoute::Calculator(..) | FirstRoute::UnitConvert(..) | FirstRoute::BaseConvert(..) | FirstRoute::TextCase(..) | FirstRoute::DateArithmetic(..) | FirstRoute::Timestamp(..) | FirstRoute::Ip(..) | FirstRoute::Snippet(..) | FirstRoute::Process(_) | FirstRoute::WindowSwitch(..) | FirstRoute::DesktopSwitch(..) | FirstRoute::ProviderAssociation(..) | FirstRoute::Omni { .. }
-                    | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
+                    | FirstRoute::TimerMutation(..) | FirstRoute::Media(..) | FirstRoute::Tempfile(..) | FirstRoute::BrowserSwitch(..) | FirstRoute::OmniNote { .. } | FirstRoute::OmniCalendar { .. } | FirstRoute::OmniTodo { .. } => return,
                 };
                 if indexed.is_none() && !self.search_catalog.canonical_saved.contains(&row.action) { return; }
                 if let Some(authority) = indexed.as_ref() {
