@@ -24,6 +24,16 @@ pub enum PendingMarkdownTransition {
     Close,
 }
 
+impl PendingMarkdownTransition {
+    pub fn review_prompt(&self) -> &'static str {
+        match self {
+            Self::New => "Create a new document?",
+            Self::Open(_) => "Open another document?",
+            Self::Close => "Close Markdown Studio?",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkdownTransitionDecision {
     Save,
@@ -243,6 +253,12 @@ impl MarkdownDocument {
         self.active
             .as_ref()
             .is_some_and(ActiveMarkdownDocument::is_dirty)
+    }
+
+    pub fn save_picker_name(&self) -> String {
+        self.path().and_then(Path::file_name)
+            .unwrap_or_else(|| std::ffi::OsStr::new("untitled.md"))
+            .to_string_lossy().into_owned()
     }
 
     pub fn pending_transition(&self) -> Option<&PendingMarkdownTransition> {

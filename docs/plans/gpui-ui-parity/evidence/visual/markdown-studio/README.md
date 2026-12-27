@@ -18,3 +18,13 @@ The stock editor showed a cancellation status message. Toolbar and status layout
 - preview · [egui](egui/p0-md-studio-egui-paired-preview.jpg) · [GPUI](gpui/p0-md-studio-gpui-paired-preview.jpg)
 - dirty review · [egui](egui/p0-md-studio-egui-paired-dirty-review.jpg) · [GPUI](gpui/p0-md-studio-gpui-paired-dirty-review.jpg)
 - dirty popout · [egui](egui/p0-md-studio-egui-paired-dirty-popout.jpg) · [GPUI](gpui/p0-md-studio-gpui-paired-dirty-popout.jpg)
+
+## Dirty Save As and pending Open
+
+Stock baseline and corrected GPUI show the dirty Open prompt, resumed clean document and compact stacked Split. Toolbar, full path or basename, preview typography and positioning vary. [Replay](../../../VALIDATION_LOG.md#g12-p009-markdown-studio-pending-open)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| Pending Open | [Review](egui/pending-open.jpg) | [Review](gpui/pending-open.jpg) |
+| Resumed Open | [Document](egui/pending-saved.jpg) | [Document](gpui/pending-saved.jpg) |
+| Stacked Split | [Compact](egui/pending-stacked.jpg) | [Compact](gpui/pending-stacked.jpg) |

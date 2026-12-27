@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `0922d0aa2`. G05/P0.01 Help passed 22/22 focused tests and paired ordinary navigation. Corrected Help showed the nine MultiManager and eight Gesture rows independently of Search. Help provider has Stage 3 evidence. Next G12 Markdown Studio dirty Save As and pending Open. [Evidence](VALIDATION_LOG.md#g05-p001-command-help-and-quick-help-navigation)
+Branch `feat/gpui-ui-parity` after `f4d061f13`. G12/P0.09 Markdown Studio passed 63/63 focused tests and paired dirty Save As and pending Open. Exact draft bytes, Cancel retention, chooser names and corrected prompts have Windows evidence. Markdown Studio has Stage 3 evidence for the ordinary workflow. Next paired dirty Markdown and Static HTML export. [Evidence](VALIDATION_LOG.md#g12-p009-markdown-studio-pending-open)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Help replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Markdown Studio replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

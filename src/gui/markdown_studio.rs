@@ -2033,11 +2033,7 @@ impl MarkdownStudioDialog {
         let Some(pending) = self.document.pending_transition() else {
             return;
         };
-        let description = match pending {
-            PendingMarkdownTransition::New => "Create a new document?",
-            PendingMarkdownTransition::Open(_) => "Open another document?",
-            PendingMarkdownTransition::Close => "Close Markdown Studio?",
-        };
+        let description = pending.review_prompt();
         let scope = self.jump_scope.clone();
         ui.group(|ui| {
             ui.strong("Unsaved changes");
@@ -2381,13 +2377,8 @@ impl MarkdownStudioDialog {
                 picker = picker.set_directory(directory);
             }
             if save {
-                let name = self
-                    .document
-                    .path()
-                    .and_then(Path::file_name)
-                    .unwrap_or_else(|| std::ffi::OsStr::new("untitled.md"));
                 picker
-                    .set_file_name(name.to_string_lossy().into_owned())
+                    .set_file_name(self.document.save_picker_name())
                     .save_file()
                     .map(|path| ensure_extension(path, "md"))
             } else {

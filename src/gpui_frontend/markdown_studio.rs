@@ -1367,27 +1367,13 @@ impl Studio {
             action,
             FileAction::Open | FileAction::SaveAs | FileAction::ResolveSaveAs
         ) || matches!(action, FileAction::Save) && document.path().is_none();
-        let mut picker = choose.then(|| {
-            rfd::FileDialog::new()
+        let picker = choose.then(|| {
+            let dialog = rfd::FileDialog::new()
                 .set_parent(&*window)
-                .add_filter("Markdown (*.md)", &["md"])
+                .add_filter("Markdown (*.md)", &["md"]);
+            let default_directory = self.root.upgrade().map(|root| root.read(cx).app_data_root.path().to_path_buf());
+            (dialog, default_directory)
         });
-        if let Some(path) = document.path()
-            && let Some(dialog) = picker.take()
-        {
-            let dialog = if let Some(parent) = path.parent() {
-                dialog.set_directory(parent)
-            } else {
-                dialog
-            };
-            picker = Some(
-                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                    dialog.set_file_name(name)
-                } else {
-                    dialog
-                },
-            );
-        }
         self.message = None;
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
@@ -1505,15 +1491,36 @@ fn textarea_matches_source(text: &gpui_kit::base::input::Rope, source: &str) -> 
     remaining.is_empty()
 }
 
+// Directory probes can touch remote paths. Only call on the picker worker.
+fn picker_defaults(
+    document: &MarkdownDocument,
+    action: FileAction,
+    default_directory: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<String>) {
+    let directory = document.path().and_then(|path| path.parent())
+        .filter(|parent| parent.is_dir()).map(|parent| parent.to_path_buf())
+        .or_else(|| default_directory.filter(|path| path.is_dir()));
+    let name = matches!(action, FileAction::Save | FileAction::SaveAs | FileAction::ResolveSaveAs)
+        .then(|| document.save_picker_name());
+    (directory, name)
+}
+
 fn run_file_action(
     document: &mut MarkdownDocument,
     action: FileAction,
-    picker: Option<rfd::FileDialog>,
+    picker: Option<(rfd::FileDialog, Option<PathBuf>)>,
     current: impl Fn() -> bool,
     native: NativeWindow,
 ) -> Result<FileOutcome, MarkdownDocumentError> {
-    if let Some(picker) = picker {
-        if current_foreground_identity() != Some(native.identity) {
+    if let Some((mut picker, default_directory)) = picker {
+        let (directory, name) = picker_defaults(document, action, default_directory);
+        if let Some(directory) = directory {
+            picker = picker.set_directory(directory);
+        }
+        if let Some(name) = name {
+            picker = picker.set_file_name(name);
+        }
+        if !current() || current_foreground_identity() != Some(native.identity) {
             return Ok(FileOutcome::Cancelled);
         }
         let path = if matches!(action, FileAction::Open) {
@@ -1566,9 +1573,10 @@ fn transition_outcome(outcome: MarkdownTransitionOutcome) -> FileOutcome {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = self.pending();
+        let prompt = self.document.as_ref().and_then(MarkdownDocument::pending_transition)
+            .map(|transition| transition.review_prompt());
         let busy = self.busy();
-        let locked = pending || busy;
+        let locked = prompt.is_some() || busy;
         let file_locked = locked || self.export.is_some();
         let path = self
             .document
@@ -1960,13 +1968,13 @@ impl Render for Studio {
                     .cloned()
                     .map(Label::new),
             )
-            .when(pending, |body| {
+            .when_some(prompt, |body, prompt| {
                 body.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(Label::new("Save changes to the current document?"))
+                        .child(Label::new(prompt))
                         .child(
                             div().flex().gap_1().children(
                                 [
@@ -2150,6 +2158,37 @@ mod tests {
     }
 
     #[test]
+    fn markdown_studio_picker_defaults_follow_document_and_save_intent() {
+        use super::picker_defaults;
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let default = Some(root.path().to_path_buf());
+        let mut document = MarkdownDocument::new();
+        assert_eq!(picker_defaults(&document, FileAction::Open, default.clone()), (default.clone(), None));
+        for action in [FileAction::Save, FileAction::SaveAs, FileAction::ResolveSaveAs] {
+            assert_eq!(picker_defaults(&document, action, default.clone()), (default.clone(), Some("untitled.md".into())));
+        }
+        document.replace_source("# Draft").unwrap();
+        document.save_as(folder.path().join("saved.md")).unwrap();
+        let parent = document.path().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(picker_defaults(&document, FileAction::Open, default.clone()), (Some(parent.clone()), None));
+        assert_eq!(picker_defaults(&document, FileAction::SaveAs, default.clone()), (Some(parent), Some("saved.md".into())));
+        folder.close().unwrap();
+        assert_eq!(picker_defaults(&document, FileAction::Open, default.clone()), (default, None));
+    }
+
+    #[test]
+    fn markdown_studio_dirty_review_identifies_new_and_close() {
+        let mut document = MarkdownDocument::new();
+        document.replace_source("# Draft").unwrap();
+        document.request_new().unwrap();
+        assert_eq!(document.pending_transition().unwrap().review_prompt(), "Create a new document?");
+        document.resolve_pending(MarkdownTransitionDecision::Cancel).unwrap();
+        document.request_close().unwrap();
+        assert_eq!(document.pending_transition().unwrap().review_prompt(), "Close Markdown Studio?");
+    }
+
+    #[test]
     fn markdown_studio_save_as_continues_a_pending_open_after_writing_the_draft() {
         let temp = tempfile::tempdir().unwrap();
         let candidate = temp.path().join("candidate.md");
@@ -2162,6 +2201,7 @@ mod tests {
             FileOutcome::Cancelled
         );
         assert!(document.pending_transition().is_some());
+        assert_eq!(document.pending_transition().unwrap().review_prompt(), "Open another document?");
         assert_eq!(document.source(), Some("# Draft\nλ"));
         assert_eq!(
             transition_outcome(
