@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `9b6c0ee2d`. P1.04 Content context actions passed 98/98. Windows verified explicit Calculate hash and Inspect file users on the exact row path in attached and native File Search. Rehosting retained the source rows and selection. Next check the Directory root valid/invalid indicator, then MkMacro. [Evidence](VALIDATION_LOG.md#p104-file-search-content-hash-and-file-users)
+Branch `feat/gpui-ui-parity` after `126c9a4fd`. P1.04 Directory root validation passed 71/71 focused tests. Windows verified valid and invalid indicators, Search availability, external path revalidation and Dock retention. Next G19/P1.08 MkMacro step table pointer reorder using the shared stock move operation and an inert Delay fixture. [Evidence](VALIDATION_LOG.md#p104-file-search-directory-root-validation)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -108,4 +108,8 @@ Corrected GPUI native replay verified first right press and nested filename and 
 
 ## Content hash and file users
 
-Paired native replay verified File SHA-256 and File Lock Inspector on the exact Content match path, with execution starting only after Calculate or Inspect. GPUI attached replay also verified the actions and retained selection through Pop Out and Dock. Logical focus readback, the Directory root indicator and full visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-content-hash-and-file-users)
+Paired native replay verified File SHA-256 and File Lock Inspector on the exact Content match path, with execution starting only after Calculate or Inspect. GPUI attached replay also verified the actions and retained selection through Pop Out and Dock. Logical focus readback and full visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-content-hash-and-file-users)
+
+## Directory root validation
+
+Paired Windows replay verified validity feedback and Search availability. GPUI also refreshed the root on submission after an external creation or rename. A valid relative root and its two hits survived Dock. GPUI status text, stale-result clearing and the blank row after removing the last root differ from stock. [Verification](../VALIDATION_LOG.md#p104-file-search-directory-root-validation)

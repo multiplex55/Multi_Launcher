@@ -813,7 +813,7 @@ impl FileSearchView {
         self.set_request_filter_inputs_readonly(value, cx);
         if !value {
             if !self.popout && self.gesture_cold.is_some() { self.rollback_gesture_cold(cx); }
-            self.refresh_global_roots(cx);
+            self.refresh_scope_roots(cx);
             if let Some(child) = self.preview.clone() {
                 let mount = self.mount_receipt.clone();
                 let focus = if self.preview_popup.is_none() && self.popout { None } else { match &self.preview_return_role {
@@ -985,7 +985,7 @@ impl FileSearchView {
         }
         self.open = true;
         self.collapsed = false;
-        self.refresh_global_roots(cx);
+        self.refresh_scope_roots(cx);
         self.term.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -2365,6 +2365,9 @@ impl FileSearchView {
             return;
         }
         if !self.metadata_allows_search(self.kind, cx) { return; }
+        // Roots can appear or disappear outside the launcher. Enter can retry
+        // even a previously missing root. Request validation decides admission.
+        self.refresh_scope_roots(cx);
         let source = SearchSource { term: self.term.read(cx).value().to_string(),
             scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, scope_check: search_source::ScopeCheck::Form };
         self.start_source(source, None, cx);
@@ -2396,7 +2399,7 @@ impl FileSearchView {
         self.kind = source.kind;
         self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
         self.term.focus_handle(cx).focus(window, cx);
-        self.refresh_global_roots(cx);
+        self.refresh_scope_roots(cx);
         self.start_source_checked(source, None, radial_current, gesture, cx)
     }
 
@@ -2753,7 +2756,8 @@ impl FileSearchView {
             Button::new("file-search-start")
                 .tab_stop(true)
                 .label("Search")
-                    .disabled(running || self.form.picker_pending || self.metadata_error_for(self.kind).is_some())
+                .disabled(running || self.form.picker_pending || !self.form.search_available(self.term.read(cx).value().as_str())
+                    || self.metadata_error_for(self.kind).is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if start_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
