@@ -1,5 +1,6 @@
 //! Scoped transient Settings search and navigation to mounted controls.
 use super::*;
+use gpui_kit::base::Selectable;
 use settings_editor::MainSection;
 use gesture_settings::GestureTarget;
 use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, SettingsCatalog, ids};
@@ -349,6 +350,63 @@ fn search_result_availability(target: Target, enabled: bool, note_options_malfor
     else { None }
 }
 
+// Matches MAX_VISIBLE_SETTINGS_SEARCH_RESULTS in the stock Settings renderer.
+const PAGE_SIZE: usize = 8;
+type SearchRow = (SearchTarget, String, SearchAvailability);
+
+#[derive(Default)]
+struct ResultPages {
+    suspended: bool,
+    epoch: u64,
+    generation: u64,
+    page: usize,
+    rows: Vec<SearchRow>,
+    selected: Option<SearchTarget>,
+}
+
+impl ResultPages {
+    fn count(&self) -> usize { self.rows.len().div_ceil(PAGE_SIZE) }
+
+    fn visible(&self) -> &[SearchRow] {
+        let start = self.page * PAGE_SIZE;
+        &self.rows[start..(start + PAGE_SIZE).min(self.rows.len())]
+    }
+
+    fn select_page(&mut self, page: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        self.page = page.min(self.count().saturating_sub(1));
+        let rows = self.visible();
+        self.selected = rows.iter().find(|row| row.2 == SearchAvailability::Enabled)
+            .or_else(|| rows.first()).map(|row| row.0.clone());
+    }
+
+    fn sync_host(&mut self, epoch: u64, rows: Option<Vec<SearchRow>>) -> bool {
+        // Losing foreground authority is not an empty catalog. Retire painted
+        // callbacks on both edges while keeping the page for revalidation.
+        let changed = self.suspended != rows.is_none();
+        self.suspended = rows.is_none();
+        if changed { self.generation = self.generation.wrapping_add(1); }
+        rows.is_some_and(|rows| self.sync(epoch, rows)) || changed
+    }
+
+    fn sync(&mut self, epoch: u64, rows: Vec<SearchRow>) -> bool {
+        if self.epoch == epoch && self.rows == rows { return false; }
+        let page = if self.epoch == epoch { self.page } else { 0 };
+        self.epoch = epoch;
+        self.rows = rows;
+        self.select_page(page);
+        true
+    }
+
+    fn current(&self, generation: u64, epoch: u64, rows: &[SearchRow]) -> bool {
+        !self.suspended && self.generation == generation && self.epoch == epoch && self.rows == rows
+    }
+
+    fn enabled(&self, target: &SearchTarget) -> bool {
+        !self.suspended && self.visible().iter().any(|row| &row.0 == target && row.2 == SearchAvailability::Enabled)
+    }
+}
+
 pub(super) struct SettingsNavigation {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -363,6 +421,7 @@ pub(super) struct SettingsNavigation {
     enter_latched: bool,
     focus: FocusHandle,
     results_focus: HashMap<SearchTarget, FocusHandle>,
+    pages: ResultPages,
     catalog: SettingsCatalog,
     plugin_catalog: std::cell::OnceCell<SettingsCatalog>,
 }
@@ -430,6 +489,7 @@ impl SettingsNavigation {
             enter_latched: false,
             focus: cx.focus_handle(),
             results_focus: HashMap::new(),
+            pages: ResultPages::default(),
             catalog: SettingsCatalog::default(),
             plugin_catalog: std::cell::OnceCell::new(),
         }
@@ -470,6 +530,9 @@ impl SettingsNavigation {
         input: Entity<InputState>,
         cx: &mut Context<Self>,
     ) {
+        // Preserve the retained page, but retire clicks painted by the previous host.
+        self.pages.generation = self.pages.generation.wrapping_add(1);
+        self.delivery_serial.issue();
         self.input = input;
         self._sub = cx.subscribe(&self.input, |view: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -528,7 +591,41 @@ impl SettingsNavigation {
     pub(super) fn release_enter(&mut self) {
         self.enter_latched = false;
     }
-    fn submit_first(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn sync_pages(&mut self, cx: &App) {
+        let rows = self.matches(cx);
+        if self.pages.sync_host(self.query_epoch, rows) {
+            self.delivery_serial.issue();
+        }
+    }
+
+    fn page_button(&self, next: bool, cx: &mut Context<Self>) -> Button {
+        let generation = self.pages.generation;
+        let page = self.pages.page;
+        let destination = if next { page + 1 } else { page.saturating_sub(1) };
+        let disabled = destination == page || destination >= self.pages.count();
+        let (epoch, query) = self.query_snapshot(cx);
+        let issued = self.mount.clone();
+        Button::new(if next { "settings-next-results" } else { "settings-previous-results" })
+            .small().label(if next { "Next results" } else { "Previous results" }).disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if disabled || !window.is_window_active() || window.has_active_dialog(cx)
+                    || window.has_active_prompt() || !navigation_receipt_current(&issued, &view.mount,
+                        epoch, view.query_epoch, &query, view.input.read(cx).value().as_str())
+                    || view.matches(cx).is_none_or(|rows| !view.pages.current(generation, epoch, &rows)) { return; }
+                let Some(root) = view.root.upgrade() else { return; };
+                let root = root.read(cx);
+                if root.restart_admission.is_fenced() || !root.settings_interaction_current(window, cx)
+                    || root.settings_navigation.as_ref().is_none_or(|nav| nav.entity_id() != cx.entity_id())
+                    || root.capture_settings_operation(cx.entity_id(), issued.clone(), epoch,
+                        window.window_handle().window_id(), cx).is_none() { return; }
+                view.pages.select_page(destination);
+                view.delivery_serial.issue();
+                view.focus_filter(window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn submit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.input.focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -539,7 +636,8 @@ impl SettingsNavigation {
         let _ = self
             .root
             .update(cx, |root, _| root.pane_enter_latched = true);
-        let Some((target, _, SearchAvailability::Enabled)) = self.matches(cx).into_iter().next() else {
+        self.sync_pages(cx);
+        let Some(target) = self.pages.selected.clone().filter(|target| self.pages.enabled(target)) else {
             return true;
         };
         let root = self.root.clone();
@@ -577,17 +675,15 @@ impl SettingsNavigation {
         true
     }
 
-    fn matches(&self, cx: &App) -> Vec<(SearchTarget, String, SearchAvailability)> {
-        let Some(root) = self.root.upgrade() else {
-            return Vec::new();
-        };
+    fn matches(&self, cx: &App) -> Option<Vec<SearchRow>> {
+        let root = self.root.upgrade()?;
         let root = root.read(cx);
         if !root.settings_editor.is_current(self.frame_mount)
             || root.settings_editor.shell_receipt().is_none_or(|shell| {
                 !root.settings_shell_host_current(&shell, shell.window, cx)
             })
         {
-            return Vec::new();
+            return None;
         }
         let query = self.input.read(cx).value();
         let note_options_malformed = root.settings_actions.as_ref().is_some_and(|view| {
@@ -617,7 +713,7 @@ impl SettingsNavigation {
                 (SearchTarget::Plugin(target), entry.label.clone(), availability)
             })
         }));
-        matches
+        Some(matches)
     }
 }
 
@@ -652,9 +748,7 @@ fn navigate(
         nav_state.query_epoch,
         &expected_query,
         nav_state.input.read(app).value().as_str(),
-    ) || !nav_state.matches(app).iter().any(|(current, _, availability)| {
-        current == &target && *availability == SearchAvailability::Enabled
-    })
+    ) || nav_state.matches(app).as_ref() != Some(&nav_state.pages.rows) || !nav_state.pages.enabled(&target)
     {
         return;
     }
@@ -989,6 +1083,14 @@ struct NavigationDelivery {
     revision: u64,
 }
 
+fn reveal_control_offset(viewport: Bounds<Pixels>, row: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Pixels {
+    if row.top() >= viewport.top() && row.bottom() <= viewport.bottom() {
+        return offset;
+    }
+    let spare = (viewport.size.height - row.size.height).max(px(0.));
+    (offset + viewport.top() + spare / 2. - row.top()).clamp(-max.max(px(0.)), px(0.))
+}
+
 impl NavigationDelivery {
     fn deliver(self, retries: u8, window: &mut Window, app: &mut App) {
         let Some(nav) = self.weak.upgrade() else { return; };
@@ -1080,7 +1182,18 @@ impl NavigationDelivery {
                 }),
             };
             if focused {
-                root.settings_panel_scroll.scroll_to_top_of_item(item);
+                let scroll = &root.settings_panel_scroll;
+                // The Notes section can exceed the entire viewport. Reveal the
+                // actual focused control, including any prerequisite fallback.
+                if section == MainSection::Notes
+                    && let Some(row) = root.settings_actions.as_ref().and_then(|view| view.read(cx).focused_note_row(window))
+                {
+                    let mut offset = scroll.offset();
+                    offset.y = reveal_control_offset(scroll.bounds(), row, offset.y, scroll.max_offset().y);
+                    scroll.set_offset(offset);
+                } else {
+                    scroll.scroll_to_top_of_item(item);
+                }
                 cx.notify();
             }
             false
@@ -1188,12 +1301,17 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
 }
 
 impl Render for SettingsNavigation {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let matches = self.matches(cx);
-        for (target, _, _) in &matches {
-            self.results_focus
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pages(cx);
+        let generation = self.pages.generation;
+        let matches = self.pages.visible().to_vec();
+        for (target, _, availability) in &matches {
+            let handle = self.results_focus
                 .entry(target.clone())
                 .or_insert_with(|| cx.focus_handle());
+            if !self.pages.suspended && *availability == SearchAvailability::Enabled && handle.is_focused(window) {
+                self.pages.selected = Some(target.clone());
+            }
         }
         let epoch = self.query_epoch;
         let query = self.input.read(cx).value().to_string();
@@ -1205,7 +1323,7 @@ impl Render for SettingsNavigation {
             .gap_2()
             .capture_action(cx.listener(
                 |view, action: &gpui_kit::base::input::Enter, window, cx| {
-                    if !action.secondary && !action.shift && view.submit_first(window, cx) {
+                    if !action.secondary && !action.shift && view.submit_selected(window, cx) {
                         cx.stop_propagation();
                     }
                 },
@@ -1220,16 +1338,23 @@ impl Render for SettingsNavigation {
                 window.prevent_default();
                 cx.stop_propagation();
                 if !event.is_held {
-                    view.submit_first(window, cx);
+                    view.submit_selected(window, cx);
                 }
             }))
             .child(Label::new("Search settings").font_weight(gpui_kit::FontWeight::SEMIBOLD))
             .child(Input::new(&self.input).aria_label("Search settings"))
             .child(Label::new("Enter focuses or opens the selected setting without changing it. With search focused, Escape clears it. Unavailable results stay disabled and are never enabled automatically.").text_sm());
-        if !query.trim().is_empty() && matches.is_empty() {
+        if !self.pages.suspended && !query.trim().is_empty() && matches.is_empty() {
             panel = panel.child(Label::new("No matching settings.").text_sm());
         }
-        for (target, label, availability) in matches.into_iter().take(16) {
+        if self.pages.count() > 1 {
+            panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(self.page_button(false, cx))
+                .child(Label::new(format!("Page {} of {}", self.pages.page + 1, self.pages.count())))
+                .child(self.page_button(true, cx)));
+        }
+        for (target, label, availability) in matches {
+            let selected = self.pages.selected.as_ref() == Some(&target);
             let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
             if availability != SearchAvailability::Enabled {
                 let reason = match (&target, availability) {
@@ -1240,7 +1365,7 @@ impl Render for SettingsNavigation {
                 };
                 panel = panel.child(div().id(row_id).flex().flex_col().gap_1()
                     .child(Button::new(SharedString::from(format!("settings-result-{target:?}")))
-                        .label(label).disabled(true).tab_stop(false))
+                        .label(label).selected(selected).disabled(true).tab_stop(false))
                     .child(Label::new(reason).id("prerequisite")));
                 continue;
             }
@@ -1261,6 +1386,7 @@ impl Render for SettingsNavigation {
             };
             let button = Button::new(SharedString::from(format!("settings-result-{target:?}")))
                     .label(label)
+                    .selected(selected)
                     .tab_stop(true)
                     .track_focus(&focus)
                     .on_click(move |_, window, app| {
@@ -1288,12 +1414,15 @@ impl Render for SettingsNavigation {
                         if !navigation_receipt_current(
                             &issued, &current.mount, epoch, current.query_epoch, &expected_query,
                             current.input.read(app).value().as_str(),
-                        ) || !current.matches(app).iter().any(|(candidate, _, availability)| {
-                            candidate == &target && *availability == SearchAvailability::Enabled
-                        }) {
+                        ) || current.matches(app).is_none_or(|rows| !current.pages.current(generation, epoch, &rows))
+                            || !current.pages.enabled(&target) {
                             return;
                         }
-                        let serial = nav.update(app, |view, _| view.delivery_serial.issue());
+                        let serial = nav.update(app, |view, cx| {
+                            view.pages.selected = Some(target.clone());
+                            cx.notify();
+                            view.delivery_serial.issue()
+                        });
                         let root = root.clone();
                         let weak = weak.clone();
                         let issued = issued.clone();
@@ -1326,6 +1455,106 @@ mod tests {
     use super::{InstalledLauncherProviders, SettingsCatalog};
     use multi_launcher::settings_editor::catalog::PluginEditorControlKind;
     use multi_launcher::settings::PluginCapabilityLeaf;
+
+    fn settings_page_rows() -> Vec<super::SearchRow> {
+        let mut seen = std::collections::HashSet::new();
+        SettingsCatalog::default().entries().iter().filter_map(|entry| {
+            let target = Target::from_id(entry.id.as_str())?;
+            seen.insert(target).then(|| (super::SearchTarget::Main(target), entry.label.clone(), SearchAvailability::Enabled))
+        }).take(19).collect()
+    }
+
+    #[test]
+    fn settings_navigation_reveals_measured_rows_in_tall_sections() {
+        use super::{Bounds, point, px, reveal_control_offset, size};
+        let rect = |top, height| Bounds::new(point(px(0.), px(top)), size(px(320.), px(height)));
+        let viewport = rect(100., 300.);
+        for (top, height, expected) in [
+            (130., 40., -200.), // already visible
+            (490., 40., -460.), // below the viewport
+            (80., 40., -50.),   // above the viewport
+            (950., 40., -500.), // clamp at the end
+            (-50., 40., 0.),    // clamp at the start
+            (110., 350., -210.), // oversized row starts at the top
+        ] {
+            assert_eq!(reveal_control_offset(viewport, rect(top, height), px(-200.), px(500.)), px(expected));
+        }
+    }
+
+    #[test]
+    fn settings_navigation_pages_reach_late_hits_and_keep_selection_on_the_visible_page() {
+        let mut rows = settings_page_rows();
+        assert_eq!(rows.len(), 19);
+        rows[16].2 = SearchAvailability::PluginRequiresEnabled;
+        let mut pages = super::ResultPages::default();
+        assert!(pages.sync(1, rows.clone()));
+        assert_eq!(pages.count(), 3);
+        assert_eq!(pages.visible(), &rows[..8]);
+        assert_eq!(pages.selected.as_ref(), Some(&rows[0].0));
+        let first = pages.generation;
+        pages.select_page(1);
+        assert_eq!(pages.visible(), &rows[8..16]);
+        assert!(!pages.enabled(&rows[0].0));
+        pages.select_page(usize::MAX);
+        assert_eq!(pages.visible(), &rows[16..]);
+        assert_eq!(pages.selected.as_ref(), Some(&rows[17].0));
+        assert!(!pages.enabled(&rows[16].0));
+        assert!(pages.enabled(&rows[18].0));
+        pages.selected = Some(rows[18].0.clone());
+        assert!(!pages.sync(1, rows.clone()));
+        assert_eq!(pages.selected.as_ref(), Some(&rows[18].0));
+        pages.select_page(0);
+        assert!(!pages.current(first, 1, &rows));
+    }
+
+    #[test]
+    fn settings_navigation_pages_revalidate_after_inactive_popout_without_losing_selection() {
+        let rows = settings_page_rows();
+        let mut pages = super::ResultPages::default();
+        pages.sync_host(1, Some(rows.clone()));
+        pages.select_page(1);
+        pages.selected = Some(rows[11].0.clone());
+        let issued = pages.generation;
+        assert!(pages.sync_host(1, None));
+        assert!(!pages.enabled(&rows[11].0));
+        assert!(!pages.sync_host(1, None));
+        let inactive = pages.generation;
+        assert!(pages.sync_host(1, Some(rows.clone())));
+        assert_eq!(pages.page, 1);
+        assert_eq!(pages.selected.as_ref(), Some(&rows[11].0));
+        assert!(pages.enabled(&rows[11].0));
+        assert!(!pages.current(issued, 1, &rows));
+        assert!(!pages.current(inactive, 1, &rows));
+        pages.sync_host(1, None);
+        pages.sync_host(1, Some(Vec::new()));
+        assert_eq!((pages.page, pages.count(), pages.selected), (0, 0, None));
+    }
+
+    #[test]
+    fn settings_navigation_pages_reject_stale_catalog_and_reset_on_query_change() {
+        let mut rows = settings_page_rows();
+        let mut pages = super::ResultPages::default();
+        pages.sync(1, rows.clone());
+        pages.select_page(2);
+        let last = pages.generation;
+        assert!(!pages.current(last, 2, &rows));
+        rows.truncate(16);
+        assert!(!pages.current(last, 1, &rows));
+        pages.sync(1, rows.clone());
+        assert_eq!((pages.page, pages.count()), (1, 2));
+        assert_eq!(pages.selected.as_ref(), Some(&rows[8].0));
+        let issued = pages.generation;
+        for row in &mut rows[8..] { row.2 = SearchAvailability::PluginRequiresEnabled; }
+        assert!(!pages.current(issued, 1, &rows));
+        pages.sync(1, rows.clone());
+        assert!(!pages.enabled(pages.selected.as_ref().unwrap()));
+        pages.sync(2, rows.clone());
+        assert_eq!(pages.page, 0);
+        assert!(pages.enabled(&rows[0].0));
+        pages.sync(3, Vec::new());
+        assert!(pages.visible().is_empty());
+        assert_eq!((pages.page, pages.count(), pages.selected), (0, 0, None));
+    }
 
     #[test]
     fn search_escape_only_clears_a_focused_nonblank_query() {

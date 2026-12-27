@@ -493,6 +493,7 @@ pub(super) struct ActionsSettings {
     note_external_open_control: Option<NoteExternalOpenControl>,
     outline_depth_control: Option<OutlineDepthControl>,
     note_number_controls: std::collections::HashMap<usize, NoteNumberControl>,
+    note_rows: Rc<RefCell<Vec<(WindowId, FocusHandle, Bounds<Pixels>)>>>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
@@ -575,6 +576,7 @@ impl ActionsSettings {
             note_external_open_control: None,
             outline_depth_control: None,
             note_number_controls: Default::default(),
+            note_rows: Default::default(),
             scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
@@ -806,10 +808,10 @@ impl ActionsSettings {
                 });
             },
         );
-        div().flex().items_center().gap_2().child(Label::new("Max outline depth"))
+        self.measure_note_row(input.focus_handle(cx), div().flex().items_center().gap_2().child(Label::new("Max outline depth"))
             .child(div().relative().w(px(52.)).child(NumberInput::new(input).small().stepper(false)
                 .disabled(self.busy()).accessibility_label("Max outline depth"))
-                .child(capture)).into_any_element()
+                .child(capture))).into_any_element()
     }
 
     pub(super) fn stage_native_transfer_control(
@@ -882,6 +884,23 @@ impl ActionsSettings {
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
     }
+    fn measure_note_row(&self, focus: FocusHandle, row: Div) -> Div {
+        let rows = self.note_rows.clone();
+        row.on_children_prepainted(move |bounds, window, _| {
+            let mut rows = rows.borrow_mut();
+            rows.retain(|(_, previous, _)| previous != &focus);
+            if let Some(bounds) = bounds.into_iter().reduce(|a, b| a.union(&b)) {
+                rows.push((window.window_handle().window_id(), focus.clone(), bounds));
+            }
+        })
+    }
+
+    pub(super) fn focused_note_row(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        self.note_rows.borrow().iter().find_map(|(host, focus, bounds)| {
+            (*host == window.window_handle().window_id() && focus.is_focused(window)).then_some(*bounds)
+        })
+    }
+
     pub(super) fn focus_control(
         &mut self,
         target: settings_navigation::Target,
@@ -2355,6 +2374,7 @@ fn section_checkbox(
             });
         })
         .child(div().flex().items_center().gap_2()
+            .when(is_note_field(field), |row| view.measure_note_row(focus.clone(), row))
             .child(CheckboxIndicator::new().checked(checked)
                 .size(px(18.0)).rounded(px(3.0)).border_1()
                 .border_color(appearance::to_hsla(palette.control_border))
@@ -2477,6 +2497,8 @@ impl RenderOnce for NotesSettings {
             let limit_input = view.note_number_input(0, limit, window, cx);
             let width_input = view.note_number_input(1, width, window, cx);
             let height_input = view.note_number_input(2, height, window, cx);
+            // A replacement render or host must never inherit old row geometry.
+            view.note_rows = Default::default();
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
@@ -2493,7 +2515,7 @@ impl RenderOnce for NotesSettings {
                     "Open outline sidebar by default", outline_default, cx)))
                 .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
                     "Enable split view", split_view, cx))
-                .child(div().flex().items_center().gap_2()
+                .child(view.measure_note_row(default_view_mode.focus_handle(cx), div().flex().items_center().gap_2())
                     .child(Select::new(&default_view_mode).id("notes-default-view-mode")
                         .accessibility_label("Default view mode").w(px(120.)).disabled(view.busy()))
                     .child(Label::new("Default view mode")))
@@ -2505,13 +2527,13 @@ impl RenderOnce for NotesSettings {
                 .child(div().child("Legacy note options"))
                 .child(section_checkbox(view, Field::NoteShowDetails, "notes.show_details",
                     "Show note details by default", show_details, cx))
-                .child(div().flex().items_center().gap_2()
+                .child(view.measure_note_row(limit_input.focus_handle(cx), div().flex().items_center().gap_2())
                     .child(Input::new(&limit_input).aria_label("Tag/link preview limit"))
                     .child(Label::new("Tag/link preview limit")))
-                .child(div().flex().items_center().gap_2()
+                .child(view.measure_note_row(width_input.focus_handle(cx), div().flex().items_center().gap_2())
                     .child(Input::new(&width_input).aria_label("Note panel width"))
                     .child(Label::new("Note panel width")))
-                .child(div().flex().items_center().gap_2()
+                .child(view.measure_note_row(height_input.focus_handle(cx), div().flex().items_center().gap_2())
                     .child(Input::new(&height_input).aria_label("Note panel height"))
                     .child(Label::new("Note panel height")))
                 .child(section_checkbox(view, Field::NoteSaveOnClose, "notes.save_on_close",
@@ -2525,7 +2547,7 @@ impl RenderOnce for NotesSettings {
                 .when(external_open.is_none(), |panel| panel.child(Label::new(
                     "Stored Notes options are malformed; the original value is preserved.")
                     .text_color(rgb(0xcd9146))))
-                .child(div().flex().items_center().gap_2()
+                .child(view.measure_note_row(external_selection.focus_handle(cx), div().flex().items_center().gap_2())
                     .child(Select::new(&external_selection).id("plugin.notes.external_open")
                         .accessibility_label("Open externally").w(px(120.)).disabled(view.busy() || external_open.is_none()))
                     .child(Label::new("Open externally")))

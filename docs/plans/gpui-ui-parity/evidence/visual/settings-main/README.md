@@ -145,3 +145,25 @@ GPUI artifact SHA-256 `8BF7063C83C7673875C07A788B39FA1A280AAF3557DC2BA37087DAA91
 - [Stock readback](egui/dec06-placement-native-snapshot-readback.jpg)
 
 Nextest run `b2686c83-46fe-44a8-9a4a-0ee55c887c19` passed all three selected tests for logical conversion, the shared geometry row and the checked placement write. The actual replay used one display. Fractional DPI conversion passed the focused test, and mixed-DPI native acceptance remains open.
+
+## Settings search pagination baseline
+
+The captures compare stock page 3, focus on Static window height and retained native presentation against the baseline GPUI unpaginated list. [Replay](../../../VALIDATION_LOG.md#g06-p014-settings-search-pagination-baseline)
+
+- [Stock page 3](egui/search-page-three.jpg)
+- [Stock height focus](egui/search-page-height.jpg)
+- [Stock detached](egui/search-page-detached.jpg)
+- [GPUI before pagination](gpui/search-page-before.jpg)
+
+### First GPUI pagination replay
+
+- [Page 3](gpui/search-page-three.jpg)
+- [Focused destination clipped below the viewport](gpui/search-page-clipped.jpg)
+- [Retained detached page](gpui/search-page-detached.jpg)
+- [Visible height focus](gpui/search-page-height.jpg)
+
+### Centered GPUI destinations
+
+- [Attached width](gpui/search-page-width.jpg)
+- [Detached width](gpui/search-page-width-detached.jpg)
+- [Detached checkbox](gpui/search-page-checkbox-detached.jpg)

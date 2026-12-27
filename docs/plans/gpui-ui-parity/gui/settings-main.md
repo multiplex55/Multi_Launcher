@@ -195,3 +195,7 @@ Image Viewer reset binds the exact per-instance key, path and observer. Sibling 
 ## Hash Generator native reset
 
 Hash Generator reset covers window sizing through the current native host. Focused verification passed 17/17. Native, visual and formal acceptance and remaining owners are pending. [Verification](../VALIDATION_LOG.md#hash-generator-native-reset)
+
+## Settings search pagination
+
+GPUI retains pages through host and activation changes, resets the page as the filter changes, and centers measured offscreen Notes controls on selection. Windows verified the width spinner and unchanged checkbox state. UI Automation focus readback and broader membership remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-settings-search-pagination-baseline)

@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `b6d500f07`. G05 paired Windows Help retained the query, filter, result and visible focus ring after title-bar Minimize and exact-window restore. Hardware invocation, foreground and first-key evidence remain open. P0.14 Settings pagination is underway. [Evidence](VALIDATION_LOG.md#g05-help-minimize-and-restore)
+Branch `feat/gpui-ui-parity` after Help documentation `c226b342b`. G06/P0.14 Settings pagination passed 76/76 outside the sandbox. Windows verified page retention and centered Notes controls in both GPUI hosts. Unsupported result membership and UI Automation focus readback remain open. Next Always on top. [Evidence](VALIDATION_LOG.md#g06-p014-settings-search-pagination-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Help retention replay windows closed without logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Settings pagination replay windows closed without logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 
