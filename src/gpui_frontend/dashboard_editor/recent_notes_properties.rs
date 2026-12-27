@@ -66,6 +66,7 @@ enum PropertyKind {
     SlotPlacement,
     RecentNotes,
     Weather,
+    Scratchpad,
     Tempfiles,
     PinnedResults,
     QueryList,
@@ -115,6 +116,7 @@ impl Editor {
             self.calendar_fields = None;
             self.recent_notes_fields = None;
             self.weather_fields = None;
+            self.scratchpad_fields = None;
             self.tempfiles_fields = None;
             self.pinned_results_fields = None;
             self.query_list_fields = None;
@@ -127,6 +129,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
             || self.current_weather_fields().is_some()
+            || self.current_scratchpad_fields().is_some()
             || self.current_tempfiles_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()
@@ -167,6 +170,7 @@ impl Editor {
         self.recent_notes_fields = None;
         self.sync_calendar_fields(window, cx);
         self.sync_weather_fields(window, cx);
+        self.sync_scratchpad_fields(window, cx);
         self.sync_tempfiles_fields(window, cx);
         self.sync_pinned_results_fields(window, cx);
         self.sync_query_list_fields(window, cx);
@@ -675,6 +679,13 @@ impl Editor {
             input.focus_handle(cx).focus(window, cx);
             return;
         }
+        if let Some(index) = self.scratchpad_focused_field.take()
+            && let Some(fields) = self.current_scratchpad_fields()
+            && let Some(input) = fields.all_inputs().get(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(index) = self.tempfiles_focused_field.take()
             && let Some(fields) = self.current_tempfiles_fields()
             && let Some(input) = fields.inputs.get(index)
@@ -748,6 +759,8 @@ impl Editor {
             (Some(fields.token), &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo, None, None)
         } else if let Some(fields) = self.current_weather_fields().filter(|fields| fields.valid) {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.weather_focused_field, PropertyKind::Weather, None, None)
+        } else if let Some(fields) = self.current_scratchpad_fields() {
+            (Some(fields.token), &fields.mount, fields.all_inputs().to_vec(), self.scratchpad_focused_field, PropertyKind::Scratchpad, None, None)
         } else if let Some(fields) = self.current_tempfiles_fields().filter(|fields| fields.valid) {
             (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.tempfiles_focused_field, PropertyKind::Tempfiles, None, None)
         } else if let Some(fields) = self.current_pinned_results_fields().filter(|fields| fields.valid) {
@@ -869,6 +882,10 @@ impl Editor {
                             .and_then(|token| self.weather_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
                                 && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::Scratchpad => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.scratchpad_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.mount.matches(source)
+                                && fields.all_inputs().as_slice() == transfer.inputs.as_slice()),
                         PropertyKind::Tempfiles => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.tempfiles_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
@@ -988,6 +1005,8 @@ impl Editor {
                 .map(|fields| fields.inputs.clone()),
             PropertyKind::Weather => self.weather_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
+            PropertyKind::Scratchpad => self.scratchpad_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.all_inputs().to_vec()),
             PropertyKind::Tempfiles => self.tempfiles_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.to_vec()),
             PropertyKind::PinnedResults => self.pinned_results_fields.as_ref().filter(|fields| Some(fields.token) == token)
@@ -1085,6 +1104,14 @@ impl Editor {
                 let inputs = fields.try_into()
                     .map_err(|_| "The prepared Weather fields changed.".to_owned())?;
                 self.install_weather_fields(token, inputs, true, window, cx);
+            }
+            PropertyKind::Scratchpad => {
+                let token = slot()?;
+                self.scratchpad_effective_mode(token)
+                    .ok_or_else(|| "The selected Scratchpad slot changed.".to_owned())?;
+                let inputs = fields.try_into()
+                    .map_err(|_| "The prepared Scratchpad fields changed.".to_owned())?;
+                self.install_scratchpad_fields(token, inputs, window, cx);
             }
             PropertyKind::Tempfiles => {
                 let token = slot()?;
@@ -1236,6 +1263,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.current_weather_fields().is_some()
+            || self.current_scratchpad_fields().is_some()
             || self.current_tempfiles_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()

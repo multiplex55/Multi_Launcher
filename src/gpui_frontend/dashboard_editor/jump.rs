@@ -5,8 +5,8 @@ use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 mod properties;
 pub(super) use properties::{
     NotesControl, PinnedControl, PinnedResultsBindings, PinnedResultsControl,
-    QueryListBindings, QueryListControl, QuickBindings, QuickControl, TempfilesControl, TodoBindings,
-    TodoControl,
+    QueryListBindings, QueryListControl, QuickBindings, QuickControl,
+    ScratchpadControl, TempfilesControl, TodoBindings, TodoControl,
 };
 mod slots;
 mod status;
@@ -196,10 +196,12 @@ impl Scope {
                 || editor.recent_notes_composing(cx)
                 || editor.weather_composing(cx)
                 || editor.tempfiles_composing(cx)
+                || editor.scratchpad_composing(cx)
                 || editor.pinned_results_composing(cx)
                 || editor.query_list_composing(cx)
                 || editor.calendar_composing(cx)
                 || editor.tempfiles_drag_active()
+                || editor.scratchpad_drag_active()
                 || editor.pinned_results_drag_active()
                 || editor.query_list_drag_active()
                 || editor.quick_tools_drag_active()

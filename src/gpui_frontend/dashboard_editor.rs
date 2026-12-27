@@ -362,12 +362,14 @@ pub(super) struct Editor {
     recent_notes_transfer_id: u64,
     recent_notes_focused_field: Option<usize>,
     weather_focused_field: Option<usize>,
+    scratchpad_focused_field: Option<usize>,
     tempfiles_focused_field: Option<usize>,
     pinned_results_focused_field: Option<usize>,
     query_list_focused_field: Option<usize>,
     calendar_focused_field: Option<usize>,
     recent_notes_pointer_focus: Option<Option<usize>>,
     weather_pointer_focus: Option<Option<usize>>,
+    scratchpad_pointer_focus: Option<Option<usize>>,
     tempfiles_pointer_focus: Option<Option<usize>>,
     pinned_results_pointer_focus: Option<Option<usize>>,
     query_list_pointer_focus: Option<Option<usize>>,
@@ -476,12 +478,14 @@ impl Editor {
             recent_notes_transfer_id: 0,
             recent_notes_focused_field: None,
             weather_focused_field: None,
+            scratchpad_focused_field: None,
             tempfiles_focused_field: None,
             pinned_results_focused_field: None,
             query_list_focused_field: None,
             calendar_focused_field: None,
             recent_notes_pointer_focus: None,
             weather_pointer_focus: None,
+            scratchpad_pointer_focus: None,
             tempfiles_pointer_focus: None,
             pinned_results_pointer_focus: None,
             query_list_pointer_focus: None,
@@ -569,7 +573,7 @@ impl Editor {
     }
     fn pending_fields(&self, cx: &App) -> bool {
         self.calendar_pending(cx) || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
-            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.tempfiles_pending(cx) || self.pinned_results_pending(cx) || self.query_list_pending(cx)
+            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.scratchpad_pending(cx) || self.tempfiles_pending(cx) || self.pinned_results_pending(cx) || self.query_list_pending(cx)
             || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
@@ -709,6 +713,8 @@ impl Editor {
             previous_notes_focus.unwrap_or_else(|| self.focused_recent_notes_field(window, cx));
         self.weather_focused_field = self.weather_pointer_focus.take()
             .unwrap_or_else(|| self.focused_weather_field(window, cx));
+        self.scratchpad_focused_field = self.scratchpad_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_scratchpad_field(window, cx));
         self.tempfiles_focused_field = self.tempfiles_pointer_focus.take()
             .unwrap_or_else(|| self.focused_tempfiles_field(window, cx));
         self.pinned_results_focused_field = self.pinned_results_pointer_focus.take()
@@ -956,6 +962,7 @@ impl Editor {
         let timers = self.timers_count_receipt(cx);
         let notes = self.recent_notes_receipt(cx);
         let weather = self.weather_receipt(cx);
+        let scratchpad = self.scratchpad_receipt(cx);
         let tempfiles = self.tempfiles_receipt(cx);
         let pinned_results = self.pinned_results_receipt(cx);
         let query_list = self.query_list_receipt(cx);
@@ -975,6 +982,7 @@ impl Editor {
             let timers = timers.clone();
             let notes = notes.clone();
             let weather = weather.clone();
+            let scratchpad = scratchpad.clone();
             let tempfiles = tempfiles.clone();
             let pinned_results = pinned_results.clone();
             let query_list = query_list.clone();
@@ -1001,6 +1009,7 @@ impl Editor {
                             || view.calendar_receipt(cx) != calendar
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
+                            || view.scratchpad_receipt(cx) != scratchpad
                             || view.tempfiles_receipt(cx) != tempfiles
                             || view.pinned_results_receipt(cx) != pinned_results
                             || view.query_list_receipt(cx) != query_list
@@ -1293,6 +1302,7 @@ impl Editor {
         let timers = self.timers_count_receipt(cx);
         let notes = self.recent_notes_receipt(cx);
         let weather = self.weather_receipt(cx);
+        let scratchpad = self.scratchpad_receipt(cx);
         let tempfiles = self.tempfiles_receipt(cx);
         let pinned_results = self.pinned_results_receipt(cx);
         let query_list = self.query_list_receipt(cx);
@@ -1312,6 +1322,7 @@ impl Editor {
             let timers = timers.clone();
             let notes = notes.clone();
             let weather = weather.clone();
+            let scratchpad = scratchpad.clone();
             let tempfiles = tempfiles.clone();
             let pinned_results = pinned_results.clone();
             let query_list = query_list.clone();
@@ -1336,6 +1347,7 @@ impl Editor {
                             || view.calendar_receipt(cx) != calendar
                             || view.recent_notes_receipt(cx) != notes
                             || view.weather_receipt(cx) != weather
+                            || view.scratchpad_receipt(cx) != scratchpad
                             || view.tempfiles_receipt(cx) != tempfiles
                             || view.pinned_results_receipt(cx) != pinned_results
                             || view.query_list_receipt(cx) != query_list
@@ -1767,6 +1779,7 @@ impl Editor {
                 self.plugin_home_fields = None;
                 self.recent_notes_focused_field = None;
                 self.weather_focused_field = None;
+                self.scratchpad_focused_field = None;
                 self.tempfiles_focused_field = None;
                 self.pinned_results_focused_field = None;
                 self.query_list_focused_field = None;
@@ -2290,6 +2303,7 @@ impl Editor {
                 if event.button == MouseButton::Left {
                     view.recent_notes_pointer_focus = Some(view.focused_recent_notes_field(window, cx));
                     view.weather_pointer_focus = Some(view.focused_weather_field(window, cx));
+                    view.scratchpad_pointer_focus = Some(view.focused_scratchpad_field(window, cx));
                     view.tempfiles_pointer_focus = Some(view.focused_tempfiles_field(window, cx));
                     view.pinned_results_pointer_focus = Some(view.focused_pinned_results_field(window, cx));
                     view.query_list_pointer_focus = Some(view.focused_query_list_field(window, cx));
@@ -2312,6 +2326,7 @@ impl Editor {
                         .filter(|_| matches!(event, ClickEvent::Mouse(_)));
                     if !matches!(event, ClickEvent::Mouse(_)) {
                         view.weather_pointer_focus = None;
+                        view.scratchpad_pointer_focus = None;
                         view.tempfiles_pointer_focus = None;
                         view.pinned_results_pointer_focus = None;
                         view.query_list_pointer_focus = None;
@@ -2563,7 +2578,9 @@ impl Render for Editor {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .gap(px(6.0))
-            .px(px(EDITOR_BODY_PADDING)).pt(px(4.0)).pb_2();
+            .px(px(EDITOR_BODY_PADDING)).pt(px(4.0))
+            .when(self.popout, |panel| panel.pb(px(4.0)))
+            .when(!self.popout, |panel| panel.pb_2());
         if let Some(snapshot) = self.draft.as_ref().and_then(|draft| {
             draft.try_lock().ok().map(|draft| PaintedDraft {
                 grid: draft.grid().clone(),
@@ -2666,12 +2683,6 @@ impl Render for Editor {
             .child(panel.vertical_scrollbar(&self.body_scroll))
             .children(self.jump.publish(cx))
             .children(self.toolbar_jump_status(cx))
-            .children(self.popout.then(|| {
-                div().flex().flex_shrink_0().p_2()
-                    .child(Button::new("dashboard-editor-close").small().label("Cancel / Close")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))))
-            }))
     }
 }
 

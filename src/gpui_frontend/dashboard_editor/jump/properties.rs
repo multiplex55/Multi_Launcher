@@ -8,6 +8,7 @@ mod pinned;
 mod quick_tools;
 mod recent_notes;
 mod tempfiles;
+mod scratchpad;
 mod pinned_results;
 mod query_list;
 pub(in crate::gpui_frontend::dashboard_editor) use query_list::{QueryListBindings, QueryListControl};
@@ -17,6 +18,7 @@ pub(in crate::gpui_frontend::dashboard_editor) use pinned::PinnedControl;
 pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, QuickControl};
 pub(in crate::gpui_frontend::dashboard_editor) use recent_notes::NotesControl;
 pub(in crate::gpui_frontend::dashboard_editor) use tempfiles::TempfilesControl;
+pub(in crate::gpui_frontend::dashboard_editor) use scratchpad::ScratchpadControl;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned_results::{PinnedResultsBindings, PinnedResultsControl};
 pub(in crate::gpui_frontend::dashboard_editor) use todo::{TodoBindings, TodoControl};
 
@@ -373,6 +375,7 @@ pub(super) struct PropertyTargets {
     calendar: Option<([EntityId; 3], RowTargets<CalendarControl>)>,
     notes: Option<recent_notes::Targets>,
     tempfiles: Option<tempfiles::Targets>,
+    scratchpad: Option<scratchpad::Targets>,
     pinned_results: Option<pinned_results::Targets>,
     query_list: Option<query_list::Targets>,
     weather: Option<weather::Targets>,
@@ -394,6 +397,7 @@ impl PropertyTargets {
         let calendar = editor.calendar_targets(&owner, cx);
         let notes = recent_notes::Targets::new(editor, &owner, cx);
         let tempfiles = tempfiles::Targets::new(editor, &owner, cx);
+        let scratchpad = scratchpad::Targets::new(editor, &owner, cx);
         let pinned_results = pinned_results::Targets::new(editor, &owner, cx);
         let query_list = query_list::Targets::new(editor, &owner, cx);
         let weather = weather::Targets::new(editor, &owner, cx);
@@ -418,6 +422,7 @@ impl PropertyTargets {
             calendar,
             notes,
             tempfiles,
+            scratchpad,
             pinned_results,
             query_list,
             weather,
@@ -436,6 +441,7 @@ impl PropertyTargets {
             || self.calendar.is_some()
             || self.notes.is_some()
             || self.tempfiles.is_some()
+            || self.scratchpad.is_some()
             || self.pinned_results.is_some()
             || self.query_list.is_some()
             || self.weather.is_some()
@@ -478,6 +484,7 @@ impl PropertyTargets {
                         .as_ref()
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
+                .or_else(|| self.scratchpad.as_ref()?.controls.resolve(core, frame, id))
                 .or_else(|| {
                     self.pinned_results
                         .as_ref()
@@ -533,6 +540,10 @@ impl PropertyTargets {
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
             || self
+                .scratchpad
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
                 .pinned_results
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
@@ -563,6 +574,7 @@ impl Editor {
             && self.todo_targets_current()
             && self.notes_targets_current()
             && self.tempfiles_targets_current()
+            && self.scratchpad_targets_current()
             && self.pinned_results_targets_current(cx)
             && self.query_list_targets_current()
             && self.weather_targets_current(cx)
@@ -835,6 +847,10 @@ impl ToolbarJump {
             && let Some(tempfiles) = &targets.tempfiles
         {
             order = tempfiles.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(scratchpad) = &targets.scratchpad
+        {
+            order = scratchpad.controls.reset_order;
         } else if property == Property::Reset
             && let Some(pinned_results) = &targets.pinned_results
         {
@@ -1355,6 +1371,7 @@ mod tests {
             "calendar",
             "recent_notes",
             "tempfiles",
+            "scratchpad",
             "pinned_query_results",
             "query_list",
             "weather_site",

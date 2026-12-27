@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` at verified GitLab parent `ca42e91ab`. G23 Scratchpad Jump and Query List hint placement passed 45/45 focused tests and paired Windows replay. Scratchpad edit, timestamp and Refresh matched stock. Query List hints moved beside their targets. Clipping and overlap remain. Next verify Scratchpad Properties and recovery. [Evidence](VALIDATION_LOG.md#g23-scratchpad-jump-and-query-list-hints)
+Branch `feat/gpui-ui-parity` after `70b9e26d5`. G23 Scratchpad Properties and recovery passed 103/103 before the presentation-only corrections. Final Windows replay matched stock Properties hints in Throttled and Manual without corrective scrolling. GPUI verified successful Retry and discard review. Copy, IME and visual acceptance remain open. Next replay Active Timers Jump Pause and Cancel in both frontends. [Evidence](VALIDATION_LOG.md#g23-scratchpad-properties-and-recovery-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Scratchpad and Query List replay launchers exited. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Scratchpad Properties replay launchers exited. The log sweep was clean. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

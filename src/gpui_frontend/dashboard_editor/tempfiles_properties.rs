@@ -529,8 +529,41 @@ impl<T: PartialEq> ControlReceipt<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DragScale {
+    Count,
+    Seconds,
+    Debounce,
+}
+
+impl From<Number> for DragScale {
+    fn from(number: Number) -> Self {
+        match number {
+            Number::Limit => Self::Count,
+            Number::Interval | Number::Throttle => Self::Seconds,
+        }
+    }
+}
+
+impl DragScale {
+    fn parameters(self, limit_max: f64) -> (f64, Precision, std::ops::RangeInclusive<f64>) {
+        match self {
+            Self::Count => (1., Precision::Whole, 1. ..=limit_max),
+            Self::Seconds => (0.5, Precision::Fractional, 1. ..=300.),
+            Self::Debounce => (0.1, Precision::Fractional, 0.1..=5.),
+        }
+    }
+
+    fn text(self, value: f64) -> String {
+        match self {
+            Self::Count => Number::Limit.text(value),
+            Self::Seconds | Self::Debounce => Number::Interval.text(value),
+        }
+    }
+}
+
 pub(super) fn refresh_number_capture(
-    number: Number,
+    number: impl Into<DragScale>,
     input: Entity<InputState>,
     drag: Rc<RefCell<Option<ActiveDrag>>>,
     value: f64,
@@ -541,6 +574,7 @@ pub(super) fn refresh_number_capture(
     update: impl Fn(&mut Editor, f64, &mut Context<Editor>) -> Option<f64> + 'static,
     cx: &Context<Editor>,
 ) -> AnyElement {
+    let number = number.into();
     let weak = cx.weak_entity();
     let (press, motion, release) = (
         (weak.clone(), current.clone(), drag.clone(), input.clone()),
@@ -558,17 +592,12 @@ pub(super) fn refresh_number_capture(
             {
                 return;
             }
+            let (speed, precision, limits) = number.parameters(limit_max);
             *drag.borrow_mut() = Some(ActiveDrag {
                 gesture: NumberDrag::new(
                     event.position,
                     value,
-                    if number == Number::Limit { 1. } else { 0.5 },
-                    if number == Number::Limit {
-                        Precision::Whole
-                    } else {
-                        Precision::Fractional
-                    },
-                    1. ..=if number == Number::Limit { limit_max } else { 300. },
+                    speed, precision, limits,
                 ),
                 revision,
                 accepted: value,
@@ -705,6 +734,24 @@ fn numeric_row(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_capture_preserves_counts_seconds_and_debounce_scales() {
+        use super::{DragScale, Number, Precision};
+        for limit in [20., 50.] {
+            let scale = DragScale::from(Number::Limit);
+            assert!(matches!(scale.parameters(limit), (1., Precision::Whole, range) if range == (1. ..=limit)));
+            assert_eq!(scale.text(3.), "3");
+        }
+        for number in [Number::Interval, Number::Throttle] {
+            let scale = DragScale::from(number);
+            assert!(matches!(scale.parameters(50.), (0.5, Precision::Fractional, range) if range == (1. ..=300.)));
+            assert_eq!(scale.text(2.5), "2.5");
+        }
+        let scale = DragScale::Debounce;
+        assert!(matches!(scale.parameters(50.), (0.1, Precision::Fractional, range) if range == (0.1..=5.)));
+        assert_eq!(scale.text(f64::from(0.6_f32)), "0.6");
+    }
+
     use super::{
         ControlReceipt, EntityId, Number, RefreshMode, TempfilesConfig, TempfilesProperty, edit,
     };

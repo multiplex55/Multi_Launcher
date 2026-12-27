@@ -17,3 +17,7 @@ Scratchpad uses retained text drafts, exact storage-path and file-baseline CAS a
 ## Paired Jump baseline
 
 Stock exposes Copy, Refresh, Append timestamp and the Scratchpad text in Jump order. The baseline verified stock text editing at the caret and timestamp append after fresh Return. GPUI pointer edits and timestamp append persisted. The corrected candidate matched the stock title, action order and A–F hints. Typed text and timestamp persisted at the caret. Refresh after a fresh Return loaded an external fixture edit. IME, recovery and label-edge overlap remain open. [Corrected replay](../VALIDATION_LOG.md#g23-scratchpad-jump-and-query-list-hints) [Evidence](../VALIDATION_LOG.md#g23-scratchpad-jump-windows-baseline)
+
+## Properties and recovery baseline
+
+Both frontends retained staged fractional Properties through Dock, saved only after Dashboard Save, and reopened with the neighboring Timers count unchanged. GPUI retained draft and disk versions on conflict. Editing disarmed discard confirmation, and fresh confirmation reloaded the external version. Stock Properties exposes a checked Jump menu for Refresh mode. Corrected GPUI replay verified typed values, stock Throttled and Manual Jump order, and successful Retry after restoring baseline disk bytes. GPUI native close showed discard review while stock closed directly. Copy, IME and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g23-scratchpad-properties-and-recovery-baseline)

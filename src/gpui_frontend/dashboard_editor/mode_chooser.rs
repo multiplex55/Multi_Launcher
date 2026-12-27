@@ -64,6 +64,7 @@ enum Inputs {
     Calendar([Entity<InputState>; 3]),
     Notes([Entity<InputState>; 2]),
     Tempfiles([Entity<InputState>; 3]),
+    Scratchpad([Entity<InputState>; 3]),
     QueryList([Entity<InputState>; 4]),
 }
 
@@ -75,6 +76,11 @@ impl Inputs {
             Self::Notes(_) => MODES.map(|(_, label, id)| (label, id)),
             Self::Calendar(_) => CALENDAR_MODES.map(|(_, label, id)| (label, id)),
             Self::Tempfiles(_) => REFRESH_MODES.map(|(_, label, id, _)| (label, id)),
+            Self::Scratchpad(_) => [
+                ("Auto", "scratchpad/refresh-mode-option/auto"),
+                ("Manual", "scratchpad/refresh-mode-option/manual"),
+                ("Throttled", "scratchpad/refresh-mode-option/throttled"),
+            ],
             Self::QueryList(_) => REFRESH_MODES.map(|(_, label, _, id)| (label, id)),
         }
     }
@@ -84,6 +90,7 @@ impl Inputs {
             Self::Notes(_) => editor.recent_notes_pending(cx),
             Self::Calendar(_) => editor.calendar_pending(cx),
             Self::Tempfiles(_) => editor.tempfiles_pending(cx),
+            Self::Scratchpad(_) => editor.scratchpad_pending(cx),
             Self::QueryList(_) => editor.query_list_pending(cx),
         }
     }
@@ -92,7 +99,7 @@ impl Inputs {
         match self {
             Self::Notes(_) => "Open mode",
             Self::Calendar(_) => "Calendar mode",
-            Self::Tempfiles(_) | Self::QueryList(_) => "Refresh mode",
+            Self::Tempfiles(_) | Self::Scratchpad(_) | Self::QueryList(_) => "Refresh mode",
         }
     }
 }
@@ -148,6 +155,17 @@ impl Receipt {
                     }) && !editor.tempfiles_composing(cx)
                         && !editor.tempfiles_drag_active()
                         && editor.tempfiles_config(self.token).is_some()
+                }
+                Inputs::Scratchpad(inputs) => {
+                    editor.current_scratchpad_fields().is_some_and(|fields| {
+                        fields.token == self.token
+                            && fields.mount.matches(&self.mount)
+                            && &fields.inputs == inputs
+                            && fields.mode_focus == self.trigger
+                            && fields.mode_popup == self.popup
+                    }) && !editor.scratchpad_composing(cx)
+                        && !editor.scratchpad_drag_active()
+                        && matches!(editor.scratchpad_config(self.token), Some(Ok(_)))
                 }
                 Inputs::QueryList(inputs) => {
                     editor.current_query_list_fields().is_some_and(|fields| {
@@ -301,6 +319,12 @@ impl Editor {
                     && (receipt.revision == self.revision
                         || fields.settled == Some((receipt.revision, self.revision)))
             }),
+            Inputs::Scratchpad(inputs) => self.current_scratchpad_fields().is_some_and(|fields| {
+                fields.mount.matches(&receipt.mount)
+                    && &fields.inputs == inputs
+                    && (receipt.revision == self.revision
+                        || fields.settled == Some((receipt.revision, self.revision)))
+            }),
             Inputs::QueryList(inputs) => self.current_query_list_fields().is_some_and(|fields| {
                 fields.mount.matches(&receipt.mount)
                     && query_list_properties::same_fields(
@@ -339,6 +363,7 @@ impl Editor {
             Inputs::Calendar(_) => !self.calendar_pending(cx) || self.settle_calendar_fields(window, cx),
             Inputs::Notes(_) => self.settle_recent_notes_fields(window, cx),
             Inputs::Tempfiles(_) => self.settle_tempfiles_fields(window, cx),
+            Inputs::Scratchpad(_) => self.settle_scratchpad_fields(window, cx),
             Inputs::QueryList(_) => self.settle_query_list_fields(window, cx),
         };
         if !settled {
@@ -444,6 +469,30 @@ impl Editor {
         self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
     }
 
+    pub(super) fn scratchpad_mode_menu(
+        &self,
+        fields: &scratchpad_properties::Fields,
+        mode: RefreshMode,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = Receipt {
+            token: fields.token,
+            mount: fields.mount.clone(),
+            revision: self.revision,
+            inputs: Inputs::Scratchpad(fields.inputs.clone()),
+            trigger: fields.mode_focus.clone(),
+            popup: fields.mode_popup.clone(),
+        };
+        let Some(index) = REFRESH_MODES
+            .iter()
+            .position(|(value, _, _, _)| *value == mode)
+        else {
+            return Empty.into_any_element();
+        };
+        self.mode_menu(receipt, fields.mode_above.clone(), index, disabled, cx)
+    }
+
     pub(super) fn query_list_mode_menu(
         &self,
         fields: &query_list_properties::Fields,
@@ -480,6 +529,7 @@ impl Editor {
             Inputs::Calendar(_) => ("dashboard-calendar-mode", 100.),
             Inputs::Notes(_) => ("dashboard-recent-notes-mode", 190.),
             Inputs::Tempfiles(_) => ("dashboard-tempfiles-mode", 100.),
+            Inputs::Scratchpad(_) => ("dashboard-scratchpad-mode", 100.),
             Inputs::QueryList(_) => ("query-list-mode", 120.),
         };
         let menu = self.mode_chooser.as_ref().filter(|menu| {
@@ -617,6 +667,12 @@ impl Editor {
                         .and_then(Result::ok)
                         .is_some_and(|config| config.open_mode == MODES[index].0)
             }
+            Inputs::Scratchpad(_) => {
+                let Some(&(requested, _, _, _)) = REFRESH_MODES.get(index) else {
+                    return;
+                };
+                self.apply_scratchpad_mode(receipt.token, requested, cx)
+            }
             Inputs::Tempfiles(_) | Inputs::QueryList(_) => {
                 let Some(&(requested, _, _, _)) = REFRESH_MODES.get(index) else {
                     return;
@@ -628,7 +684,7 @@ impl Editor {
                     Inputs::QueryList(_) => view
                         .query_list_config(receipt.token)
                         .map(|cfg| cfg.refresh_mode),
-                    Inputs::Notes(_) | Inputs::Calendar(_) => None,
+                    Inputs::Notes(_) | Inputs::Calendar(_) | Inputs::Scratchpad(_) => None,
                 };
                 let Some(before) = mode(self) else {
                     return;
@@ -638,7 +694,7 @@ impl Editor {
                         self.apply_tempfiles_fields(Some(requested), window, cx)
                     }
                     Inputs::QueryList(_) => self.apply_query_list_mode(requested, window, cx),
-                    Inputs::Notes(_) | Inputs::Calendar(_) => false,
+                    Inputs::Notes(_) | Inputs::Calendar(_) | Inputs::Scratchpad(_) => false,
                 };
                 applied
                     && mode(self).is_some_and(|after| {
@@ -784,7 +840,7 @@ impl Editor {
             }))
             .w(px(match &menu.receipt.inputs {
                 Inputs::Notes(_) => 200.,
-                Inputs::Tempfiles(_) | Inputs::QueryList(_) | Inputs::Calendar(_) => 136.,
+                Inputs::Tempfiles(_) | Inputs::QueryList(_) | Inputs::Scratchpad(_) | Inputs::Calendar(_) => 136.,
             }))
             .p(px(4.))
             .rounded(px(5.))

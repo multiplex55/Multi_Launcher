@@ -7448,3 +7448,33 @@ Run `28add3b1-be25-4e7d-ae15-32c5ea487439` passed 45/45 with 2830 skipped and ex
 Fresh profiles under `target/gpui-jump-scratch-ca42e91ab/{egui,gpui}` used the same layout as the baseline. GPUI PID 59092 and stock PID 59208 matched A–F, the heading and Refresh placement. E then End and typing beta edited the text. D then Return appended a timestamp at the caret. Both edits persisted without hint text. After an external edit to the disposable fixture containing Café, C alone kept the current draft and Return loaded the new content in both. Clipboard use was avoided. Scratchpad badges still covered some label edges. IME and recovery remain open.
 
 On the same build, paired 2×2 Query List profiles under `target/gpui-badges-ca42e91ab/{egui,gpui}` used GPUI PID 4212 and stock PID 51208. After Manual Refresh, A–I matched and the hints appeared to the right of their targets. Clicking F's badge in GPUI produced no action. Shift+Space, F and fresh Return launched `cal find MuxUnknown`, with one “Found 1 events” toast in each frontend. Descriptions were partly obscured in both, with a larger GPUI badge and additional GPUI path clipping. All owned launchers exited and both disposable toast logs were removed.
+
+## G23 Scratchpad Properties and recovery baseline
+
+At `70b9e26d5`, the baseline reused stable executable `B6EA18EDAD3884D9CF8DF6BA18AF9986EB48689D963673A8F472EC550C7CB614` with paired disposable profiles under `target/gpui-scratch-recovery-70b9e26d5/{egui,gpui}`. Initial layout and settings matched the preceding Scratchpad replay.
+
+In GPUI PID 39348, Manual Refresh loaded Café refreshed. After an external write of External version to the disposable JSON file, editing the draft and waiting through the 0.5-second debounce showed a file conflict and retained both versions. Discard draft armed Confirm discard. Editing the draft again disarmed it. Retry retained both the external bytes and the draft. A fresh discard and confirmation loaded External version. Copy, IME and successful Retry were unverified.
+
+GPUI PID 39348 and stock PID 59000 opened Settings → Customize Dashboard, selected Scratchpad and popped out to 982 × 752. GPUI used full-width steppers and a cycling mode control. Stock used compact decimal inputs and a dropdown. Both staged Throttled, interval 30.5, minimum 5.5 and debounce 0.6, with stock emitting single-precision decimal representation. Dock kept those edits and disk remained unchanged until explicit Dashboard Save. Reopening showed the same values and `fixture-scratch.json`. The neighboring Timers count stayed 2.
+
+Stock PID 58408 scrolled to the bottom of Throttled Properties. Shift+Space showed A Dock, B Interval, C Mode, D Minimum, E Preview, F Debounce, G Snap, H Path and ZR Reset. C focused Mode and Return opened Auto A, Manual B and Throttled C. B focused Manual and another Return changed the mode. Escape dismissed the menu. In Manual, F then Up changed debounce from 0.6 to 0.7. Alt+F4 closed the editor and then the launcher. The unsaved changes did not reach disk. All owned launchers exited and the stock Dashboard save toast log was removed. Corrected GPUI Properties Jump and broader recovery acceptance remain open.
+
+### Scratchpad Properties candidate before footer correction
+
+Narrowed the Scratchpad test imports to resolve macro recursion. Independent review cleared the candidate.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::dashboard_editor) | test(gpui_frontend::jump_mode) | test(gpui_frontend::scoped_jump)'`
+
+Run `aeca581e-0c62-4b3c-a9ff-a05029ba4a95` passed 103/103 with 2779 skipped and exit 0. Build 4m 26s with 21 warnings, tests 7.076s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 4m 09s with 29 warnings. Stable SHA-256 `F006B3B4F5C39DB9AA15B6817FBE0749EF519C2D6D9EAEB92BEA22DE41E8F501`.
+
+GPUI PID 54388 used `target/gpui-properties-70b9e26d5/gpui` with the same initial fixture. After a file conflict, restoring the exact baseline bytes let Retry save Café refreshed draft retry and clear recovery. The compact dropdown and typed 30.5, 5.5 and 0.6 survived Dock without a final Return. The disk stayed unchanged until explicit Save. Close and reopen confirmed the values and the unchanged neighboring Timers count.
+
+In Throttled mode, Shift+Space matched stock A–H and ZR. C then Return opened the chooser. Shift+Space, B, Return and Escape matched stock. The Manual footer clipped the Grid rows and columns controls, yielding D for Debounce instead of F. D then Up increased 0.6 to 0.7. Alt+F4 opened discard review, and confirmation retained the saved state. The launcher exited without development logs. The GPUI popup was wider, numeric inputs measured about 62 px versus 40 px stock, and inset badges overlaid labels. The duplicate Cancel and Close footer controls have been removed. Rebuild and replay of that correction remain open.
+
+### Final Scratchpad Properties presentation replay
+
+The same stable build command exited 0 in 1m 36s with 29 warnings for the footer-only correction. SHA-256 `77E5E6AA08F6ACE3CCABC1378EBAFA785548C48CC8B9918734D40116763C61B0`. GPUI PID 58152 used `target/gpui-viewport-70b9e26d5/gpui`. Removing duplicate Cancel and Close recovered 40 px. At the bottom of Manual Properties the visible grid still lacked room for its hints. Scrolling up restored F for Debounce.
+
+The final correction uses symmetric 4 px popup vertical padding, preserving existing badge fit and attached behavior. The stable rebuild exited 0 in 1m 49s with 29 warnings, SHA-256 `CF0CDBD02558922D78F1A54E542926BBB33B5742C8125D45D2030A14C3B2DDEE`. GPUI PID 31532 used `target/gpui-inset-70b9e26d5/gpui`. Both profiles started with Throttled layout SHA-256 `A6923570BCBB01AD3932E8C7413F6105429C49A2E8FAF08902BED978AC8D9F37` and settings SHA-256 `EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35`. Computer Use identified `process:D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe`.
+
+At the bottom, Throttled A–H and ZR matched stock. C then Return opened the menu. Shift+Space, B, Return and Escape selected Manual and dismissed the menu. Shift+Space then showed the stock Manual A–H and ZS without corrective scrolling. F then Up changed debounce from 0.6 to 0.7. Native Alt+F4 displayed discard review. Cancel retained edits, and a second Alt+F4 followed by OK closed the editor without changing the disk hash. Stock closed without review. All owned processes exited and the log sweep was clean. No automated rerun followed the presentation-only corrections. Copy, IME and full visual acceptance remain open.
