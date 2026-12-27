@@ -67,3 +67,7 @@ Both placements show one of the eleven stock sections through a single selector.
 The stock capture choices, scalar position, exact ranges, local Copy controls and disclosures now have paired default and compact Windows evidence. The retained capture choice survives navigation and rehosting. Native clipboard effects and remaining preview and Jump details are open. [Evidence](../evidence/visual/regex-tester/README.md#paired-selected-match-details)
 
 Oversized drafts retain their content across history, presets and rehost, with bounded previews and checked clearing. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)
+
+## Test Text highlights and match reveal
+
+Paired Windows replay verified Unicode match highlighting and reveal to distant results. Corrected GPUI replay showed zero-width line markers, navigation wrap, Dock and Pop Out retention, invalid-pattern clearing and Undo. Revealing another match left Test Text typing at the prior caret. UI Automation reported Pattern focus. Full Jump and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-tester-highlights-and-match-reveal)

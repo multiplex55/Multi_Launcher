@@ -9,6 +9,7 @@ use multi_launcher::regex_tester::{
 use std::time::Instant;
 
 mod diagnostic;
+mod highlighting;
 mod information;
 pub(super) use information::Section;
 pub(super) mod floating;
@@ -520,6 +521,7 @@ pub(super) struct RegexMount {
     pub(super) native: Option<NativeWindow>,
     pub(super) pattern: Entity<InputState>,
     pub(super) text: Entity<TextareaState>,
+    highlights: highlighting::Highlights,
     pub(super) replacement: Entity<TextareaState>,
     pub(super) preset_name: Entity<InputState>,
     pub(super) jump: super::regex_jump::RegexJump,
@@ -851,6 +853,7 @@ impl RegexMount {
             native,
             pattern,
             text,
+            highlights: Default::default(),
             replacement,
             preset_name,
             jump,
@@ -1359,6 +1362,7 @@ impl RegexWorkspace {
         let Some(index) = super::regex_jump::exact_match_index(&self.session, revision, id) else { return false; };
         self.selection_changed();
         self.session.select_match(index);
+        self.reveal_selected_text(cx);
         cx.notify(); true
     }
     fn navigate(&mut self, backwards: bool, cx: &mut Context<Self>) {
@@ -1372,6 +1376,7 @@ impl RegexWorkspace {
         } else {
             self.session.next_match()
         } {
+            self.reveal_selected_text(cx);
             if let Some(index) = self.session.selected_index() {
                 self.scroll
                     .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
@@ -1382,6 +1387,7 @@ impl RegexWorkspace {
 }
 impl Render for RegexWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_highlights(cx);
         if self.popout {
             self.render_body(window, cx)
         } else {
@@ -1635,10 +1641,11 @@ impl RegexWorkspace {
                 |element| {
                     element.child(
                         self.mount.jump.wrap(
-                            Textarea::new(&self.text)
+                            div().relative().size_full().child(Textarea::new(&self.text)
                                 .readonly(self.rehosting || self.admission.is_fenced())
                                 .h_full()
-                                .aria_label("Test Text"),
+                                .aria_label("Test Text"))
+                                .children(self.mount.highlights.overlay(&self.text)),
                             super::regex_jump::Role::Text,
                             jump_draft.clone(),
                             cx,
