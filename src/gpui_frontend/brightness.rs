@@ -1655,8 +1655,11 @@ impl RootWindow {
         let Some(mount) = view.read(cx).mount() else {
             return;
         };
-        self.floating_workspace
-            .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace
+                .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+            self.seed_attached_utility_size(KEY, cx);
+        }
         self.floating_workspace.raise(KEY);
         if fresh {
             self.ensure_brightness_driver(cx);

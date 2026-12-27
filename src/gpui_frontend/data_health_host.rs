@@ -954,6 +954,7 @@ impl RootWindow {
         view.report.section = Section::Health;
         if opening {
             view.report.open();
+            self.seed_attached_utility_size(KEY, cx);
             self.ensure_data_health_driver(cx);
         }
         cx.notify();

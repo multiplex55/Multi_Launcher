@@ -55,16 +55,17 @@ impl Host {
         }
     }
     pub(super) fn preferred_size(&self, cx: &App) -> PreferredWindowSize {
-        let rows = self
-            .view
-            .as_ref()
-            .map_or(0, |view| view.read(cx).count.min(18));
-        PreferredWindowSize {
-            width: 340.,
-            height: 127. + rows as f32 * 22.,
-        }
+        factory_size(self.view.as_ref().map_or(0, |view| view.read(cx).count))
     }
 }
+
+pub(super) fn factory_size(count: usize) -> PreferredWindowSize {
+    PreferredWindowSize {
+        width: 340.,
+        height: 127. + count.min(18) as f32 * 22.,
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
         self.retire();
@@ -381,8 +382,11 @@ impl RootWindow {
         let Some(mount) = view.read(cx).mount() else {
             return;
         };
-        self.floating_workspace
-            .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace
+                .mount_at_initial_position(KEY, mount, Some((16., 16.)));
+            self.seed_attached_utility_size(KEY, cx);
+        }
         self.floating_workspace.raise(KEY);
         if count > 0 {
             self.ensure_cpu_list_driver(cx);

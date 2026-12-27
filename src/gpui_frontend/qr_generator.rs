@@ -31,10 +31,22 @@ pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 420.0,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 1920.0,
-    height: 1600.0,
+    width: multi_launcher::settings::utility_dialog_sizes::MAX_DIMENSION,
+    height: multi_launcher::settings::utility_dialog_sizes::MAX_DIMENSION,
 };
 pub(super) const FLOATING_KEY: FloatingWindowKey = FloatingWindowKey::QrGenerator;
+pub(super) const INITIAL_POSITION: (f32, f32) = (16., 16.);
+
+pub(super) fn fit_frame(requested: floating_workspace::FloatingRect, client: AppliedWindowSize) -> FittedFloatingRect {
+    FittedFloatingRect::fit_capped(requested, frame_maximum(client), client)
+}
+
+pub(super) fn frame_maximum(client: AppliedWindowSize) -> AppliedWindowSize {
+    AppliedWindowSize {
+        width: (client.width - 24.).max(1.),
+        height: (client.height - 48.).max(1.),
+    }
+}
 
 const TEXT_ROWS: usize = 5;
 const PREVIEW_MAX_SIDE: f32 = 400.0;
@@ -838,6 +850,7 @@ pub(super) fn render_frame(
     key: FloatingWindowKey,
     mount: MountIdentity,
     fitted: FittedFloatingRect,
+    workspace_origin: Point<Pixels>,
     movement: PointerCapturePayload,
     resize: PointerCapturePayload,
     focused: bool,
@@ -878,7 +891,7 @@ pub(super) fn render_frame(
         }))
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(floating_workspace::pointer_region(
-            title_drag, movement, fitted, cx,
+            title_drag, movement, fitted.drag_visible_size(), cx,
         ))
         .child(
             Button::new("qr-generator-frame-close")
@@ -939,7 +952,7 @@ pub(super) fn render_frame(
         floating_workspace::floating_frame(
             "qr-generator-frame".into(),
             TITLE,
-            fitted,
+            fitted.relative_to(workspace_origin),
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(palette.control_border),
             metrics.corner_radius,
@@ -1301,6 +1314,66 @@ mod tests {
             true,
             false,
         ));
+    }
+
+    #[test]
+    fn qr_paint_offsets_only_the_frame_and_keeps_the_resize_grip_reachable() {
+        use super::{AppliedWindowSize, DEFAULT_SIZE, FLOATING_KEY, INITIAL_POSITION, PreferredWindowSize, fit_frame};
+        use super::floating_workspace::{FloatingWorkspace, PointerKind};
+        let mut workspace = FloatingWorkspace::default();
+        let current = mount(8, 10);
+        let client = AppliedWindowSize { width: 1516., height: 937. };
+        let saved = PreferredWindowSize { width: 1600., height: 1000. };
+        workspace.mount_at_initial_position(FLOATING_KEY, current, Some(INITIAL_POSITION));
+        workspace.seed_preferred_size(FLOATING_KEY, saved);
+        let requested = workspace.fitted_rect(FLOATING_KEY, DEFAULT_SIZE, client).unwrap().requested;
+        let frame = fit_frame(requested, client);
+        let origin = gpui_kit::point(super::px(9.), super::px(137.));
+        let paint = frame.relative_to(origin);
+        assert_eq!(paint.requested, requested);
+        assert_eq!((paint.fitted.x, paint.fitted.y), (7., -121.));
+        assert_eq!((frame.fitted.x, frame.fitted.y), (16., 16.));
+        let right = paint.fitted.x + f32::from(origin.x) + paint.fitted.width;
+        let bottom = paint.fitted.y + f32::from(origin.y) + paint.fitted.height;
+        assert!(right <= client.width && bottom <= client.height);
+        let grip = workspace.reserve_capture(FLOATING_KEY, current, PointerKind::Resize).unwrap();
+        assert!(workspace.begin_capture(grip, right, bottom, frame));
+        assert_eq!(workspace.active_capture().unwrap().starting_size(), saved);
+    }
+
+    #[test]
+    fn qr_fit_caps_the_client_once_and_preserves_size_across_viewports_and_reopen() {
+        use super::{AppliedWindowSize, DEFAULT_SIZE, FLOATING_KEY, PreferredWindowSize, fit_frame};
+        use super::floating_workspace::{FloatingWorkspace, PointerKind};
+        let mut workspace = FloatingWorkspace::default();
+        let saved = PreferredWindowSize { width: 1050., height: 850. };
+        let first = mount(5, 6);
+        workspace.mount(FLOATING_KEY, first);
+        workspace.seed_preferred_size(FLOATING_KEY, saved);
+        let grip = workspace.reserve_capture(FLOATING_KEY, first, PointerKind::Resize).unwrap();
+        for (width, height, expected) in [
+            (960., 720., (936., 672.)),
+            (300., 360., (276., 312.)),
+            (20., 44., (1., 1.)),
+            (1516., 937., (1050., 850.)),
+        ] {
+            let client = AppliedWindowSize { width, height };
+            let frame = workspace.fitted_rect(FLOATING_KEY, DEFAULT_SIZE, client).unwrap();
+            let rect = fit_frame(frame.requested, client);
+            assert_eq!((rect.fitted.width, rect.fitted.height), expected);
+            assert_eq!((rect.requested.width, rect.requested.height), (saved.width, saved.height));
+            let drag = rect.drag_visible_size().requested;
+            assert_eq!((drag.width, drag.height), expected);
+        }
+        workspace.retire(FLOATING_KEY);
+        workspace.mount(FLOATING_KEY, mount(6, 7));
+        workspace.seed_preferred_size(FLOATING_KEY, saved);
+        let client = AppliedWindowSize { width: 1516., height: 937. };
+        let frame = workspace.fitted_rect(FLOATING_KEY, DEFAULT_SIZE, client).unwrap();
+        assert!(!workspace.begin_capture(grip, 0., 0., frame));
+        assert_eq!(workspace.preferred_size(FLOATING_KEY, DEFAULT_SIZE), saved);
+        assert!(workspace.reset_preferred_size(FLOATING_KEY));
+        assert_eq!(workspace.preferred_size(FLOATING_KEY, DEFAULT_SIZE), DEFAULT_SIZE);
     }
 
     #[test]

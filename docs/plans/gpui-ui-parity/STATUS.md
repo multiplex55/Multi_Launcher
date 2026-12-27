@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## System utility sizing and compact resize
+
+On `feat/gpui-ui-parity` after verified GitLab parent `3a6e70744`, Brightness, Volume, CPU Usage List, Data and Recovery and QR Generator use shared attached sizing. QR Generator and Note Graph keep their saved size through compact viewport fitting and resize within the visible cap. Focused verification passed 95/95 after the QR grip correction. Grouped Windows replay covered Hot Folder Manager, Notification Inbox and compact QR resizing. [Verification](VALIDATION_LOG.md#g06-system-utility-sizing-and-compact-resize)
+
+Continue Screen Recorder Setup Pop Out and Dock. Remaining grouped Windows scenarios, live resets, QR native Pop Out, full visual and formal acceptance remain open.
+
 ## Attached utility sizing and Macro Windows replay
 
 On `feat/gpui-ui-parity` after verified GitLab parent `aebd10d17`, ten attached utilities use shared size preferences and live reset handling. Focused verification passed 139/139 after review corrections. Continue attached sizing for Brightness, Volume, CPU Usage, Data and Recovery and QR Generator. Group the next stable build and Windows replay with those changes. [Verification](VALIDATION_LOG.md#g06-attached-utility-sizing)

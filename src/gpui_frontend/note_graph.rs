@@ -1342,14 +1342,13 @@ fn fit_graph_frame(
     body: AppliedWindowSize,
 ) -> floating_workspace::FittedFloatingRect {
     // Stock margins are relative to the full client. The body already excludes launcher chrome.
-    let capped = floating_workspace::FloatingRect {
-        width: requested.width.min((client.width - 48.).max(320.)),
-        height: requested.height.min((client.height - 96.).max(240.)),
-        ..requested
-    };
-    floating_workspace::FittedFloatingRect {
-        requested,
-        fitted: floating_workspace::fit_rect(capped, body),
+    floating_workspace::FittedFloatingRect::fit_capped(requested, frame_maximum(client, body), body)
+}
+
+pub(super) fn frame_maximum(client: AppliedWindowSize, body: AppliedWindowSize) -> AppliedWindowSize {
+    AppliedWindowSize {
+        width: (client.width - 48.).max(320.).min(body.width.max(1.)),
+        height: (client.height - 96.).max(240.).min(body.height.max(1.)),
     }
 }
 
@@ -1373,8 +1372,7 @@ pub(super) fn render_frame(
     let body_viewport = root.floating_move_viewport(key);
     let requested = root.floating_workspace.fitted_rect(key, preferred, body_viewport)?.requested;
     let fitted = fit_graph_frame(requested, client, body_viewport);
-    // Move clamps the visible frame to the body. Resize starts from the saved request.
-    let move_frame = floating_workspace::FittedFloatingRect { requested: fitted.fitted, ..fitted };
+    let move_frame = fitted.drag_visible_size();
     let movement = root
         .floating_workspace
         .reserve_capture(key, mount, PointerKind::Move)?;

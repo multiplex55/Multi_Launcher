@@ -162,6 +162,21 @@ pub(super) struct FittedFloatingRect {
 }
 
 impl FittedFloatingRect {
+    /// A utility's size cap need not reduce its movement area. Keep the
+    /// requested dimensions for persistence and future viewport expansion.
+    pub(super) fn fit_capped(
+        requested: FloatingRect,
+        maximum: AppliedWindowSize,
+        viewport: AppliedWindowSize,
+    ) -> Self {
+        let capped = FloatingRect {
+            width: requested.width.min(maximum.width),
+            height: requested.height.min(maximum.height),
+            ..requested
+        };
+        Self { requested, fitted: fit_rect(capped, viewport) }
+    }
+
     /// Painting is relative to the workspace element. Capture geometry stays
     /// in the window's placement coordinates.
     pub fn relative_to(mut self, origin: Point<Pixels>) -> Self {
@@ -209,6 +224,38 @@ impl ActivePointerCapture {
     }
 }
 
+pub(super) fn has_client_size_cap(key: FloatingWindowKey) -> bool {
+    matches!(key, FloatingWindowKey::QrGenerator | FloatingWindowKey::NoteGraph)
+}
+
+/// Keep the full request for a click, an outward drag against the cap or a
+/// drag back to the starting point. Commit only a visibly changed frame.
+fn resize_from_visible(
+    requested: PreferredWindowSize,
+    delta: (f32, f32),
+    minimum: PreferredWindowSize,
+    maximum: PreferredWindowSize,
+) -> PreferredWindowSize {
+    use multi_launcher::settings::utility_dialog_sizes::MIN_DIMENSION;
+    if maximum.width < MIN_DIMENSION || maximum.height < MIN_DIMENSION { return requested; }
+    let width = requested.width.min(maximum.width);
+    let height = requested.height.min(maximum.height);
+    let next = PreferredWindowSize {
+        width: (width + delta.0).clamp(minimum.width.min(maximum.width), maximum.width),
+        height: (height + delta.1).clamp(minimum.height.min(maximum.height), maximum.height),
+    };
+    if (next.width - width).abs() <= 1. && (next.height - height).abs() <= 1. {
+        requested
+    } else {
+        // A viewport narrower or shorter than the tool minimum can only
+        // constrain that axis temporarily. Never persist the forced fit.
+        PreferredWindowSize {
+            width: if maximum.width < minimum.width { requested.width } else { next.width },
+            height: if maximum.height < minimum.height { requested.height } else { next.height },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FloatingWindowState {
     key: FloatingWindowKey,
@@ -234,6 +281,31 @@ pub(super) struct FloatingWorkspace {
 }
 
 impl FloatingWorkspace {
+    pub(super) fn resize_maximum(
+        &self, key: FloatingWindowKey, maximum: PreferredWindowSize, viewport: AppliedWindowSize,
+    ) -> PreferredWindowSize {
+        let client = self.client_viewport.unwrap_or(viewport);
+        let cap = match key {
+            FloatingWindowKey::QrGenerator => super::qr_generator::frame_maximum(client),
+            FloatingWindowKey::NoteGraph => super::note_graph::frame_maximum(client, viewport),
+            _ => return maximum,
+        };
+        PreferredWindowSize { width: cap.width.min(maximum.width), height: cap.height.min(maximum.height) }
+    }
+
+    pub(super) fn keyboard_resize_size(
+        key: FloatingWindowKey, before: PreferredWindowSize, delta: (f32, f32),
+        minimum: PreferredWindowSize, maximum: PreferredWindowSize,
+    ) -> PreferredWindowSize {
+        if has_client_size_cap(key) {
+            return resize_from_visible(before, delta, minimum, maximum);
+        }
+        PreferredWindowSize {
+            width: (before.width + delta.0).clamp(minimum.width, maximum.width),
+            height: (before.height + delta.1).clamp(minimum.height, maximum.height),
+        }
+    }
+
     pub fn set_client_viewport(&mut self, viewport: AppliedWindowSize) {
         self.client_viewport = Some(viewport);
     }
@@ -971,10 +1043,17 @@ impl FloatingWorkspace {
         let Some(index) = self.window_index(payload.window) else {
             return false;
         };
-        let width = (capture.width + pointer_x - capture.pointer_x)
-            .clamp(minimum.width.min(maximum.width), maximum.width.max(minimum.width));
-        let height = (capture.height + pointer_y - capture.pointer_y)
-            .clamp(minimum.height.min(maximum.height), maximum.height.max(minimum.height));
+        let PreferredWindowSize { width, height } = if has_client_size_cap(payload.window) {
+            resize_from_visible(capture.starting_size(),
+                (pointer_x - capture.pointer_x, pointer_y - capture.pointer_y), minimum, maximum)
+        } else {
+            PreferredWindowSize {
+                width: (capture.width + pointer_x - capture.pointer_x)
+                    .clamp(minimum.width.min(maximum.width), maximum.width.max(minimum.width)),
+                height: (capture.height + pointer_y - capture.pointer_y)
+                    .clamp(minimum.height.min(maximum.height), maximum.height.max(minimum.height)),
+            }
+        };
         let current_size = self.windows[index].preferred_size.unwrap_or(PreferredWindowSize {
             width: capture.width,
             height: capture.height,
@@ -1201,6 +1280,54 @@ mod tests {
         MountIdentity {
             generation,
             session_epoch: 12,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn capped_resize_uses_visible_dimensions_and_restores_the_original_request_on_return() {
+        use crate::gpui_frontend::{qr_generator, note_graph};
+        let client = AppliedWindowSize { width: 960., height: 720. };
+        let body = AppliedWindowSize { width: 900., height: 680. };
+        let saved = PreferredWindowSize { width: 1050., height: 850. };
+        for (key, minimum, maximum, viewport, width, height) in [
+            (qr_generator::FLOATING_KEY, qr_generator::MIN_SIZE, qr_generator::MAX_SIZE, client, 936., 672.),
+            (note_graph::KEY, note_graph::MIN_SIZE, note_graph::MAX_SIZE, body, 900., 624.),
+        ] {
+            let mut workspace = FloatingWorkspace::default();
+            workspace.set_client_viewport(client);
+            workspace.mount(key, mount(1));
+            workspace.seed_preferred_size(key, saved);
+            let cap = workspace.resize_maximum(key, maximum, viewport);
+            assert_eq!((cap.width, cap.height), (width, height));
+            let frame = workspace.fitted_rect(key, saved, viewport).unwrap();
+            let grip = workspace.reserve_capture(key, mount(1), PointerKind::Resize).unwrap();
+            assert!(workspace.begin_capture(grip, 100., 100., frame));
+            assert!(!workspace.update_resize(grip, 110., 110., minimum, cap));
+            assert_eq!(workspace.preferred_size(key, saved), saved);
+            assert!(workspace.update_resize(grip, 60., 60., minimum, cap));
+            assert_eq!(workspace.preferred_size(key, saved), PreferredWindowSize { width: width - 40., height: height - 40. });
+            assert!(workspace.update_resize(grip, 100., 100., minimum, cap));
+            let capture = workspace.active_capture().unwrap();
+            assert!(workspace.finish_capture(grip));
+            assert_eq!(workspace.preferred_size(key, saved), capture.starting_size());
+            assert_eq!(capture.starting_size(), saved);
+            let step = |delta| FloatingWorkspace::keyboard_resize_size(key, saved, delta, minimum, cap);
+            assert_eq!(step((16., 0.)), saved);
+            assert_eq!(step((0., 16.)), saved);
+            assert_eq!(step((-16., 0.)), PreferredWindowSize { width: width - 16., height });
+            assert_eq!(step((0., -16.)), PreferredWindowSize { width, height: height - 16. });
+            let narrow = PreferredWindowSize { width: minimum.width - 20., height };
+            let shorter = FloatingWorkspace::keyboard_resize_size(key, saved, (0., -16.), minimum, narrow);
+            assert_eq!(shorter, PreferredWindowSize { width: saved.width, height: height - 16. });
+            let expanded = FloatingWorkspace::keyboard_resize_size(key, shorter, (-16., 0.), minimum, maximum);
+            assert_eq!(expanded.width, saved.width - 16.);
+            let short = PreferredWindowSize { width, height: minimum.height - 20. };
+            let narrower = FloatingWorkspace::keyboard_resize_size(key, saved, (-16., 0.), minimum, short);
+            assert_eq!(narrower, PreferredWindowSize { width: width - 16., height: saved.height });
+            let tiny = AppliedWindowSize { width: 50., height: 60. };
+            workspace.set_client_viewport(tiny);
+            let tiny_cap = workspace.resize_maximum(key, maximum, tiny);
+            assert_eq!(FloatingWorkspace::keyboard_resize_size(key, saved, (-16., 0.), minimum, tiny_cap), saved);
         }
     }
 

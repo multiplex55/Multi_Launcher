@@ -29,6 +29,11 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         hotfolder::KEY => "hotfolder-manager",
         notification_inbox::KEY => "notification-inbox",
         todo_list::KEY => "todos",
+        brightness::KEY => "brightness",
+        volume_host::KEY => "volume",
+        cpu_list::KEY => "cpu-usage",
+        data_health_host::KEY => "data-recovery",
+        qr_generator::FLOATING_KEY => "qr-generator",
         note_graph::KEY => "note-graph",
         pinboard_list::KEY => "screenshot-pin-list",
         ocr_results::KEY => "ocr-result",
@@ -334,6 +339,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn attached_manager_sizes_match_stock_recipes() {
+        assert_eq!(data_health_host::DEFAULT_SIZE, PreferredWindowSize { width: 760., height: 560. });
+        assert_eq!(cpu_list::factory_size(0), PreferredWindowSize { width: 340., height: 127. });
+        assert_eq!(cpu_list::factory_size(4), PreferredWindowSize { width: 340., height: 215. });
+        assert_eq!(cpu_list::factory_size(32), PreferredWindowSize { width: 340., height: 523. });
         assert_eq!(hotfolder::MIN_SIZE, PreferredWindowSize { width: 680., height: 420. });
         assert_eq!(notification_inbox::MIN_SIZE, PreferredWindowSize { width: 420., height: 320. });
         assert_eq!(note_graph::DEFAULT_SIZE, PreferredWindowSize { width: 880., height: 620. });
@@ -348,6 +357,11 @@ mod tests {
             (hotfolder::KEY, "hotfolder-manager", hotfolder::DEFAULT_SIZE, hotfolder::MIN_SIZE, hotfolder::MAX_SIZE),
             (notification_inbox::KEY, "notification-inbox", notification_inbox::DEFAULT_SIZE, notification_inbox::MIN_SIZE, notification_inbox::MAX_SIZE),
             (todo_list::KEY, "todos", todo_list::DEFAULT_SIZE, todo_list::MIN_SIZE, todo_list::MAX_SIZE),
+            (brightness::KEY, "brightness", brightness::DEFAULT_SIZE, brightness::MIN_SIZE, brightness::MAX_SIZE),
+            (volume_host::KEY, "volume", volume_host::DEFAULT_SIZE, volume_host::MIN_SIZE, volume_host::MAX_SIZE),
+            (cpu_list::KEY, "cpu-usage", cpu_list::factory_size(4), cpu_list::MIN_SIZE, cpu_list::MAX_SIZE),
+            (data_health_host::KEY, "data-recovery", data_health_host::DEFAULT_SIZE, data_health_host::MIN_SIZE, data_health_host::MAX_SIZE),
+            (qr_generator::FLOATING_KEY, "qr-generator", qr_generator::DEFAULT_SIZE, qr_generator::MIN_SIZE, qr_generator::MAX_SIZE),
             (note_graph::KEY, "note-graph", note_graph::DEFAULT_SIZE, note_graph::MIN_SIZE, note_graph::MAX_SIZE),
             (pinboard_list::KEY, "screenshot-pin-list", pinboard_list::DEFAULT_SIZE, pinboard_list::MIN_SIZE, pinboard_list::MAX_SIZE),
             (ocr_results::KEY, "ocr-result", ocr_results::DEFAULT_SIZE, ocr_results::MIN_SIZE, ocr_results::MAX_SIZE),

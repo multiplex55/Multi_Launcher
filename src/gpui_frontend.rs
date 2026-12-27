@@ -8676,6 +8676,7 @@ impl RootWindow {
                 else {
                     return;
                 };
+                let maximum = self.floating_resize_maximum(target, maximum);
                 self.floating_workspace.update_resize(
                     payload.capture,
                     position.x.as_f32(),
@@ -8687,6 +8688,16 @@ impl RootWindow {
         };
         if changed {
             cx.notify();
+        }
+    }
+
+    fn floating_resize_maximum(
+        &self, key: floating_workspace::FloatingWindowKey, maximum: PreferredWindowSize,
+    ) -> PreferredWindowSize {
+        if floating_workspace::has_client_size_cap(key) {
+            self.floating_workspace.resize_maximum(key, maximum, self.floating_move_viewport(key))
+        } else {
+            maximum
         }
     }
 
@@ -9302,23 +9313,21 @@ impl RootWindow {
             return false;
         };
         let before = self.floating_workspace.preferred_size(key, fallback);
-        let mut preferred = before;
-        let step = match key_name {
-            "left" | "ArrowLeft" => { preferred.width -= 16.0; true }
-            "right" | "ArrowRight" => { preferred.width += 16.0; true }
-            "up" | "ArrowUp" => { preferred.height -= 16.0; true }
-            "down" | "ArrowDown" => { preferred.height += 16.0; true }
-            _ => false,
+        let delta = match key_name {
+            "left" | "ArrowLeft" => (-16., 0.),
+            "right" | "ArrowRight" => (16., 0.),
+            "up" | "ArrowUp" => (0., -16.),
+            "down" | "ArrowDown" => (0., 16.),
+            _ => return false,
         };
-        if !step {
-            return false;
-        }
         if !self.floating_workspace.raise(key) {
             return false;
         }
-        preferred.width = preferred.width.clamp(minimum.width, maximum.width);
-        preferred.height = preferred.height.clamp(minimum.height, maximum.height);
-        self.floating_workspace.set_preferred_size(key, preferred);
+        let maximum = self.floating_resize_maximum(key, maximum);
+        let preferred = floating_workspace::FloatingWorkspace::keyboard_resize_size(key, before, delta, minimum, maximum);
+        if preferred != before || !floating_workspace::has_client_size_cap(key) {
+            self.floating_workspace.set_preferred_size(key, preferred);
+        }
         if preferred != before {
             match key {
                 favorites::KEY => self.save_favorites_attached_size(preferred, cx),
@@ -9399,6 +9408,7 @@ impl RootWindow {
                         cx.notify();
                         return;
                     };
+                    let maximum = self.floating_resize_maximum(capture.payload.window, maximum);
                     self.floating_workspace.update_resize(
                         capture.payload,
                         pointer_x,
@@ -14690,7 +14700,10 @@ impl RootWindow {
             self.qr_generator_view = Some(view);
             mount
         };
-        self.floating_workspace.mount(qr_generator::FLOATING_KEY, mount);
+        self.floating_workspace.mount_at_initial_position(
+            qr_generator::FLOATING_KEY, mount, Some(qr_generator::INITIAL_POSITION),
+        );
+        self.seed_attached_utility_size(qr_generator::FLOATING_KEY, cx);
         self.floating_workspace.raise(qr_generator::FLOATING_KEY);
         if let Some(view) = &self.qr_generator_view {
             view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -20520,9 +20533,8 @@ impl Render for RootWindow {
         let floating_qr_frame = floating_qr.as_ref().and_then(|(view, mount)| {
             let key = qr_generator::FLOATING_KEY;
             let (_, _, preferred) = self.floating_workspace_size_policy(key, cx)?;
-            let rect = self
-                .floating_workspace
-                .fitted_rect(key, preferred, self.floating_move_viewport(key))?;
+            let requested = self.floating_workspace.fitted_rect(key, preferred, client_viewport)?.requested;
+            let rect = qr_generator::fit_frame(requested, client_viewport);
             let movement = self
                 .floating_workspace
                 .reserve_capture(key, *mount, floating_workspace::PointerKind::Move)?;
@@ -20531,7 +20543,8 @@ impl Render for RootWindow {
                 .reserve_capture(key, *mount, floating_workspace::PointerKind::Resize)?;
             let focused = self.floating_workspace.focused_window() == Some(key);
             qr_generator::render_frame(
-                view, key, *mount, rect, movement, resize, focused, metrics, palette, cx,
+                view, key, *mount, rect, self.root_scroll.bounds().origin,
+                movement, resize, focused, metrics, palette, cx,
             )
         });
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
