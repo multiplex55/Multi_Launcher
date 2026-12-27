@@ -16,6 +16,7 @@ enum JumpOrigin {
     Recent(super::recent_commands::JumpRow),
     History(super::command_history::Target),
     HistoryFilter(super::command_history::Target),
+    Scratchpad(super::scratchpad::Target),
     Todo(super::todo::JumpTarget),
     Calendar(super::calendar::Target),
     Tempfile(super::tempfiles::JumpTarget),
@@ -43,6 +44,7 @@ impl JumpOrigin {
             Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
             Self::History(row) | Self::HistoryFilter(row) => row.current(root, window, cx),
+            Self::Scratchpad(target) => target.current(root, window, cx),
             Self::Todo(target) => target.current(root, window, cx),
             Self::Calendar(target) => target.current(root, window, cx),
             Self::Tempfile(target) => target.current(root, window, cx),
@@ -179,6 +181,25 @@ pub(super) struct UiState {
 }
 
 impl UiState {
+    pub(super) fn wrap_scratchpad_button(
+        &mut self, button: Button, target: super::scratchpad::Target, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return button.into_any_element(); };
+        let (name, label, order) = target.metadata();
+        state.command_button(button, name, label, order, JumpOrigin::Scratchpad(target), draft, cx)
+    }
+
+    pub(super) fn wrap_scratchpad_text(
+        &mut self, input: AnyElement, focus: FocusHandle, target: super::scratchpad::Target, draft: Draft, cx: &App,
+    ) -> AnyElement {
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return input; };
+        let (name, label, order) = target.metadata();
+        state.rows.insert(state.core.id(name.clone()), (JumpOrigin::Scratchpad(target), focus));
+        state.core.wrap(input, name, label, TargetKind::TextEntry, order as u64, Some(draft), cx)
+    }
+
     pub(super) fn wrap_history_button(
         &mut self, button: Button, slot: &SlotIdentity, target: super::command_history::Target,
         local: &str, label: &str, order: usize, draft: Draft, cx: &App,
@@ -202,11 +223,25 @@ impl UiState {
 
     pub(super) fn wrap_result(
         &mut self, button: Button, target: super::pinned_query_results::Target, draft: Draft, cx: &App,
-    ) -> AnyElement {
+    ) -> (AnyElement, Option<AnyElement>) {
         let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
-            else { return button.into_any_element(); };
+            else { return (button.into_any_element(), None); };
         let (name, label, order) = target.metadata();
-        state.command_button(button, name, &label, order, JumpOrigin::Result(target), draft, cx)
+        if !target.is_query_list() {
+            return (state.command_button(button, name, &label, order, JumpOrigin::Result(target), draft, cx), None);
+        }
+        let id = state.core.id(name.clone());
+        let focus = state.focuses.entry(id.clone()).or_insert_with(|| cx.focus_handle()).clone();
+        let mut badge = query_list::jump_badge(&state.core, &id);
+        let header = matches!(target, super::pinned_query_results::Target::Refresh(_));
+        state.rows.insert(id.clone(), (JumpOrigin::Result(target), focus.clone()));
+        let body = div().id(SharedString::from(format!("dashboard-pinned-jump-{name}")))
+            .relative().child(button.track_focus(&focus))
+            .when(header, |body| body.children(badge.take()));
+        let metadata = multi_launcher::launcher::jump_mode::TargetMetadata::new(
+            id, label, TargetKind::Button, order as u64,
+        );
+        (JumpGeometryElement::new(body, metadata, draft).into_any_element(), badge)
     }
 
     pub(super) fn retire_query_list_rows<'a>(&mut self, slot: &SlotIdentity, keys: impl Iterator<Item = &'a str>) {
@@ -712,7 +747,7 @@ impl RootWindow {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
                 JumpOrigin::Recent(_) | JumpOrigin::History(_) | JumpOrigin::HistoryFilter(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
-                | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) | JumpOrigin::Calendar(_) => *row_focus == focus
+                | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) | JumpOrigin::Calendar(_) | JumpOrigin::Scratchpad(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
             });
@@ -739,7 +774,8 @@ impl RootWindow {
             return scoped_jump::consume_owned_held(&mut state.core.controller, receipt);
         }
         if receipt.held && matches!(receipt.virtual_key, 0x0d | 0x20)
-            && state.rows.values().any(|(origin, focus)| !matches!(origin, JumpOrigin::Search(_) | JumpOrigin::HistoryFilter(_)) && focus.is_focused(window))
+            && state.rows.values().any(|(origin, focus)| !matches!(origin, JumpOrigin::Search(_) | JumpOrigin::HistoryFilter(_))
+                && !matches!(origin, JumpOrigin::Scratchpad(target) if target.is_text()) && focus.is_focused(window))
         { return true; }
         if !state.core.controller.should_process_key_down(receipt) { return false; }
         let frame_slot = state.core.frame.clone();

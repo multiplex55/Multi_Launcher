@@ -94,13 +94,79 @@ fn description<'a>(config: &QueryListConfig, action: &'a Action) -> Option<&'a s
     config.show_desc.then_some(&action.desc)
 }
 
+fn badge_bounds(
+    visible: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+    inside: Bounds<Pixels>,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    if !jump_mode::bounds_are_contained_by(&inside, &visible.intersect(&clip)) {
+        return None;
+    }
+    let snap_up = |x: Pixels| px((x.as_f32() * scale).ceil() / scale);
+    let right = Bounds {
+        origin: point(snap_up(visible.right() + px(2.)), snap_up(inside.top())),
+        size: size(snap_up(inside.size.width), snap_up(inside.size.height)),
+    };
+    if jump_mode::bounds_are_contained_by(&right, &clip) {
+        return Some(right);
+    }
+    Some(inside)
+}
+
+/// Paint in the card's own layer and mask. The absolute canvas adds no
+/// hitbox and leaves eligibility tied to the original button measurement.
+pub(super) fn jump_badge(
+    core: &scoped_jump::ScopedJump,
+    id: &multi_launcher::launcher::jump_mode::TargetId,
+) -> Option<AnyElement> {
+    let hint = core.controller.hint_for(id)?.clone();
+    let frame = core.frame.clone();
+    let generation = core.generation;
+    let id = id.clone();
+    Some(canvas(
+        |_, _, _| (),
+        move |_, _, window, app| {
+            let frame = frame.borrow();
+            let Some(target) = frame.as_ref()
+                .filter(|frame| frame.generation == generation && frame.matches_active_session)
+                .and_then(|frame| frame.target_geometry(&id)) else { return; };
+            let theme = appearance::current(app);
+            let Some(position) = jump_mode::jump_badge_placement(target, &hint, theme.metrics)
+                else { return; };
+            let inside = Bounds {
+                origin: target.bounds.origin + point(px(position.left), px(position.top)),
+                size: size(px(position.width), px(position.height)),
+            };
+            let Some(bounds) = badge_bounds(target.visible_bounds, window.content_mask().bounds,
+                inside, window.scale_factor()) else { return; };
+            let run = gpui::TextRun {
+                len: hint.as_str().len(),
+                font: window.text_style().font(),
+                color: appearance::to_hsla(theme.palette.primary_text),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(hint.as_str().to_owned().into(),
+                px(theme.metrics.small_text_size), &[run], None);
+            let fill = appearance::to_hsla(theme.palette.accent);
+            window.paint_quad(gpui::quad(bounds, px(3.), fill, px(0.), fill, gpui::BorderStyle::Solid));
+            let origin = bounds.origin + point((bounds.size.width - line.width()) / 2., px(0.));
+            let _ = line.paint(origin, bounds.size.height, gpui::TextAlign::Left, None, window, app);
+        },
+    ).absolute().size(px(0.)).into_any_element())
+}
+
 pub(super) fn result_row(
     config: &QueryListConfig,
     index: usize,
     action: &Action,
     button: AnyElement,
+    badge: Option<AnyElement>,
 ) -> AnyElement {
     div()
+        .relative()
         .flex()
         .flex_shrink_0()
         .gap_2()
@@ -117,6 +183,8 @@ pub(super) fn result_row(
                     .flex_shrink_0(),
             )
         })
+        // The badge is paint-only and must remain above the adjacent description.
+        .children(badge)
         .into_any_element()
 }
 
@@ -127,6 +195,24 @@ mod tests {
     };
     use multi_launcher::dashboard::widgets::RefreshMode;
     use std::time::Duration;
+
+    #[test]
+    fn query_list_badge_clears_button_only_when_the_snapped_badge_fits_the_card() {
+        use gpui_kit::{Bounds, point, px, size};
+        let rect = |x, y, w, h| Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
+        let visible = rect(12., 7., 95., 28.);
+        let inside = rect(91.5, 7., 15.5, 21.);
+        for scale in [1., 1.25, 1.5, 2.] {
+            let clip = rect(0., 0., 180., 40.);
+            let right = super::badge_bounds(visible, clip, inside, scale).unwrap();
+            assert!(right.left() >= visible.right() + px(2.));
+            assert!(crate::gpui_frontend::jump_mode::bounds_are_contained_by(&right, &clip));
+            let tight = rect(0., 0., right.right().as_f32() - 0.1, 40.);
+            assert_eq!(super::badge_bounds(visible, tight, inside, scale), Some(inside));
+            assert!(super::badge_bounds(visible, rect(0., 0., 90., 40.), inside, scale).is_none());
+            assert!(super::badge_bounds(visible, rect(108., 0., 60., 40.), inside, scale).is_none());
+        }
+    }
 
     #[test]
     fn query_list_only_admits_explicit_read_grammar_and_applies_stock_filters() {

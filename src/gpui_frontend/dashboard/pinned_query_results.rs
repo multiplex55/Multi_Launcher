@@ -844,6 +844,14 @@ pub(super) enum Target {
 }
 
 impl Target {
+    pub(super) fn is_query_list(&self) -> bool {
+        let scope = match self {
+            Self::Row(origin) => &origin.scope,
+            Self::Refresh(scope) => scope,
+        };
+        matches!(scope.config.as_ref(), Spec::QueryList(_))
+    }
+
     pub(super) fn metadata(&self) -> (String, String, usize) {
         use super::pinned_commands::stock_target_name;
         match self {
@@ -1419,7 +1427,7 @@ impl RootWindow {
                 Target::Refresh(scope.clone()),
                 draft,
                 cx,
-            )
+            ).0
         } else {
             refresh.into_any_element()
         };
@@ -1502,7 +1510,7 @@ impl RootWindow {
                     root.activate_pinned_result(click.clone(), window, cx);
                 }
             }));
-            let button = if let Some(draft) = jump.clone().filter(|_| supported) {
+            let (button, badge) = if let Some(draft) = jump.clone().filter(|_| supported) {
                 self.dashboard_ui.pinned_commands.wrap_result(
                     button,
                     Target::Row(origin),
@@ -1510,10 +1518,10 @@ impl RootWindow {
                     cx,
                 )
             } else {
-                button.into_any_element()
+                (button.into_any_element(), None)
             };
             body = if let Spec::QueryList(list) = config {
-                body.child(query_list::result_row(list, index, &row.action, button))
+                body.child(query_list::result_row(list, index, &row.action, button, badge))
             } else {
                 body.child(button)
             };

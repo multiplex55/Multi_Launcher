@@ -7428,3 +7428,23 @@ A successful, current Calendar Jump receipt now checks `dashboard.enabled` at co
 Run `b1f67439-4499-427c-b0a3-da556a7b9bc4` passed 122/122 with 2750 skipped and exit 0. Build 2m 36s, tests 7.988s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 2m 10s with 29 warnings. Stable executable SHA-256 `3AD04BD19250524311BA6E3C486146E397854CBFDCBB13D0FB790767B8D3880B`.
 
 Paired disposable profiles under `target/gpui-query-{on,off}-e02135762/{egui,gpui}` exercised both settings. With Dashboard on, GPUI PID 41236 and stock PID 36984 clicked Search calendar for MuxUnknown from Dashboard, then clicked the fixture event. Both returned to Dashboard with blank Search. With Dashboard off, stock PID 50764 and GPUI PID 52552 used launcher `o list MuxUnknown`, Search Calendar, then the event. Both retained `cal find MuxUnknown` and the event result. Each run showed one Found and one Jumped toast, and `calendar/state.json` recorded `last_viewed_day` 2027-01-04. All original event files retained SHA-256 `CFE2AFB71EFABF833744162C6B05619703321C46CD001AF9F713F9F8DEDB9CF7`. All four launchers exited and the four disposable logs were removed. Hint placement and full visual acceptance remain open.
+
+## G23 Scratchpad Jump Windows baseline
+
+At verified GitLab parent `ca42e91ab`, stable SHA-256 `3AD04BD19250524311BA6E3C486146E397854CBFDCBB13D0FB790767B8D3880B`. Paired profiles under `target/gpui-scratch-ca42e91ab/{egui,gpui}` used layout SHA-256 `DD3570D69969EF0A8453F0E52790E4895F47C6D7011709309354446B0CEDFFF1`, a 0.5-second save debounce and explicit `fixture-scratch.json`.
+
+Stock PID 58952 showed Shift+Space hints A Timer, B Copy, C Refresh, D Append timestamp, E Scratchpad text and F Search. E then End allowed appending ` beta ` to Café alpha. A fresh Shift+Space followed by D focused Append timestamp. Return appended the timestamp at the caret and the fixture persisted both edits.
+
+GPUI PID 57048 lacked the Scratchpad title and showed Copy, Append timestamp and Refresh in that order. Shift+Space exposed A New Timer and B Search only. Pointer text editing and timestamp append saved to the fixture. Both launchers exited, no logs remained and Copy was not invoked. The GPUI correction and its verification are pending.
+
+## G23 Scratchpad Jump and Query List hints
+
+The initial Scratchpad build failed with E0599 for `font_semibold`. Scratchpad now uses the shared dynamic card heading and stock action order.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::dashboard::scratchpad) | test(gpui_frontend::dashboard::pinned_commands) | test(gpui_frontend::jump_mode) | test(gpui_frontend::scoped_jump) | test(gpui_frontend::dashboard::pinned_query_results) | test(gpui_frontend::dashboard::query_list)'`
+
+Run `28add3b1-be25-4e7d-ae15-32c5ea487439` passed 45/45 with 2830 skipped and exit 0. Build 3m 32s with 21 warnings, tests 3.087s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 3m 54s with 29 warnings. Stable SHA-256 `B6EA18EDAD3884D9CF8DF6BA18AF9986EB48689D963673A8F472EC550C7CB614`.
+
+Fresh profiles under `target/gpui-jump-scratch-ca42e91ab/{egui,gpui}` used the same layout as the baseline. GPUI PID 59092 and stock PID 59208 matched A–F, the heading and Refresh placement. E then End and typing beta edited the text. D then Return appended a timestamp at the caret. Both edits persisted without hint text. After an external edit to the disposable fixture containing Café, C alone kept the current draft and Return loaded the new content in both. Clipboard use was avoided. Scratchpad badges still covered some label edges. IME and recovery remain open.
+
+On the same build, paired 2×2 Query List profiles under `target/gpui-badges-ca42e91ab/{egui,gpui}` used GPUI PID 4212 and stock PID 51208. After Manual Refresh, A–I matched and the hints appeared to the right of their targets. Clicking F's badge in GPUI produced no action. Shift+Space, F and fresh Return launched `cal find MuxUnknown`, with one “Found 1 events” toast in each frontend. Descriptions were partly obscured in both, with a larger GPUI badge and additional GPUI path clipping. All owned launchers exited and both disposable toast logs were removed.

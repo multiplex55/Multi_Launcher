@@ -11,6 +11,57 @@ struct Binding {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control { Copy, Append, Refresh, Text }
+
+impl Control {
+    fn metadata(self) -> (&'static str, &'static str, &'static str, usize) {
+        match self {
+            Self::Copy => ("body", "scratchpad:copy", "Copy", 0),
+            Self::Append => ("body", "scratchpad:append-timestamp", "Append timestamp", 1),
+            Self::Refresh => ("header", "refresh", "Refresh", 0),
+            Self::Text => ("body", "scratchpad:text", "Scratchpad text", 2),
+        }
+    }
+
+    fn enabled(self, ready: bool, dirty: bool) -> bool {
+        if self == Self::Refresh { !dirty } else { ready }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Target {
+    slot: SlotIdentity,
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+    id: u64,
+    control: Control,
+}
+
+impl Target {
+    pub(super) fn is_text(&self) -> bool { self.control == Control::Text }
+
+    pub(super) fn metadata(&self) -> (String, &'static str, usize) {
+        let (layer, local, label, order) = self.control.metadata();
+        (pinned_commands::stock_target_name(&self.slot, layer, local), label, order)
+    }
+
+    fn accepts(&self, card: &Card, composing: bool) -> bool {
+        self.id == card.id && card.lease.load(Ordering::Acquire) && !composing
+            && self.control.enabled(card.baseline.is_some(), card.dirty)
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
+            && root.dashboard_ui.scratchpad.cards.get(&self.slot).is_some_and(|card| {
+                card.binding.as_ref().is_some_and(|binding| {
+                    self.accepts(card, binding.input.read(cx).has_active_composition())
+                })
+            })
+    }
+}
+
 struct Card {
     id: u64,
     path: PathBuf,
@@ -375,28 +426,30 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn dashboard_scratchpad_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn dashboard_scratchpad_tile(&mut self, slot: &Slot, generation: u64, epoch: u64, revision: u64, jump: Option<DashboardJumpDraft>, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let mut tile = div().flex().flex_col().gap_1().min_w(px(0.0));
         let Some(card) = self.dashboard_ui.scratchpad.cards.get(&slot.identity) else {
-            return tile.child(Label::new("Loading scratchpad…")).into_any_element();
+            return (gpui::Empty.into_any_element(), tile.child(Label::new("Loading scratchpad…")).into_any_element());
         };
         let id = card.id;
         let slot_id = slot.identity.clone();
         let ready = card.baseline.is_some();
+        let target = |control| Target { slot: slot_id.clone(), generation, epoch, revision, id, control };
+        let mut refresh = gpui::Empty.into_any_element();
         let mut controls = div().flex().items_center().gap_1();
-        for (index, label) in ["Copy", "Append timestamp", "Refresh"].into_iter().enumerate() {
+        for (index, control) in [Control::Copy, Control::Append, Control::Refresh].into_iter().enumerate() {
             let identity = slot_id.clone();
-            controls = controls.child(Button::new(SharedString::from(format!("scratchpad-{index}")))
-                .small().label(label).disabled(if index == 2 { card.dirty } else { !ready })
+            let enabled = control.enabled(ready, card.dirty);
+            let origin = target(control);
+            let button = Button::new(SharedString::from(format!("scratchpad-{index}")))
+                .small().label(control.metadata().2).disabled(!enabled)
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if window.has_active_dialog(cx) || window.has_active_prompt()
-                        || !root.dashboard_action_current(generation, &identity, epoch, revision, window, cx) { return; }
+                        || !origin.current(root, window, cx) { return; }
                     let Some(card) = root.dashboard_ui.scratchpad.cards.get(&identity) else { return; };
-                    if card.id != id { return; }
-                    if index == 0 {
-                        if card.binding.as_ref().is_some_and(|binding| binding.input.read(cx).has_active_composition()) { return; }
+                    if control == Control::Copy {
                         root.copy_dashboard_scratchpad(id, Some((identity.clone(), generation)), window, cx);
-                    } else if index == 1 {
+                    } else if control == Control::Append {
                         let Some(input) = card.binding.as_ref().map(|binding| binding.input.clone()) else { return; };
                         let field = input.read(cx);
                         if field.has_active_composition() { return; }
@@ -421,15 +474,25 @@ impl RootWindow {
                         root.drive_dashboard_scratchpad(cx);
                     }
                     cx.notify();
-                })));
+                }));
+            let button = if enabled && let Some(draft) = jump.clone() {
+                self.dashboard_ui.pinned_commands.wrap_scratchpad_button(button, target(control), draft, cx)
+            } else { button.into_any_element() };
+            if control == Control::Refresh { refresh = button; }
+            else { controls = controls.child(button); }
         }
         tile = tile.child(controls);
         if let Some(error) = &card.error { tile = tile.child(Label::new(error.clone())); }
         if let Some(notice) = &card.notice { tile = tile.child(Label::new(notice.clone())); }
         if let Some(binding) = &card.binding {
-            tile = tile.child(Textarea::new(&binding.input).aria_label("Scratchpad text").disabled(!ready));
+            let input = Textarea::new(&binding.input).aria_label("Scratchpad text").disabled(!ready).into_any_element();
+            tile = tile.child(if ready && let Some(draft) = jump {
+                self.dashboard_ui.pinned_commands.wrap_scratchpad_text(
+                    input, binding.input.focus_handle(cx), target(Control::Text), draft, cx,
+                )
+            } else { input });
         }
-        tile.into_any_element()
+        (refresh, tile.into_any_element())
     }
 
     fn copy_dashboard_scratchpad(&mut self, id: u64, scope: Option<(SlotIdentity, u64)>, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,6 +618,50 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn jump_target(control: Control, occurrence: usize) -> Target {
+        Target {
+            slot: SlotIdentity::Id { id: "pad".into(), widget: "scratchpad".into(), occurrence },
+            generation: 1, epoch: 2, revision: 3, id: 4, control,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn scratchpad_jump_keeps_stock_header_and_body_order_and_distinct_slot_targets() {
+        for (control, layer, local, label, order) in [
+            (Control::Copy, "body", "scratchpad:copy", "Copy", 0),
+            (Control::Refresh, "header", "refresh", "Refresh", 0),
+            (Control::Append, "body", "scratchpad:append-timestamp", "Append timestamp", 1),
+            (Control::Text, "body", "scratchpad:text", "Scratchpad text", 2),
+        ] {
+            let target = jump_target(control, 0);
+            assert_eq!(target.metadata(), (pinned_commands::stock_target_name(&target.slot, layer, local), label, order));
+            assert_ne!(target.metadata().0, jump_target(control, 1).metadata().0);
+            assert_eq!(target.is_text(), control == Control::Text);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn scratchpad_jump_rechecks_load_dirty_composition_and_replacement() {
+        let mut card = Card::new(4, ScratchpadConfig::default(), Instant::now());
+        for control in [Control::Text, Control::Copy, Control::Append] {
+            assert!(!jump_target(control, 0).accepts(&card, false));
+        }
+        card.baseline = Some(ScratchpadBaseline::Missing);
+        card.dirty = true;
+        assert!(!jump_target(Control::Refresh, 0).accepts(&card, false));
+        for control in [Control::Text, Control::Copy, Control::Append] {
+            let target = jump_target(control, 0);
+            assert!(target.accepts(&card, false));
+            assert!(!target.accepts(&card, true));
+        }
+        let text = jump_target(Control::Text, 0);
+        card.id += 1;
+        assert!(!text.accepts(&card, false));
+        card.id -= 1;
+        card.lease.store(false, Ordering::Release);
+        assert!(!text.accepts(&card, false));
+    }
 
     #[::core::prelude::v1::test]
     fn dashboard_disappearance_keeps_recovery_copy_but_global_revoke_stops_it() {

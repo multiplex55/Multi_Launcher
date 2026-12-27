@@ -52,7 +52,7 @@ Both frontends matched the Manual and Auto first-row and Refresh hints and opene
 
 ## Calendar Search
 
-Query List can run a checked Omni Calendar Search. Refresh sits beside the heading. Paired Windows replay verified Jump activation and a persisted Calendar day after event selection. Corrected Windows replay matched stock completion with Dashboard enabled and disabled. Hint placement and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g23-query-list-calendar-search)
+Query List can run a checked Omni Calendar Search. Refresh sits beside the heading. Paired Windows replay verified Jump activation and a persisted Calendar day after event selection. Corrected Windows replay matched stock completion with Dashboard enabled and disabled. Corrected paired replay verified right-adjacent A–I hints and fresh Return. Description overlap, path clipping and full visual acceptance remain open. [Hint replay](../VALIDATION_LOG.md#g23-scratchpad-jump-and-query-list-hints) [Evidence](../VALIDATION_LOG.md#g23-query-list-calendar-search)
 
 ## Saved document Jump
 

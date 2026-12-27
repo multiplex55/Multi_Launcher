@@ -1558,7 +1558,7 @@ impl RootWindow {
                 &slot.widget,
                 Widget::RecentCommands(_) | Widget::CommandHistory(_) | Widget::PinnedCommands(_) | Widget::FrequentCommands(_)
                     | Widget::ClipboardSnippets(_) | Widget::SnippetsFavorites { .. } | Widget::ClipboardRecent { .. } | Widget::QuickTools { .. } | Widget::Weather(_)
-                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Calendar(_) | Widget::ContextLinks
+                    | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Scratchpad { .. } | Widget::Calendar(_) | Widget::ContextLinks
                     | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }
             );
             let card_heading = framed_card.then(|| match &slot.identity {
@@ -1593,6 +1593,10 @@ impl RootWindow {
                 self.dashboard_query_results_tile(
                     slot, &spec, generation, epoch, revision, jump.clone(), window, cx,
                 )
+            }).or_else(|| {
+                matches!(&slot.widget, Widget::Scratchpad { .. }).then(|| {
+                    self.dashboard_scratchpad_tile(slot, generation, epoch, revision, jump.clone(), cx)
+                })
             });
             let (refresh, results) = results.unzip();
             card = card.when_some(card_heading, |card, heading| {
@@ -1767,8 +1771,7 @@ impl RootWindow {
                 Widget::Scratchpad { .. } => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
-                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_scratchpad_tile(slot, generation, epoch, revision, cx)));
+                    card = card.child(command_viewport(slot.overflow, &scroll, slot_index).children(results));
                 }
                 Widget::Processes { config, valid } => {
                     live_slots.insert(slot.identity.clone());

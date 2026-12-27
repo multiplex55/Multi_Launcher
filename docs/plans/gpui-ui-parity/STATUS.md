@@ -1,5 +1,17 @@
 # GPUI parity continuation status
 
+## Current continuation
+
+Branch `feat/gpui-ui-parity` at verified GitLab parent `ca42e91ab`. G23 Scratchpad Jump and Query List hint placement passed 45/45 focused tests and paired Windows replay. Scratchpad edit, timestamp and Refresh matched stock. Query List hints moved beside their targets. Clipping and overlap remain. Next verify Scratchpad Properties and recovery. [Evidence](VALIDATION_LOG.md#g23-scratchpad-jump-and-query-list-hints)
+
+P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
+
+All owned Scratchpad and Query List replay launchers exited. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+
+## Historical context
+
+The entries below preserve earlier checkpoints and evidence. Resume from the current continuation above and reconcile it with the checkout.
+
 ## Query List Calendar Search
 
 On `feat/gpui-ui-parity` after `e02135762`, Query List admits checked Calendar Search. Paired Windows replay verified the same Jump hint, Calendar query, fixture event and persisted day. The corrected candidate matched both stock outcomes. Event selection returned to Dashboard with a blank search when enabled, and retained Calendar results when disabled. Focused verification passed 122/122. Continue with Jump hint placement. Paired saved-document Jump opened the exact disposable VS Code tab in both frontends. [Document replay](VALIDATION_LOG.md#g23-query-list-saved-document-jump-windows-replay) · [Calendar replay](VALIDATION_LOG.md#g23-query-list-calendar-search)
@@ -639,13 +651,13 @@ Base `c73b20cb7`. Search/Replace retains its view and preview across checked nat
 
 Both reviews cleared. Focused Nextest passed 52/52 and the final hosted transfer test passed 1/1. The stable build passed. GPUI Pop Out/Dock was observed, with exact field retention and paired visual comparison still pending. Downloads mutations remain pending. See [verification](VALIDATION_LOG.md#searchreplace-hosting-and-downloads-triage).
 
-## Current checkpoint
+## Historical checkpoint
 
 Base `4c786eb64`. Direct pinned Dashboard Todo queries use checked unique IDs and publication-aware handoff, including the focus epoch. Dialog/View navigation is supported and Fill Query remains independent. Mutation routes remain pending. Search/Replace now filters and sorts result files and supports visible-only bulk approval while retaining hidden approvals and inspected files. Both reviews cleared. Focused Nextest passed 50/50. See [verification](VALIDATION_LOG.md#dashboard-todos-and-searchreplace-results). Native and visual gates remain pending.
 
 Prior checkpoint `3fe159f92`. Direct pinned Dashboard Notes now uses isolated search projections with checked Open authority and feature, note and Todo stamps. Backlinks and mentions use the shared relationship projection. Search/Replace now exposes regex, case sensitivity, capture substitution and advanced filters through the shared preview engine. Independent reviews cleared both slices. Focused Nextest passed 49/49. Native interaction and visual checks remain pending. See [verification](VALIDATION_LOG.md#dashboard-notes-and-searchreplace-modes).
 
-## Current continuation
+## Historical continuation
 
 GitLab and the local branch matched at `7f7b83024f79950fd7ecf60f2b6f15f692816963` before current changes. Batch Rename now retains its journal and Activity Center across pane lifetime, with frozen mount/revision-bound confirmation and shared guarded Apply/Undo/Recovery. Escape dismisses confirmation. Disposable hosted tests passed for stale, canceled and duplicate decisions, Apply/Undo and close/reopen. Checked native host integration is implemented. Native Pop Out/Dock replay remains pending.
 
@@ -653,7 +665,7 @@ Saved documents use guarded direct process launch for nonblank arguments and she
 
 Continue priority-ordered source work and native gates. The MkMacro native attempt was limited by controller cropping. Preserve the ordered P0 activation and FileOps queue and untracked workspace JSON. Weekly allowance telemetry was unavailable.
 
-## Snapshot and resume
+## Historical snapshot and resume
 
 - This handoff is based on repository snapshot `fefff528430e579f39f871710dc5852c0500b270`. Continue on `feat/gpui-ui-parity` tracking `origin/feat/gpui-ui-parity`, but first reconcile the actual branch, HEAD, index, working tree, remotes, and worker/native/build ownership as required by [EXECUTION.md](EXECUTION.md#mandatory-startup-and-resumption). The snapshot SHA is a reference, not a claim about the checkout's current HEAD.
 - Previous state: paused at the user-requested Notes Reload checkpoint after focused tests, independent re-review and a locked release build. The ordered P0 and G07/G11 native replay queue remains open. No G00–G26 scope or acceptance gate is waived. The previous full status narrative is preserved in [archive/STATUS-2026-12-17.md](archive/STATUS-2026-12-17.md); targeted receipt lookup is in [EVIDENCE_INDEX.md](EVIDENCE_INDEX.md).
