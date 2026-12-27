@@ -1,5 +1,6 @@
 //! Retained Regex Tester editor backed by the shared matching session.
 use super::*;
+use super::regex_jump::Control as JumpControl;
 use gpui_kit::FontWeight;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::select::SelectItem;
@@ -8,7 +9,8 @@ use multi_launcher::regex_tester::{
 };
 use std::time::Instant;
 
-mod capture_jump;
+mod selector_jump;
+pub(super) use selector_jump::Opening;
 mod diagnostic;
 mod highlighting;
 mod preview_editor;
@@ -110,6 +112,7 @@ fn render_match_copy_and_disclosure(
     matched: &RegexMatch,
     revision: u64,
     information_generation: u64,
+    jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     cx: &mut Context<RegexWorkspace>,
 ) -> (AnyElement, AnyElement, Option<AnyElement>) {
     let match_id = matched.id;
@@ -139,8 +142,8 @@ fn render_match_copy_and_disclosure(
                 view.clipboard_action(super::regex_clipboard::Action::Match, window, cx);
             }
         });
-    })
-    .into_any_element();
+    });
+    let copy = view.mount.jump.button(copy, JumpControl::CopyMatch, jump_draft.clone(), cx);
 
     let disclosure_receipt = receipt.clone();
     let disclosure_owner = owner;
@@ -171,8 +174,8 @@ fn render_match_copy_and_disclosure(
                 cx.notify();
             }
         });
-    })
-    .into_any_element();
+    });
+    let disclosure = view.mount.jump.button(disclosure, JumpControl::MatchText, jump_draft, cx);
     let preview = view.mount.previews.match_text(view, cx);
     (copy, disclosure, preview)
 }
@@ -225,8 +228,8 @@ fn render_selected_capture(
                 view.clipboard_action(super::regex_clipboard::Action::Capture, window, cx);
             }
         });
-    })
-    .into_any_element();
+    });
+    let copy = view.mount.jump.button(copy, JumpControl::CopyCapture, jump_draft.clone(), cx);
 
     let mut details = div()
         .id("regex-selected-capture-details")
@@ -245,7 +248,7 @@ fn render_selected_capture(
                         .menu_max_h(px(210.))
                         .disabled(!view.can_change_information()),
                     super::regex_jump::Role::Capture,
-                    jump_draft,
+                    jump_draft.clone(),
                     cx,
                 )),
         );
@@ -299,7 +302,7 @@ fn render_selected_capture(
                     }
                 });
             });
-            details = details.child(disclosure);
+            details = details.child(view.mount.jump.button(disclosure, JumpControl::CaptureText, jump_draft, cx));
             details = details.children(view.mount.previews.capture_text(view, cx));
         }
     }
@@ -317,7 +320,7 @@ fn render_selected_match_details(
     cx: &mut Context<RegexWorkspace>,
 ) -> AnyElement {
     let (copy, disclosure, preview) =
-        render_match_copy_and_disclosure(view, matched, revision, information_generation, cx);
+        render_match_copy_and_disclosure(view, matched, revision, information_generation, jump_draft.clone(), cx);
     let mut details = div()
         .id("regex-selected-match")
         .flex()
@@ -511,9 +514,10 @@ pub(super) struct RegexMount {
     pub(super) preset_confirmation_focus: FocusHandle,
     pub(super) outer_scroll: ScrollHandle,
     information_scroll: ScrollHandle,
-    pub(super) selector: Entity<SelectState<Vec<Section>>>,
-    capture_selector: Entity<SelectState<Vec<capture_jump::Row>>>,
-    capture_popup: Rc<RefCell<capture_jump::Popup>>,
+    selector: Entity<SelectState<Vec<selector_jump::Row<Section>>>>,
+    information_popup: Rc<RefCell<selector_jump::Popup>>,
+    capture_selector: Entity<SelectState<Vec<selector_jump::Row>>>,
+    capture_popup: Rc<RefCell<selector_jump::Popup>>,
     capture_choices: Vec<CaptureChoice>,
     pub(super) pattern_geometry: std::rc::Rc<std::cell::Cell<Option<(Bounds<Pixels>, Point<Pixels>)>>>,
     pub(super) case_owner: utility_mount::MountOwner,
@@ -546,7 +550,7 @@ pub(super) struct RegexWorkspace {
     pub(super) selected_capture: usize,
     expanded_match_text: HashSet<(u64, MatchId)>,
     expanded_capture_text: HashSet<(u64, MatchId, usize)>,
-    information_generation: u64,
+    pub(super) information_generation: u64,
     information_open: bool,
     section: Section,
     mount_owner: utility_mount::MountOwner,
@@ -630,20 +634,21 @@ impl RegexMount {
         section: Section,
     ) -> Self {
         let receipt = owner.attach();
-        let (selector, selector_sub) = information::selector(section, &receipt, window, cx);
         let jump = super::regex_jump::RegexJump::new(jump_controller, cx);
+        let (selector, information_popup, selector_sub, information_dismiss) =
+            information::selector(section, &receipt, jump.core.generation, window, cx);
         let capture_selector =
-            cx.new(|cx| SelectState::new(Vec::<capture_jump::Row>::new(), None, window, cx));
+            cx.new(|cx| SelectState::new(Vec::<selector_jump::Row>::new(), None, window, cx));
         let (capture_popup, capture_dismiss) =
-            capture_jump::bind(&capture_selector, receipt.clone(), jump.core.generation, cx);
+            selector_jump::bind(&capture_selector, selector_jump::Kind::Capture, receipt.clone(), jump.core.generation, cx);
         let capture_receipt = receipt.clone();
-        let capture_sub = capture_jump::subscribe_confirm(
+        let capture_sub = selector_jump::subscribe_confirm(
             &capture_selector,
             host,
             cx,
             move |view: &mut RegexWorkspace,
-                  selector: &Entity<SelectState<Vec<capture_jump::Row>>>,
-                  event: &SelectEvent<Vec<capture_jump::Row>>,
+                  selector: &Entity<SelectState<Vec<selector_jump::Row>>>,
+                  event: &SelectEvent<Vec<selector_jump::Row>>,
                   window: &mut Window,
                   cx: &mut Context<RegexWorkspace>| {
                 if !capture_receipt.is_current()
@@ -671,7 +676,7 @@ impl RegexMount {
                         && selector.read(cx).selected_value() == Some(&value)
                         && view.showing(Section::SelectedMatch)
                         && view.information_change_current(window, cx)
-                        && view.capture_host_active(window)
+                        && view.selector_host_active(window)
                         && current
                     {
                         if view.selected_capture != value.capture_index {
@@ -823,7 +828,7 @@ impl RegexMount {
         let focus = cx.focus_handle();
         let focus_receipt = receipt.clone();
         let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut RegexWorkspace, _, _, cx| { if focus_receipt.is_current() { view.retire_jump(cx); } });
-        let mut subscriptions = vec![selector_sub, capture_sub, capture_dismiss, pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
+        let mut subscriptions = vec![selector_sub, information_dismiss, capture_sub, capture_dismiss, pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
         for (handle, editor) in [
             (pattern.focus_handle(cx), EditorFocus::Pattern),
             (text.focus_handle(cx), EditorFocus::Text),
@@ -851,6 +856,7 @@ impl RegexMount {
             outer_scroll: ScrollHandle::default(),
             information_scroll: ScrollHandle::default(),
             selector,
+            information_popup,
             capture_selector,
             capture_popup,
             capture_choices: Vec::new(),
@@ -895,7 +901,7 @@ impl RegexWorkspace {
         }
         self.mount.capture_selector.update(cx, |selector, cx| {
             if choices_changed || clear_selection {
-                selector.set_items(capture_jump::rows(choices, popup), window, cx);
+                selector.set_items(selector_jump::rows(choices, popup), window, cx);
             }
             if let Some(selected) = selected {
                 selector.set_selected_value(&selected, window, cx);
@@ -1400,9 +1406,10 @@ impl Render for RegexWorkspace {
 // typed builders in a single unoptimized frame exhausts the Windows UI stack.
 impl RegexWorkspace {
     #[inline(never)]
-    fn render_flags(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_flags(&self, jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         let render_receipt = self.mount.receipt.clone();
         let flags = self.session.draft.flags;
+        let metrics = appearance::current(cx).metrics;
         let mut flag_row = div()
             .flex()
             .flex_wrap()
@@ -1423,8 +1430,14 @@ impl RegexWorkspace {
         ] {
             let owner = cx.entity().downgrade();
             let receipt = render_receipt.clone();
-            flag_row = flag_row.child(
+            let control = JumpControl::Flag(index);
+            flag_row = flag_row.child(self.mount.jump.wrap(
                 Checkbox::new(SharedString::from(format!("regex-flag-{index}")))
+                    .track_focus(&self.mount.jump.control_focus(control, cx))
+                    .when(self.mount.jump.core.controller.enabled(), |checkbox| {
+                        checkbox.min_h(px(super::jump_mode::jump_badge_height(metrics)))
+                            .pr(px(super::jump_mode::jump_badge_width(1, metrics) + 2.))
+                    })
                     .checked(selected)
                     .disabled(self.rehosting || self.admission.is_fenced())
                     .accessibility_label(label)
@@ -1465,7 +1478,10 @@ impl RegexWorkspace {
                                     .id(SharedString::from(format!("regex-flag-label-{index}"))),
                             ),
                     ),
-            );
+                super::regex_jump::Role::Control(control),
+                jump_draft.clone(),
+                cx,
+            ));
         }
         flag_row.into_any_element()
     }
@@ -1503,7 +1519,7 @@ impl RegexWorkspace {
     }
 
     #[inline(never)]
-    fn render_info_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_info_controls(&self, jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         let info_receipt = self.mount.receipt.clone();
         let visualize_receipt = self.mount.receipt.clone();
         div()
@@ -1512,8 +1528,8 @@ impl RegexWorkspace {
             .items_center()
             .gap_2()
             .child(Label::new("Engine: Rust regex · all matches"))
-            .child(
-                Button::new("regex-information-toggle")
+            .child(self.mount.jump.button(
+                self.mount.jump.compact_button("regex-information-toggle", cx)
                     .label(if self.information_open {
                         "Hide info"
                     } else {
@@ -1525,9 +1541,12 @@ impl RegexWorkspace {
                             view.toggle_information(window, cx);
                         }
                     })),
-            )
-            .child(
-                Button::new("regex-visualize")
+                JumpControl::Toggle,
+                jump_draft.clone(),
+                cx,
+            ))
+            .child(self.mount.jump.button(
+                self.mount.jump.compact_button("regex-visualize", cx)
                     .label("Visualize")
                     .disabled(!self.can_change_information())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1535,7 +1554,10 @@ impl RegexWorkspace {
                             view.show_information(Section::Syntax, window, cx);
                         }
                     })),
-            )
+                JumpControl::Visualize,
+                jump_draft,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -1855,7 +1877,7 @@ impl RegexWorkspace {
             .gap_2()
             .child(
                 self.mount.jump.wrap(
-                    Button::new("regex-previous")
+                    self.mount.jump.compact_button("regex-previous", cx)
                         .label("Previous")
                         .track_focus(&self.mount.jump.previous)
                         .disabled(count == 0)
@@ -1871,7 +1893,7 @@ impl RegexWorkspace {
             )
             .child(
                 self.mount.jump.wrap(
-                    Button::new("regex-next")
+                    self.mount.jump.compact_button("regex-next", cx)
                         .label("Next")
                         .track_focus(&self.mount.jump.next)
                         .disabled(count == 0)
@@ -1895,7 +1917,7 @@ impl RegexWorkspace {
             self.mount.previews = Default::default();
         }
         let scope = super::regex_jump::Scope::new(self);
-        let popup = self.capture_popup_open(cx);
+        let popup = self.selector_popup_open(cx);
         self.mount.jump.set_popup(popup);
         let jump_draft = self.mount.jump.begin(scope, window);
         let jump_publisher = jump_draft.clone().map(|draft| {
@@ -1911,9 +1933,9 @@ impl RegexWorkspace {
         let escape_receipt = render_receipt.clone();
         let key_receipt = render_receipt.clone();
         let host_controls = self.render_host_controls(cx);
-        let info_controls = self.render_info_controls(cx);
+        let info_controls = self.render_info_controls(jump_draft.clone(), cx);
         let pattern = self.render_pattern(jump_draft.clone(), cx);
-        let flags = self.render_flags(cx);
+        let flags = self.render_flags(jump_draft.clone(), cx);
         let diagnostic = diagnostic::render(self);
         let editor = self.render_editor(jump_draft.clone(), window, cx);
         let navigation = self.render_navigation(jump_draft, cx);

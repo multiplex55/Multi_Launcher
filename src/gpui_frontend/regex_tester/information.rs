@@ -23,7 +23,7 @@ pub(in crate::gpui_frontend) enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Matches,
         Self::SelectedMatch,
         Self::Explanation,
@@ -64,20 +64,39 @@ impl SelectItem for Section {
 pub(super) fn selector(
     section: Section,
     receipt: &utility_mount::MountReceipt,
+    mount_generation: u64,
     window: &mut Window,
     cx: &mut Context<RegexWorkspace>,
-) -> (Entity<SelectState<Vec<Section>>>, Subscription) {
-    let index = Section::ALL.iter().position(|item| *item == section);
-    let state =
-        cx.new(|cx| SelectState::new(Section::ALL.to_vec(), index.map(IndexPath::new), window, cx));
-    let receipt = receipt.clone();
-    let subscription = cx.subscribe_in(
+) -> (
+    Entity<SelectState<Vec<selector_jump::Row<Section>>>>,
+    Rc<RefCell<selector_jump::Popup>>,
+    Subscription,
+    Subscription,
+) {
+    let state = cx.new(|cx| {
+        SelectState::new(Vec::<selector_jump::Row<Section>>::new(), None, window, cx)
+    });
+    let (popup, dismiss) = selector_jump::bind(
         &state,
-        window,
-        move |view, selector, event: &SelectEvent<Vec<Section>>, window, cx| {
+        selector_jump::Kind::Information,
+        receipt.clone(),
+        mount_generation,
+        cx,
+    );
+    state.update(cx, |selector, cx| {
+        selector.set_items(selector_jump::rows(Section::ALL.to_vec(), popup.clone()), window, cx);
+        selector.set_selected_value(&section, window, cx);
+    });
+    let receipt = receipt.clone();
+    let subscription = selector_jump::subscribe_confirm(
+        &state,
+        window.window_handle(),
+        cx,
+        move |view, selector, event, window, cx| {
             if !receipt.is_current()
                 || !receipt.matches(&view.mount.receipt)
                 || view.mount.window.window_id() != window.window_handle().window_id()
+                || selector.entity_id() != view.mount.selector.entity_id()
             {
                 return;
             }
@@ -85,6 +104,7 @@ pub(super) fn selector(
                 && view.information_open
                 && selector.read(cx).selected_value() == Some(section)
                 && view.information_change_current(window, cx)
+                && view.selector_host_active(window)
             {
                 view.show_information(*section, window, cx);
             } else {
@@ -93,7 +113,7 @@ pub(super) fn selector(
             }
         },
     );
-    (state, subscription)
+    (state, popup, subscription, dismiss)
 }
 
 #[derive(Debug, PartialEq)]

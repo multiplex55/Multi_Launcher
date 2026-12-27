@@ -1,20 +1,42 @@
 //! Regex workspace Jump scope, with exact evaluated match targets.
-use super::regex_tester::{RegexWorkspace, Section};
+use super::regex_tester::{Opening, RegexWorkspace, Section};
 use super::*;
 use multi_launcher::launcher::jump_mode::{SemanticTargetId, TargetId, TargetKind};
-use multi_launcher::regex_tester::MatchId;
+use multi_launcher::regex_tester::{CaptureValue, MatchId, RegexSession};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Details {
+    information_generation: u64,
+    matched: MatchId,
+    capture: Option<(usize, bool)>,
+}
+
+fn details(session: &RegexSession, generation: u64, selected_capture: usize) -> Option<Details> {
+    if session.evaluated_revision() != Some(session.revision()) {
+        return None;
+    }
+    let matched = session.matches().get(session.selected_index()?)?;
+    Some(Details {
+        information_generation: generation,
+        matched: matched.id,
+        capture: matched.captures.get(selected_capture).map(|capture| {
+            (capture.group_index, matches!(&capture.value, CaptureValue::Matched { .. }))
+        }),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
     revision: Option<u64>,
     count: usize,
     text: bool,
     section: Option<Section>,
-    capture: Option<(u64, MatchId, usize)>,
+    details: Option<Details>,
+    copying: bool,
     blocked: bool,
 }
 impl Scope {
@@ -22,18 +44,49 @@ impl Scope {
         Self {
             revision: view.session.evaluated_revision(),
             section: view.active_section(),
-            capture: view.capture_jump_identity(),
+            details: if view.showing(Section::SelectedMatch) {
+                details(&view.session, view.information_generation, view.selected_capture)
+            } else { None },
+            copying: view.showing(Section::SelectedMatch) && view.clipboard_pending,
             count: view.session.matches().len(),
             text: view.session.draft.test_text.len() <= view.session.policy().text_bytes,
             blocked: !view.open
                 || view.rehosting
                 || view.admission.is_fenced()
+                || !view.mount.receipt.is_current()
                 || view.presets.has_confirmation(),
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Control {
+    Flag(usize),
+    Toggle,
+    Visualize,
+    CopyMatch,
+    MatchText,
+    CaptureText,
+    CopyCapture,
+}
+impl Control {
+    fn name(self) -> String {
+        match self {
+            Self::Flag(index) => return format!("flag-{index}"),
+            Self::Toggle => "information-toggle",
+            Self::Visualize => "visualize",
+            Self::CopyMatch => "copy-match",
+            Self::MatchText => "full-match-text",
+            Self::CaptureText => "full-capture-text",
+            Self::CopyCapture => "copy-capture",
+        }.into()
+    }
+    fn is_detail(self) -> bool {
+        matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) enum Role {
+    Control(Control),
     Pattern,
     Text,
     Information,
@@ -45,6 +98,7 @@ pub(super) enum Role {
 impl Role {
     fn name(self) -> String {
         match self {
+            Self::Control(control) => control.name(),
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
             Self::Information => "information-section".into(),
@@ -56,12 +110,20 @@ impl Role {
     }
     fn metadata(self) -> (&'static str, TargetKind, u64) {
         match self {
-            Self::Pattern => ("Pattern", TargetKind::TextEntry, 0),
-            Self::Text => ("Test Text", TargetKind::TextEntry, 1),
-            Self::Information => ("Information section", TargetKind::ComboBox, 2),
-            Self::Capture => ("Capture group", TargetKind::ComboBox, 5),
-            Self::Previous => ("Previous match", TargetKind::Button, 3),
-            Self::Next => ("Next match", TargetKind::Button, 4),
+            // Stock interleaves two counters, flags/actions and form controls.
+            Self::Control(Control::Flag(index)) => ("Regex flag", TargetKind::Checkbox, 2 * index as u64),
+            Self::Control(Control::Toggle) => ("Toggle match information", TargetKind::Button, 1),
+            Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
+            Self::Pattern => ("Pattern", TargetKind::TextEntry, 5),
+            Self::Text => ("Test Text", TargetKind::TextEntry, 7),
+            Self::Information => ("Information section", TargetKind::ComboBox, 9),
+            Self::Control(Control::CopyMatch) => ("Copy match", TargetKind::Button, 10),
+            Self::Control(Control::MatchText) => ("Full match text", TargetKind::Button, 11),
+            Self::Capture => ("Capture group", TargetKind::ComboBox, 12),
+            Self::Control(Control::CaptureText) => ("Full capture text", TargetKind::Button, 13),
+            Self::Control(Control::CopyCapture) => ("Copy capture", TargetKind::Button, 14),
+            Self::Previous => ("Previous match", TargetKind::Button, 15),
+            Self::Next => ("Next match", TargetKind::Button, 16),
             Self::Match(_, id) => ("Regex match", TargetKind::Button, 100 + id.index() as u64),
         }
     }
@@ -71,8 +133,16 @@ impl Role {
                 Self::Pattern => true,
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
-                Self::Capture => scope.section == Some(Section::SelectedMatch)
-                    && scope.revision.is_some() && scope.capture.is_some(),
+                Self::Control(Control::Flag(_) | Control::Toggle | Control::Visualize) => true,
+                Self::Control(_) | Self::Capture if scope.section != Some(Section::SelectedMatch)
+                    || scope.revision.is_none() => false,
+                Self::Control(Control::CopyMatch) => scope.details.is_some() && !scope.copying,
+                Self::Control(Control::MatchText) => scope.details.is_some(),
+                Self::Capture => scope.details.is_some_and(|details| details.capture.is_some()),
+                Self::Control(Control::CaptureText | Control::CopyCapture) => {
+                    matches!(scope.details.and_then(|details| details.capture), Some((_, true)))
+                        && (!scope.copying || matches!(self, Self::Control(Control::CaptureText)))
+                }
                 Self::Previous | Self::Next => scope.revision.is_some() && scope.count > 0,
                 Self::Match(revision, _) => {
                     scope.section == Some(Section::Matches)
@@ -98,9 +168,10 @@ type RowKey = (u64, MatchId);
 pub(super) struct RegexJump {
     pub core: super::scoped_jump::ScopedJump,
     scope: Option<Scope>,
-    popup: Option<u64>,
+    popup: Option<Opening>,
     pub previous: FocusHandle,
     pub next: FocusHandle,
+    controls: RefCell<HashMap<String, (Control, FocusHandle)>>,
     rows: Rc<RefCell<HashMap<TargetId, (u64, MatchId, FocusHandle)>>>,
     focus: Rc<RefCell<HashMap<RowKey, FocusHandle>>>,
     rendered: Rc<RefCell<HashSet<RowKey>>>,
@@ -113,14 +184,15 @@ impl RegexJump {
             popup: None,
             previous: cx.focus_handle(),
             next: cx.focus_handle(),
+            controls: Default::default(),
             rows: Default::default(),
             focus: Default::default(),
             rendered: Default::default(),
         }
     }
-    pub fn set_popup(&mut self, epoch: Option<u64>) {
-        if self.popup != epoch {
-            self.popup = epoch;
+    pub fn set_popup(&mut self, opening: Option<Opening>) {
+        if self.popup != opening {
+            self.popup = opening;
             self.core.controller.retire();
             *self.core.frame.borrow_mut() = None;
         }
@@ -137,6 +209,9 @@ impl RegexJump {
         drop(rendered);
         self.rendered.borrow_mut().clear();
         if self.scope != Some(scope) {
+            if self.scope.is_none_or(|prior| prior.revision != scope.revision || prior.details != scope.details) {
+                self.controls.borrow_mut().retain(|_, (control, _)| !control.is_detail());
+            }
             self.scope = Some(scope);
             self.core.controller.retire();
             *self.core.frame.borrow_mut() = None;
@@ -150,6 +225,25 @@ impl RegexJump {
         } else {
             self.core.begin()
         }
+    }
+    pub fn control_focus(&self, control: Control, app: &App) -> FocusHandle {
+        self.controls.borrow_mut().entry(control.name()).or_insert_with(|| (control, app.focus_handle())).1.clone()
+    }
+    pub fn compact_button(&self, id: &'static str, app: &App) -> Button {
+        // Reserve space before hinting so opening Jump cannot reflow the rows.
+        Button::new(id).when(self.core.controller.enabled(), |button| {
+            let metrics = appearance::current(app).metrics;
+            button.pr(px(super::jump_mode::jump_badge_width(1, metrics) + 4.))
+        })
+    }
+    pub fn button(
+        &self,
+        button: Button,
+        control: Control,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        self.wrap(button.track_focus(&self.control_focus(control, app)), Role::Control(control), draft, app)
     }
     pub fn wrap<E: IntoElement>(
         &self,
@@ -197,7 +291,7 @@ impl RegexJump {
                     || !mount.matches(&view.mount.receipt)
                     || host != window.window_handle().window_id()
                     || view.mount.jump.scope != Some(scope)
-                    || view.capture_popup_open(cx).is_some()
+                    || view.selector_popup_open(cx).is_some()
                     || Scope::new(view) != scope
                 {
                     return;
@@ -269,31 +363,34 @@ impl RegexWorkspace {
             );
         }
         let live = Scope::new(self);
-        let popup = self.capture_popup_open(cx);
+        let popup = self.selector_popup_open(cx);
         self.mount.jump.set_popup(popup);
-        if popup.is_some() {
-            return self.handle_capture_popup_jump(receipt, window, cx);
+        if let Some(opening) = popup {
+            return self.handle_selector_popup_jump(opening, receipt, window, cx);
         }
         if live.blocked
             || context_stack_has_primary(&window.context_stack(), "List")
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || !self.mount.receipt.is_current()
             || self.mount.window.window_id() != window.window_handle().window_id()
             || !self.contains_focus(window, cx)
             || !window.is_window_active()
             || window.has_active_dialog(cx)
+            || window.has_active_prompt()
         {
             self.retire_jump(cx);
             return false;
         }
-        let navigation_focused =
-            self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window)
-                || (Role::Capture.allowed(live) && self.capture_trigger_focused(window));
-        let held_nav = live.count > 0
-            && review_held_activation(
+        let activation_focused = (live.count > 0
+            && (self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window)))
+            || (Role::Capture.allowed(live) && self.capture_trigger_focused(window))
+            || (Role::Information.allowed(live) && self.information_trigger().is_focused(window))
+            || self.mount.jump.controls.borrow().values().any(|(_, focus)| focus.is_focused(window));
+        let held_nav = review_held_activation(
                 receipt.held,
                 receipt.modifiers == Modifiers::default(),
                 receipt.virtual_key,
-                navigation_focused,
+                activation_focused,
             );
         if !self
             .mount
@@ -341,11 +438,7 @@ impl RegexWorkspace {
                 SemanticTargetId::Named(name)
                     if name == "information-section" && live.section.is_some() =>
                 {
-                    self.mount
-                        .selector
-                        .read(cx)
-                        .focus_handle(cx)
-                        .focus(window, cx)
+                    self.information_trigger().focus(window, cx)
                 }
                 SemanticTargetId::Named(name) if name == "previous" && live.count > 0 => {
                     self.mount.jump.previous.focus(window, cx)
@@ -357,8 +450,16 @@ impl RegexWorkspace {
                     self.mount.jump.next.focus(window, cx)
                 }
                 _ => {
+                    let control = match target.semantic() {
+                        SemanticTargetId::Named(name) => self.mount.jump.controls.borrow().get(name).cloned(),
+                        _ => None,
+                    };
                     let row = self.mount.jump.rows.borrow().get(&target).cloned();
-                    if let Some((revision, id, focus)) = row {
+                    if let Some((control, focus)) = control {
+                        if Role::Control(control).allowed(live) {
+                            focus.focus(window, cx);
+                        }
+                    } else if let Some((revision, id, focus)) = row {
                         if self.select_exact_match(revision, id, cx) {
                             focus.focus(window, cx);
                         }
@@ -374,7 +475,7 @@ impl RegexWorkspace {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Role, Scope, Section, exact_match_index, review_held_activation};
+    use super::{Control, Details, Role, Scope, Section, details, exact_match_index, review_held_activation};
     use multi_launcher::regex_tester::MatchId;
     #[test]
     fn review_blocks_only_held_unmodified_activation_in_its_focus_scope() {
@@ -385,6 +486,69 @@ mod tests {
         assert!(!review_held_activation(true, false, 0x20, true));
         assert!(!review_held_activation(true, true, 0x20, false));
     }
+    #[test]
+    fn selected_match_hints_interleave_stock_flags_and_form_controls() {
+        use Control::{CaptureText, CopyCapture, CopyMatch, Flag, MatchText, Toggle, Visualize};
+        use Role::Control as Item;
+        let ordered = [
+            Item(Flag(0)), Item(Toggle), Item(Flag(1)), Item(Visualize),
+            Item(Flag(2)), Role::Pattern, Item(Flag(3)), Role::Text, Item(Flag(4)),
+            Role::Information, Item(CopyMatch), Item(MatchText), Role::Capture,
+            Item(CaptureText), Item(CopyCapture), Role::Previous, Role::Next,
+        ];
+        let mut names = std::collections::HashSet::new();
+        for (index, role) in ordered.into_iter().enumerate() {
+            assert!(names.insert(role.name()));
+            assert_eq!(role.metadata().2, index as u64);
+        }
+    }
+
+    #[test]
+    fn detail_hints_require_current_match_and_distinguish_empty_unmatched_and_pending_copy() {
+        use multi_launcher::regex_tester::RegexSession;
+        use std::time::{Duration, Instant};
+        let mut session = RegexSession::default();
+        session.draft.pattern = "(a)(x)?(b*)".into();
+        session.draft.test_text = "a ax".into();
+        let now = Instant::now();
+        session.mark_changed(now);
+        assert!(session.tick(now + Duration::from_millis(200)));
+        session.select_match(0);
+        let scope = Scope {
+            revision: session.evaluated_revision(),
+            count: 2,
+            text: true,
+            section: Some(Section::SelectedMatch),
+            details: details(&session, 1, 1),
+            copying: false,
+            blocked: false,
+        };
+        assert!(Role::Capture.allowed(scope));
+        assert!(Role::Control(Control::CopyMatch).allowed(scope));
+        assert!(!Role::Control(Control::CopyCapture).allowed(scope));
+        assert!(!Role::Control(Control::CaptureText).allowed(scope));
+        let empty = Scope { details: details(&session, 1, 2), ..scope };
+        assert_ne!(scope, empty);
+        assert!(Role::Control(Control::CopyCapture).allowed(empty));
+        assert!(Role::Control(Control::CaptureText).allowed(empty));
+        let pending = Scope { copying: true, ..empty };
+        assert!(!Role::Control(Control::CopyMatch).allowed(pending));
+        assert!(!Role::Control(Control::CopyCapture).allowed(pending));
+        assert!(Role::Control(Control::CaptureText).allowed(pending));
+        assert!(Role::Control(Control::MatchText).allowed(pending));
+        assert_ne!(details(&session, 2, 1), scope.details);
+        session.select_match(1);
+        assert_ne!(details(&session, 1, 1), scope.details);
+        session.mark_changed(now);
+        assert!(details(&session, 1, 1).is_none());
+        let idle = Scope { details: None, revision: None, count: 0, section: None, ..scope };
+        for control in [Control::Flag(0), Control::Toggle, Control::Visualize] {
+            assert!(Role::Control(control).allowed(idle));
+            assert!(!Role::Control(control).allowed(Scope { blocked: true, ..idle }));
+        }
+        assert!(!Role::Control(Control::MatchText).allowed(idle));
+    }
+
     #[test]
     fn replaced_evaluation_rejects_reused_match_id() {
         use multi_launcher::regex_tester::RegexSession;
@@ -414,7 +578,8 @@ mod tests {
         let live = Scope {
             revision: Some(7),
             section: Some(Section::Matches),
-            capture: None,
+            details: None,
+            copying: false,
             count: 2,
             text: true,
             blocked: false,
@@ -429,7 +594,11 @@ mod tests {
         assert!(!Role::Match(7, MatchId::new(1)).allowed(details));
         assert!(Role::Information.allowed(details));
         assert!(!Role::Capture.allowed(details));
-        let capture = Scope { capture: Some((1, MatchId::new(0), 2)), ..details };
+        let capture = Scope { details: Some(Details {
+            information_generation: 1,
+            matched: MatchId::new(0),
+            capture: Some((2, false)),
+        }), ..details };
         assert!(Role::Capture.allowed(capture));
         assert!(!Role::Capture.allowed(Scope { blocked: true, ..capture }));
         assert!(!Role::Capture.allowed(Scope { revision: None, ..capture }));

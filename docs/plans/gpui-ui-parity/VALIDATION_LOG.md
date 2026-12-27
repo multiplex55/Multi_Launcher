@@ -7696,3 +7696,19 @@ A repaint experiment passed 32/32 in run `79c3bf9b-09ba-4886-b2bc-02c01aa97bd3`,
 The exact host correction and two-window regression passed 32/32 in run `df4aacd6-58eb-4ddf-af94-1071f7dec8d4`, build 4m 03s, tests 1.973s. Stable build 3m 39s, SHA-256 `6876C005C4B98FFA0F2069F7E861A63D231CCAE25E0E8D98D701AF2B58277622`, PID 56692 under `target/gpui-regex-jump-host-1a208b609/gpui`.
 
 On the corrected candidate, B then Return selected unmatched #2 and disabled Copy. A then Escape kept #2. A then Return restored named #1, and Down then Return selected #2. Next showed #2 at bytes 5–6, x, matching stock. Dock retained the selection. Attached popup A then Return showed bytes 3–5. After Pop Out, B then Return showed bytes 5–6 and x. UI Automation still reported Pattern focus. No clipboard action occurred. All owned windows closed and no logs remained. Remaining Regex Jump targets and formal acceptance are open.
+
+## G14 P1.12 Regex parent and Information Jump
+
+Based on `31c87d5fd`. Baseline GPUI PID 51352 under `target/gpui-regex-section-31c87d5fd/gpui` used SHA-256 `6876C005C4B98FFA0F2069F7E861A63D231CCAE25E0E8D98D701AF2B58277622`. The Information popup accepted Down and Return, but offered no Jump hints. The candidate generalizes shared `selector_jump.rs` handling and checks the exact host when confirming Information Jump. It also adds parent Jump targets.
+
+The [same focused command](#g14-p112-regex-capture-group-jump) passed 35/35 with 2893 skipped in run `dd3c5c70-06b3-4e8f-8698-0b36b1efdfd2`, build 4m 28s and tests 2.185s. The stable build took 3m 57s, SHA-256 `BD4A373D7829D85C88F7DAB401EEABC6E63E1C2CACB9002D75B99DB35A77102A`.
+
+Stock PID 49956 on the baseline executable and GPUI PID 25732 used matched `target/gpui-regex-keys-31c87d5fd/{egui,gpui}` profiles with the preceding sanitized settings, same 962 × 712 viewport, pattern and input. Selected match parent hints matched A–Q. L focused Full match text and Return expanded it. N then Space expanded full capture text, showing é in both. A then Space toggled /iu and reset disclosures. B then Return hid Information. D then Return restored Syntax structure. GPUI still lacked Jump inside the Syntax body.
+
+J then Return opened Information and Shift+Space showed popup-only A–F from Matches through Examples. B then Return selected Selected match. In GPUI, scrolling retired the hints. A fresh Jump showed A–F from Examples through Test Cases, with Reference clipped. F then Escape kept Syntax, and F then Return committed Test Cases. UI Automation still reported Pattern focus. Four compact button badges overlapped the last letters of their labels. All owned windows closed without development logs or live clipboard use.
+
+### Final Regex Jump badge clearance
+
+The same focused filter passed 35/35 with 2893 skipped in run `9b55fe62-f151-4099-8c05-bbe1900d1f46`, build 1m 48s and tests 2.201s. The stable build took 1m 29s, SHA-256 `5D83463C04D23AFB7F377658EF6401465E14683A2BEB4E4B4CC6213E6D921520`. GPUI PID 33376 used `target/gpui-regex-padding-31c87d5fd/gpui`. The compact button labels were fully readable at 962 × 712 and in the attached view.
+
+Using Shift+Space, the hint and fresh Return at each level, J then B selected Selected match, and M then B selected unmatched #2 without Capture Copy or disclosure hints. O then Return advanced to bytes 5–6. Dock retained the selection. M then A selected bytes 3–5, and J then A selected Matches. After Pop Out, J then B returned to Selected match and M then B selected bytes 5–6. UI Automation reported Pattern or launcher Search focus. The owned window closed without logs or clipboard use. Syntax structure Jump and full acceptance remain open.

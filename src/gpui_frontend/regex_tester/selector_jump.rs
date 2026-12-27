@@ -1,4 +1,4 @@
-//! Capture group hints use the same Jump controller as the Regex workspace.
+//! Information and Capture group hints use the same Jump controller as the Regex workspace.
 //! The Select owns the cursor and is the only source of confirmation events.
 use super::super::{
     hash_jump_select::{CursorMove, cursor_move},
@@ -9,7 +9,47 @@ use multi_launcher::launcher::jump_mode::{
     SemanticTargetId, SurfaceId, TargetGeneration, TargetId, TargetKind, TargetMetadata,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Information,
+    Capture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_frontend) struct Opening {
+    kind: Kind,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    Information(Section),
+    Capture(CaptureChoiceValue),
+}
+
+impl Kind {
+    fn choice(self, index: usize, captures: &[CaptureChoice]) -> Option<Choice> {
+        match self {
+            Self::Information => Section::ALL.get(index).copied().map(Choice::Information),
+            Self::Capture => captures.get(index).map(|item| Choice::Capture(item.value)),
+        }
+    }
+}
+
+impl From<Section> for Choice {
+    fn from(section: Section) -> Self {
+        Self::Information(section)
+    }
+}
+
+impl From<CaptureChoiceValue> for Choice {
+    fn from(value: CaptureChoiceValue) -> Self {
+        Self::Capture(value)
+    }
+}
+
 pub(super) struct Popup {
+    kind: Kind,
     owner: WeakEntity<RegexWorkspace>,
     receipt: utility_mount::MountReceipt,
     mount_generation: u64,
@@ -21,14 +61,14 @@ pub(super) struct Popup {
 
 // A root repaint may read the detached workspace and change the window GPUI
 // associates with its entity. Deliver Select events to the mount's exact host.
-pub(super) fn subscribe_confirm<T: 'static>(
-    selector: &Entity<SelectState<Vec<Row>>>,
+pub(super) fn subscribe_confirm<T: 'static, I: SelectItem + 'static>(
+    selector: &Entity<SelectState<Vec<Row<I>>>>,
     host: AnyWindowHandle,
     cx: &mut Context<T>,
     mut confirm: impl FnMut(
         &mut T,
-        &Entity<SelectState<Vec<Row>>>,
-        &SelectEvent<Vec<Row>>,
+        &Entity<SelectState<Vec<Row<I>>>>,
+        &SelectEvent<Vec<Row<I>>>,
         &mut Window,
         &mut Context<T>,
     ) + 'static,
@@ -43,13 +83,15 @@ pub(super) fn subscribe_confirm<T: 'static>(
     })
 }
 
-pub(super) fn bind(
-    selector: &Entity<SelectState<Vec<Row>>>,
+pub(super) fn bind<I: SelectItem + 'static>(
+    selector: &Entity<SelectState<Vec<Row<I>>>>,
+    kind: Kind,
     receipt: utility_mount::MountReceipt,
     mount_generation: u64,
     cx: &mut Context<RegexWorkspace>,
 ) -> (Rc<RefCell<Popup>>, Subscription) {
     let popup = Rc::new(RefCell::new(Popup {
+        kind,
         owner: cx.entity().downgrade(),
         receipt: receipt.clone(),
         mount_generation,
@@ -58,30 +100,39 @@ pub(super) fn bind(
         pending: None,
         frame: Default::default(),
     }));
-    let dismissed = cx.subscribe(selector, move |view, _, _: &DismissEvent, cx| {
-        if receipt.is_current() && receipt.matches(&view.mount.receipt) {
-            view.mount.capture_popup.borrow_mut().dismiss();
-            view.mount.jump.set_popup(None);
+    let collector = popup.clone();
+    let dismissed = cx.subscribe(selector, move |view, selector, _: &DismissEvent, cx| {
+        if receipt.is_current()
+            && receipt.matches(&view.mount.receipt)
+            && Rc::ptr_eq(&collector, view.collector(kind))
+            && selector.read(cx).focus_handle(cx) == collector.borrow().trigger
+        {
+            collector.borrow_mut().dismiss();
+            let current = view.selector_popup_open(cx);
+            view.mount.jump.set_popup(current);
             cx.notify();
         }
     });
     (popup, dismissed)
 }
 
-fn target(mount: u64, epoch: u64, value: CaptureChoiceValue) -> TargetId {
-    TargetId::new(
-        SurfaceId::popup(
+fn target(mount: u64, epoch: u64, choice: impl Into<Choice>) -> TargetId {
+    let (surface, name) = match choice.into() {
+        Choice::Information(section) => ("regex-information", format!("section-{section:?}")),
+        Choice::Capture(value) => (
             "regex-captures",
-            epoch,
-            SurfaceId::dialog("regex-tester", mount),
+            format!(
+                "capture-{}-{}-{}-{}",
+                value.revision,
+                value.information_generation,
+                value.match_id.index(),
+                value.capture_index
+            ),
         ),
-        SemanticTargetId::named(format!(
-            "capture-{}-{}-{}-{}",
-            value.revision,
-            value.information_generation,
-            value.match_id.index(),
-            value.capture_index
-        )),
+    };
+    TargetId::new(
+        SurfaceId::popup(surface, epoch, SurfaceId::dialog("regex-tester", mount)),
+        SemanticTargetId::named(name),
         TargetGeneration(epoch),
     )
 }
@@ -92,7 +143,13 @@ impl Popup {
         self.pending = None;
         *self.frame.borrow_mut() = None;
     }
-    fn target(&self, value: CaptureChoiceValue) -> TargetId {
+    fn opening(&self) -> Opening {
+        Opening {
+            kind: self.kind,
+            epoch: self.epoch,
+        }
+    }
+    fn target(&self, value: Choice) -> TargetId {
         target(self.mount_generation, self.epoch, value)
     }
     fn finish(
@@ -111,31 +168,39 @@ impl Popup {
 }
 
 #[derive(Clone)]
-pub(super) struct Row {
-    choice: CaptureChoice,
+pub(super) struct Row<I = CaptureChoice> {
+    item: I,
+    choice: Choice,
+    index: usize,
     popup: Rc<RefCell<Popup>>,
 }
 
-pub(super) fn rows(choices: Vec<CaptureChoice>, popup: Rc<RefCell<Popup>>) -> Vec<Row> {
+pub(super) fn rows<I: SelectItem>(choices: Vec<I>, popup: Rc<RefCell<Popup>>) -> Vec<Row<I>>
+where
+    I::Value: Copy + Into<Choice>,
+{
     choices
         .into_iter()
-        .map(|choice| Row {
-            choice,
+        .enumerate()
+        .map(|(index, item)| Row {
+            choice: (*item.value()).into(),
+            item,
+            index,
             popup: popup.clone(),
         })
         .collect()
 }
 
-impl SelectItem for Row {
-    type Value = CaptureChoiceValue;
+impl<I: SelectItem> SelectItem for Row<I> {
+    type Value = I::Value;
     fn value(&self) -> &Self::Value {
-        &self.choice.value
+        self.item.value()
     }
     fn title(&self) -> SharedString {
-        self.choice.title.clone()
+        self.item.title()
     }
     fn render(&self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let inner = self.choice.render(window, cx).into_any_element();
+        let inner = self.item.render(window, cx).into_any_element();
         let state = self.popup.borrow();
         let Some(owner) = state.owner.upgrade() else {
             return inner;
@@ -145,7 +210,7 @@ impl SelectItem for Row {
             return inner;
         }
         let epoch = state.epoch;
-        let id = state.target(self.choice.value);
+        let id = state.target(self.choice);
         let theme = appearance::current(cx);
         let badge = jump_hint_badge(
             controller.hint_for(&id),
@@ -155,9 +220,9 @@ impl SelectItem for Row {
             theme.palette,
             theme.metrics,
         );
-        let index = self.choice.value.capture_index;
+        let index = self.index;
         let body = div()
-            .id(format!("regex-capture-row-{epoch}-{index}"))
+            .id(format!("regex-{:?}-row-{epoch}-{index}", state.kind))
             .relative()
             .flex()
             .items_center()
@@ -207,6 +272,7 @@ fn collect(
     if !schedule {
         return;
     }
+    let opening = state.opening();
     let owner = state.owner.clone();
     drop(state);
     let popup = popup.clone();
@@ -221,12 +287,12 @@ fn collect(
         };
         let Some(draft) = draft else { return };
         let _ = owner.update(app, |view, cx| {
-            if !Rc::ptr_eq(&popup, &view.mount.capture_popup)
-                || view.popup_focus(epoch, window, cx).is_none()
+            if !Rc::ptr_eq(&popup, view.collector(opening.kind))
+                || view.popup_focus(opening, window, cx).is_none()
             {
                 return;
             }
-            view.mount.jump.set_popup(Some(epoch));
+            view.mount.jump.set_popup(Some(opening));
             let frame = popup
                 .borrow()
                 .finish(&draft, &view.mount.jump.core.controller, cx);
@@ -243,7 +309,7 @@ fn collect(
                 changed
             };
             if retired || (changed && controller.is_active()) {
-                view.mount.capture_selector.update(cx, |_, cx| cx.notify());
+                view.notify_selector(opening.kind, cx);
                 cx.notify();
             }
         });
@@ -266,10 +332,38 @@ impl RegexWorkspace {
         identity(&self.session, self.information_generation)
     }
 
-    pub(in crate::gpui_frontend) fn capture_popup_open(&self, cx: &App) -> Option<u64> {
-        let popup = self.mount.capture_popup.borrow();
-        (self.mount.capture_selector.read(cx).focus_handle(cx) != popup.trigger)
-            .then_some(popup.epoch)
+    fn collector(&self, kind: Kind) -> &Rc<RefCell<Popup>> {
+        match kind {
+            Kind::Information => &self.mount.information_popup,
+            Kind::Capture => &self.mount.capture_popup,
+        }
+    }
+
+    fn notify_selector(&self, kind: Kind, cx: &mut App) {
+        match kind {
+            Kind::Information => self.mount.selector.update(cx, |_, cx| cx.notify()),
+            Kind::Capture => self.mount.capture_selector.update(cx, |_, cx| cx.notify()),
+        }
+    }
+
+    fn selector_focus(&self, kind: Kind, cx: &App) -> FocusHandle {
+        match kind {
+            Kind::Information => self.mount.selector.read(cx).focus_handle(cx),
+            Kind::Capture => self.mount.capture_selector.read(cx).focus_handle(cx),
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn selector_popup_open(&self, cx: &App) -> Option<Opening> {
+        [Kind::Information, Kind::Capture]
+            .into_iter()
+            .find_map(|kind| {
+                let popup = self.collector(kind).borrow();
+                (self.selector_focus(kind, cx) != popup.trigger).then_some(popup.opening())
+            })
+    }
+
+    pub(in crate::gpui_frontend) fn information_trigger(&self) -> FocusHandle {
+        self.mount.information_popup.borrow().trigger.clone()
     }
 
     pub(in crate::gpui_frontend) fn focus_capture_trigger(
@@ -278,7 +372,7 @@ impl RegexWorkspace {
         cx: &mut App,
     ) {
         if self.capture_jump_identity().is_some()
-            && self.capture_popup_open(cx).is_none()
+            && self.selector_popup_open(cx).is_none()
             && self.information_change_current(window, cx)
         {
             self.mount
@@ -294,7 +388,7 @@ impl RegexWorkspace {
         self.mount.capture_popup.borrow().trigger.is_focused(window)
     }
 
-    pub(super) fn capture_host_active(&self, window: &Window) -> bool {
+    pub(super) fn selector_host_active(&self, window: &Window) -> bool {
         if !window.is_window_active() {
             return false;
         }
@@ -311,45 +405,68 @@ impl RegexWorkspace {
         true
     }
 
-    fn popup_focus(&self, epoch: u64, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
-        let (generation, id, count) = self.capture_jump_identity()?;
-        let selector = self.mount.capture_selector.read(cx);
-        let focus = selector.focus_handle(cx);
-        let value = selector.selected_value().copied()?;
-        if self.capture_popup_open(cx) != Some(epoch)
-            || self.mount.capture_choices.len() != count
-            || !value.belongs_to(self.session.revision(), generation, id)
-            || value.capture_index != self.selected_capture
+    fn popup_focus(
+        &self,
+        opening: Opening,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<FocusHandle> {
+        let focus = self.selector_focus(opening.kind, cx);
+        if self.selector_popup_open(cx) != Some(opening)
             || !focus.is_focused(window)
-            || !self.capture_host_active(window)
+            || !self.selector_host_active(window)
             || !context_stack_has_primary(&window.context_stack(), "List")
             || !self.information_change_current(window, cx)
         {
             return None;
         }
+        match opening.kind {
+            Kind::Information => {
+                if self.active_section()? != *self.mount.selector.read(cx).selected_value()? {
+                    return None;
+                }
+            }
+            Kind::Capture => {
+                let (generation, id, count) = self.capture_jump_identity()?;
+                let value = self
+                    .mount
+                    .capture_selector
+                    .read(cx)
+                    .selected_value()
+                    .copied()?;
+                if self.mount.capture_choices.len() != count
+                    || !value.belongs_to(self.session.revision(), generation, id)
+                    || value.capture_index != self.selected_capture
+                {
+                    return None;
+                }
+            }
+        }
         Some(focus)
     }
 
-    pub(in crate::gpui_frontend) fn handle_capture_popup_jump(
+    pub(in crate::gpui_frontend) fn handle_selector_popup_jump(
         &mut self,
+        opening: Opening,
         key: PhysicalKeydown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let epoch = self.mount.capture_popup.borrow().epoch;
-        let Some(focus) = self.popup_focus(epoch, window, cx) else {
+        let epoch = opening.epoch;
+        let Some(focus) = self.popup_focus(opening, window, cx) else {
             self.retire_jump(cx);
             return false;
         };
         if key.held && key.modifiers == Modifiers::default() && key.virtual_key == 0x0d {
             return true;
         }
+        let collector = self.collector(opening.kind).clone();
         let controller = &mut self.mount.jump.core.controller;
         if !controller.should_process_key_down(key) {
             return false;
         }
         let (retired, result, selected) = {
-            let popup = self.mount.capture_popup.borrow();
+            let popup = collector.borrow();
             let pending = popup
                 .pending
                 .as_ref()
@@ -364,16 +481,16 @@ impl RegexWorkspace {
             let selected = result.selected_target.as_ref().and_then(|target| {
                 let row = frame?.target_geometry(target)?;
                 let index = usize::try_from(row.metadata.visual_order()).ok()?;
-                let choice = self.mount.capture_choices.get(index)?.value;
-                (popup.target(choice) == *target).then_some(choice)
+                let choice = opening.kind.choice(index, &self.mount.capture_choices)?;
+                (popup.target(choice) == *target).then_some((index, choice))
             });
             (retired, result, selected)
         };
-        if let Some(choice) = selected {
-            self.move_capture_cursor(choice, focus, epoch, window, cx);
+        if let Some((index, choice)) = selected {
+            self.move_selector_cursor(index, choice, focus, opening, window, cx);
         }
         if retired || result.repaint {
-            self.mount.capture_selector.update(cx, |_, cx| cx.notify());
+            self.notify_selector(opening.kind, cx);
             cx.notify();
         }
         result.consumed
@@ -381,23 +498,24 @@ impl RegexWorkspace {
 
     // Kit's set_selected_index also commits the value. Use only list cursor
     // actions so Return, clicks and Escape keep their ordinary semantics.
-    fn move_capture_cursor(
+    fn move_selector_cursor(
         &self,
-        choice: CaptureChoiceValue,
+        index: usize,
+        choice: Choice,
         focus: FocusHandle,
-        epoch: u64,
+        opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let owner = cx.entity().downgrade();
         let receipt = self.mount.receipt.clone();
-        let committed = self
-            .mount
-            .capture_selector
-            .read(cx)
-            .selected_value()
-            .copied();
-        let count = self.mount.capture_choices.len();
+        let generation = self.information_generation;
+        let section = self.section;
+        let capture = self.selected_capture;
+        let count = match opening.kind {
+            Kind::Information => Section::ALL.len(),
+            Kind::Capture => self.mount.capture_choices.len(),
+        };
         window.defer(cx, move |window, app| {
             let mut previous = None;
             for _ in 0..=count {
@@ -405,26 +523,33 @@ impl RegexWorkspace {
                     .update(app, |view, cx| {
                         if !receipt.is_current()
                             || !receipt.matches(&view.mount.receipt)
-                            || view.popup_focus(epoch, window, cx).as_ref() != Some(&focus)
-                            || view.mount.capture_choices.get(choice.capture_index)?.value != choice
+                            || view.information_generation != generation
+                            || view.section != section
+                            || (opening.kind == Kind::Capture && capture != view.selected_capture)
+                            || view.popup_focus(opening, window, cx).as_ref() != Some(&focus)
+                            || opening.kind.choice(index, &view.mount.capture_choices)? != choice
                         {
                             return None;
                         }
-                        let selector = view.mount.capture_selector.read(cx);
-                        if selector.selected_value().copied() != committed {
-                            return None;
-                        }
-                        let popup = view.mount.capture_popup.borrow();
+                        let popup = view.collector(opening.kind).borrow();
                         let pending = popup
                             .pending
                             .as_ref()
                             .map(|draft| popup.finish(draft, &view.mount.jump.core.controller, cx));
                         let published = popup.frame.borrow();
                         let frame = pending.as_ref().or(published.as_ref())?;
-                        if frame.generation != epoch || !frame.has_target(&popup.target(choice)) {
+                        if frame.generation != opening.epoch
+                            || !frame.has_target(&popup.target(choice))
+                        {
                             return None;
                         }
-                        Some(selector.selected_index(cx).map(|index| index.row))
+                        let cursor = match opening.kind {
+                            Kind::Information => view.mount.selector.read(cx).selected_index(cx),
+                            Kind::Capture => {
+                                view.mount.capture_selector.read(cx).selected_index(cx)
+                            }
+                        };
+                        Some(cursor.map(|index| index.row))
                     })
                     .ok()
                     .flatten();
@@ -433,7 +558,7 @@ impl RegexWorkspace {
                     return;
                 }
                 previous = Some(cursor);
-                match cursor_move(cursor, choice.capture_index) {
+                match cursor_move(cursor, index) {
                     Some(CursorMove::Up) => {
                         focus.dispatch_action(&gpui_kit::base::actions::SelectUp, window, app)
                     }
@@ -570,6 +695,93 @@ mod tests {
             super::capture_choices(session.revision(), 8, &session.matches()[0])[1].value;
         assert_eq!(choice.match_id, replaced.match_id);
         assert_ne!(first, target(1, 2, replaced));
+    }
+
+    #[test]
+    fn information_hints_are_isolated_from_capture_reopen_and_rehost_without_matches() {
+        use super::*;
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+
+        let opening = Opening {
+            kind: Kind::Information,
+            epoch: 1,
+        };
+        assert_ne!(
+            opening,
+            Opening {
+                kind: Kind::Capture,
+                ..opening
+            }
+        );
+        assert_ne!(
+            opening,
+            Opening {
+                epoch: 2,
+                ..opening
+            }
+        );
+        assert_eq!(Kind::Capture.choice(1, &[]), None);
+        let selected = Kind::Information.choice(1, &[]).unwrap();
+        assert_eq!(selected, Choice::Information(Section::SelectedMatch));
+        assert_eq!(Kind::Information.choice(Section::ALL.len(), &[]), None);
+        let mut draft = JumpGeometryDraft::new(opening.epoch);
+        let mask = Bounds::from_corners(point(px(0.), px(0.)), point(px(180.), px(193.)));
+        for (index, section) in Section::ALL.iter().copied().enumerate() {
+            let y = index as f32 * 32.;
+            let bounds = Bounds::from_corners(point(px(0.), px(y)), point(px(180.), px(y + 32.)));
+            let metadata = TargetMetadata::new(
+                target(1, opening.epoch, section),
+                section.title().to_string(),
+                TargetKind::Selectable,
+                index as u64,
+            );
+            if let Some(row) = jump_mode::clipped_jump_geometry(metadata, bounds, mask) {
+                draft.targets.push(row);
+            }
+        }
+        let alphabet = HintAlphabet::parse("ABCDEFG").unwrap();
+        let frame = draft.finish(
+            None,
+            &[],
+            &alphabet,
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
+        );
+        for (index, section) in Section::ALL.iter().copied().enumerate() {
+            assert_eq!(frame.has_target(&target(1, 1, section)), index < 6);
+        }
+        assert!(!frame.has_target(&target(2, 1, selected)));
+        assert!(!frame.has_target(&target(1, 2, selected)));
+        assert!(!frame.has_target(&target(
+            1,
+            1,
+            CaptureChoiceValue {
+                revision: 1,
+                information_generation: 1,
+                match_id: MatchId::new(0),
+                capture_index: 1,
+            }
+        )));
+        let mut controller = JumpModeController::new(true, JumpModeChord::default(), alphabet);
+        assert!(controller.start(&frame));
+        let key = PhysicalKeydown {
+            hwnd: 1,
+            virtual_key: 0x42,
+            scan_code: 0,
+            extended: false,
+            modifiers: Modifiers::default(),
+            held: false,
+        };
+        let hint = controller.process_key_down(key, Some(&frame), opening.epoch);
+        let target_id = hint.selected_target.unwrap();
+        assert_eq!(target_id, target(1, 1, selected));
+        let index = frame
+            .target_geometry(&target_id)
+            .unwrap()
+            .metadata
+            .visual_order() as usize;
+        assert_eq!(cursor_move(Some(0), index), Some(CursorMove::Down));
+        assert_eq!(cursor_move(Some(1), index), None);
     }
 
     #[test]

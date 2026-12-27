@@ -79,3 +79,7 @@ Paired Ctrl+A reached EOF independently in the read-only previews. Typing and Ba
 ## Capture group Jump
 
 Corrected Windows replay verified popup-only hints, fresh Return selecting the checked capture, Escape keeping the previous capture, and Dock and Pop Out retention. Stock keeps the popup after Return. GPUI dismisses it. Root hint assignments differ and UI Automation reports Pattern focus. Remaining Jump controls and full acceptance stay open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-capture-group-jump)
+
+## Parent and Information Jump
+
+Paired Windows replay verified parent flags, section navigation and match disclosures, and popup-only Information Jump. GPUI scrolling retires clipped hints before a fresh Jump. Escape preserves the section and Return applies it on the checked host. Final Windows replay verified readable labels with badges and retained Information and Capture Jump through Dock and Pop Out. Syntax-body Jump and formal acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-parent-and-information-jump)
