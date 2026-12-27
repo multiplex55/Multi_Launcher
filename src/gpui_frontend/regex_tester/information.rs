@@ -291,7 +291,7 @@ impl RegexWorkspace {
     ) -> AnyElement {
         let contents = match self.section {
             Section::Matches => return self.render_matches(jump_draft, cx),
-            Section::SelectedMatch => self.render_selected_match(window, cx),
+            Section::SelectedMatch => self.render_selected_match(jump_draft, window, cx),
             Section::Syntax => regex_syntax::render(self, cx),
             Section::Explanation | Section::Reference | Section::Examples => {
                 regex_inspectors::render(self, cx)

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `6956e9b16`. G14/P1.12 Regex selectable previews passed 29/29 final focused tests. Paired Windows verified independent Select All and end reveal without source edits. GPUI retains highlight after a blocked edit and UI Automation reports Pattern focus. Clipboard writes have mock evidence only. Next Capture group Jump. [Evidence](VALIDATION_LOG.md#g14-p112-regex-selectable-previews)
+Branch `feat/gpui-ui-parity` after `1a208b609`. G14/P1.12 Capture group Jump passed 32/32 final tests. Windows verified popup keyboard commit, Escape, unmatched capture and checked delivery through Dock and Pop Out. Stock trigger hints and dismissal behavior differ. Next Regex Jump flags, information and detail controls. [Evidence](VALIDATION_LOG.md#g14-p112-regex-capture-group-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -14,6 +14,7 @@ pub(super) struct Scope {
     count: usize,
     text: bool,
     section: Option<Section>,
+    capture: Option<(u64, MatchId, usize)>,
     blocked: bool,
 }
 impl Scope {
@@ -21,6 +22,7 @@ impl Scope {
         Self {
             revision: view.session.evaluated_revision(),
             section: view.active_section(),
+            capture: view.capture_jump_identity(),
             count: view.session.matches().len(),
             text: view.session.draft.test_text.len() <= view.session.policy().text_bytes,
             blocked: !view.open
@@ -35,6 +37,7 @@ pub(super) enum Role {
     Pattern,
     Text,
     Information,
+    Capture,
     Previous,
     Next,
     Match(u64, MatchId),
@@ -45,6 +48,7 @@ impl Role {
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
             Self::Information => "information-section".into(),
+            Self::Capture => "capture-group".into(),
             Self::Previous => "previous".into(),
             Self::Next => "next".into(),
             Self::Match(revision, id) => format!("match-{revision}-{}", id.index()),
@@ -55,6 +59,7 @@ impl Role {
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 0),
             Self::Text => ("Test Text", TargetKind::TextEntry, 1),
             Self::Information => ("Information section", TargetKind::ComboBox, 2),
+            Self::Capture => ("Capture group", TargetKind::ComboBox, 5),
             Self::Previous => ("Previous match", TargetKind::Button, 3),
             Self::Next => ("Next match", TargetKind::Button, 4),
             Self::Match(_, id) => ("Regex match", TargetKind::Button, 100 + id.index() as u64),
@@ -66,6 +71,8 @@ impl Role {
                 Self::Pattern => true,
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
+                Self::Capture => scope.section == Some(Section::SelectedMatch)
+                    && scope.revision.is_some() && scope.capture.is_some(),
                 Self::Previous | Self::Next => scope.revision.is_some() && scope.count > 0,
                 Self::Match(revision, _) => {
                     scope.section == Some(Section::Matches)
@@ -91,6 +98,7 @@ type RowKey = (u64, MatchId);
 pub(super) struct RegexJump {
     pub core: super::scoped_jump::ScopedJump,
     scope: Option<Scope>,
+    popup: Option<u64>,
     pub previous: FocusHandle,
     pub next: FocusHandle,
     rows: Rc<RefCell<HashMap<TargetId, (u64, MatchId, FocusHandle)>>>,
@@ -102,11 +110,19 @@ impl RegexJump {
         Self {
             core: super::scoped_jump::ScopedJump::new("regex-tester", controller),
             scope: None,
+            popup: None,
             previous: cx.focus_handle(),
             next: cx.focus_handle(),
             rows: Default::default(),
             focus: Default::default(),
             rendered: Default::default(),
+        }
+    }
+    pub fn set_popup(&mut self, epoch: Option<u64>) {
+        if self.popup != epoch {
+            self.popup = epoch;
+            self.core.controller.retire();
+            *self.core.frame.borrow_mut() = None;
         }
     }
     pub fn begin(
@@ -129,7 +145,7 @@ impl RegexJump {
                 .borrow_mut()
                 .retain(|(revision, _), _| Some(*revision) == scope.revision);
         }
-        if scope.blocked {
+        if scope.blocked || self.popup.is_some() {
             None
         } else {
             self.core.begin()
@@ -181,6 +197,7 @@ impl RegexJump {
                     || !mount.matches(&view.mount.receipt)
                     || host != window.window_handle().window_id()
                     || view.mount.jump.scope != Some(scope)
+                    || view.capture_popup_open(cx).is_some()
                     || Scope::new(view) != scope
                 {
                     return;
@@ -252,6 +269,11 @@ impl RegexWorkspace {
             );
         }
         let live = Scope::new(self);
+        let popup = self.capture_popup_open(cx);
+        self.mount.jump.set_popup(popup);
+        if popup.is_some() {
+            return self.handle_capture_popup_jump(receipt, window, cx);
+        }
         if live.blocked
             || context_stack_has_primary(&window.context_stack(), "List")
             || !self.mount.receipt.is_current()
@@ -264,7 +286,8 @@ impl RegexWorkspace {
             return false;
         }
         let navigation_focused =
-            self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window);
+            self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window)
+                || (Role::Capture.allowed(live) && self.capture_trigger_focused(window));
         let held_nav = live.count > 0
             && review_held_activation(
                 receipt.held,
@@ -327,6 +350,9 @@ impl RegexWorkspace {
                 SemanticTargetId::Named(name) if name == "previous" && live.count > 0 => {
                     self.mount.jump.previous.focus(window, cx)
                 }
+                SemanticTargetId::Named(name) if name == "capture-group" && Role::Capture.allowed(live) => {
+                    self.focus_capture_trigger(window, cx);
+                }
                 SemanticTargetId::Named(name) if name == "next" && live.count > 0 => {
                     self.mount.jump.next.focus(window, cx)
                 }
@@ -388,6 +414,7 @@ mod tests {
         let live = Scope {
             revision: Some(7),
             section: Some(Section::Matches),
+            capture: None,
             count: 2,
             text: true,
             blocked: false,
@@ -401,6 +428,11 @@ mod tests {
         };
         assert!(!Role::Match(7, MatchId::new(1)).allowed(details));
         assert!(Role::Information.allowed(details));
+        assert!(!Role::Capture.allowed(details));
+        let capture = Scope { capture: Some((1, MatchId::new(0), 2)), ..details };
+        assert!(Role::Capture.allowed(capture));
+        assert!(!Role::Capture.allowed(Scope { blocked: true, ..capture }));
+        assert!(!Role::Capture.allowed(Scope { revision: None, ..capture }));
         let hidden = Scope {
             section: None,
             ..live
