@@ -51,11 +51,49 @@ pub(super) enum Choice {
     Favorite(Action),
     Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
     RecomputePins,
+    TempfileAlias { path: String, publication: u64 },
     FolderAlias,
     FolderRemove,
     FolderRepair,
     BookmarkAlias,
     BookmarkRemove,
+}
+
+pub(super) fn tempfile_choice(
+    item: &multi_launcher::universal_actions::UniversalAction,
+    publication: impl FnOnce(&str) -> Option<u64>,
+) -> Option<Choice> {
+    use multi_launcher::universal_actions::{ActionSafety, ActionTarget, action_ids};
+    let UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) = &item.operation else {
+        return None;
+    };
+    if item.id != action_ids::TEMPFILE_SET_ALIAS || item.safety != ActionSafety::Normal
+        || !matches!(&item.target, ActionTarget::Tempfile { path: target } if target == path)
+    {
+        return None;
+    }
+    Some(Choice::TempfileAlias { publication: publication(path)?, path: path.clone() })
+}
+
+impl RootWindow {
+    pub(super) fn context_tempfile_publication(
+        &self,
+        receipt: &ContextFavoriteReceipt,
+        path: &str,
+        cx: &App,
+    ) -> Option<u64> {
+        let query = &receipt.invocation.history_query;
+        if self.plugin_membership_uncertain
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "tempfile")
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || !tempfile_alias::admitted(&receipt.result, query, path,
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        {
+            return None;
+        }
+        let (row, _) = self.tempfile_search.receipt(receipt.generation, query, &receipt.result.action)?;
+        row.is_search_open().then(|| self.tempfile_search.revision())
+    }
 }
 
 pub(super) fn app_choice(operation: &UniversalActionOperation, saved: Option<&SavedTarget>) -> Option<Choice> {
@@ -92,6 +130,59 @@ mod tests {
     use super::super::{Action, LauncherResultOrigin, LauncherSearchResult};
     use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry, UniversalUiIntent};
     use std::collections::HashMap;
+
+    #[test]
+    fn tempfile_context_alias_precedes_organization_and_requires_the_exact_live_list_path() {
+        use super::tempfile_choice;
+        use multi_launcher::universal_actions::{PinCapability, UniversalAction, action_ids};
+        let path = "C:/owned/Café.txt";
+        let query = "tmp list café";
+        let result = LauncherSearchResult {
+            action: Action { label: "Café.txt".into(), desc: "Tempfile".into(), action: path.into(), args: None },
+            origin: LauncherResultOrigin::Provider("tempfile".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        let aliases = HashMap::new();
+        let target = ActionTargetResolver.resolve(&result.action,
+            &ActionTargetResolverContext::new(&aliases, &aliases, &[]));
+        let mut context = ActionResolutionContext::new(ActionSurface::ContextMenu, query);
+        context.can_add_favorite = true;
+        context.pin = PinCapability::Writable { is_pinned: false };
+        let items = UniversalActionRegistry.resolve(&target, &context);
+        let convert = |item: &UniversalAction, row: &LauncherSearchResult, query: &str, publication: Option<u64>| tempfile_choice(item, |candidate| {
+            publication.filter(|_| super::tempfile_alias::admitted(row, query, candidate, None, None))
+        });
+        let alias = items.iter().find(|item| item.id == action_ids::TEMPFILE_SET_ALIAS).unwrap();
+        let visible: Vec<_> = items.iter()
+            .filter(|item| item.is_available() && item.effective_presentation(ActionSurface::ContextMenu).visible)
+            .filter(|item| convert(item, &result, query, Some(7)).is_some()
+                || [action_ids::RESULT_PIN, action_ids::RESULT_FAVORITE, action_ids::RESULT_RECOMPUTE_PINS].contains(&item.id))
+            .map(|item| item.id.clone()).collect();
+        assert_eq!(visible, [action_ids::TEMPFILE_SET_ALIAS, action_ids::RESULT_PIN,
+            action_ids::RESULT_FAVORITE, action_ids::RESULT_RECOMPUTE_PINS]);
+        let expected = Some(Choice::TempfileAlias { path: path.into(), publication: 7 });
+        assert_eq!(convert(alias, &result, query, Some(7)), expected);
+        assert_ne!(convert(alias, &result, query, Some(8)), expected);
+        assert_eq!(convert(alias, &result, query, None), None);
+        for other in ["tmp new", "tmp open", "tmp clear", "tmp rm café", "tmp alias café new"] {
+            assert_eq!(convert(alias, &result, other, Some(7)), None);
+        }
+        let mut forged = alias.clone();
+        forged.id = action_ids::TEMPFILE_DELETE;
+        assert_eq!(convert(&forged, &result, query, Some(7)), None);
+        forged = alias.clone();
+        forged.operation = UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias {
+            path: "C:/owned/café.txt".into(),
+        });
+        assert_eq!(convert(&forged, &result, query, Some(7)), None);
+        let mut saved = result.clone();
+        saved.origin = LauncherResultOrigin::Saved;
+        assert_eq!(convert(alias, &saved, query, Some(7)), None);
+        for item in items.iter().filter(|item| item.id != alias.id) {
+            assert_eq!(convert(item, &result, query, Some(7)), None);
+        }
+    }
 
     #[test]
     fn saved_app_context_uses_clicked_unique_full_row_and_rejects_stale_snapshots() {

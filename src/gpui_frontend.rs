@@ -14233,6 +14233,8 @@ impl RootWindow {
             let presentation = item.effective_presentation(surface);
             if !presentation.visible { return None; }
             let choice = match &item.operation {
+                UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { .. }) =>
+                    context_authoring::tempfile_choice(&item, |path| self.context_tempfile_publication(&receipt, path, cx))?,
                 UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action: candidate }) if candidate == action => context_authoring::Choice::Favorite(candidate.clone()),
                 operation if let Some(remove) = action_sheet::pin_operation(operation, action, &receipt.invocation.history_query) =>
                     context_authoring::Choice::Pin { expected: pin.clone(), remove },
@@ -14326,6 +14328,10 @@ impl RootWindow {
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
                                     match choice {
+                                        context_authoring::Choice::TempfileAlias { path, publication }
+                                            if !window.has_active_prompt()
+                                                && root.context_tempfile_publication(&receipt, &path, cx) == Some(publication) =>
+                                            root.open_tempfile_alias(receipt.generation, receipt.row, query.clone(), action.clone(), path, window, cx),
                                         context_authoring::Choice::AppEdit(target) =>
                                             root.start_context_app_action(receipt, target, false, focus, window, cx),
                                         context_authoring::Choice::AppRepair(target) =>

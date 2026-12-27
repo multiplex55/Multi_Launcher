@@ -490,26 +490,37 @@ impl Render for AliasView {
         let mount = self.mount.clone();
         let save = mount.clone();
         let cancel = mount.clone();
+        let path = self.action.action.clone();
         div()
             .id("tempfile-alias")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
-            .gap_2()
-            .w(px(480.0))
-            .max_w_full()
-            .p_3()
-            .child(Label::new("Set Tempfile Alias"))
+            // Let the frame scroll the full form instead of shrinking individual rows.
+            .self_start()
+            .gap(px(2.))
+            .w_full()
+            .min_w(px(0.))
+            .px_2()
+            .py_1()
             .child(Label::new("File path"))
             .child(
-                    div().id("tempfile-alias-path").max_h(px(72.0)).overflow_y_scroll().child(Label::new(self.action.action.clone())),
+                div().id("tempfile-alias-path").w_full().min_w(px(0.)).flex_shrink_0()
+                    .overflow_hidden()
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(path.clone())).into()
+                    })
+                    .child(Label::new(self.action.action.clone()).truncate()),
             )
             .child(Label::new("Alias"))
-            .child(
+            .child(div().w_full().max_w(px(320.)).child(
                 Input::new(&self.input)
                     .aria_label("Alias")
                     .readonly(self.pending || self.committed),
-            )
+            ))
+            .children((self.error.is_none() && !stale).then(|| div().text_sm().child(
+                "Save renames this file to temp_<alias> and keeps its extension. The alias must pass tempfile name rules and the destination must be unused.",
+            )))
             .children(self.error.clone().map(Label::new))
             .children(stale.then(|| {
                 Label::new("This result is no longer current. Reopen the temporary file list.")
@@ -517,6 +528,7 @@ impl Render for AliasView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("tempfile-alias-save")

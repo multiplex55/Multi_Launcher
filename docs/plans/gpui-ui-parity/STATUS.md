@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `ea17ff6fd`. G06/P0.02 Missing applications organization passed 61/61 focused tests. Paired Windows verified pin, replace, recompute, unpin and Favorites. GPUI protects a same-path pin with different arguments during recompute. Execute remains open. Next G13/P0.16 Temporary Files paired catalog and alias replay. [Evidence](VALIDATION_LOG.md#g06-p002-missing-applications-pin-and-favorites)
+Branch `feat/gpui-ui-parity` after `d310ad353`. G13/P0.16 Temporary Files passed both 23/23 focused runs. Paired Windows verified numbered creation, exact VS Code delivery, list, alias collision and retry, and exact removal. The provider has Stage 3 evidence. Next P0.01/G05 direct saved executable History with Args and working directory, then stale replay. [Evidence](VALIDATION_LOG.md#g13-p016-temporary-files-catalog-and-alias)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Missing applications replay windows closed and disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Temporary Files replay tabs and windows closed and both disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 
