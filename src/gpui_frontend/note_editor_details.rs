@@ -353,6 +353,15 @@ fn attached_details_height(full: f32, before_extra_rows: Option<f32>) -> f32 {
     (initial + EDITOR_SPACE).max(full + MIN_EDITOR_SPACE)
 }
 
+fn attached_find_height(details: f32, top: f32, scrolled_top: f32, offset: f32) -> f32 {
+    // The measured span includes the gap above Details. Undo scrolling so a
+    // user scrolling Details cannot resize the window. Keep
+    // enough source and preview lines visible beneath the wrapped Find controls.
+    const BODY: f32 = 110.0;
+    let header = scrolled_top - offset - top;
+    ATTACHED_TITLE_HEIGHT + 2.0 + 16.0 + header + NOTE_PANEL_SPACING + details + BODY
+}
+
 fn note_tag_query(tag: &str) -> String {
     format!("note list #{tag}")
 }
@@ -466,6 +475,7 @@ impl NoteEditor {
     #[inline(never)]
     pub(super) fn render_details(
         &mut self,
+        header_top: Option<Rc<Cell<Option<Pixels>>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -519,6 +529,7 @@ impl NoteEditor {
         self.details.jump = jump;
 
         let scroll = self.details.scroll.clone();
+        let measured_scroll = scroll.clone();
         let attached_height = self.details.attached_height.clone();
         let root = self.root.clone();
         Some(
@@ -570,7 +581,13 @@ impl NoteEditor {
                                 move |bounds, window, cx| {
                                     // Both measurements share a prepaint and scroll offset.
                                     let initial = extra_rows_top.get().map(|top| (top - bounds.origin.y).as_f32());
-                                    let height = px(attached_details_height(bounds.size.height.as_f32(), initial));
+                                    let full = bounds.size.height.as_f32();
+                                    let mut height = attached_details_height(full, initial);
+                                    if let Some(top) = header_top.and_then(|top| top.get()) {
+                                        height = height.max(attached_find_height(full, top.as_f32(),
+                                            bounds.origin.y.as_f32(), measured_scroll.offset().y.as_f32()));
+                                    }
+                                    let height = px(height);
                                     if attached_height.replace(height) != height {
                                         window.defer(cx, move |_, cx| {
                                             let _ = root.update(cx, |_, cx| cx.notify());
@@ -997,6 +1014,16 @@ mod tests {
         Settings,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn attached_find_reserves_document_lines_across_wrapping_and_details_scroll() {
+        use super::attached_find_height;
+        let height = attached_find_height(149., 98., 252., 0.);
+        assert_eq!(height, 477.);
+        assert_eq!(attached_find_height(149., 98., 220., -32.), height);
+        assert_eq!(attached_find_height(149., 98., 282., 0.), height + 30.);
+        assert_eq!(attached_find_height(175., 208., 362., 0.), height + 26.);
+    }
 
     #[test]
     fn note_details_attached_rows_consume_spare_document_height_before_growing() {

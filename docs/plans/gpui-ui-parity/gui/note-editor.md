@@ -64,3 +64,7 @@ Task labels with an empty wiki target retain their visible alias and use the che
 ### Membership transition
 
 Open editors, pending opens and writes, and native retirement block Notes membership changes. Transition retirement fences stale opens without discarding retained drafts. [Verification](../VALIDATION_LOG.md#notes-membership-and-window-list)
+
+## Attached Split task and Find
+
+Paired Windows replay verified Find and exact task Save. GPUI reserves body height for Find, shows the source highlight and preview outline, and retains the user resize on cold reopen. Source Ctrl+Z reverted the task toggle in GPUI while the stock replay retained it. Wider editor behavior and formal acceptance remain open. [Evidence](../VALIDATION_LOG.md#g12-p009-note-editor-split-task-and-find)

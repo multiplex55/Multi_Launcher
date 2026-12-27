@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `7b5e7c350`. G24/P0.10 MultiManager authoring passed 29/29 focused tests and paired Windows replay. Corrected GPUI retains disclosure through row operations and handles failed and successful Reload. Ordinary workspace authoring has Stage 3 evidence. Full Reload disclosure and wider runtime gates remain open. Next P0.09 Notes Split tasks and Find. [Evidence](VALIDATION_LOG.md#g24-p010-multimanager-workspace-authoring-baseline)
+Branch `feat/gpui-ui-parity` after `ec7820122`. G12/P0.09 Note Editor Split task and Find passed 26/26 focused tests and paired Windows replay. Corrected GPUI shows Find and both tasks, keeps exact task bytes and restores the resized editor on cold reopen. Ordinary Notes has Stage 3 evidence. Next P0.08 Snippets Test and Preview without real clipboard interaction. [Evidence](VALIDATION_LOG.md#g12-p009-note-editor-split-task-and-find)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned MultiManager replay windows closed and disposable logs and witness were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Note Editor replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

@@ -4637,6 +4637,7 @@ impl NoteEditor {
         &mut self,
         mut panel: Stateful<Div>,
         floating_suffix: u64,
+        header_top: Option<Rc<Cell<Option<Pixels>>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -4759,6 +4760,11 @@ impl NoteEditor {
         let mut toolbar = self.render_section_controls(toolbar, cx);
         if let Some(outline) = self.outline_toggle(cx) {
             toolbar = toolbar.child(toolbar_separator(cx)).child(outline);
+        }
+        if let Some(top) = header_top {
+            toolbar = toolbar.relative().child(canvas(
+                move |bounds, _, _| top.set(Some(bounds.origin.y)), |_, _, _, _| {},
+            ).absolute().inset_0());
         }
         panel = panel.child(toolbar);
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
@@ -5028,8 +5034,10 @@ impl Render for NoteEditor {
                     }
                 }),
             );
-        panel = self.render_header(panel, floating_suffix, window, cx);
-        panel = panel.children(self.render_details(window, cx));
+        let header_top = (self.presentation == note_editor_host::Presentation::Docked && self.find.model.is_open())
+            .then(|| Rc::new(Cell::new(None)));
+        panel = self.render_header(panel, floating_suffix, header_top.clone(), window, cx);
+        panel = panel.children(self.render_details(header_top, window, cx));
         let mut content = div()
             .flex()
             .flex_1()

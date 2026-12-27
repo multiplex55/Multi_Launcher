@@ -358,3 +358,14 @@ Stock attached Cancel returned to the editor. One Escape closed its popped-out I
 The final locked Windows artifact at SHA-256 `497ED681D1A48B6464D9A25E59047CC34B7930B08EC275C61885C433B9A6F111` opened both forms at about (17, 383) in each frontend, with a 460-pixel width, centered title, 280 × 24 fields, and footer actions. GPUI's frame was approximately four pixels taller. Its title-close mark, input fill, label spacing, and window shadow still differed. [Stock Insert Link](egui/mux-attached-insert-link.jpg), [GPUI Insert Link](gpui/mux-attached-insert-link.jpg), [stock Link New](egui/mux-attached-link-new.jpg), [GPUI Link New](gpui/mux-attached-link-new.jpg)
 
 Both frontends prefilled Café and produced `[Café]()` for an empty URL and `[Café](https://example.test/mux)` for the synthetic URL. One Undo restored the selection after either insertion. The URL was never opened. Stock Link New on the final build matched the preceding GPUI correction's `[[cafe-peer]]` replacement and one Undo. Both target files survived and matched at SHA-256 `02B96914B9C6CF6C8D0A48B4BD08C7889CA61DC809663DDF45DF7C43B4CF9BEF`. Both parent files kept their original bytes. GPUI retained the prefilled text when Dock moved its native Insert Link into the attached form, and the attached Link New title Close restored the source selection. The compact native Note-parent and full native visual comparison stay open.
+
+## Split task and Find baseline
+
+Stock shows the Find selection and checked task. Baseline GPUI clips the editor body and leaves no visible source match. [Replay](../../../VALIDATION_LOG.md#g12-p009-note-editor-split-task-and-find)
+
+- [Stock Find](egui/split-task-find.jpg)
+- [Stock checked task](egui/split-task-checked.jpg)
+- [GPUI clipped Split](gpui/split-task-clipped.jpg)
+- [Corrected GPUI Find](gpui/split-task-find.jpg)
+- [Corrected GPUI checked task](gpui/split-task-checked.jpg)
+- [Corrected GPUI resized](gpui/split-task-resized.jpg)
