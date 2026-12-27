@@ -36,6 +36,7 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    inspector: Option<u64>,
     syntax: Option<regex_syntax::JumpScope>,
     copying: bool,
     blocked: bool,
@@ -49,7 +50,10 @@ impl Scope {
             details: if view.showing(Section::SelectedMatch) {
                 details(&view.session, view.information_generation, view.selected_capture)
             } else { None },
-            copying: view.showing(Section::SelectedMatch) && view.clipboard_pending,
+            inspector: matches!(view.active_section(), Some(Section::Reference | Section::Examples))
+                .then_some(view.inspectors.revision),
+            copying: (view.showing(Section::SelectedMatch) || view.showing(Section::Reference))
+                && view.clipboard_pending,
             count: view.session.matches().len(),
             text: view.session.draft.test_text.len() <= view.session.policy().text_bytes,
             blocked: !view.open
@@ -62,6 +66,9 @@ impl Scope {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
+    Append(&'static str, usize),
+    CopySyntax(&'static str, usize),
+    Load(&'static str, usize),
     Flag(usize),
     Toggle,
     Visualize,
@@ -73,6 +80,9 @@ pub(super) enum Control {
 impl Control {
     fn name(self) -> String {
         match self {
+            Self::Append(id, _) => return format!("append-{id}"),
+            Self::CopySyntax(id, _) => return format!("copy-syntax-{id}"),
+            Self::Load(id, _) => return format!("load-{id}"),
             Self::Flag(index) => return format!("flag-{index}"),
             Self::Toggle => "information-toggle",
             Self::Visualize => "visualize",
@@ -81,6 +91,9 @@ impl Control {
             Self::CaptureText => "full-capture-text",
             Self::CopyCapture => "copy-capture",
         }.into()
+    }
+    fn is_inspector(self) -> bool {
+        matches!(self, Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
     }
     fn is_detail(self) -> bool {
         matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
@@ -91,6 +104,9 @@ pub(super) enum Role {
     Control(Control),
     Pattern,
     Text,
+    ReferenceSearch,
+    ExamplesSearch,
+    Category,
     Information,
     Capture,
     Previous,
@@ -103,6 +119,9 @@ impl Role {
             Self::Control(control) => control.name(),
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
+            Self::ReferenceSearch => "reference-search".into(),
+            Self::ExamplesSearch => "examples-search".into(),
+            Self::Category => "reference-category".into(),
             Self::Information => "information-section".into(),
             Self::Capture => "capture-group".into(),
             Self::Previous => "previous".into(),
@@ -118,6 +137,12 @@ impl Role {
             Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 5),
             Self::Text => ("Test Text", TargetKind::TextEntry, 7),
+            Self::ReferenceSearch => ("Search reference", TargetKind::TextEntry, 10),
+            Self::ExamplesSearch => ("Search examples", TargetKind::TextEntry, 10),
+            Self::Category => ("Reference category", TargetKind::ComboBox, 11),
+            Self::Control(Control::Append(_, index)) => ("Append syntax", TargetKind::Button, 12 + 2 * index as u64),
+            Self::Control(Control::CopySyntax(_, index)) => ("Copy syntax", TargetKind::Button, 13 + 2 * index as u64),
+            Self::Control(Control::Load(_, index)) => ("Load example", TargetKind::Button, 11 + index as u64),
             Self::Information => ("Information section", TargetKind::ComboBox, 9),
             Self::Control(Control::CopyMatch) => ("Copy match", TargetKind::Button, 10),
             Self::Control(Control::MatchText) => ("Full match text", TargetKind::Button, 11),
@@ -136,6 +161,10 @@ impl Role {
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
                 Self::Control(Control::Flag(_) | Control::Toggle | Control::Visualize) => true,
+                Self::ReferenceSearch | Self::Category | Self::Control(Control::Append(..)) =>
+                    scope.section == Some(Section::Reference),
+                Self::Control(Control::CopySyntax(..)) => scope.section == Some(Section::Reference) && !scope.copying,
+                Self::ExamplesSearch | Self::Control(Control::Load(..)) => scope.section == Some(Section::Examples),
                 Self::Control(_) | Self::Capture if scope.section != Some(Section::SelectedMatch)
                     || scope.revision.is_none() => false,
                 Self::Control(Control::CopyMatch) => scope.details.is_some() && !scope.copying,
@@ -165,6 +194,13 @@ pub(super) fn exact_match_index(
 }
 fn review_held_activation(held: bool, unmodified: bool, key: u16, review_focused: bool) -> bool {
     held && unmodified && review_focused && matches!(key, 0x0d | 0x20)
+}
+fn key_without_frame(controller: &mut JumpModeController, receipt: PhysicalKeydown, generation: u64) -> bool {
+    if receipt.held {
+        super::scoped_jump::consume_owned_held(controller, receipt)
+    } else {
+        controller.process_key_down(receipt, None, generation).consumed
+    }
 }
 type RowKey = (u64, MatchId);
 pub(super) struct RegexJump {
@@ -221,6 +257,9 @@ impl RegexJump {
             if self.scope.is_none_or(|prior| prior.revision != scope.revision || prior.details != scope.details) {
                 self.controls.borrow_mut().retain(|_, (control, _)| !control.is_detail());
             }
+            if self.scope.is_none_or(|prior| prior.inspector != scope.inspector || prior.section != scope.section) {
+                self.controls.borrow_mut().retain(|_, (control, _)| !control.is_inspector());
+            }
             self.scope = Some(scope);
             self.core.controller.retire();
             *self.core.frame.borrow_mut() = None;
@@ -269,7 +308,7 @@ impl RegexJump {
         app: &App,
     ) -> AnyElement {
         let (label, kind, mut order) = role.metadata();
-        if self.scope.is_some_and(|scope| scope.section == Some(Section::Syntax))
+        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples)))
             && matches!(role, Role::Previous | Role::Next)
         {
             order = if matches!(role, Role::Previous) { u64::MAX - 1 } else { u64::MAX };
@@ -403,18 +442,20 @@ impl RegexWorkspace {
             self.retire_jump(cx);
             return false;
         }
-        if self.mount.jump.syntax.focused(window)
+        if (self.mount.jump.syntax.focused(window) || self.mount.jump.controls.borrow().values()
+            .any(|(control, focus)| control.is_inspector() && focus.is_focused(window)))
             && !self.mount.jump.core.controller.is_active()
             && receipt.modifiers == Modifiers::default()
             && matches!(receipt.virtual_key, 0x0d | 0x20)
         {
-            // Let Kit activate the focused control once. A constructor or node
+            // Let Kit activate the focused control once. An inspector action
             // can move focus to Pattern before the first repeat arrives.
             self.mount.jump.core.controller.held_owned_vkeys.insert(receipt.virtual_key);
             return receipt.held || self.mount.jump.scope != Some(live);
         }
         let activation_focused = (live.count > 0
             && (self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window)))
+            || (Role::Category.allowed(live) && self.category_trigger().is_focused(window))
             || (Role::Capture.allowed(live) && self.capture_trigger_focused(window))
             || (Role::Information.allowed(live) && self.information_trigger().is_focused(window))
             || self.mount.jump.controls.borrow().values().any(|(_, focus)| focus.is_focused(window));
@@ -436,10 +477,9 @@ impl RegexWorkspace {
         if self.mount.jump.scope != Some(live) {
             self.retire_jump(cx);
             *self.mount.jump.core.frame.borrow_mut() = None;
-            return super::scoped_jump::consume_owned_held(
-                &mut self.mount.jump.core.controller,
-                receipt,
-            ) || held_nav;
+            // A fresh configured leader still belongs to Jump while geometry is retired.
+            let core = &mut self.mount.jump.core;
+            return key_without_frame(&mut core.controller, receipt, core.generation) || held_nav;
         }
         let slot = self.mount.jump.core.frame.clone();
         let frame = slot.borrow();
@@ -471,6 +511,15 @@ impl RegexWorkspace {
                     if name == "information-section" && live.section.is_some() =>
                 {
                     self.information_trigger().focus(window, cx)
+                }
+                SemanticTargetId::Named(name) if name == "reference-search" && Role::ReferenceSearch.allowed(live) => {
+                    self.mount.reference_filter.focus_handle(cx).focus(window, cx)
+                }
+                SemanticTargetId::Named(name) if name == "examples-search" && Role::ExamplesSearch.allowed(live) => {
+                    self.mount.examples_filter.focus_handle(cx).focus(window, cx)
+                }
+                SemanticTargetId::Named(name) if name == "reference-category" && Role::Category.allowed(live) => {
+                    self.category_trigger().focus(window, cx)
                 }
                 SemanticTargetId::Named(name) if name == "previous" && live.count > 0 => {
                     self.mount.jump.previous.focus(window, cx)
@@ -509,6 +558,47 @@ impl RegexWorkspace {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_regex_frame_consumes_only_the_leader_and_owned_repeats_without_buffering() {
+        use super::{JumpModeController, Modifiers, PhysicalKeydown, key_without_frame};
+        use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+        let mut controller = JumpModeController::new(true, JumpModeChord::default(), HintAlphabet::default());
+        let leader = PhysicalKeydown {
+            hwnd: 1, virtual_key: 0x20, scan_code: 0, extended: false,
+            modifiers: Modifiers { shift: true, ..Default::default() }, held: false,
+        };
+        assert!(key_without_frame(&mut controller, leader, 1));
+        assert!(!controller.is_active());
+        assert!(key_without_frame(&mut controller, PhysicalKeydown { held: true, ..leader }, 1));
+        for virtual_key in [0x41, 0x20, 0x0d] {
+            assert!(!key_without_frame(&mut controller, PhysicalKeydown {
+                virtual_key, modifiers: Modifiers::default(), ..leader
+            }, 1));
+        }
+    }
+
+    #[test]
+    fn inspector_controls_follow_filtered_order_and_pending_copy_without_an_evaluation() {
+        let reference = Scope {
+            section: Some(Section::Reference), inspector: Some(4), revision: None, count: 0,
+            syntax: None, details: None, copying: false, text: true, blocked: false,
+        };
+        let append = Role::Control(Control::Append("digit", 0));
+        let copy = Role::Control(Control::CopySyntax("digit", 0));
+        let roles = [Role::Information, Role::ReferenceSearch, Role::Category, append, copy,
+            Role::Control(Control::Append("word", 1))];
+        assert!(roles.iter().all(|role| role.allowed(reference)));
+        assert!(roles.windows(2).all(|pair| pair[0].metadata().2 < pair[1].metadata().2));
+        assert_eq!(append.name(), Role::Control(Control::Append("digit", 3)).name());
+        assert!(!copy.allowed(Scope { copying: true, ..reference }));
+        assert!(!append.allowed(Scope { blocked: true, ..reference }));
+        assert_ne!(reference, Scope { inspector: Some(5), ..reference });
+        let examples = Scope { section: Some(Section::Examples), ..reference };
+        assert!(!append.allowed(examples));
+        let load = Role::Control(Control::Load("horizontal", 0));
+        assert!(load.allowed(examples) && !load.allowed(reference));
+        assert!(Role::ExamplesSearch.metadata().2 < load.metadata().2);
+    }
     use super::{Control, Details, Role, Scope, Section, details, exact_match_index, review_held_activation};
     use multi_launcher::regex_tester::MatchId;
     #[test]
@@ -554,6 +644,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
+            inspector: None,
             syntax: None,
             copying: false,
             blocked: false,
@@ -614,6 +705,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
+            inspector: None,
             syntax: None,
             copying: false,
             count: 2,

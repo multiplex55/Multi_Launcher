@@ -87,3 +87,7 @@ Paired Windows replay verified parent flags, section navigation and match disclo
 ## Syntax structure Jump
 
 Paired Windows replay verified focus-only constructor hints, explicit activation, fold and reopen, literal selection and Undo. GPUI Explanation opened for the exact byte range. Corrected GPUI replay kept focus in Information and allowed immediate Jump back to Syntax, retaining selection through Dock and Pop Out. Fast Jump immediately after typing can still miss. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-syntax-structure-jump)
+
+## Reference and Examples Jump
+
+Paired Windows replay verified filter and category targeting. Hints focused Append and Load, and a fresh Return committed them. Filtering out all matching examples removed Load. GPUI Copy was focused without writing to the clipboard. Corrected popup height matched the six visible stock hints and excluded clipped rows after scrolling. Dock and Pop Out retained the category. Full acceptance remains open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-reference-and-examples-jump)

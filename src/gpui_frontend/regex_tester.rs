@@ -10,6 +10,7 @@ use multi_launcher::regex_tester::{
 use std::time::Instant;
 
 mod selector_jump;
+mod reference_category;
 pub(super) use selector_jump::Opening;
 mod diagnostic;
 mod highlighting;
@@ -516,6 +517,8 @@ pub(super) struct RegexMount {
     information_scroll: ScrollHandle,
     selector: Entity<SelectState<Vec<selector_jump::Row<Section>>>>,
     information_popup: Rc<RefCell<selector_jump::Popup>>,
+    category_selector: Entity<SelectState<Vec<selector_jump::Row<reference_category::Category>>>>,
+    category_popup: Rc<RefCell<selector_jump::Popup>>,
     capture_selector: Entity<SelectState<Vec<selector_jump::Row>>>,
     capture_popup: Rc<RefCell<selector_jump::Popup>>,
     capture_choices: Vec<CaptureChoice>,
@@ -637,6 +640,8 @@ impl RegexMount {
         let jump = super::regex_jump::RegexJump::new(jump_controller, cx);
         let (selector, information_popup, selector_sub, information_dismiss) =
             information::selector(section, &receipt, jump.core.generation, window, cx);
+        let (category_selector, category_popup, category_sub, category_dismiss) =
+            reference_category::selector(&receipt, jump.core.generation, window, cx);
         let capture_selector =
             cx.new(|cx| SelectState::new(Vec::<selector_jump::Row>::new(), None, window, cx));
         let (capture_popup, capture_dismiss) =
@@ -834,6 +839,7 @@ impl RegexMount {
         let focus_receipt = receipt.clone();
         let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut RegexWorkspace, _, _, cx| { if focus_receipt.is_current() { view.retire_jump(cx); } });
         let mut subscriptions = vec![selector_sub, information_dismiss, capture_sub, capture_dismiss, pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
+        subscriptions.extend([category_sub, category_dismiss]);
         for (handle, editor) in [
             (pattern.focus_handle(cx), EditorFocus::Pattern),
             (text.focus_handle(cx), EditorFocus::Text),
@@ -862,6 +868,8 @@ impl RegexMount {
             information_scroll: ScrollHandle::default(),
             selector,
             information_popup,
+            category_selector,
+            category_popup,
             capture_selector,
             capture_popup,
             capture_choices: Vec::new(),

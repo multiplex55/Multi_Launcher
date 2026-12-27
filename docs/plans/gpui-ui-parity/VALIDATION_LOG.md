@@ -7726,3 +7726,19 @@ After scrolling in GPUI, ZB then Return opened Explanation for bytes 3–5, but 
 The same focused command passed 39/39 with 2892 skipped in run `60b069ab-8c51-4bbb-bca9-15b16b912636`, build 1m 54s and tests 2.549s. The stable build took 1m 30s, SHA-256 `6E04EBF4B23BBABA11943F198809564DB606A53EBAA217591B545C3E77D5EB9D`. GPUI PID 20760 used `target/gpui-regex-explain-8edc559fb/gpui`.
 
 Fast Shift+Space immediately after typing `(?:é)+` did not enter Jump. The following d went into Pattern and was removed with Backspace. After a fresh Jump, D then Return opened Syntax and Y then Return selected é. Scrolling and using ZB then Return opened Explanation for bytes 3–5 and focused Information. Immediate Shift+Space worked. D then Return went back to Syntax with selection retained. Dock, followed by V then Return, collapsed the node. Pop Out retained the collapse and selection, and V then Return restored the literal. The owned window closed with no development logs or clipboard use. Jump immediately after pattern evaluation remains a timing gap. Reference and Examples Jump and full acceptance remain open.
+
+## G14 P1.12 Regex Reference and Examples Jump
+
+Based on `b1892e9b3`. The preceding isolated Regex filter added `test(regex_inspectors)`. Run `7911d39b-202d-4fb4-869d-92d08271cf4d` passed 45/45 with 2891 skipped, build 4m 30s and tests 2.889s. The stable build took 4m 01s, SHA-256 `2B7707F8C8F0E1CD707CEE7BF61030B0CB3DD8FF2DC5D2067A89376AA0623834`.
+
+Stock PID 31044 on the prior `6E04EBF4` build and GPUI PID 45128 used matched sanitized `target/gpui-regex-catalog-b1892e9b3/{egui,gpui}` profiles at 962 × 712. In both, J then E chose Reference, K focused the filter for Digit, and L then B selected Character Classes. Stock kept the popup until Escape, while GPUI closed on commit. GPUI B then Escape first kept All. M focused Append without changing Pattern. Return inserted `\d`. Jump F restored Pattern focus and Ctrl+Z restored the empty value. N focused Copy in GPUI without any clipboard action.
+
+J then F chose Examples, K filtered Horizontal whitespace cleanup, and L focused Load without changing the inputs. Return loaded `[ \t]+` and the two-line sample. GPUI showed three matches. Appending x to the filter removed the Load hint. All owned windows closed without logs.
+
+The configured Jump leader now has tested no-frame handling. A changed target population cancels instead of buffering the chord, and ordinary subsequent letters still type outside Jump. The GPUI popup initially exposed nine hints versus six in stock. The matched-height correction awaits verification.
+
+### Corrected Reference category popup height
+
+At 210 px, the corrected popup matched stock hint capacity. The same focused filter passed 45/45 with 2891 skipped in run `ea6b1249-7ec1-4c60-ba54-d8bd00ac1bc4`, build 1m 06s and tests 2.869s. The stable rebuild took 1m 05s, SHA-256 `EF66CF7B318BC8513B0661CA68587620C995BCE1050B3E785AB4107D38A203DF`. GPUI PID 35284 used `target/gpui-regex-category-b1892e9b3/gpui`.
+
+The popup showed only A–F, All through Alternation. After scrolling, fresh Jump showed A–F, Quantifiers through Common Patterns, and excluded clipped Anchors. F then Return selected Common Patterns. Dock retained it. Attached B then Return committed Groups. Pop Out retained Groups and A then Return restored All. All owned windows closed without development logs. History Jump and Presets remain open.

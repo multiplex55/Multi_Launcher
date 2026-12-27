@@ -1,10 +1,11 @@
-//! Information and Capture group hints use the same Jump controller as the Regex workspace.
+//! Selector hints use the same Jump controller as the Regex workspace.
 //! The Select owns the cursor and is the only source of confirmation events.
 use super::super::{
     hash_jump_select::{CursorMove, cursor_move},
     jump_mode::{JumpTargetGeometry, jump_badge_height, jump_badge_width},
 };
 use super::*;
+use super::reference_category::Category;
 use multi_launcher::launcher::jump_mode::{
     SemanticTargetId, SurfaceId, TargetGeneration, TargetId, TargetKind, TargetMetadata,
 };
@@ -13,6 +14,7 @@ use multi_launcher::launcher::jump_mode::{
 pub(super) enum Kind {
     Information,
     Capture,
+    Category,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,15 +27,21 @@ pub(in crate::gpui_frontend) struct Opening {
 pub(super) enum Choice {
     Information(Section),
     Capture(CaptureChoiceValue),
+    Category(Category),
 }
 
 impl Kind {
-    fn choice(self, index: usize, captures: &[CaptureChoice]) -> Option<Choice> {
+    fn choice(self, index: usize, captures: &[CaptureChoice], revision: u64) -> Option<Choice> {
         match self {
             Self::Information => Section::ALL.get(index).copied().map(Choice::Information),
             Self::Capture => captures.get(index).map(|item| Choice::Capture(item.value)),
+            Self::Category => Category::at(index, revision).map(Choice::Category),
         }
     }
+}
+
+impl From<Category> for Choice {
+    fn from(value: Category) -> Self { Self::Category(value) }
 }
 
 impl From<Section> for Choice {
@@ -119,6 +127,7 @@ pub(super) fn bind<I: SelectItem + 'static>(
 fn target(mount: u64, epoch: u64, choice: impl Into<Choice>) -> TargetId {
     let (surface, name) = match choice.into() {
         Choice::Information(section) => ("regex-information", format!("section-{section:?}")),
+        Choice::Category(value) => ("regex-reference-category", format!("category-{}-{:?}", value.revision, value.category)),
         Choice::Capture(value) => (
             "regex-captures",
             format!(
@@ -335,6 +344,7 @@ impl RegexWorkspace {
     fn collector(&self, kind: Kind) -> &Rc<RefCell<Popup>> {
         match kind {
             Kind::Information => &self.mount.information_popup,
+            Kind::Category => &self.mount.category_popup,
             Kind::Capture => &self.mount.capture_popup,
         }
     }
@@ -342,6 +352,7 @@ impl RegexWorkspace {
     fn notify_selector(&self, kind: Kind, cx: &mut App) {
         match kind {
             Kind::Information => self.mount.selector.update(cx, |_, cx| cx.notify()),
+            Kind::Category => self.mount.category_selector.update(cx, |_, cx| cx.notify()),
             Kind::Capture => self.mount.capture_selector.update(cx, |_, cx| cx.notify()),
         }
     }
@@ -349,14 +360,16 @@ impl RegexWorkspace {
     fn selector_focus(&self, kind: Kind, cx: &App) -> FocusHandle {
         match kind {
             Kind::Information => self.mount.selector.read(cx).focus_handle(cx),
+            Kind::Category => self.mount.category_selector.read(cx).focus_handle(cx),
             Kind::Capture => self.mount.capture_selector.read(cx).focus_handle(cx),
         }
     }
 
     pub(in crate::gpui_frontend) fn selector_popup_open(&self, cx: &App) -> Option<Opening> {
-        [Kind::Information, Kind::Capture]
+        [Kind::Information, Kind::Capture, Kind::Category]
             .into_iter()
             .find_map(|kind| {
+                if kind == Kind::Category && !self.showing(Section::Reference) { return None; }
                 let popup = self.collector(kind).borrow();
                 (self.selector_focus(kind, cx) != popup.trigger).then_some(popup.opening())
             })
@@ -364,6 +377,10 @@ impl RegexWorkspace {
 
     pub(in crate::gpui_frontend) fn information_trigger(&self) -> FocusHandle {
         self.mount.information_popup.borrow().trigger.clone()
+    }
+
+    pub(in crate::gpui_frontend) fn category_trigger(&self) -> FocusHandle {
+        self.mount.category_popup.borrow().trigger.clone()
     }
 
     pub(in crate::gpui_frontend) fn focus_capture_trigger(
@@ -421,6 +438,13 @@ impl RegexWorkspace {
             return None;
         }
         match opening.kind {
+            Kind::Category => {
+                if !self.showing(Section::Reference)
+                    || self.mount.category_selector.read(cx).selected_value() != Some(&self.current_category())
+                {
+                    return None;
+                }
+            }
             Kind::Information => {
                 if self.active_section()? != *self.mount.selector.read(cx).selected_value()? {
                     return None;
@@ -481,7 +505,7 @@ impl RegexWorkspace {
             let selected = result.selected_target.as_ref().and_then(|target| {
                 let row = frame?.target_geometry(target)?;
                 let index = usize::try_from(row.metadata.visual_order()).ok()?;
-                let choice = opening.kind.choice(index, &self.mount.capture_choices)?;
+                let choice = opening.kind.choice(index, &self.mount.capture_choices, self.inspectors.revision)?;
                 (popup.target(choice) == *target).then_some((index, choice))
             });
             (retired, result, selected)
@@ -512,8 +536,10 @@ impl RegexWorkspace {
         let generation = self.information_generation;
         let section = self.section;
         let capture = self.selected_capture;
+        let category = self.current_category();
         let count = match opening.kind {
             Kind::Information => Section::ALL.len(),
+            Kind::Category => Category::COUNT,
             Kind::Capture => self.mount.capture_choices.len(),
         };
         window.defer(cx, move |window, app| {
@@ -526,8 +552,9 @@ impl RegexWorkspace {
                             || view.information_generation != generation
                             || view.section != section
                             || (opening.kind == Kind::Capture && capture != view.selected_capture)
+                            || (opening.kind == Kind::Category && category != view.current_category())
                             || view.popup_focus(opening, window, cx).as_ref() != Some(&focus)
-                            || opening.kind.choice(index, &view.mount.capture_choices)? != choice
+                            || opening.kind.choice(index, &view.mount.capture_choices, view.inspectors.revision)? != choice
                         {
                             return None;
                         }
@@ -545,6 +572,7 @@ impl RegexWorkspace {
                         }
                         let cursor = match opening.kind {
                             Kind::Information => view.mount.selector.read(cx).selected_index(cx),
+                            Kind::Category => view.mount.category_selector.read(cx).selected_index(cx),
                             Kind::Capture => {
                                 view.mount.capture_selector.read(cx).selected_index(cx)
                             }
@@ -574,6 +602,17 @@ impl RegexWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn category_targets_bind_revision_opening_and_kind_even_for_all_categories() {
+        use super::Kind;
+        let all = Kind::Category.choice(0, &[], 1).unwrap();
+        let character_classes = Kind::Category.choice(1, &[], 1).unwrap();
+        assert_ne!(target(1, 3, all), target(1, 3, character_classes));
+        assert_ne!(target(1, 3, all), target(1, 4, all));
+        assert_ne!(target(1, 3, all), target(1, 3, Kind::Category.choice(0, &[], 2).unwrap()));
+        assert_ne!(target(1, 3, all), target(1, 3, Kind::Information.choice(0, &[], 1).unwrap()));
+        assert!(Kind::Category.choice(9, &[], 1).is_none());
+    }
     use super::{identity, target};
     use multi_launcher::regex_tester::{CaptureValue, RegexSession};
     use std::time::{Duration, Instant};
@@ -721,10 +760,10 @@ mod tests {
                 ..opening
             }
         );
-        assert_eq!(Kind::Capture.choice(1, &[]), None);
-        let selected = Kind::Information.choice(1, &[]).unwrap();
+        assert_eq!(Kind::Capture.choice(1, &[], 0), None);
+        let selected = Kind::Information.choice(1, &[], 0).unwrap();
         assert_eq!(selected, Choice::Information(Section::SelectedMatch));
-        assert_eq!(Kind::Information.choice(Section::ALL.len(), &[]), None);
+        assert_eq!(Kind::Information.choice(Section::ALL.len(), &[], 0), None);
         let mut draft = JumpGeometryDraft::new(opening.epoch);
         let mask = Bounds::from_corners(point(px(0.), px(0.)), point(px(180.), px(193.)));
         for (index, section) in Section::ALL.iter().copied().enumerate() {

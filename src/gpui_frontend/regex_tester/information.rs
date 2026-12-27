@@ -314,7 +314,10 @@ impl RegexWorkspace {
             Section::SelectedMatch => self.render_selected_match(jump_draft, window, cx),
             Section::Syntax => regex_syntax::render(self, jump_draft, cx),
             Section::Explanation | Section::Reference | Section::Examples => {
-                regex_inspectors::render(self, cx)
+                if self.section == Section::Reference {
+                    self.sync_reference_category(window, cx);
+                }
+                regex_inspectors::render(self, jump_draft, cx)
             }
             Section::History => regex_history::render(self, cx),
             Section::Presets => regex_presets::render(self, cx),

@@ -1,17 +1,19 @@
 //! Retained Regex learning inspectors backed by the shared catalog and session.
+use super::regex_jump::{Control, Role};
 use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
-use gpui_kit::base::Selectable;
 use multi_launcher::regex_tester::{
     BUILT_IN_EXAMPLES, EvaluationResult, ExplanationResult, ReferenceCategory, RegexExample,
     search_reference,
 };
+use std::{cell::RefCell, rc::Rc};
+type Draft = Option<Rc<RefCell<JumpGeometryDraft>>>;
 
 #[derive(Default)]
 pub(super) struct InspectorState {
     pub reference_query: String,
     pub examples_query: String,
-    category: Option<ReferenceCategory>,
+    pub(super) category: Option<ReferenceCategory>,
     pub revision: u64,
 }
 impl InspectorState {
@@ -32,14 +34,32 @@ fn current(
     mount: &utility_mount::MountReceipt,
     revision: u64,
     section: Section,
+    window: &mut Window,
+    cx: &mut App,
 ) -> bool {
     mount.is_current()
+        && mount.matches(&view.mount.receipt)
+        && window.window_handle().window_id() == view.mount.window.window_id()
+        && window.is_window_active()
+        && !window.has_active_dialog(cx)
+        && !window.has_active_prompt()
         && view.open
         && !view.rehosting
         && !view.admission.is_fenced()
         && !view.presets.has_confirmation()
         && view.showing(section)
         && view.inspectors.revision == revision
+        && match section {
+            Section::Reference => {
+                view.mount.reference_filter.read(cx).value().as_ref()
+                    == view.inspectors.reference_query.as_str()
+            }
+            Section::Examples => {
+                view.mount.examples_filter.read(cx).value().as_ref()
+                    == view.inspectors.examples_query.as_str()
+            }
+            _ => false,
+        }
 }
 fn bounded(text: &str, maximum: usize) -> &str {
     let mut end = text.len().min(maximum);
@@ -49,7 +69,11 @@ fn bounded(text: &str, maximum: usize) -> &str {
     &text[..end]
 }
 #[inline(never)]
-pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
+pub(super) fn render(
+    view: &mut RegexWorkspace,
+    draft: Draft,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
     let enabled = view.open
         && !view.rehosting
         && !view.admission.is_fenced()
@@ -57,8 +81,12 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
     let panel = div().id("regex-inspectors").flex().flex_col().gap_2();
     match view.active_section() {
         Some(Section::Explanation) => render_explanation(view, panel).into_any_element(),
-        Some(Section::Reference) => render_reference(view, panel, enabled, cx).into_any_element(),
-        Some(Section::Examples) => render_examples(view, panel, enabled, cx).into_any_element(),
+        Some(Section::Reference) => {
+            render_reference(view, panel, enabled, draft, cx).into_any_element()
+        }
+        Some(Section::Examples) => {
+            render_examples(view, panel, enabled, draft, cx).into_any_element()
+        }
         _ => Empty.into_any_element(),
     }
 }
@@ -110,39 +138,32 @@ fn render_reference(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     let receipt = view.mount.receipt.clone();
     let revision = view.inspectors.revision;
     panel = panel.child(
-        Input::new(&view.mount.reference_filter)
-            .disabled(!enabled)
-            .aria_label("Search reference"),
+        view.mount.jump.wrap(
+            Input::new(&view.mount.reference_filter)
+                .disabled(!enabled)
+                .aria_label("Search reference"),
+            Role::ReferenceSearch,
+            draft.clone(),
+            cx,
+        ),
     );
-    let mut categories = div().flex().flex_wrap().gap_1();
-    for category in std::iter::once(None).chain(ReferenceCategory::ALL.into_iter().map(Some)) {
-        let receipt = receipt.clone();
-        let label = category.map_or("All categories", ReferenceCategory::title);
-        categories = categories.child(
-            Button::new(SharedString::from(format!(
-                "regex-reference-category-{category:?}"
-            )))
-            .label(label)
-            .selected(view.inspectors.category == category)
-            .disabled(!enabled)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if current(view, &receipt, revision, Section::Reference) {
-                    view.inspectors.revoke(&view.clipboard_epochs);
-                    view.inspectors.category = category;
-                    cx.notify();
-                }
-            })),
-        );
-    }
-    panel = panel.child(categories);
+    panel = panel.child(div().w(px(180.)).max_w_full().child(view.mount.jump.wrap(
+        view.reference_category_control(enabled),
+        Role::Category,
+        draft.clone(),
+        cx,
+    )));
     let mut list = div().id("regex-reference-list").flex().flex_col().gap_2();
     let mut found = false;
-    for entry in search_reference(&view.inspectors.reference_query, view.inspectors.category) {
+    for (index, entry) in
+        search_reference(&view.inspectors.reference_query, view.inspectors.category).enumerate()
+    {
         found = true;
         let append = receipt.clone();
         let copy = receipt.clone();
@@ -165,64 +186,90 @@ fn render_reference(
                 example.pattern, example.text
             )));
         }
-        row = row
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
             .child(
-                Button::new(SharedString::from(format!(
-                    "regex-reference-append-{}",
-                    entry.id
-                )))
-                .label("Append syntax")
-                .disabled(!enabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !current(view, &append, revision, Section::Reference)
-                        || !search_reference(
-                            &view.inspectors.reference_query,
-                            view.inspectors.category,
-                        )
-                        .any(|item| item.id == entry.id)
-                    {
-                        return;
-                    }
-                    let previous = view.session.draft.pattern.clone();
-                    if view.mount.pattern.read(cx).value().as_ref() != previous.as_str() {
-                        return;
-                    }
-                    view.clipboard_feedback = None;
-                    view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
-                    view.clipboard_epochs.main_changed(true);
-                    view.session.draft.pattern.push_str(entry.syntax);
-                    view.mount.pattern.update(cx, |input, cx| {
-                        input.set_selected_range(previous.len()..previous.len(), cx);
-                        input.replace(entry.syntax, window, cx);
-                    });
-                    view.mount.pattern.focus_handle(cx).focus(window, cx);
-                    view.finish_prepared_change(cx);
-                })),
+                view.mount.jump.button(
+                    Button::new(SharedString::from(format!(
+                        "regex-reference-append-{}",
+                        entry.id
+                    )))
+                    .when(view.mount.jump.core.controller.enabled(), |button| {
+                        button.pr(px(super::jump_mode::jump_badge_width(
+                            2,
+                            appearance::current(cx).metrics,
+                        ) + 4.))
+                    })
+                    .label("Append syntax")
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !current(view, &append, revision, Section::Reference, window, cx)
+                            || !search_reference(
+                                &view.inspectors.reference_query,
+                                view.inspectors.category,
+                            )
+                            .any(|item| item.id == entry.id)
+                        {
+                            return;
+                        }
+                        let previous = view.session.draft.pattern.clone();
+                        if view.mount.pattern.read(cx).value().as_ref() != previous.as_str() {
+                            return;
+                        }
+                        view.clipboard_feedback = None;
+                        view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
+                        view.clipboard_epochs.main_changed(true);
+                        view.session.draft.pattern.push_str(entry.syntax);
+                        view.mount.pattern.update(cx, |input, cx| {
+                            input.set_selected_range(previous.len()..previous.len(), cx);
+                            input.replace(entry.syntax, window, cx);
+                        });
+                        view.mount.pattern.focus_handle(cx).focus(window, cx);
+                        view.finish_prepared_change(cx);
+                    })),
+                    Control::Append(entry.id, index),
+                    draft.clone(),
+                    cx,
+                ),
             )
             .child(
-                Button::new(SharedString::from(format!(
-                    "regex-reference-copy-{}",
-                    entry.id
-                )))
-                .label("Copy syntax")
-                .disabled(!enabled || view.clipboard_pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if current(view, &copy, revision, Section::Reference)
-                        && search_reference(
-                            &view.inspectors.reference_query,
-                            view.inspectors.category,
-                        )
-                        .any(|item| item.id == entry.id)
-                    {
-                        view.clipboard_action(
-                            super::regex_clipboard::Action::Reference(entry.syntax),
-                            window,
-                            cx,
-                        );
-                    }
-                })),
+                view.mount.jump.button(
+                    Button::new(SharedString::from(format!(
+                        "regex-reference-copy-{}",
+                        entry.id
+                    )))
+                    .when(view.mount.jump.core.controller.enabled(), |button| {
+                        button.pr(px(super::jump_mode::jump_badge_width(
+                            2,
+                            appearance::current(cx).metrics,
+                        ) + 4.))
+                    })
+                    .label("Copy syntax")
+                    .disabled(!enabled || view.clipboard_pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if current(view, &copy, revision, Section::Reference, window, cx)
+                            && !view.clipboard_pending
+                            && search_reference(
+                                &view.inspectors.reference_query,
+                                view.inspectors.category,
+                            )
+                            .any(|item| item.id == entry.id)
+                        {
+                            view.clipboard_action(
+                                super::regex_clipboard::Action::Reference(entry.syntax),
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
+                    Control::CopySyntax(entry.id, index),
+                    draft.clone(),
+                    cx,
+                ),
             );
-        list = list.child(row);
+        list = list.child(row.child(actions));
     }
     if !found {
         list = list.child(Label::new("No reference entries match these filters."));
@@ -236,20 +283,27 @@ fn render_examples(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     let receipt = view.mount.receipt.clone();
     let revision = view.inspectors.revision;
     panel = panel.child(
-        Input::new(&view.mount.examples_filter)
-            .disabled(!enabled)
-            .aria_label("Search examples"),
+        view.mount.jump.wrap(
+            Input::new(&view.mount.examples_filter)
+                .disabled(!enabled)
+                .aria_label("Search examples"),
+            Role::ExamplesSearch,
+            draft.clone(),
+            cx,
+        ),
     );
     let mut list = div().id("regex-examples-list").flex().flex_col().gap_2();
     let mut found = false;
-    for example in BUILT_IN_EXAMPLES
+    for (index, example) in BUILT_IN_EXAMPLES
         .iter()
         .filter(|entry| example_matches(entry, &view.inspectors.examples_query))
+        .enumerate()
     {
         found = true;
         let receipt = receipt.clone();
@@ -275,44 +329,50 @@ fn render_examples(
             )));
         }
         row = row.child(
-            Button::new(SharedString::from(format!(
-                "regex-example-load-{}",
-                example.id
-            )))
-            .label("Load example")
-            .disabled(!enabled)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if !current(view, &receipt, revision, Section::Examples)
-                    || !example_matches(example, &view.inspectors.examples_query)
-                {
-                    return;
-                }
-                view.clipboard_feedback = None;
-                let cases = view.session.draft.test_cases.clone();
-                let mut draft = example.to_draft();
-                draft.test_cases = cases;
-                view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
-                view.clipboard_epochs.source.fetch_add(1, Ordering::AcqRel);
-                view.clipboard_epochs
-                    .replacement
-                    .fetch_add(1, Ordering::AcqRel);
-                view.clipboard_epochs.main_changed(true);
-                view.session.draft = draft;
-                let pattern = view.session.draft.pattern.clone();
-                let text = view.session.draft.test_text.clone();
-                let replacement = view.session.draft.replacement.clone();
-                view.mount
-                    .pattern
-                    .update(cx, |input, cx| input.set_value(pattern, window, cx));
-                view.mount
-                    .text
-                    .update(cx, |input, cx| input.set_value(text, window, cx));
-                view.mount
-                    .replacement
-                    .update(cx, |input, cx| input.set_value(replacement, window, cx));
-                view.mount.pattern.focus_handle(cx).focus(window, cx);
-                view.finish_prepared_change(cx);
-            })),
+            view.mount.jump.button(
+                Button::new(SharedString::from(format!(
+                    "regex-example-load-{}",
+                    example.id
+                )))
+                .w_full()
+                .label("Load example")
+                .disabled(!enabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !current(view, &receipt, revision, Section::Examples, window, cx)
+                        || !example_matches(example, &view.inspectors.examples_query)
+                    {
+                        return;
+                    }
+                    view.clipboard_feedback = None;
+                    let cases = view.session.draft.test_cases.clone();
+                    let mut draft = example.to_draft();
+                    draft.test_cases = cases;
+                    view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel);
+                    view.clipboard_epochs.source.fetch_add(1, Ordering::AcqRel);
+                    view.clipboard_epochs
+                        .replacement
+                        .fetch_add(1, Ordering::AcqRel);
+                    view.clipboard_epochs.main_changed(true);
+                    view.session.draft = draft;
+                    let pattern = view.session.draft.pattern.clone();
+                    let text = view.session.draft.test_text.clone();
+                    let replacement = view.session.draft.replacement.clone();
+                    view.mount
+                        .pattern
+                        .update(cx, |input, cx| input.set_value(pattern, window, cx));
+                    view.mount
+                        .text
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                    view.mount
+                        .replacement
+                        .update(cx, |input, cx| input.set_value(replacement, window, cx));
+                    view.mount.pattern.focus_handle(cx).focus(window, cx);
+                    view.finish_prepared_change(cx);
+                })),
+                Control::Load(example.id, index),
+                draft.clone(),
+                cx,
+            ),
         );
         list = list.child(row);
     }
@@ -326,6 +386,21 @@ fn render_examples(
 mod tests {
     use super::{bounded, example_matches};
     use multi_launcher::regex_tester::BUILT_IN_EXAMPLES;
+    #[test]
+    fn example_filter_preserves_internal_spaces_and_can_remove_every_action() {
+        let names = |query: &str| {
+            BUILT_IN_EXAMPLES
+                .iter()
+                .filter(|entry| example_matches(entry, query))
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("Horizontal whitespace cleanup"),
+            ["Horizontal whitespace cleanup"]
+        );
+        assert!(names("not a regex catalog item").is_empty());
+    }
     #[test]
     fn example_search_is_case_insensitive_and_preview_keeps_utf8_boundaries() {
         let example = &BUILT_IN_EXAMPLES[0];
