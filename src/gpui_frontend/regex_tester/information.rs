@@ -321,8 +321,8 @@ impl RegexWorkspace {
             }
             Section::History => regex_history::render(self, jump_draft, cx),
             Section::Presets => regex_presets::render(self, jump_draft, cx),
-            Section::Substitution => regex_substitution::render(self, cx),
-            Section::Clipboard => regex_clipboard::render(self, cx),
+            Section::Substitution => regex_substitution::render(self, jump_draft, cx),
+            Section::Clipboard => regex_clipboard::render(self, jump_draft, cx),
             Section::TestCases => regex_cases::render(self, cx),
         };
         if self.presets.has_confirmation() && self.showing(Section::Presets) {

@@ -99,3 +99,7 @@ Stock Windows replay verified focus-only Load hints, fresh Return loading the ex
 ## Presets Jump
 
 Paired Windows replay verified selection independent of Load, and confirmation-only Delete with cancellation preserving the original preset file. Stock Confirm migrated the disposable v1 file to v2. Corrected GPUI replay verified Include toggles and selected context. Confirm produced the exact stock v2 file. Loading Accent retained Test Text because its sample was omitted. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-presets-jump)
+
+## Substitution and Clipboard Jump
+
+Paired Windows replay verified exact preview text, unchanged input and focus-only Copy Replacement Result. GPUI removed the hint when Preview was off and retained that state through Dock and Pop Out. Clipboard writes have mock evidence only. GPUI omits the stock explanatory text. Test Cases and oversized editor Clear hints remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-substitution-and-clipboard-jump)

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `eaeaf935f`. G14/P1.12 Presets Jump passed 59/59 final focused tests. Corrected Windows replay verified Include toggles, selected context, checked Load and exclusive Delete confirmation. GPUI Confirm produced the exact stock v2 bytes. Next Substitution and Clipboard Jump, then Test Cases. [Evidence](VALIDATION_LOG.md#g14-p112-regex-presets-jump)
+Branch `feat/gpui-ui-parity` after `ec22f23e1`. G14/P1.12 Substitution and Clipboard Jump passed 64/64. Paired Windows verified preview, focus-only Copy and disabled-result hint removal through Dock and Pop Out. Real clipboard delivery remains unverified. Next Test Cases and oversized editor Clear hints. [Evidence](VALIDATION_LOG.md#g14-p112-regex-substitution-and-clipboard-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -36,6 +36,8 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    clipboard: Option<regex_clipboard::JumpScope>,
+    substitution: Option<regex_substitution::JumpScope>,
     presets: Option<regex_presets::JumpScope>,
     history: Option<regex_history::JumpScope>,
     inspector: Option<u64>,
@@ -53,6 +55,8 @@ impl Scope {
             details: if view.showing(Section::SelectedMatch) {
                 details(&view.session, view.information_generation, view.selected_capture)
             } else { None },
+            clipboard: view.showing(Section::Clipboard).then(|| regex_clipboard::JumpScope::new(view)),
+            substitution: view.showing(Section::Substitution).then(|| regex_substitution::JumpScope::new(view)),
             presets,
             history: view.showing(Section::History).then(|| regex_history::JumpScope::new(view)),
             inspector: matches!(view.active_section(), Some(Section::Reference | Section::Examples))
@@ -71,6 +75,9 @@ impl Scope {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
+    Clipboard(regex_clipboard::Command),
+    Substitution,
+    ClearReplacement,
     Preset(regex_presets::Action),
     HistoryReload,
     HistoryRetry,
@@ -89,6 +96,9 @@ pub(super) enum Control {
 impl Control {
     fn name(self) -> String {
         match self {
+            Self::Clipboard(command) => return format!("clipboard-{}", command.metadata(false).0),
+            Self::Substitution => "substitution",
+            Self::ClearReplacement => "clear-replacement",
             Self::Preset(action) => return format!("preset-{action:?}"),
             Self::HistoryReload => "history-reload",
             Self::HistoryRetry => "history-retry",
@@ -106,7 +116,7 @@ impl Control {
         }.into()
     }
     fn is_inspector(self) -> bool {
-        matches!(self, Self::Preset(_) | Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
+        matches!(self, Self::Clipboard(_) | Self::Substitution | Self::ClearReplacement | Self::Preset(_) | Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
     }
     fn is_detail(self) -> bool {
         matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
@@ -115,6 +125,7 @@ impl Control {
 #[derive(Clone, Copy)]
 pub(super) enum Role {
     Control(Control),
+    Replacement,
     PresetName,
     Pattern,
     Text,
@@ -131,6 +142,7 @@ impl Role {
     fn name(self) -> String {
         match self {
             Self::Control(control) => control.name(),
+            Self::Replacement => "replacement".into(),
             Self::PresetName => "preset-name".into(),
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
@@ -150,6 +162,10 @@ impl Role {
             Self::Control(Control::Flag(index)) => ("Regex flag", TargetKind::Checkbox, 2 * index as u64),
             Self::Control(Control::Toggle) => ("Toggle match information", TargetKind::Button, 1),
             Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
+            Self::Control(Control::Clipboard(command)) => (command.metadata(false).1, TargetKind::Button, 10 + command as u64),
+            Self::Control(Control::Substitution) => ("Enable substitution preview", TargetKind::Checkbox, 10),
+            Self::Control(Control::ClearReplacement) => ("Clear replacement", TargetKind::Button, 11),
+            Self::Replacement => ("Replacement", TargetKind::TextEntry, 11),
             Self::PresetName => ("Preset name", TargetKind::TextEntry, 1),
             Self::Control(Control::Preset(action)) => action.metadata(),
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 5),
@@ -191,6 +207,10 @@ impl Role {
             && match self {
                 Self::Control(Control::Preset(action)) => scope.presets.is_some_and(|lane| lane.allows(action)),
                 _ if scope.presets.is_some_and(|lane| lane.review.is_some()) => false,
+                Self::Control(Control::Clipboard(command)) => scope.clipboard.is_some_and(|panel| panel.allows(command)),
+                Self::Control(Control::Substitution) => scope.substitution.is_some(),
+                Self::Control(Control::ClearReplacement) => scope.substitution.is_some_and(|panel| panel.blocked),
+                Self::Replacement => scope.substitution.is_some_and(|panel| !panel.blocked),
                 Self::PresetName => scope.presets.is_some_and(regex_presets::JumpScope::editor),
                 Self::Pattern => true,
                 Self::Text => scope.text,
@@ -370,11 +390,16 @@ impl RegexJump {
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
     ) -> AnyElement {
-        let (label, kind, mut order) = role.metadata();
+        let (mut label, kind, mut order) = role.metadata();
+        if let Role::Control(Control::Clipboard(command)) = role
+            && let Some(panel) = self.scope.and_then(|scope| scope.clipboard)
+        {
+            label = command.metadata(panel.truncated).1;
+        }
         if let Some(presets) = self.scope.and_then(|scope| scope.presets) {
             order = role.preset_order(presets.count);
         }
-        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History)))
+        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History | Section::Clipboard | Section::Substitution)))
             && matches!(role, Role::Previous | Role::Next)
         {
             order = if matches!(role, Role::Previous) { u64::MAX - 1 } else { u64::MAX };
@@ -567,6 +592,9 @@ impl RegexWorkspace {
             .filter(|target| frame.as_ref().is_some_and(|frame| frame.has_target(target)))
         {
             match target.semantic() {
+                SemanticTargetId::Named(name) if name == "replacement" && Role::Replacement.allowed(live) => {
+                    self.mount.replacement.focus_handle(cx).focus(window, cx)
+                }
                 SemanticTargetId::Named(name) if name == "preset-name" && Role::PresetName.allowed(live) => {
                     self.mount.preset_name.focus_handle(cx).focus(window, cx)
                 }
@@ -651,6 +679,24 @@ mod tests {
     }
 
     #[test]
+    fn substitution_and_clipboard_targets_follow_information_in_display_order() {
+        use super::regex_clipboard::Command;
+        let toggle = Role::Control(Control::Substitution);
+        let clear = Role::Control(Control::ClearReplacement);
+        assert!(Role::Information.metadata().2 < toggle.metadata().2);
+        assert!(toggle.metadata().2 < Role::Replacement.metadata().2);
+        assert_eq!(Role::Replacement.metadata().2, clear.metadata().2);
+        assert_ne!(Role::Replacement.name(), clear.name());
+        let mut previous = Role::Information.metadata().2;
+        for command in [Command::Import, Command::Pattern, Command::Match, Command::Capture,
+            Command::All, Command::Information, Command::Replacement] {
+            let role = Role::Control(Control::Clipboard(command));
+            assert!(previous < role.metadata().2);
+            previous = role.metadata().2;
+        }
+    }
+
+    #[test]
     fn preset_controls_interleave_three_stock_counters_only_in_presets() {
         use super::regex_presets::Action;
         use multi_launcher::regex_tester::PresetId;
@@ -678,7 +724,7 @@ mod tests {
         use multi_launcher::launcher::jump_mode::TargetMetadata;
         let history = regex_history::JumpScope { generation: 5, count: 2, reload: true, retry: false };
         let scope = Scope {
-            section: Some(Section::History), presets: None, history: Some(history), inspector: None, revision: None,
+            section: Some(Section::History), clipboard: None, substitution: None, presets: None, history: Some(history), inspector: None, revision: None,
             count: 0, syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let load = |generation, index| Role::Control(Control::HistoryLoad(generation, index));
@@ -703,7 +749,7 @@ mod tests {
     #[test]
     fn inspector_controls_follow_filtered_order_and_pending_copy_without_an_evaluation() {
         let reference = Scope {
-            section: Some(Section::Reference), presets: None, history: None, inspector: Some(4), revision: None, count: 0,
+            section: Some(Section::Reference), clipboard: None, substitution: None, presets: None, history: None, inspector: Some(4), revision: None, count: 0,
             syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let append = Role::Control(Control::Append("digit", 0));
@@ -767,7 +813,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
-            presets: None, history: None,
+            clipboard: None, substitution: None, presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,
@@ -829,7 +875,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
-            presets: None, history: None,
+            clipboard: None, substitution: None, presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,

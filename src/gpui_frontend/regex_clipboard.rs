@@ -247,6 +247,53 @@ mod tests {
         }
     }
     #[test]
+    fn clipboard_commands_follow_selection_pending_and_preview_without_implicit_effects() {
+        use super::{Command, JumpScope};
+        let mut session = multi_launcher::regex_tester::RegexSession::default();
+        let epochs = Epochs::default();
+        let clipboard = CountingClipboard::default();
+        let now = Instant::now();
+        session.draft.pattern = "(a)(b)?".into();
+        session.draft.test_text = "a ab".into();
+        session.draft.replacement = "$1".into();
+        session.mark_changed(now);
+        let snapshot = |session: &multi_launcher::regex_tester::RegexSession, capture, pending| {
+            JumpScope::snapshot(session, capture, &epochs, 1, pending)
+        };
+        let initial = snapshot(&session, 1, false);
+        assert!(initial.allows(Command::Import) && initial.allows(Command::Pattern));
+        assert!(!initial.allows(Command::Match) && !initial.allows(Command::All));
+        session.set_substitution_enabled(true, now);
+        session.tick(now + Duration::from_millis(200));
+        let first = snapshot(&session, 1, false);
+        assert!(!first.allows(Command::Capture));
+        assert!(first.allows(Command::Replacement));
+        assert_ne!(first, snapshot(&session, 0, false));
+        session.select_match(1);
+        let second = snapshot(&session, 1, false);
+        assert_ne!(first, second);
+        let pending = snapshot(&session, 1, true);
+        for (index, command) in Command::ALL.into_iter().enumerate() {
+            assert_eq!(command as usize, index);
+            assert!(second.allows(command));
+            assert!(!pending.allows(command));
+        }
+        assert_eq!(Command::All.metadata(true).1, "Copy displayed matches");
+        assert_eq!(Command::All.metadata(false).1, "Copy All Matches");
+        let text = payload(&session, 1, Action::Capture).unwrap();
+        assert_eq!(text, "b");
+        assert!(execute(&clipboard, Some(&text), &|| first == second).is_err());
+        assert_eq!(clipboard.reads.load(Ordering::Acquire), 0);
+        assert_eq!(clipboard.writes.load(Ordering::Acquire), 0);
+        execute(&clipboard, Some(&text), &|| second == snapshot(&session, 1, false)).unwrap();
+        assert_eq!(clipboard.writes.load(Ordering::Acquire), 1);
+        epochs.replacement.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(second, snapshot(&session, 1, false));
+        session.set_substitution_enabled(false, now);
+        assert!(!snapshot(&session, 1, false).allows(Command::Replacement));
+    }
+
+    #[test]
     fn explicit_effect_checks_authority_before_touching_clipboard() {
         let clipboard = CountingClipboard::default();
         assert!(execute(&clipboard, None, &|| false).is_err());
@@ -340,38 +387,92 @@ mod tests {
     }
 }
 
-pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
-    let enabled = view.open && !view.rehosting && !view.clipboard_pending && !view.admission.is_fenced();
-    let all_label = if matches!(view.session.result(), Some(EvaluationResult::Success { completeness: MatchCompleteness::Truncated { .. }, .. })) {
-        "Copy displayed matches"
-    } else { "Copy All Matches" };
-    let receipt = view.mount.receipt.clone();
-    let capture_stamp = view.session.selected_index().and_then(|index| view.session.matches().get(index))
-        .and_then(|item| item.captures.get(view.selected_capture)
-            .map(|capture| (view.session.revision(), item.id, capture.group_index)));
+/// Only the seven explicit Clipboard panel buttons participate in Jump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Command {
+    Import, Pattern, Match, Capture, All, Information, Replacement,
+}
+impl Command {
+    const ALL: [Self; 7] = [
+        Self::Import, Self::Pattern, Self::Match, Self::Capture, Self::All,
+        Self::Information, Self::Replacement,
+    ];
+
+    pub fn metadata(self, truncated: bool) -> (&'static str, &'static str, Action) {
+        match self {
+            Self::Import => ("import", "Use Clipboard Text", Action::Import),
+            Self::Pattern => ("pattern", "Copy Pattern", Action::Pattern),
+            Self::Match => ("match", "Copy Selected Match", Action::Match),
+            Self::Capture => ("capture", "Copy Selected Capture", Action::Capture),
+            Self::All => ("all", if truncated { "Copy displayed matches" } else { "Copy All Matches" }, Action::All),
+            Self::Information => ("info", "Copy Match Information", Action::Information),
+            Self::Replacement => ("replacement", "Copy Replacement Result", Action::Replacement),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JumpScope {
+    generation: u64,
+    revision: u64,
+    selected: Option<multi_launcher::regex_tester::MatchId>,
+    group: Option<usize>,
+    capture: usize,
+    pub truncated: bool,
+    epochs: [u64; 6],
+    enabled: [bool; Command::ALL.len()],
+}
+
+impl JumpScope {
+    pub fn new(view: &RegexWorkspace) -> Self {
+        Self::snapshot(&view.session, view.selected_capture, &view.clipboard_epochs,
+            view.information_generation, view.clipboard_pending)
+    }
+
+    fn snapshot(session: &multi_launcher::regex_tester::RegexSession, capture: usize,
+        epochs: &Epochs, generation: u64, pending: bool) -> Self {
+        let truncated = matches!(session.result(), Some(EvaluationResult::Success {
+            completeness: MatchCompleteness::Truncated { .. }, .. }));
+        let selected = session.selected_index().and_then(|index| session.matches().get(index));
+        Self {
+            generation, revision: session.revision(), selected: selected.map(|item| item.id),
+            group: selected.and_then(|item| item.captures.get(capture)).map(|item| item.group_index),
+            capture, truncated,
+            epochs: [&epochs.source, &epochs.pattern, &epochs.matches, &epochs.selection,
+                &epochs.capture, &epochs.replacement].map(|epoch| epoch.load(Ordering::Acquire)),
+            enabled: Command::ALL.map(|command| !pending && available(session, capture, command.metadata(truncated).2)),
+        }
+    }
+
+    pub fn allows(self, command: Command) -> bool { self.enabled[command as usize] }
+}
+
+pub(super) fn render(view: &mut RegexWorkspace,
+    draft: Option<std::rc::Rc<std::cell::RefCell<JumpGeometryDraft>>>,
+    cx: &mut Context<RegexWorkspace>) -> AnyElement {
+    let enabled = view.open && !view.rehosting && !view.admission.is_fenced() && !view.presets.has_confirmation();
+    let scope = JumpScope::new(view);
+    let jump = &view.mount.jump;
     let mut buttons = div().flex().flex_wrap().gap_2();
-    for (key, label, action) in [
-        ("import", "Use Clipboard Text", Action::Import),
-        ("pattern", "Copy Pattern", Action::Pattern),
-        ("match", "Copy Selected Match", Action::Match),
-        ("capture", "Copy Selected Capture", Action::Capture),
-        ("all", all_label, Action::All),
-        ("info", "Copy Match Information", Action::Information),
-        ("replacement", "Copy Replacement Result", Action::Replacement),
-    ] {
-        let available = available(&view.session, view.selected_capture, action);
-        let current = receipt.clone();
-        buttons = buttons.child(Button::new(SharedString::from(format!("regex-clipboard-{key}")))
-            .label(label).disabled(!enabled || !available)
+    for command in Command::ALL {
+        let (key, label, action) = command.metadata(scope.truncated);
+        let current = view.mount.receipt.clone();
+        let button = Button::new(SharedString::from(format!("regex-clipboard-{key}")))
+            .when(jump.core.controller.enabled(), |button| {
+                button.pr(px(super::jump_mode::jump_badge_width(1, appearance::current(cx).metrics) + 4.))
+            })
+            .label(label).disabled(!enabled || !scope.allows(command))
             .on_click(cx.listener(move |view, _, window, cx| {
-                let capture_current = !matches!(action, Action::Capture) || capture_stamp.is_some_and(|(revision, match_id, group)| {
-                    view.session.revision() == revision && view.session.selected_index()
-                        .and_then(|index| view.session.matches().get(index))
-                        .is_some_and(|item| item.id == match_id && item.captures.get(view.selected_capture)
-                            .is_some_and(|capture| capture.group_index == group))
-                });
-                if current.is_current() && view.showing(Section::Clipboard) && capture_current { view.clipboard_action(action, window, cx); }
-            })));
+                if current.is_current() && current.matches(&view.mount.receipt)
+                    && view.showing(Section::Clipboard) && !view.presets.has_confirmation()
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && scope.allows(command) && scope == JumpScope::new(view)
+                {
+                    view.clipboard_action(action, window, cx);
+                }
+            }));
+        buttons = buttons.child(jump.button(button, super::regex_jump::Control::Clipboard(command),
+            draft.clone(), cx));
     }
     div().id("regex-clipboard").flex().flex_col().gap_2()
         .child(buttons)
