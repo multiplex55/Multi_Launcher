@@ -211,3 +211,7 @@ The Query and List controls update the draft and apply on Save. Settings search 
 ## Remember last Calculation Pad source
 
 Settings search reveals the recovery checkbox even in a short window. The edit stays in the draft until Save Actions. Saved On preserves unsaved source for explicit reopen. Saved Off removes only recovery and preserves live dirty source and named documents. Paired Windows verified Cancel and rehosting. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-calculation-pad-draft-recovery-preference-baseline)
+
+## Timer list refresh
+
+The rate and Disable controls remain draft until Save Actions. Windows verified rehost and Cancel, disabled countdown freeze, the 0.1–60 s range check, saved cadence and cold readback. GPUI showed idle repaint in this replay while stock updated after input woke it. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-timer-list-refresh-controls-stock-baseline)

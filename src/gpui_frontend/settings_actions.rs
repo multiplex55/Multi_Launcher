@@ -84,6 +84,8 @@ struct Values {
     paste_cancel_chord: Option<String>,
     toasts: bool,
     duration: f32,
+    disable_timer_updates: bool,
+    timer_refresh: f32,
     inline: bool,
     errors: bool,
 }
@@ -218,6 +220,8 @@ impl Values {
             paste_cancel_chord: settings.paste_sequence.cancel_hotkey.clone(),
             toasts: settings.enable_toasts,
             duration: settings.toast_duration,
+            disable_timer_updates: settings.disable_timer_updates,
+            timer_refresh: settings.timer_refresh,
             inline: settings.show_inline_errors,
             errors: settings.show_error_toasts,
         }
@@ -267,6 +271,8 @@ impl Values {
                 Value::Bool(self.clipboard_hide),
                 Value::Bool(desired.clipboard_hide),
             ),
+            (Field::DisableTimerUpdates, Value::Bool(self.disable_timer_updates), Value::Bool(desired.disable_timer_updates)),
+            (Field::TimerRefresh, Value::Float(self.timer_refresh), Value::Float(desired.timer_refresh)),
             (
                 Field::EnableToasts,
                 Value::Bool(self.toasts),
@@ -377,6 +383,20 @@ impl Values {
     }
 }
 
+fn timer_settings_focus(target: settings_navigation::Target, disabled: bool) -> settings_navigation::Target {
+    use settings_navigation::Target::*;
+    if disabled && target == TimerRefresh { DisableTimerUpdates } else { target }
+}
+
+fn resolve_timer_refresh(text: &str, baseline: f32, disabled: bool) -> Result<f32, &'static str> {
+    if text == baseline.to_string() { return Ok(baseline); }
+    match text.trim().parse::<f32>() {
+        Ok(value) if (0.1..=60.0).contains(&value) => Ok(value),
+        _ if disabled => Ok(baseline),
+        _ => Err("Timer refresh rate must be a number from 0.1 to 60 seconds."),
+    }
+}
+
 fn resolve_duration(text: &str, baseline: f32, toasts: bool) -> Result<f32, &'static str> {
     if text == baseline.to_string() {
         return Ok(baseline);
@@ -405,6 +425,7 @@ pub(super) struct RestartDraft {
     baseline: Option<Values>,
     draft: Option<Values>,
     duration_text: String,
+    timer_text: String,
     busy: bool,
 }
 impl RestartDraft {
@@ -413,7 +434,8 @@ impl RestartDraft {
             || self
                 .baseline
                 .as_ref()
-                .is_some_and(|base| self.duration_text != base.duration.to_string())
+                .is_some_and(|base| self.duration_text != base.duration.to_string()
+                    || self.timer_text != base.timer_refresh.to_string())
     }
 }
 
@@ -504,7 +526,7 @@ pub(super) struct ActionsSettings {
     mount: utility_mount::MountReceipt,
     attempt: u64,
     aux_attempt: u64,
-    pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
+    pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String, Option<String>)>,
     pad_preference_during_read: Option<bool>,
     checkbox_focus: HashMap<Field, FocusHandle>,
     note_view_mode_control: Option<NoteViewModeControl>,
@@ -518,6 +540,8 @@ pub(super) struct ActionsSettings {
     draft: Option<Values>,
     duration: Entity<InputState>,
     _duration_sub: Subscription,
+    timer_rate: Entity<InputState>,
+    _timer_sub: Subscription,
     reading: bool,
     pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
     playback_edit_pending: bool,
@@ -554,6 +578,12 @@ impl ActionsSettings {
                 cx.notify();
             }
         });
+        let timer_rate = cx.new(|cx| InputState::new(window, cx).placeholder("0.1–60 seconds"));
+        let timer_sub = cx.subscribe(&timer_rate, |_: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let checkbox_focus = [
             Field::NoteShowDetails,
             Field::NoteSaveOnClose,
@@ -580,6 +610,7 @@ impl ActionsSettings {
             Field::PasteSequencesEscapeCancelEnabled,
             Field::ShowInlineErrors,
             Field::ShowErrorToasts,
+            Field::DisableTimerUpdates,
         ]
         .into_iter()
         .map(|field| (field, cx.focus_handle()))
@@ -605,6 +636,8 @@ impl ActionsSettings {
             draft: None,
             duration,
             _duration_sub: sub,
+            timer_rate,
+            _timer_sub: timer_sub,
             reading: false,
             pending: None,
             playback_edit_pending: false,
@@ -619,12 +652,12 @@ impl ActionsSettings {
         }
     }
 
-    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
-        settings_host::InputControl {
-            slot: settings_host::InputSlot::ActionsDuration,
-            input: self.duration.clone(),
-            readonly: self.duration.read(cx).presentation().is_readonly(),
-        }
+    pub(super) fn native_transfer_controls(&self, cx: &App) -> [settings_host::InputControl; 2] {
+        use settings_host::InputSlot;
+        [(InputSlot::ActionsDuration, &self.duration), (InputSlot::ActionsTimerRate, &self.timer_rate)]
+            .map(|(slot, input)| settings_host::InputControl {
+                slot, input: input.clone(), readonly: input.read(cx).presentation().is_readonly(),
+            })
     }
 
     #[inline(never)]
@@ -838,37 +871,36 @@ impl ActionsSettings {
                 .child(capture))).into_any_element()
     }
 
-    pub(super) fn stage_native_transfer_control(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> settings_host::InputControl {
-        let value = self.duration.read(cx).value().to_string();
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("0.1–5.0 seconds");
-            input.set_value(value, window, cx);
-            input.set_readonly(true, cx);
-            input
-        });
-        settings_host::InputControl {
-            slot: settings_host::InputSlot::ActionsDuration,
-            input,
-            readonly: self.duration.read(cx).presentation().is_readonly(),
-        }
+    pub(super) fn stage_native_transfer_controls(
+        &self, window: &mut Window, cx: &mut Context<Self>,
+    ) -> [settings_host::InputControl; 2] {
+        self.native_transfer_controls(cx).map(|mut control| {
+            let value = control.input.read(cx).value().to_string();
+            let placeholder = if control.slot == settings_host::InputSlot::ActionsDuration {
+                "0.1–5.0 seconds"
+            } else { "0.1–60 seconds" };
+            control.input = cx.new(|cx| {
+                let mut input = InputState::new(window, cx).placeholder(placeholder);
+                input.set_value(value, window, cx);
+                input.set_readonly(true, cx);
+                input
+            });
+            control
+        })
     }
 
-    pub(super) fn install_native_transfer_control(
-        &mut self,
-        input: Entity<InputState>,
-        cx: &mut Context<Self>,
+    pub(super) fn install_native_transfer_controls(
+        &mut self, [duration, rate]: [Entity<InputState>; 2], cx: &mut Context<Self>,
     ) {
-        self.duration = input;
-        self._duration_sub = cx.subscribe(&self.duration, |_: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
+        self.duration = duration;
+        self.timer_rate = rate;
+        [self._duration_sub, self._timer_sub] = [&self.duration, &self.timer_rate].map(|input| {
+            cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) { cx.notify(); }
+            })
         });
     }
+
 
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
         use settings_navigation::Target::*;
@@ -886,6 +918,7 @@ impl ActionsSettings {
             NoteExternalOpen => draft.note_external_open.is_some(),
             ClipboardWidth | ClipboardHeight | ClipboardNavigationWidth | ClipboardSplitRatio => true,
             Duration => draft.toasts,
+            DisableTimerUpdates | TimerRefresh => true,
             _ => false,
         }
     }
@@ -905,6 +938,7 @@ impl ActionsSettings {
             || self.note_external_open_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.duration.focus_handle(cx).is_focused(window)
+            || self.timer_rate.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
     }
@@ -950,6 +984,7 @@ impl ActionsSettings {
             return false;
         }
         let target = outline_settings_focus(target, self.draft.as_ref().is_some_and(|draft| draft.note_outline_enabled));
+        let target = timer_settings_focus(target, self.draft.as_ref().is_some_and(|draft| draft.disable_timer_updates));
         let (index, focus) = match target {
             PreserveCommand => (0, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
             ClearQuery => (
@@ -1007,7 +1042,9 @@ impl ActionsSettings {
             NoteExternalOpen => (0, self.note_external_open_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
-            Duration => (10, Some(self.duration.focus_handle(cx))),
+            TimerRefresh => (10, Some(self.timer_rate.focus_handle(cx))),
+            DisableTimerUpdates => (9, self.checkbox_focus.get(&Field::DisableTimerUpdates).cloned()),
+            Duration => (12, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
@@ -1036,20 +1073,23 @@ impl ActionsSettings {
     }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
         let mut duration_text = self.duration.read(cx).value().to_string();
-        if let Some((receipt, text)) = &self.pending_duration_sync
+        let mut timer_text = self.timer_rate.read(cx).value().to_string();
+        if let Some((receipt, text, timer)) = &self.pending_duration_sync
             && receipt.section_attempt_current(&self.mount, self.attempt)
         {
             duration_text.clone_from(text);
+            if let Some(timer) = timer { timer_text.clone_from(timer); }
         }
         RestartDraft {
             baseline: self.baseline.clone(),
             draft: self.draft.clone(),
             duration_text,
+            timer_text,
             busy: self.busy(),
         }
     }
     fn sync_pending_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((receipt, text)) = self.pending_duration_sync.take() else {
+        let Some((receipt, text, timer)) = self.pending_duration_sync.take() else {
             return;
         };
         if !receipt.section_attempt_current(&self.mount, self.attempt) {
@@ -1070,11 +1110,14 @@ impl ActionsSettings {
                     })
         });
         if !current {
-            self.pending_duration_sync = Some((receipt, text));
+            self.pending_duration_sync = Some((receipt, text, timer));
             return;
         }
         self.duration
             .update(cx, |input, cx| input.set_value(text, window, cx));
+        if let Some(timer) = timer {
+            self.timer_rate.update(cx, |input, cx| input.set_value(timer, window, cx));
+        }
     }
     pub(super) fn retire(&mut self) {
         self.clipboard_reset = None;
@@ -1181,6 +1224,7 @@ impl ActionsSettings {
                         view.pending_duration_sync = Some((
                             receipt.clone(),
                             values.duration.to_string(),
+                            Some(values.timer_refresh.to_string()),
                         ));
                         view.baseline = Some(values.clone());
                         view.draft = Some(values);
@@ -1538,6 +1582,16 @@ impl ActionsSettings {
                 }
             }
             let text = self.duration.read(cx).value().to_string();
+            desired.timer_refresh = match resolve_timer_refresh(
+                self.timer_rate.read(cx).value().as_ref(), baseline.timer_refresh, desired.disable_timer_updates,
+            ) {
+                Ok(rate) => rate,
+                Err(message) => {
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
+            };
             desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
                 Ok(duration) => duration,
                 Err(message) => {
@@ -1585,6 +1639,7 @@ impl ActionsSettings {
                 self.duration.update(cx, |input, cx| {
                     input.set_value(baseline.duration.to_string(), window, cx)
                 });
+                self.timer_rate.update(cx, |input, cx| input.set_value(baseline.timer_refresh.to_string(), window, cx));
             }
             self.status = Some(match section {
                 SaveSection::Actions => "No Actions and Feedback changes to save.",
@@ -1683,6 +1738,8 @@ impl ActionsSettings {
         self.status = None;
         self.duration
             .update(cx, |input, cx| input.set_readonly(true, cx));
+        self.timer_rate
+            .update(cx, |input, cx| input.set_readonly(true, cx));
         for control in self.note_number_controls.values() {
             control.input.update(cx, |input, cx| input.set_readonly(true, cx));
         }
@@ -1742,6 +1799,8 @@ impl ActionsSettings {
                 view.pending = None;
                 view.duration
                     .update(cx, |input, cx| input.set_readonly(false, cx));
+                view.timer_rate
+                    .update(cx, |input, cx| input.set_readonly(false, cx));
                 for control in view.note_number_controls.values() {
                     control.input.update(cx, |input, cx| input.set_readonly(false, cx));
                 }
@@ -1779,8 +1838,10 @@ impl ActionsSettings {
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
                                 draft.duration = desired.duration;
+                                draft.timer_refresh = desired.timer_refresh;
                             }
-                            view.pending_duration_sync = Some((receipt.clone(), desired.duration.to_string()));
+                            view.pending_duration_sync = Some((receipt.clone(), desired.duration.to_string(),
+                                Some(desired.timer_refresh.to_string())));
                             view.status = Some(recovery_error.unwrap_or_else(|| "Actions and Feedback settings saved.".into()));
                         }
                         acknowledged = Some(ack.clone());
@@ -1819,6 +1880,9 @@ impl ActionsSettings {
                             && current.read(cx).attempt_is_current(attempt)
                     })
                     {
+                        if let Some((seconds, disabled)) = acknowledged_timer_preferences(&changes, &ack) {
+                            root.apply_timer_list_preferences(seconds, disabled, cx);
+                        }
                         for (field, value) in &ack.values {
                             if let Value::Float(value) = value {
                                 match field {
@@ -2004,6 +2068,22 @@ fn pad_preference_change(changes: &[Change]) -> Option<bool> {
         (Field::CalculationPadRememberSource, Value::Bool(enabled)) => Some(*enabled),
         _ => None,
     })
+}
+
+fn acknowledged_timer_preferences(
+    changes: &[Change], ack: &ScopedSettingsAcknowledgement,
+) -> Option<(Option<f32>, Option<bool>)> {
+    if !ack_matches(changes, ack) { return None; }
+    let mut seconds = None;
+    let mut disabled = None;
+    for (field, value) in &ack.values {
+        match (field, value) {
+            (Field::TimerRefresh, Value::Float(rate)) => seconds = Some(*rate),
+            (Field::DisableTimerUpdates, Value::Bool(flag)) => disabled = Some(*flag),
+            _ => {}
+        }
+    }
+    (seconds.is_some() || disabled.is_some()).then_some((seconds, disabled))
 }
 
 pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> bool {
@@ -2213,6 +2293,7 @@ impl Render for ActionsSettings {
                 ),
                 (Field::ShowInlineErrors, "Show inline errors", draft.inline),
                 (Field::ShowErrorToasts, "Show error toasts", draft.errors),
+                (Field::DisableTimerUpdates, "Disable timer auto refresh", draft.disable_timer_updates),
             ] {
                 let weak = cx.entity().downgrade();
                 let mount = self.mount.clone();
@@ -2244,6 +2325,7 @@ impl Render for ActionsSettings {
                                         Field::EnableToasts => draft.toasts = value,
                                         Field::ShowInlineErrors => draft.inline = value,
                                         Field::ShowErrorToasts => draft.errors = value,
+                                        Field::DisableTimerUpdates => draft.disable_timer_updates = value,
                                         _ => {}
                                     }
                                 }
@@ -2273,6 +2355,11 @@ impl Render for ActionsSettings {
                 };
             }
             let clipboard_layout = draft.clipboard_layout.clone();
+            panel = panel.child(Self::measure_row(self.action_rows.clone(), self.timer_rate.focus_handle(cx), div())
+                .flex().items_center().gap_2().flex_shrink_0()
+                .child(Label::new("Timer refresh rate (s)"))
+                .child(div().w(px(110.0)).child(Input::new(&self.timer_rate)
+                    .aria_label("Timer refresh rate (s)").disabled(draft.disable_timer_updates).readonly(busy))));
             if draft.toasts {
                 panel = panel
                     .child(Label::new("Toast duration (seconds)"))
@@ -2871,6 +2958,7 @@ mod tests {
         let mut draft = RestartDraft {
             baseline: Some(before.clone()), draft: Some(after.clone()),
             duration_text: before.duration.to_string(), busy: false,
+            timer_text: before.timer_refresh.to_string(),
         };
         assert!(draft.dirty());
         draft.draft = draft.baseline.clone();
@@ -3161,6 +3249,48 @@ mod tests {
         assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F9"), true)), "Configured, listener unavailable in GPUI");
         assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F10"), false)), "Validated at startup, listener unavailable in GPUI");
         assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F10"), true)), "Active");
+    }
+
+    #[test]
+    fn timer_refresh_validation_disabled_scratch_and_redirect() {
+        use super::{resolve_timer_refresh, timer_settings_focus, settings_navigation::Target::*};
+        for text in ["", "NaN", "inf", "0.09", "60.01"] {
+            assert!(resolve_timer_refresh(text, 1.0, false).is_err());
+            assert_eq!(resolve_timer_refresh(text, 1.0, true), Ok(1.0));
+        }
+        assert_eq!(resolve_timer_refresh("0.1", 1.0, false), Ok(0.1));
+        assert_eq!(resolve_timer_refresh("60", 1.0, false), Ok(60.0));
+        assert_eq!(resolve_timer_refresh("3", 1.0, true), Ok(3.0));
+        assert_eq!(resolve_timer_refresh("90", 90.0, false), Ok(90.0));
+        assert_eq!(timer_settings_focus(TimerRefresh, true), DisableTimerUpdates);
+        assert_eq!(timer_settings_focus(TimerRefresh, false), TimerRefresh);
+        let before = Values::from_settings(&Settings::default());
+        let mut draft = super::RestartDraft {
+            baseline: Some(before.clone()), draft: Some(before.clone()), busy: false,
+            duration_text: before.duration.to_string(), timer_text: "incomplete".into(),
+        };
+        assert!(draft.dirty());
+        draft.timer_text = before.timer_refresh.to_string();
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn timer_refresh_adopts_only_exact_changed_leaves() {
+        use super::acknowledged_timer_preferences;
+        let before = Values::from_settings(&Settings::default());
+        let mut after = before.clone();
+        after.disable_timer_updates = true;
+        let changes = before.changes(&after);
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(Field::DisableTimerUpdates, Value::Bool(true))], persisted: true,
+        };
+        assert_eq!(acknowledged_timer_preferences(&changes, &ack), Some((None, Some(true))));
+        after.disable_timer_updates = false;
+        after.timer_refresh = 2.5;
+        let changes = before.changes(&after);
+        assert_eq!(acknowledged_timer_preferences(&changes, &ack), None);
+        ack.values[0] = (Field::TimerRefresh, Value::Float(2.5));
+        assert_eq!(acknowledged_timer_preferences(&changes, &ack), Some((Some(2.5), None)));
     }
 
     #[test]

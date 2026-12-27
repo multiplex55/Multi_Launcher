@@ -164,6 +164,8 @@ pub enum ScopedSetting {
     PreserveCommand,
     RequireConfirmDestructive,
     CalculationPadRememberSource,
+    DisableTimerUpdates,
+    TimerRefresh,
     ClearQueryAfterRun,
     HideAfterRun,
     EnableToasts,
@@ -389,6 +391,8 @@ impl ScopedSetting {
             Self::PreserveCommand => ("preserve_command", None),
             Self::RequireConfirmDestructive => ("require_confirm_destructive", None),
             Self::CalculationPadRememberSource => ("calculation_pad_remember_source", None),
+            Self::DisableTimerUpdates => ("disable_timer_updates", None),
+            Self::TimerRefresh => ("timer_refresh", None),
             Self::ClearQueryAfterRun => ("clear_query_after_run", None),
             Self::HideAfterRun => ("hide_after_run", None),
             Self::EnableToasts => ("enable_toasts", None),
@@ -470,6 +474,8 @@ impl ScopedSetting {
             Self::PreserveCommand => Bool(settings.preserve_command),
             Self::RequireConfirmDestructive => Bool(settings.require_confirm_destructive),
             Self::CalculationPadRememberSource => Bool(settings.calculation_pad_remember_source),
+            Self::DisableTimerUpdates => Bool(settings.disable_timer_updates),
+            Self::TimerRefresh => Float(settings.timer_refresh),
             Self::ClearQueryAfterRun => Bool(settings.clear_query_after_run),
             Self::HideAfterRun => Bool(settings.hide_after_run),
             Self::EnableToasts => Bool(settings.enable_toasts),
@@ -576,6 +582,7 @@ impl ScopedSetting {
             (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::NetworkUnit, NetworkUnit(_)) => true,
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
+            (Self::TimerRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::QueryScale | Self::ListScale, Float(v)) => v.is_finite() && (0.5..=5.0).contains(v),
             (Self::FuzzyWeight | Self::UsageWeight, Float(v)) => {
                 v.is_finite() && (0.0..=5.0).contains(v)
@@ -589,6 +596,7 @@ impl ScopedSetting {
                 Self::PreserveCommand
                 | Self::RequireConfirmDestructive
                 | Self::CalculationPadRememberSource
+                | Self::DisableTimerUpdates
                 | Self::ClearQueryAfterRun
                 | Self::HideAfterRun
                 | Self::EnableToasts
@@ -1519,6 +1527,8 @@ impl Settings {
         }
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
+        let timer_field = [ScopedSetting::DisableTimerUpdates, ScopedSetting::TimerRefresh]
+            .into_iter().find(|field| seen.contains(field));
         let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon,
             ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale]
             .into_iter().find(|field| seen.contains(field));
@@ -1553,7 +1563,7 @@ impl Settings {
         let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
-            || seen.contains(&ScopedSetting::RequireConfirmDestructive);
+            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
         } else if let Some(field) = specialized_field {
@@ -1582,6 +1592,8 @@ impl Settings {
             ScopedSetting::PreserveCommand
         } else if seen.contains(&ScopedSetting::CalculationPadRememberSource) {
             ScopedSetting::CalculationPadRememberSource
+        } else if let Some(field) = timer_field {
+            field
         } else {
             ScopedSetting::RequireConfirmDestructive
         };
@@ -1621,7 +1633,7 @@ impl Settings {
             .map(|(values, fields)| positional_settings_object(values, fields));
         if (launcher_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
-            || seen.contains(&ScopedSetting::RequireConfirmDestructive))
+            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
             let root = if let Some(root) = &positional_root { root.clone() } else {
@@ -2525,6 +2537,71 @@ mod tests {
         let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
         assert!(ack.persisted); assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(false))]);
         assert!(!Settings::read_current(&path).unwrap().preserve_command);
+    }
+
+    #[test]
+    fn timer_refresh_checkbox_preserves_legacy_interval_and_unknown_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"timer_refresh":90.00,"opaque":{"wide":123456789012345678901}}"#).unwrap();
+        let toggle = change(Field::DisableTimerUpdates, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[toggle]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::DisableTimerUpdates, Value::Bool(true))]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#""timer_refresh":90.00"#));
+        assert!(saved.contains(r#""opaque":{"wide":123456789012345678901}"#));
+        let changes = [
+            change(Field::DisableTimerUpdates, Value::Bool(true), Value::Bool(false)),
+            change(Field::TimerRefresh, Value::Float(90.0), Value::Float(60.0)),
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values, vec![(Field::DisableTimerUpdates, Value::Bool(false)),
+            (Field::TimerRefresh, Value::Float(60.0))]);
+        let settings = Settings::read_current(&path).unwrap();
+        assert!(!settings.disable_timer_updates);
+        assert_eq!(settings.timer_refresh, 60.0);
+    }
+
+    #[test]
+    fn timer_refresh_invalid_source_or_stale_interval_rejects_the_whole_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for value in [0.09, 60.1, f32::NAN, f32::INFINITY] {
+            assert!(!Field::TimerRefresh.valid(&Value::Float(value)));
+        }
+        let changes = [
+            change(Field::DisableTimerUpdates, Value::Bool(false), Value::Bool(true)),
+            change(Field::TimerRefresh, Value::Float(1.0), Value::Float(0.1)),
+        ];
+        for source in [r#"{"timer_refresh":"1"}"#, r#"{"disable_timer_updates":0}"#,
+            r#"{"opaque":1,"opaque":2}"#] {
+            std::fs::write(&path, source).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, &changes).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        let source = r#"{"timer_refresh":2.0}"#;
+        std::fs::write(&path, source).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &changes),
+            Err(ScopedSettingsError::Conflict(Field::TimerRefresh)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn timer_refresh_sparse_and_legacy_writes_preserve_the_checkbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let edits = [change(Field::TimerRefresh, Value::Float(1.0), Value::Float(0.1))];
+        std::fs::write(&path, b"{}").unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, &edits).unwrap();
+        assert_eq!(ack.values, vec![(Field::TimerRefresh, Value::Float(0.1))]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"timer_refresh":0.1}"#);
+        let mut settings = Settings::default();
+        settings.disable_timer_updates = true;
+        std::fs::write(&path, super::super::legacy_positional_settings(&settings)).unwrap();
+        Settings::save_scoped_preferences_checked(&path, &edits).unwrap();
+        settings.timer_refresh = 0.1;
+        assert_eq!(std::fs::read(&path).unwrap(), super::super::legacy_positional_settings(&settings));
     }
 
     #[test]

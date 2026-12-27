@@ -373,13 +373,25 @@ enum Projection {
 }
 
 pub(super) struct ListRefresh {
-    interval: Option<Duration>,
+    seconds: f32,
+    disabled: bool,
     task: Option<gpui::Task<()>>,
 }
 
 impl ListRefresh {
-    pub(super) fn new(interval: Option<Duration>) -> Self {
-        Self { interval, task: None }
+    pub(super) fn new(seconds: f32, disabled: bool) -> Self {
+        Self { seconds, disabled, task: None }
+    }
+
+    fn interval(&self) -> Option<Duration> {
+        list_interval(self.seconds, self.disabled)
+    }
+
+    fn update(&mut self, seconds: Option<f32>, disabled: Option<bool>) -> bool {
+        let previous = self.interval();
+        if let Some(seconds) = seconds { self.seconds = seconds; }
+        if let Some(disabled) = disabled { self.disabled = disabled; }
+        self.interval() != previous
     }
 }
 
@@ -429,9 +441,16 @@ impl Retry {
 }
 
 impl RootWindow {
+    pub(super) fn apply_timer_list_preferences(&mut self, seconds: Option<f32>, disabled: Option<bool>, cx: &mut Context<Self>) {
+        if self.timer_list_refresh.update(seconds, disabled) {
+            let query = self.query.read(cx).value().to_string();
+            self.arm_timer_list_refresh(&query, cx);
+        }
+    }
+
     pub(super) fn arm_timer_list_refresh(&mut self, query: &str, cx: &mut Context<Self>) {
         self.timer_list_refresh.task = None;
-        let Some(interval) = self.timer_list_refresh.interval else { return; };
+        let Some(interval) = self.timer_list_refresh.interval() else { return; };
         if !ticking_list(query, &self.launcher_results.actions) { return; }
         let generation = self.launcher_results.generation;
         let query = query.to_owned();
@@ -439,7 +458,8 @@ impl RootWindow {
             loop {
                 cx.background_executor().timer(interval).await;
                 let ticking = root.update(cx, |root, cx| {
-                    if root.launcher_results.generation != generation || root.launcher_results.query != query
+                    if root.timer_list_refresh.interval() != Some(interval)
+                        || root.launcher_results.generation != generation || root.launcher_results.query != query
                         || root.query.read(cx).value().as_str() != query { return false; }
                     if root.timer_busy.load(Ordering::Acquire) || !root.root_visibility.visible.load(Ordering::Acquire) {
                         return true;
@@ -765,6 +785,20 @@ mod tests {
             assert!(!super::published_timers_current(&published, &project("timer list", &[changed])));
         }
         assert!(!super::published_timers_current(&published, &project("timer list", &[timer.clone(), timer])));
+    }
+
+    #[test]
+    fn timer_list_refresh_replaces_once_and_cancels_without_losing_rate() {
+        let mut refresh = super::ListRefresh::new(1.0, false);
+        assert!(refresh.update(Some(0.5), None));
+        assert_eq!(refresh.interval(), Some(Duration::from_millis(500)));
+        assert!(!refresh.update(Some(0.5), Some(false)));
+        assert!(refresh.update(None, Some(true)));
+        assert_eq!(refresh.interval(), None);
+        assert!(!refresh.update(None, Some(true)));
+        assert!(refresh.update(None, Some(false)));
+        assert_eq!(refresh.interval(), Some(Duration::from_millis(500)));
+        assert_eq!(super::list_interval(0.01, false), Duration::try_from_secs_f32(0.05).ok());
     }
 
     #[test]

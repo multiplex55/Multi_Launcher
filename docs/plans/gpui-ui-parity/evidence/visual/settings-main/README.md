@@ -232,3 +232,17 @@ Stock captures show focused preference, staged draft, retained detached value, r
 - [Pad Config](gpui/pad-config.jpg)
 - [Compact GPUI focus](gpui/pad-compact.jpg)
 - [Compact GPUI saved](gpui/pad-compact-saved.jpg)
+
+## Timer list refresh controls
+
+Stock Windows captures show the focused rate, staged disabled state, saved value and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-timer-list-refresh-controls-stock-baseline)
+
+- [Rate, 1518 × 969](egui/timer-rate.jpg)
+- [Disabled, 642 × 501](egui/timer-disabled.jpg)
+- [Saved, 1518 × 969](egui/timer-saved.jpg)
+- [Cold readback, 402 × 252](egui/timer-cold.jpg)
+
+- [GPUI rate, 1518 × 969](gpui/timer-rate.jpg)
+- [GPUI disabled, 642 × 501](gpui/timer-disabled.jpg)
+- [GPUI invalid rate, 1518 × 969](gpui/timer-invalid.jpg)
+- [GPUI saved, 1518 × 969](gpui/timer-saved.jpg)

@@ -24028,7 +24028,7 @@ pub(crate) fn run_foundation_window(
     let launcher_topmost = startup_settings.always_on_top;
     let launcher_scales = result_viewport::LauncherScales::new(startup_settings.query_scale, startup_settings.list_scale);
     let screenshot_history_limit_for_root = startup_settings.history_limit;
-    let timer_list_interval = timer_search::list_interval(startup_settings.timer_refresh, startup_settings.disable_timer_updates);
+    let timer_list_preferences = (startup_settings.timer_refresh, startup_settings.disable_timer_updates);
     let clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings = startup_settings.plugin_settings.get("clipboard_modify")
         .and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     let table_resources = startup_settings.table_utility_resources;
@@ -25003,7 +25003,7 @@ pub(crate) fn run_foundation_window(
                 timer_session: timer_session_for_run.clone(),
                 timer_wake: timer_wake_for_run.clone(),
                 timer_search_retry: timer_search::Retry::default(),
-                timer_list_refresh: timer_search::ListRefresh::new(timer_list_interval),
+                timer_list_refresh: timer_search::ListRefresh::new(timer_list_preferences.0, timer_list_preferences.1),
                 stopwatch_search_refresh: stopwatch_search::Refresh::default(),
                 timer_busy: timer_busy_for_run.clone(),
                 timer_finished: timer_finished::State::default(),

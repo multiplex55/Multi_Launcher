@@ -46,6 +46,8 @@ pub(super) enum Target {
     Duration,
     Inline,
     ErrorToasts,
+    DisableTimerUpdates,
+    TimerRefresh,
     JumpMode,
     JumpChord,
     JumpAlphabet,
@@ -166,6 +168,8 @@ impl Target {
             ids::FEEDBACK_TOAST_DURATION | ids::FEEDBACK_TOAST_DURATION_VALUE => Self::Duration,
             ids::FEEDBACK_INLINE_ERRORS => Self::Inline,
             ids::FEEDBACK_ERROR_TOASTS => Self::ErrorToasts,
+            ids::FEEDBACK_DISABLE_TIMER_UPDATES => Self::DisableTimerUpdates,
+            "feedback.timer_refresh" => Self::TimerRefresh,
             "launcher.experimental_jump_mode" => Self::JumpMode,
             "launcher.jump_activation_chord" => Self::JumpChord,
             "launcher.jump_hint_alphabet" => Self::JumpAlphabet,
@@ -1689,6 +1693,15 @@ mod tests {
             .search("Require confirm for destructive actions")
             .iter()
             .any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::RequireConfirmDestructive)));
+    }
+
+    #[test]
+    fn timer_refresh_catalog_routes_to_actions() {
+        let catalog = super::SettingsCatalog::default();
+        for (query, target) in [("Disable timer refresh", Target::DisableTimerUpdates), ("timer interval", Target::TimerRefresh)] {
+            assert!(catalog.search(query).iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(target)));
+            assert_eq!(target.main_section(), Some(MainSection::ActionsFeedback));
+        }
     }
 
     #[test]
