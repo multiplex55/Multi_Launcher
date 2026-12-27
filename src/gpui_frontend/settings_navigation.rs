@@ -50,6 +50,10 @@ pub(super) enum Target {
     JumpAlphabet,
     JumpReset,
     AlwaysOnTop,
+    QueryScale,
+    QueryScaleValue,
+    ListScale,
+    ListScaleValue,
     LauncherIcon,
     LauncherTitle,
     Theme,
@@ -165,6 +169,10 @@ impl Target {
             "launcher.jump_hint_alphabet" => Self::JumpAlphabet,
             "launcher.jump_reset" => Self::JumpReset,
             ids::LAUNCHER_ALWAYS_ON_TOP => Self::AlwaysOnTop,
+            ids::LAUNCHER_QUERY_SCALE => Self::QueryScale,
+            ids::LAUNCHER_QUERY_SCALE_VALUE => Self::QueryScaleValue,
+            ids::LAUNCHER_LIST_SCALE => Self::ListScale,
+            ids::LAUNCHER_LIST_SCALE_VALUE => Self::ListScaleValue,
             ids::LAUNCHER_SHOW_ICON => Self::LauncherIcon,
             ids::LAUNCHER_SHOW_TITLE => Self::LauncherTitle,
             ids::LAUNCHER_FOLLOW_MOUSE => Self::FollowMouse,
@@ -269,7 +277,8 @@ impl Target {
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
             Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
-            | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
+            | Self::StaticWidth | Self::StaticHeight | Self::QueryScale | Self::QueryScaleValue
+            | Self::ListScale | Self::ListScaleValue => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
         }
@@ -1802,6 +1811,10 @@ mod tests {
         for (query, id, target) in [
             ("always on top", ids::LAUNCHER_ALWAYS_ON_TOP, Target::AlwaysOnTop),
             ("topmost", ids::LAUNCHER_ALWAYS_ON_TOP, Target::AlwaysOnTop),
+            ("query text scale", ids::LAUNCHER_QUERY_SCALE, Target::QueryScale),
+            ("query text scale value", ids::LAUNCHER_QUERY_SCALE_VALUE, Target::QueryScaleValue),
+            ("result text scale", ids::LAUNCHER_LIST_SCALE, Target::ListScale),
+            ("result text scale value", ids::LAUNCHER_LIST_SCALE_VALUE, Target::ListScaleValue),
             ("show launcher icon", ids::LAUNCHER_SHOW_ICON, Target::LauncherIcon),
             ("show launcher title", ids::LAUNCHER_SHOW_TITLE, Target::LauncherTitle),
         ] {

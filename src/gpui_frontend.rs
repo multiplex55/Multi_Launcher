@@ -3197,6 +3197,7 @@ struct RootWindow {
     hash_pin: hash_pin::HashPinState,
     structured_pins: structured_pin::StructuredPins,
     launcher_results_scroll: result_viewport::ResultViewport,
+    launcher_scales: result_viewport::LauncherScales,
     query_history: QueryHistoryNavigator,
     fresh_search_enter: Option<FreshSearchEnter>,
     search_jump_mode: JumpModeController,
@@ -3936,7 +3937,9 @@ fn render_launcher_result_cell(
     jump_geometry_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     jump_geometry_frame: Rc<RefCell<Option<JumpGeometryFrame>>>,
     palette: multi_launcher::gui::theme::SemanticPalette,
+    badge_metrics: multi_launcher::gui::theme::ThemeMetrics,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
+    scaled_grid: bool,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
     let action = &result.action;
@@ -3970,7 +3973,7 @@ fn render_launcher_result_cell(
         generation,
         jump_geometry_frame,
         palette,
-        metrics,
+        badge_metrics,
     );
     let context_result = result.clone();
     let list_idle = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Idle);
@@ -3990,6 +3993,7 @@ fn render_launcher_result_cell(
                 .py(px(metrics.panel_padding))
         })
         .when(compact_list_row && !wraps, |cell| cell.h(px(metrics.row_min_height)))
+        .when(scaled_grid, |cell| cell.min_h(px(metrics.row_min_height.max(result_viewport::GRID_MIN_HEIGHT))).justify_center())
         .when(wraps, |cell| cell.min_h(px(metrics.row_min_height))
             .py(px((metrics.button_padding_y - metrics.stroke_width).max(0.0))))
         .px(px(if compact_list_row { metrics.button_padding_x } else { horizontal_padding }))
@@ -4147,7 +4151,7 @@ fn render_launcher_result_cell(
         cell.into_any_element()
     };
     if compact_list_row && absolute_index == 0 {
-        div().w_full().pt(px(metrics.item_spacing_y)).child(cell).into_any_element()
+        div().w_full().pt(px(badge_metrics.item_spacing_y)).child(cell).into_any_element()
     } else if list && !compact_list_row {
         div().w_full().px(px(metrics.panel_padding)).child(cell).into_any_element()
     } else {
@@ -20136,7 +20140,7 @@ impl Render for RootWindow {
                 .is_some_and(|caps| caps.iter().any(|cap| cap == "show_full_path"));
             self.launcher_results_scroll.element(
                 result_generation, result_layout, result_count, search_width, full_folder_path,
-                jump_geometry_draft.clone(), jump_geometry_frame.clone(), metrics, palette,
+                jump_geometry_draft.clone(), jump_geometry_frame.clone(), metrics, self.launcher_scales, palette,
                 &self.root_scroll, window, cx,
             )
         });
@@ -20413,12 +20417,16 @@ impl Render for RootWindow {
             palette,
             metrics,
         );
+        let query_metrics = self.launcher_scales.query_metrics(metrics);
+        let query_icon = query_metrics.line_height.min(query_metrics.row_min_height);
+        let query_gap = query_metrics.item_spacing_x + 2.0 * metrics.stroke_width;
+        let query_inset = self.launcher_scales.query_inset(query_metrics, search_width - query_icon - query_gap);
         let search_focused = self.query.focus_handle(cx).is_focused(window);
         let search_field = div()
                 .id("launcher-search-input")
                 .relative()
                 .w_full()
-                .h(px(metrics.row_min_height))
+                .h(px(query_metrics.row_min_height))
                 .min_w(px(0.0))
                 .rounded(px(metrics.corner_radius))
                 .border(px(metrics.stroke_width))
@@ -20494,10 +20502,10 @@ impl Render for RootWindow {
                         .focus_bordered(false)
                         .size_full()
                         .min_w(px(0.0))
-                        .px(px((metrics.button_padding_x - metrics.stroke_width).max(0.0)))
+                        .px(px(query_inset))
                         .py(px(0.0))
-                        .text_size(px(metrics.body_text_size))
-                        .line_height(px(metrics.line_height))
+                        .text_size(px(query_metrics.body_text_size))
+                        .line_height(px(query_metrics.line_height))
                         .aria_label("Search")
                         .readonly(self.restart_admission.is_fenced()),
                 );
@@ -20689,9 +20697,9 @@ impl Render for RootWindow {
                 .w(px(search_width)).max_w_full()
                 .pt(px(metrics.window_padding + metrics.item_spacing_y))
                 .children(launcher_header::identity(self.search_catalog.branding, metrics))
-                .child(div().flex().items_center().gap_x(px(metrics.item_spacing_x + 2.0 * metrics.stroke_width)).w_full()
+                .child(div().flex().items_center().gap_x(px(query_gap)).w_full()
                     .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Search)
-                        .size(px(metrics.line_height.min(metrics.row_min_height))))
+                        .size(px(query_icon)))
                     .child(div().flex_1().min_w(px(0.0)).child(search_field)))
                 .children(self.structured_pins.error.clone().map(|status| Label::new(status)))
                 .children(self.gesture_status.clone().map(|status| Label::new(status).id("mouse-gesture-status")))
@@ -21186,6 +21194,7 @@ impl Render for RootWindow {
         }
         // The absolute Search observer still has a layout slot, so keep it after the pane anchors.
         if let (Some(draft), Some(target_ids)) = (jump_geometry_draft, jump_target_ids) {
+            let published_to = Rc::clone(&jump_geometry_frame);
             root_scroll = root_scroll.child(jump_geometry_publisher(
                 draft,
                 jump_geometry_frame,
@@ -21194,7 +21203,8 @@ impl Render for RootWindow {
                 target_ids,
                 self.search_jump_mode.alphabet(),
                 metrics,
-                |root, frame, window, cx, geometry_changed| {
+                move |root, frame, window, cx, geometry_changed| {
+                    if !Rc::ptr_eq(&root.search_jump_geometry_frame, &published_to) { return; }
                     let retired = root.reconcile_search_jump_geometry_frame(frame, window, cx);
                     let changed = geometry_changed
                         && root.search_jump_mode.is_active()
@@ -24013,6 +24023,7 @@ pub(crate) fn run_foundation_window(
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
     let launcher_topmost = startup_settings.always_on_top;
+    let launcher_scales = result_viewport::LauncherScales::new(startup_settings.query_scale, startup_settings.list_scale);
     let screenshot_history_limit_for_root = startup_settings.history_limit;
     let timer_list_interval = timer_search::list_interval(startup_settings.timer_refresh, startup_settings.disable_timer_updates);
     let clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings = startup_settings.plugin_settings.get("clipboard_modify")
@@ -24676,6 +24687,7 @@ pub(crate) fn run_foundation_window(
                 hash_pin: hash_pin::HashPinState::new(&saved_pinned_panels),
                 structured_pins: structured_pin::StructuredPins::new(&saved_pinned_panels),
                 launcher_results_scroll: Default::default(),
+                launcher_scales,
                 query_history:
                     QueryHistoryNavigator::default(),
                 fresh_search_enter: None,

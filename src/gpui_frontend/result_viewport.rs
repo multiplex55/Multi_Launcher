@@ -4,6 +4,58 @@ use super::*;
 use multi_launcher::gui::theme::{SemanticPalette, ThemeMetrics};
 use std::cell::Cell;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LauncherScales {
+    query: f32,
+    list: f32,
+}
+
+impl LauncherScales {
+    pub(super) fn new(query: Option<f32>, list: Option<f32>) -> Self {
+        Self { query: 1.0, list: 1.0 }.updated(query, list)
+    }
+
+    fn updated(self, query: Option<f32>, list: Option<f32>) -> Self {
+        let valid = |scale: &f32| (0.5..=5.0).contains(scale);
+        Self {
+            query: query.filter(valid).unwrap_or(self.query),
+            list: list.filter(valid).unwrap_or(self.list),
+        }
+    }
+
+    fn scaled(mut metrics: ThemeMetrics, factor: f32) -> ThemeMetrics {
+        // Mirror egui's scoped scale_ui: font sizes, interaction height and
+        // item spacing change, while panel padding and border widths stay put.
+        metrics.body_text_size *= factor;
+        metrics.small_text_size *= factor;
+        metrics.heading_text_size *= factor;
+        metrics.line_height *= factor;
+        metrics.row_min_height *= factor;
+        metrics.item_spacing_x *= factor;
+        metrics.item_spacing_y *= factor;
+        metrics
+    }
+
+    pub(super) fn query_metrics(self, base: ThemeMetrics) -> ThemeMetrics {
+        let mut metrics = Self::scaled(base, self.query);
+        if self.query != 1.0 {
+            // The compact 28-point field includes four fixed frame points.
+            metrics.row_min_height = 4.0 + (base.row_min_height - 4.0) * self.query;
+            metrics.button_padding_x = (base.button_padding_x * self.query).round();
+        }
+        metrics
+    }
+
+    pub(super) fn query_inset(self, metrics: ThemeMetrics, field_width: f32) -> f32 {
+        let margin = if self.query == 1.0 { metrics.button_padding_x } else {
+            metrics.button_padding_x.min((field_width.max(0.0) * 0.2).round())
+        };
+        (margin - metrics.stroke_width).max(0.0)
+    }
+}
+
+pub(super) const GRID_MIN_HEIGHT: f32 = 44.0;
+
 #[derive(Clone, Copy, PartialEq)]
 struct Frame {
     generation: u64,
@@ -12,6 +64,7 @@ struct Frame {
     width: f32,
     height: Pixels,
     scale: f32,
+    list_scale: f32,
     metrics: ThemeMetrics,
     full_folder_path: bool,
 }
@@ -19,8 +72,18 @@ struct Frame {
 impl Frame {
     fn rows(self) -> usize { self.layout.row_count(self.count) }
 
+    fn scaled_grid(self) -> bool { self.layout.grid && self.list_scale != 1.0 }
+
+    // Stock ensure_grid sets these gaps independently of scaled text spacing.
+    fn column_gap(self) -> f32 { if self.scaled_grid() { 8.0 } else { self.metrics.item_spacing_x } }
+    fn row_gap(self) -> f32 { if self.scaled_grid() { 6.0 } else { self.metrics.item_spacing_y } }
+
     fn height_cap(self) -> Pixels {
         let metrics = self.metrics;
+        if self.scaled_grid() {
+            let text = 2.0 * (metrics.line_height + metrics.panel_padding) + metrics.item_spacing_y;
+            return self.height.max(px(text.max(GRID_MIN_HEIGHT).max(metrics.row_min_height) + self.row_gap()));
+        }
         let cell = if self.layout.grid {
             // One label, one description and the Grid cell's vertical padding.
             2.0 * (metrics.line_height + metrics.panel_padding)
@@ -28,7 +91,8 @@ impl Frame {
             metrics.row_min_height
         };
         // Grid separates its two lines. A compact List starts with a gap.
-        self.height.max(px(cell + metrics.item_spacing_y))
+        let gap = if self.layout.grid { self.row_gap() } else { metrics.item_spacing_y / self.list_scale };
+        self.height.max(px(cell + gap))
     }
 
     fn indices(self, row: usize) -> std::ops::Range<usize> {
@@ -62,6 +126,22 @@ fn outer_reveal_offset(root: Bounds<Pixels>, offset: Pixels, list: Bounds<Pixels
 }
 
 impl RootWindow {
+    pub(super) fn apply_launcher_scales(&mut self, query: Option<f32>, list: Option<f32>, cx: &mut Context<Self>) {
+        let updated = self.launcher_scales.updated(query, list);
+        if updated == self.launcher_scales { return; }
+        self.launcher_scales = updated;
+        self.fresh_search_enter = None;
+        self.retire_search_jump_mode();
+        self.retire_dashboard_pinned_jump();
+        // A publisher retained by the old layout must not publish its bounds
+        // into the replacement frame, even though the result generation stays.
+        self.search_jump_geometry_frame = Rc::default();
+        if let Some(row) = self.launcher_results.selected_scroll_child() {
+            self.launcher_results_scroll.scroll_to_item(row);
+        }
+        cx.notify();
+    }
+
     pub(super) fn reveal_search_result(&mut self, row: usize) {
         if !self.launcher_results_scroll.needs_outer_scroll() {
             self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
@@ -137,25 +217,27 @@ impl ResultViewport {
         full_folder_path: bool,
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         geometry: Rc<RefCell<Option<JumpGeometryFrame>>>,
-        metrics: ThemeMetrics,
+        badge_metrics: ThemeMetrics,
+        scales: LauncherScales,
         palette: SemanticPalette,
         root_scroll: &ScrollHandle,
         window: &Window,
         cx: &mut Context<RootWindow>,
     ) -> AnyElement {
+        let metrics = LauncherScales::scaled(badge_metrics, scales.list);
         let scale = window.scale_factor();
         let root_scroll = root_scroll.clone();
         let root_height = root_scroll.bounds().size.height;
         let height = self.measured_height.unwrap_or_else(|| {
             if root_height > px(0.0) { root_height } else { window.viewport_size().height }
         });
-        let frame = Frame { generation, layout, count, width, height, scale, metrics, full_folder_path };
+        let frame = Frame { generation, layout, count, width, height, scale, list_scale: scales.list, metrics, full_folder_path };
         let reveal = self.reveal;
         let owner = cx.weak_entity();
         let state = self.prepare(frame);
         let columns = layout.columns.max(1);
         let inset_width = (width - 2.0 * launcher_snapped_length(metrics.panel_padding, scale)).max(0.0);
-        let (gap, cell_width) = launcher_result_grid_geometry(inset_width, columns, metrics.item_spacing_x, scale);
+        let (gap, cell_width) = launcher_result_grid_geometry(inset_width, columns, frame.column_gap(), scale);
         let padding_width = if layout.grid { cell_width } else { inset_width };
         let padding = metrics.panel_padding.min((padding_width * scale / 2.0).floor() / scale);
         let row_width = if layout.grid { inset_width } else { width };
@@ -178,7 +260,7 @@ impl ResultViewport {
                     result, result.label(), result.hide_description, layout.grid && folder, !layout.grid,
                     !layout.grid && full_folder_path && folder, padding, width, window, generation, index,
                     results.selected == Some(index), root.search_jump_mode.hint_for(&target),
-                    draft.clone(), geometry.clone(), palette, metrics, cx,
+                    draft.clone(), geometry.clone(), palette, badge_metrics, metrics, frame.scaled_grid(), cx,
                 )
             };
             let content = if layout.grid {
@@ -200,7 +282,7 @@ impl ResultViewport {
             // Include spacing in each measured row, outside its button hitbox.
             // A definite width also keeps Infer's first measure consistent with prepaint.
             div().w(px(row_width)).min_w(px(0.0))
-                .when(row + 1 < frame.rows(), |item| item.pb(px(metrics.item_spacing_y)))
+                .when(row + 1 < frame.rows(), |item| item.pb(px(frame.row_gap())))
                 .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
                     let pixels = event.delta.pixel_delta(px(metrics.line_height));
                     let delta = if pixels.y.is_zero() { pixels.x } else { pixels.y }.as_f32();
@@ -270,9 +352,88 @@ impl ResultViewport {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, ResultViewport};
+    use super::{Frame, LauncherScales, ResultViewport};
     use gpui_kit::{ListOffset, px};
     use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+
+    #[test]
+    fn launcher_scales_keep_defaults_and_apply_only_valid_acknowledged_fields() {
+        let base = frame(false, 1).metrics;
+        let default = LauncherScales::new(None, None);
+        assert_eq!(default.query_metrics(base), base);
+        assert_eq!(LauncherScales::scaled(base, default.list), base);
+        assert_eq!(LauncherScales::new(Some(f32::NAN), Some(f32::INFINITY)), default);
+        let query = default.updated(Some(0.5), None);
+        assert_eq!(query.query_metrics(base).line_height, base.line_height * 0.5);
+        assert_eq!(query.list, 1.0);
+        let both = query.updated(None, Some(5.0));
+        assert_eq!(both.query_metrics(base), query.query_metrics(base));
+        assert_eq!(both.list, 5.0);
+        assert_eq!(both.updated(Some(0.49), Some(5.01)), both);
+        assert_eq!(both.updated(Some(1.0), Some(1.0)), default);
+    }
+
+    #[test]
+    fn launcher_scales_compact_query_keeps_fixed_frame_and_bounds_scaled_inset() {
+        let mut base = frame(false, 1).metrics;
+        base.row_min_height = 28.0;
+        base.stroke_width = 1.0;
+        base.button_padding_x = 8.0;
+        for (factor, height) in [(0.5, 16.0), (1.0, 28.0), (1.5, 40.0), (5.0, 124.0)] {
+            let scales = LauncherScales::new(Some(factor), None);
+            let metrics = scales.query_metrics(base);
+            assert_eq!(metrics.row_min_height, height);
+            assert_eq!(scales.query_inset(metrics, 400.0) + metrics.stroke_width, 8.0 * factor);
+            if factor == 5.0 {
+                assert_eq!(scales.query_inset(metrics, 100.0), 19.0);
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_scales_compact_grid_has_a_fixed_floor_and_list_keeps_its_leading_gap() {
+        let mut grid = frame(true, 30);
+        grid.height = px(0.0);
+        grid.list_scale = 0.5;
+        grid.metrics = LauncherScales::scaled(grid.metrics, grid.list_scale);
+        assert_eq!(grid.column_gap(), 8.0);
+        assert_eq!(grid.row_gap(), 6.0);
+        assert_eq!(grid.height_cap(), px(50.0));
+        for (scale, pitch) in [(2.0, 64.0), (5.0, 160.0)] {
+            let mut list = frame(false, 30);
+            list.height = px(0.0);
+            list.list_scale = scale;
+            list.metrics.row_min_height = 28.0 * scale;
+            list.metrics.item_spacing_y = 4.0 * scale;
+            assert_eq!(list.metrics.row_min_height + list.row_gap(), pitch);
+            assert_eq!(list.height_cap(), px(list.metrics.row_min_height + 4.0));
+        }
+    }
+
+    #[test]
+    fn launcher_scales_remeasure_list_and_grid_without_changing_dpi_or_selection_identity() {
+        for grid in [true, false] {
+            let mut before = frame(grid, 190);
+            before.scale = 1.5;
+            before.height = px(0.0);
+            let mut after = before;
+            after.list_scale = 2.0;
+            after.metrics = LauncherScales::scaled(before.metrics, after.list_scale);
+            assert_eq!(after.metrics.body_text_size, before.metrics.body_text_size * 2.0);
+            assert_eq!(after.metrics.small_text_size, before.metrics.small_text_size * 2.0);
+            assert_eq!(after.metrics.item_spacing_x, before.metrics.item_spacing_x * 2.0);
+            assert_eq!(after.metrics.panel_padding, before.metrics.panel_padding);
+            assert_eq!(after.metrics.stroke_width, before.metrics.stroke_width);
+            assert!(after.height_cap() > before.height_cap());
+            let mut viewport = ResultViewport::default();
+            viewport.prepare(before);
+            viewport.scroll_to_item(49);
+            let state = viewport.prepare(after);
+            assert_eq!(state.logical_scroll_top().item_ix, 49);
+            assert_eq!(after.indices(49), before.indices(49));
+            assert_eq!(after.scale, before.scale);
+        }
+    }
 
     #[test]
     fn search_viewport_excludes_header_and_completion_independently_of_outer_scroll() {
@@ -288,7 +449,7 @@ mod tests {
         Frame {
             generation: 1,
             layout: super::ResolvedQueryResultsLayout::new(grid, 3),
-            count, width: 630.0, height: px(250.0), scale: 1.0,
+            count, width: 630.0, height: px(250.0), scale: 1.0, list_scale: 1.0,
             metrics: resolve_theme(&Default::default(), SystemAppearance::Dark).metrics,
             full_folder_path: false,
         }

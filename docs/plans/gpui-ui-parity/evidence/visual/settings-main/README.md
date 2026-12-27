@@ -187,3 +187,25 @@ Stock Windows captures show the enabled setting, the non-topmost native Settings
 - [Switch to Settings](gpui/level-switch-settings.jpg)
 - [Switch to Snippets](gpui/level-switch-snippets.jpg)
 - [Dock with hidden launcher](gpui/level-hidden-dock.jpg)
+
+## Query and List scale baseline
+
+Stock Windows captures show default results, scaled Query, detached Settings, List and Grid Jump, and reversed scale extremes. [Replay](../../../VALIDATION_LOG.md#g06-p014-query-and-list-scale-baseline)
+
+- [Default](egui/scale-default.jpg)
+- [Query scale](egui/scale-query.jpg)
+- [Detached Settings](egui/scale-detached.jpg)
+- [List Jump](egui/scale-list-jump.jpg)
+- [Grid Jump](egui/scale-grid-jump.jpg)
+- [Reverse scales](egui/scale-reverse.jpg)
+
+### Corrected GPUI scales
+
+- [Default](gpui/scale-default.jpg)
+- [Query scale](gpui/scale-query.jpg)
+- [Attached Settings](gpui/scale-attached.jpg)
+- [Detached Settings](gpui/scale-detached.jpg)
+- [List Jump](gpui/scale-list-jump.jpg)
+- [Grid Jump](gpui/scale-grid-jump.jpg)
+- [Reverse scales](gpui/scale-reverse.jpg)
+- [Invalid scale](gpui/scale-invalid.jpg)

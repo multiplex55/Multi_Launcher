@@ -1,5 +1,7 @@
 //! Retained Search Results preferences backed by canonical scoped Settings transactions.
 use super::*;
+use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{Sizable as _, Size};
 use settings_navigation::Target;
 use multi_launcher::settings::{JumpPreferences, JumpPreferencesSnapshot};
@@ -13,6 +15,7 @@ pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish."
 
 #[derive(Clone, Copy)]
 enum SettingRow {
+    Scale(usize, Target, Target, &'static str, &'static str),
     JumpToggle,
     JumpReset,
     Text(Target, usize, &'static str),
@@ -25,6 +28,7 @@ enum SettingRow {
 impl SettingRow {
     fn contains(self, target: Target) -> bool {
         match self {
+            Self::Scale(_, slider, value, ..) => target == slider || target == value,
             Self::JumpToggle => target == Target::JumpMode,
             Self::JumpReset => target == Target::JumpReset,
             Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) | Self::Text(row_target, ..) => row_target == target,
@@ -45,6 +49,7 @@ impl SettingRow {
 
     fn number_input(self, target: Target) -> Option<usize> {
         match self {
+            Self::Scale(index, _, value, ..) if target == value => Some(10 + index),
             Self::Text(row_target, input, _) | Self::Number(row_target, input, _) if row_target == target => Some(input),
             Self::NumberGroup(fields) => fields
                 .iter()
@@ -94,9 +99,11 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
         NumberGroup(STATIC_GEOMETRY_FIELDS),
+        SettingRow::Scale(0, Target::QueryScale, Target::QueryScaleValue, "Query scale", "Query scale value"),
+        SettingRow::Scale(1, Target::ListScale, Target::ListScaleValue, "List scale", "List scale value"),
         SettingRow::JumpToggle,
-        Text(Target::JumpChord, 10, "Jump activation chord"),
-        Text(Target::JumpAlphabet, 11, "Jump hint alphabet"),
+        Text(Target::JumpChord, 12, "Jump activation chord"),
+        Text(Target::JumpAlphabet, 13, "Jump hint alphabet"),
         SettingRow::JumpReset,
         ],
     };
@@ -120,6 +127,8 @@ struct Values {
     columns: usize,
     respect: bool,
     always_on_top: bool,
+    query_scale: f32,
+    list_scale: f32,
     show_launcher_icon: bool,
     show_launcher_title: bool,
     follow_mouse: bool,
@@ -141,6 +150,8 @@ impl Values {
             columns: settings.query_results_layout.cols,
             respect: settings.query_results_layout.respect_plugin_capability,
             always_on_top: settings.always_on_top,
+            query_scale: settings.query_scale.unwrap_or(1.0),
+            list_scale: settings.list_scale.unwrap_or(1.0),
             show_launcher_icon: settings.show_launcher_icon,
             show_launcher_title: settings.show_launcher_title,
             follow_mouse: settings.follow_mouse,
@@ -202,6 +213,16 @@ impl Values {
                 Value::Bool(next.respect),
             ),
             (
+                Field::QueryScale,
+                Value::Float(self.query_scale),
+                Value::Float(next.query_scale),
+            ),
+            (
+                Field::ListScale,
+                Value::Float(self.list_scale),
+                Value::Float(next.list_scale),
+            ),
+            (
                 Field::AlwaysOnTop,
                 Value::Bool(self.always_on_top),
                 Value::Bool(next.always_on_top),
@@ -235,7 +256,7 @@ impl Values {
         }
         changes
     }
-    fn texts(&self) -> [String; 10] {
+    fn texts(&self) -> [String; 12] {
         let (x, y) = self.static_position.unwrap_or((0, 0));
         let (width, height) = self.static_size.unwrap_or((400, 220));
         [
@@ -245,9 +266,15 @@ impl Values {
             self.columns.to_string(),
             x.to_string(), y.to_string(), width.to_string(), height.to_string(),
             self.rows.to_string(), self.plugin_opt_out.join(", "),
+            self.query_scale.to_string(), self.list_scale.to_string(),
         ]
     }
 }
+fn resolve_scale(text: &str) -> Result<f32, &'static str> {
+    text.trim().parse::<f32>().ok().filter(|value| (0.5..=5.0).contains(value))
+        .ok_or("Query and list scales must be numbers from 0.5 to 5.")
+}
+
 fn resolve_float(text: &str, baseline: f32) -> Result<f32, &'static str> {
     if text == baseline.to_string() {
         return Ok(baseline);
@@ -319,7 +346,7 @@ pub(super) struct RestartDraft {
     jump_dirty: bool,
     baseline: Option<Values>,
     draft: Option<Values>,
-    texts: [String; 10],
+    texts: [String; 12],
     placement_text_baseline: [String; 4],
     busy: bool,
 }
@@ -331,6 +358,11 @@ impl RestartDraft {
                 .as_ref()
                 .is_some_and(|base| self.texts[..4] != base.texts()[..4] || self.texts[4..8] != self.placement_text_baseline || self.texts[8..] != base.texts()[8..])
     }
+}
+
+struct ScaleSlider {
+    state: Entity<SliderState>,
+    _subscription: Subscription,
 }
 
 pub(super) struct SearchSettings {
@@ -346,7 +378,9 @@ pub(super) struct SearchSettings {
     launcher_scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
-    inputs: [Entity<InputState>; 12],
+    inputs: [Entity<InputState>; 14],
+    scales: [Option<ScaleSlider>; 2],
+    scale_focus: [FocusHandle; 2],
     placement_text_baseline: [String; 4],
     _subscriptions: Vec<Subscription>,
     reading: bool,
@@ -390,8 +424,8 @@ impl SearchSettings {
     fn jump_values(&self, cx: &App) -> Result<JumpPreferences, String> {
         JumpPreferences::parse(
             self.jump_enabled,
-            self.inputs[10].read(cx).value().as_ref(),
-            self.inputs[11].read(cx).value().as_ref(),
+            self.inputs[12].read(cx).value().as_ref(),
+            self.inputs[13].read(cx).value().as_ref(),
         )
     }
 
@@ -448,8 +482,8 @@ impl SearchSettings {
         self.attempt = attempt;
         self.jump_ticket = Some(ticket);
         self.jump_status = Some("Saving Jump preferences…".into());
-        self.inputs[10].update(cx, |input, cx| input.set_readonly(true, cx));
-        self.inputs[11].update(cx, |input, cx| input.set_readonly(true, cx));
+        self.inputs[12].update(cx, |input, cx| input.set_readonly(true, cx));
+        self.inputs[13].update(cx, |input, cx| input.set_readonly(true, cx));
         let signal = self.jump_wake.clone();
         let mount = self.mount.clone();
         let section = cx.entity_id();
@@ -497,8 +531,8 @@ impl SearchSettings {
                                 }
                             }
                         }
-                        view.inputs[10].update(cx, |input, cx| input.set_readonly(false, cx));
-                        view.inputs[11].update(cx, |input, cx| input.set_readonly(false, cx));
+                        view.inputs[12].update(cx, |input, cx| input.set_readonly(false, cx));
+                        view.inputs[13].update(cx, |input, cx| input.set_readonly(false, cx));
                         cx.notify();
                     }
                 });
@@ -571,6 +605,8 @@ impl SearchSettings {
             baseline: None,
             draft: None,
             inputs,
+            scales: [None, None],
+            scale_focus: std::array::from_fn(|_| cx.focus_handle()),
             placement_text_baseline: std::array::from_fn(|_| String::new()),
             _subscriptions: subscriptions,
             reading: false,
@@ -626,10 +662,11 @@ impl SearchSettings {
 
     pub(super) fn install_native_transfer_controls(
         &mut self,
-        inputs: [Entity<InputState>; 12],
+        inputs: [Entity<InputState>; 14],
         cx: &mut Context<Self>,
     ) {
         self.inputs = inputs;
+        self.scales = [None, None];
         self._subscriptions = self
             .inputs
             .iter()
@@ -654,7 +691,8 @@ impl SearchSettings {
         match target {
             Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
             Rows | Columns | Respect | PluginOptOut => draft.grid,
-            AlwaysOnTop | LauncherIcon | LauncherTitle | FollowMouse => true,
+            AlwaysOnTop | LauncherIcon | LauncherTitle | FollowMouse
+            | QueryScale | QueryScaleValue | ListScale | ListScaleValue => true,
             JumpMode | JumpChord | JumpAlphabet | JumpReset => self.jump_baseline.is_some(),
             StaticPosition => !draft.follow_mouse,
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
@@ -663,6 +701,7 @@ impl SearchSettings {
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
+            || self.scale_focus.iter().any(|focus| focus.is_focused(window))
             || self.jump_focus.is_focused(window) || self.jump_reset_focus.is_focused(window)
             || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
@@ -689,6 +728,11 @@ impl SearchSettings {
             return false;
         };
         let focus = match row {
+            SettingRow::Scale(index, slider, ..) => Some(if target == slider {
+                self.scale_focus[index].clone()
+            } else {
+                self.inputs[10 + index].focus_handle(cx)
+            }),
             SettingRow::JumpToggle => Some(self.jump_focus.clone()),
             SettingRow::JumpReset => Some(self.jump_reset_focus.clone()),
             SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
@@ -721,7 +765,7 @@ impl SearchSettings {
         self.jump_wake.close();
         self.owner.retire();
     }
-    fn texts(&self, cx: &App) -> [String; 10] {
+    fn texts(&self, cx: &App) -> [String; 12] {
         std::array::from_fn(|i| self.inputs[i].read(cx).value().to_string())
     }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
@@ -768,8 +812,8 @@ impl SearchSettings {
                 })
             });
             if current && let Some((chord, alphabet)) = self.pending_jump_text.take() {
-                self.inputs[10].update(cx, |input, cx| input.set_value(chord, window, cx));
-                self.inputs[11].update(cx, |input, cx| input.set_value(alphabet, window, cx));
+                self.inputs[12].update(cx, |input, cx| input.set_value(chord, window, cx));
+                self.inputs[13].update(cx, |input, cx| input.set_value(alphabet, window, cx));
             }
         }
         let Some(sync) = self.pending_control_sync.take() else {
@@ -987,6 +1031,12 @@ impl SearchSettings {
         let texts = self.texts(cx);
         let parsed = (|| {
             desired.fuzzy = resolve_float(&texts[0], baseline.fuzzy)?;
+            if texts[10] != baseline.query_scale.to_string() {
+                desired.query_scale = resolve_scale(&texts[10])?;
+            }
+            if texts[11] != baseline.list_scale.to_string() {
+                desired.list_scale = resolve_scale(&texts[11])?;
+            }
             desired.usage = resolve_float(&texts[1], baseline.usage)?;
             desired.page = resolve_count(&texts[2], baseline.page, true)?;
             desired.rows = resolve_count(&texts[8], baseline.rows, desired.grid)?;
@@ -1187,6 +1237,10 @@ fn apply_root_acknowledgement(
         );
     }
     if apply_acknowledged(&mut root.search_catalog, changes, ack) {
+        let (query_scale, list_scale) = changed_scales(changes);
+        if query_scale.is_some() || list_scale.is_some() {
+            root.apply_launcher_scales(query_scale, list_scale, cx);
+        }
         if changes.iter().any(|change| change.field == Field::AlwaysOnTop)
             && let Err(error) = root.apply_launcher_topmost(desired.always_on_top, cx)
             && let Some(view) = &root.settings_search
@@ -1296,6 +1350,14 @@ struct RefreshPolicy {
     relayout: bool,
     page_jump: bool,
 }
+fn changed_scales(changes: &[Change]) -> (Option<f32>, Option<f32>) {
+    let value = |field| changes.iter().find_map(|change| match &change.desired {
+        Value::Float(value) if change.field == field => Some(*value),
+        _ => None,
+    });
+    (value(Field::QueryScale), value(Field::ListScale))
+}
+
 fn refresh_policy(changes: &[Change], query: &str) -> RefreshPolicy {
     let completion = changes
         .iter()
@@ -1427,6 +1489,43 @@ impl SearchSettings {
         }
     }
 
+    // Numeric inputs own the draft, including incomplete edits and native host transfers.
+    fn sync_scale_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_none() {
+            return;
+        }
+        for index in 0..2 {
+            let input = &self.inputs[10 + index];
+            let value = resolve_scale(input.read(cx).value().as_ref()).ok();
+            if let Some(slider) = &self.scales[index] {
+                if let Some(value) = value
+                    && !matches!(slider.state.read(cx).value(), SliderValue::Single(old) if old == value)
+                {
+                    slider.state.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+                continue;
+            }
+            let state = cx.new(|_| SliderState::new().min(0.5).max(5.0).step(0.01)
+                .default_value(value.unwrap_or(1.0)));
+            let subscription = cx.subscribe_in(&state, window, move |view, state, event: &SliderEvent, window, cx| {
+                let SliderEvent::Change(SliderValue::Single(value)) = event else { return };
+                if !value.is_finite() || view.busy() || !view.mount.is_current() || view.draft.is_none()
+                    || view.scales[index].as_ref().is_none_or(|slider| slider.state != *state)
+                    || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+                    || !view.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
+                    || view.inputs[10 + index].read(cx).presentation().is_readonly()
+                {
+                    return;
+                }
+                let text = ((*value * 100.0).round() / 100.0).clamp(0.5, 5.0).to_string();
+                view.inputs[10 + index].update(cx, |input, cx| input.set_value(text, window, cx));
+                view.status = None;
+                cx.notify();
+            });
+            self.scales[index] = Some(ScaleSlider { state, _subscription: subscription });
+        }
+    }
+
     fn render_projection(&self, projection: Projection, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let scroll = self.projection_scroll(projection).clone();
@@ -1450,6 +1549,27 @@ impl SearchSettings {
         if let Some(draft) = &self.draft {
             for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
                 panel = match row {
+                    SettingRow::Scale(index, _, _, label, numeric_label) => {
+                        let Some(slider) = &self.scales[index] else { continue };
+                        let state = &slider.state;
+                        let progress = gpui::relative(state.read(cx).percentage().end);
+                        let palette = appearance::current(cx).palette;
+                        let fill = appearance::to_hsla(palette.control_fill);
+                        let outline = appearance::to_hsla(palette.primary_text);
+                        let slider = Slider::new(state).track_focus(&self.scale_focus[index])
+                            .accessibility_label(label).disabled(busy)
+                            .w(px(150.0)).h(px(24.0)).flex().items_center()
+                            .child(SliderTrack::new(state).disabled(busy).w_full().h(px(24.0)).flex().items_center()
+                                .child(SliderIndicator::new(state).relative().w_full().h(px(8.0)).bg(fill).rounded(px(4.0))
+                                    .child(SliderThumb::new(state).disabled(busy).absolute().left(progress).top(px(-7.0)).ml(px(-8.0))
+                                        .w(px(16.0)).h(px(22.0)).rounded(px(4.0)).border_1().border_color(outline).bg(fill))));
+                        // Scope the slider's fixed track/thumb IDs and the editor to this row.
+                        panel.child(div().id(("settings-launcher-scale-row", index))
+                            .flex().flex_wrap().items_center().gap_2().flex_shrink_0()
+                            .child(Label::new(label)).child(slider)
+                            .child(div().id("scale-numeric-editor").w(px(72.0)).child(Input::new(&self.inputs[10 + index])
+                                .with_size(Size::Small).readonly(busy).aria_label(numeric_label))))
+                    }
                     SettingRow::JumpToggle => {
                         let checked = self.jump_enabled;
                         let palette = appearance::current(cx).palette;
@@ -1495,8 +1615,8 @@ impl SearchSettings {
                             .track_focus(&self.jump_reset_focus).disabled(busy || self.jump_baseline.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.jump_enabled = false;
-                                view.inputs[10].update(cx, |input, cx| input.set_value(multi_launcher::settings::JumpModeChord::default().canonical_text(), window, cx));
-                                view.inputs[11].update(cx, |input, cx| input.set_value(multi_launcher::settings::HintAlphabet::default().canonical_text(), window, cx));
+                                view.inputs[12].update(cx, |input, cx| input.set_value(multi_launcher::settings::JumpModeChord::default().canonical_text(), window, cx));
+                                view.inputs[13].update(cx, |input, cx| input.set_value(multi_launcher::settings::HintAlphabet::default().canonical_text(), window, cx));
                                 view.jump_status = None;
                                 cx.notify();
                             })));
@@ -1510,8 +1630,8 @@ impl SearchSettings {
                                     view.jump_enabled = base.values.enabled;
                                     let chord = base.values.chord.canonical_text();
                                     let alphabet = base.values.alphabet.canonical_text();
-                                    view.inputs[10].update(cx, |input, cx| input.set_value(chord, window, cx));
-                                    view.inputs[11].update(cx, |input, cx| input.set_value(alphabet, window, cx));
+                                    view.inputs[12].update(cx, |input, cx| input.set_value(chord, window, cx));
+                                    view.inputs[13].update(cx, |input, cx| input.set_value(alphabet, window, cx));
                                     view.jump_status = None;
                                     cx.notify();
                                 }
@@ -1522,7 +1642,7 @@ impl SearchSettings {
                         div().id(("settings-text-row", index))
                             .flex().flex_col().gap_1().w_full()
                             .child(Label::new(label))
-                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy || (index >= 10 && self.jump_baseline.is_none())).aria_label(label)),
+                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy || (index >= 12 && self.jump_baseline.is_none())).aria_label(label)),
                     ),
                     SettingRow::Number(_, index, label) => panel.child(
                         div().id(("settings-number-row", index))
@@ -1769,6 +1889,9 @@ impl RenderOnce for SettingsProjection {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |owner, cx| {
             owner.sync_pending_controls(window, cx);
+            if matches!(self.projection, Projection::Launcher) {
+                owner.sync_scale_sliders(window, cx);
+            }
             owner.render_projection(self.projection, cx).into_any_element()
         })
     }
@@ -1839,10 +1962,12 @@ mod tests {
                 if static_geometry {
                     expected_window.extend(static_rows);
                 }
+                expected_window.extend([QueryScale, QueryScaleValue, ListScale, ListScaleValue]);
                 expected_window.extend([JumpMode, JumpChord, JumpAlphabet, JumpReset]);
                 for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
                         .flat_map(|row| match row {
+                            SettingRow::Scale(_, slider, value, ..) => vec![slider, value],
                             SettingRow::JumpToggle => vec![JumpMode],
                             SettingRow::JumpReset => vec![JumpReset],
                             SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) | SettingRow::Text(target, ..) => vec![target],
@@ -1863,7 +1988,7 @@ mod tests {
         let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, false).collect();
         assert!(rows.iter().any(|row| matches!(row, SettingRow::JumpToggle)));
         assert!(rows.iter().any(|row| matches!(row, SettingRow::JumpReset)));
-        for (target, input) in [(Target::JumpChord, 10), (Target::JumpAlphabet, 11)] {
+        for (target, input) in [(Target::JumpChord, 12), (Target::JumpAlphabet, 13)] {
             assert_eq!(rows.iter().find_map(|row| row.number_input(target)), Some(input));
         }
         let sample = jump_sample(&HintAlphabet::parse("AB").unwrap());
@@ -1958,6 +2083,74 @@ mod tests {
         assert_eq!(catalog.query_results_layout.rows, desired.rows);
         assert_eq!(catalog.query_results_layout.plugin_opt_out, desired.plugin_opt_out);
         assert_eq!(catalog.query_results_layout.cols, original.cols);
+    }
+
+    #[test]
+    fn launcher_scale_rows_reveal_the_slider_and_its_own_numeric_input() {
+        use super::{Projection, Target::*, rendered_settings_rows};
+        for geometry in [false, true] {
+            let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, geometry).collect();
+            for (index, slider, value) in [(0, QueryScale, QueryScaleValue), (1, ListScale, ListScaleValue)] {
+                let row = rows[4 + usize::from(geometry) + index];
+                assert!(matches!(row, super::SettingRow::Scale(row_id, ..) if row_id == index));
+                assert!(row.contains(slider) && row.contains(value));
+                assert_eq!(row.number_input(slider), None);
+                assert_eq!(row.number_input(value), Some(10 + index));
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_scale_draft_discard_restores_both_numeric_controls() {
+        let before = Values::from_settings(&Settings {
+            query_scale: Some(1.75), list_scale: Some(0.75), ..Settings::default()
+        });
+        let texts = before.texts();
+        let mut draft = super::RestartDraft {
+            jump_dirty: false, baseline: Some(before.clone()), draft: Some(before.clone()),
+            placement_text_baseline: std::array::from_fn(|i| texts[i + 4].clone()),
+            texts, busy: false,
+        };
+        for index in [10, 11] {
+            draft.texts[index].clear();
+            assert!(draft.dirty());
+            draft.texts = before.texts();
+            assert!(!draft.dirty());
+            assert_eq!(&draft.texts[10..], &["1.75", "0.75"]);
+        }
+    }
+
+    #[test]
+    fn launcher_scales_validate_and_settle_independently_without_refreshing_search() {
+        use super::{changed_scales, resolve_scale, ScopedSettingsAcknowledgement};
+        let settings = Settings { query_scale: None, list_scale: None, ..Settings::default() };
+        let before = Values::from_settings(&settings);
+        assert_eq!(&before.texts()[10..], &["1", "1"]);
+        assert_eq!(changed_scales(&before.changes(&before)), (None, None));
+        for text in ["", "NaN", "inf", "0.49", "5.001"] {
+            assert!(resolve_scale(text).is_err());
+        }
+        for (query, list, expected) in [
+            ("0.5", "1", (Some(0.5), None)),
+            ("1", "5", (None, Some(5.0))),
+            ("1.25", "2", (Some(1.25), Some(2.0))),
+        ] {
+            let mut desired = before.clone();
+            desired.query_scale = resolve_scale(query).unwrap();
+            desired.list_scale = resolve_scale(list).unwrap();
+            let changes = before.changes(&desired);
+            assert_eq!(changed_scales(&changes), expected);
+            let policy = refresh_policy(&changes, "apps");
+            assert!(!policy.rescore && !policy.relayout && !policy.completion && !policy.page_jump);
+            let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, None);
+            let mut ack = ScopedSettingsAcknowledgement {
+                values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+                persisted: true,
+            };
+            assert!(apply_acknowledged(&mut catalog, &changes, &ack));
+            ack.values[0].1 = Value::Float(1.0);
+            assert!(!apply_acknowledged(&mut catalog, &changes, &ack));
+        }
     }
 
     #[test]

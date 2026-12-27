@@ -180,6 +180,8 @@ pub enum ScopedSetting {
     GridRespectCapability,
     GridPluginOptOut,
     AlwaysOnTop,
+    QueryScale,
+    ListScale,
     LauncherIcon,
     LauncherTitle,
     FollowMouse,
@@ -404,6 +406,8 @@ impl ScopedSetting {
             }
             Self::GridPluginOptOut => ("query_results_layout", Some("plugin_opt_out")),
             Self::AlwaysOnTop => ("always_on_top", None),
+            Self::QueryScale => ("query_scale", None),
+            Self::ListScale => ("list_scale", None),
             Self::LauncherIcon => ("show_launcher_icon", None),
             Self::LauncherTitle => ("show_launcher_title", None),
             Self::FollowMouse => ("follow_mouse", None),
@@ -482,6 +486,8 @@ impl ScopedSetting {
             }
             Self::GridPluginOptOut => Strings(settings.query_results_layout.plugin_opt_out.clone()),
             Self::AlwaysOnTop => Bool(settings.always_on_top),
+            Self::QueryScale => Float(settings.query_scale.unwrap_or(1.0)),
+            Self::ListScale => Float(settings.list_scale.unwrap_or(1.0)),
             Self::LauncherIcon => Bool(settings.show_launcher_icon),
             Self::LauncherTitle => Bool(settings.show_launcher_title),
             Self::FollowMouse => Bool(settings.follow_mouse),
@@ -567,6 +573,7 @@ impl ScopedSetting {
             (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::NetworkUnit, NetworkUnit(_)) => true,
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
+            (Self::QueryScale | Self::ListScale, Float(v)) => v.is_finite() && (0.5..=5.0).contains(v),
             (Self::FuzzyWeight | Self::UsageWeight, Float(v)) => {
                 v.is_finite() && (0.0..=5.0).contains(v)
             }
@@ -1508,7 +1515,8 @@ impl Settings {
         }
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
-        let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
+        let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon,
+            ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale]
             .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
@@ -1590,6 +1598,11 @@ impl Settings {
         let bytes = original.clone().unwrap_or_default();
         let settings = parse_effective_settings(path, &bytes)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        for field in [ScopedSetting::QueryScale, ScopedSetting::ListScale] {
+            if seen.contains(&field) && !field.valid(&field.value(&settings)) {
+                return Err(ScopedSettingsError::Invalid(field));
+            }
+        }
         let positional = if strict_group && is_positional_settings(&bytes) {
             Some(serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(&bytes)
                 .map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
@@ -2181,6 +2194,65 @@ mod tests {
             let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(raw, serde_json::from_str::<serde_json::Value>(&source("dir//item")).unwrap());
         }
+    }
+
+    #[test]
+    fn launcher_scales_preserve_implicit_siblings_and_acknowledge_only_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (source, field, desired, expected) in [
+            (r#"{"query_scale":null}"#, Field::ListScale, 5.0, serde_json::json!({"query_scale":null,"list_scale":5.0})),
+            (r#"{"query_scale":null}"#, Field::QueryScale, 0.5, serde_json::json!({"query_scale":0.5})),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let unedited = change(field, Value::Float(1.0), Value::Float(1.0));
+            let ack = Settings::save_scoped_preferences_checked(&path, &[unedited]).unwrap();
+            assert!(!ack.persisted && ack.values.is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            let edit = change(field, Value::Float(1.0), Value::Float(desired));
+            let ack = Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+            assert_eq!(ack.values, vec![(field, Value::Float(desired))]);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn launcher_scales_reject_invalid_and_conflicting_changes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for field in [Field::QueryScale, Field::ListScale] {
+            for value in [0.49, 5.01, f32::NAN, f32::INFINITY] {
+                assert!(!field.valid(&Value::Float(value)));
+            }
+        }
+        let edits = [
+            change(Field::QueryScale, Value::Float(1.0), Value::Float(2.0)),
+            change(Field::ListScale, Value::Float(1.0), Value::Float(3.0)),
+        ];
+        for source in [r#"{"query_scale":0}"#, r#"{"list_scale":6}"#,
+            r#"{"query_scale":"1"}"#, r#"{"unknown":1,"unknown":2}"#] {
+            std::fs::write(&path, source).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, &edits).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        let source = r#"{"list_scale":2.5}"#;
+        std::fs::write(&path, source).unwrap();
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &edits),
+            Err(ScopedSettingsError::Conflict(Field::ListScale)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn launcher_scales_preserve_legacy_positional_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.list_scale = None;
+        std::fs::write(&path, super::super::legacy_positional_settings(&settings)).unwrap();
+        let edit = change(Field::QueryScale, Value::Float(1.0), Value::Float(1.75));
+        Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+        settings.query_scale = Some(1.75);
+        assert_eq!(std::fs::read(&path).unwrap(), super::super::legacy_positional_settings(&settings));
     }
 
     #[test]

@@ -849,7 +849,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-fn fixed_slots() -> [InputSlot; 28 + settings_file_search::INPUTS.len()] {
+fn fixed_slots() -> [InputSlot; 30 + settings_file_search::INPUTS.len()] {
     let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -864,6 +864,8 @@ fn fixed_slots() -> [InputSlot; 28 + settings_file_search::INPUTS.len()] {
         InputSlot::Search(9),
         InputSlot::Search(10),
         InputSlot::Search(11),
+        InputSlot::Search(12),
+        InputSlot::Search(13),
         InputSlot::ActionsDuration,
         InputSlot::LauncherHotkey,
         InputSlot::ScreenshotDirectory,
@@ -2866,10 +2868,10 @@ impl RootWindow {
         }
         let navigation = controls[0].input.clone();
         let search = std::array::from_fn(|index| controls[index + 1].input.clone());
-        let actions = controls[13].input.clone();
-        let hotkey = controls[14].input.clone();
-        let screenshot = controls[15].input.clone();
-        let color_picker_controls = &controls[16..20];
+        let actions = controls[15].input.clone();
+        let hotkey = controls[16].input.clone();
+        let screenshot = controls[17].input.clone();
+        let color_picker_controls = &controls[18..22];
         let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
@@ -2883,11 +2885,11 @@ impl RootWindow {
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
         screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         color_picker_owner.update(cx, |view, _| view.install_native_transfer_controls(color_picker_controls))?;
-        self.settings_virtual_desktop.clone().ok_or_else(|| "Virtual Desktop Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[20..25], cx));
-        self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[25..26], cx));
+        self.settings_virtual_desktop.clone().ok_or_else(|| "Virtual Desktop Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[22..27], cx));
+        self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[27..28], cx));
         self.settings_theme.clone().ok_or_else(|| "Theme Settings closed before input commit.".to_owned())?
-            .update(cx, |view, cx| view.install_controls(&controls[26..28], cx));
-        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[28..], cx));
+            .update(cx, |view, cx| view.install_controls(&controls[28..30], cx));
+        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[30..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
@@ -2903,7 +2905,7 @@ impl RootWindow {
             && self.settings_color_picker.is_some()
             && self.settings_virtual_desktop.is_some() && self.settings_network.is_some()
             && self.settings_theme.is_some()
-            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[28..]))
+            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[30..]))
     }
 }
 
@@ -2970,13 +2972,15 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 36);
-        for index in 0..12 {
+        assert_eq!(slots.len(), 38);
+        for index in 0..14 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
-        assert_eq!(&slots[20..26], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
-        assert_eq!(&slots[26..28], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
-        assert_eq!(&slots[28..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(&slots[15..18], &[InputSlot::ActionsDuration, InputSlot::LauncherHotkey, InputSlot::ScreenshotDirectory]);
+        assert_eq!(&slots[18..22], &(0..4).map(InputSlot::ColorPickerChannel).collect::<Vec<_>>());
+        assert_eq!(&slots[22..28], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
+        assert_eq!(&slots[28..30], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
+        assert_eq!(&slots[30..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;
