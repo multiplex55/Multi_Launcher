@@ -47,3 +47,7 @@ Fresh typed Open uses the saved presentation, with Pop Out as the stock default.
 Source, XPath tab, XPath expression, Run XPath and Save Source As hints focus eligible controls in the active mount. Their existing handlers require fresh activation. An active chooser or exact Overwrite review suspends the parent scope. Focused input tests passed. Additional workspace controls and matched Windows replay remain pending. [Checkpoint](../CHECKPOINTS.md#g14-d-xml-workspace-jump)
 
 Paired Windows now covers a local relative include, a missing include, the owned XSD picker and Clear. GPUI preserved Source when clearing. Compact Validation, diagnostic color, additional imports and protected clipboard remain open. [Native schema evidence](../evidence/visual/xml-toolkit/README.md#paired-native-local-schema-validation)
+
+## Compact schema validation
+
+Paired Windows replay verified the wrapped local schema path, explicit Validate, retirement of Valid after content edit, and both error lines visible at 642 × 480. Clear disabled Validate and retained the source. Protected clipboard, broader import cases and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-compact-schema-validation)

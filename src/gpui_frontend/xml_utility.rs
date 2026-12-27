@@ -2350,6 +2350,7 @@ impl XmlWorkspace {
         let close_mount = self.mount.clone();
         div()
             .flex()
+            .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
             .child(
                 Button::new("xml-rehost")
@@ -2447,6 +2448,7 @@ impl XmlWorkspace {
         div()
             .flex()
             .flex_wrap()
+            .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
             .children(actions.into_iter().map(|(action, id, label, enabled)| {
                 self.render_action_button(action, id, label, enabled, jump_draft.clone(), cx)
@@ -2577,6 +2579,7 @@ impl XmlWorkspace {
         div()
             .flex()
             .flex_wrap()
+            .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_1()
             .children([source, tree, xpath, validation, output])
             .into_any_element()
@@ -2854,7 +2857,11 @@ impl Render for XmlWorkspace {
             })
             .child(host_controls)
             .child(actions)
-            .child(div().id("xml-status").role(Role::Status).child(status))
+            .child(
+                div().id("xml-status").role(Role::Status)
+                    .when(self.schema_tab, |row| row.flex_shrink_0().min_w(px(0.)).whitespace_normal())
+                    .child(status),
+            )
             .child(tabs)
             .child(content)
             .children(save_review)
