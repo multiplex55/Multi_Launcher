@@ -51,3 +51,15 @@ The baseline Alarm draft retained its time and name across host changes. Before 
 - [Corrected GPUI detached Alarm](gpui/alarm-draft-detached.jpg)
 
 The three captures measure 482 × 352. The corrected GPUI view has one Play action.
+
+## Web provider browser handoffs
+
+Ten paired dark 1518 × 969 captures show the launcher results for five exercised routes. [Replay](../../../VALIDATION_LOG.md#g05-p015-web-provider-browser-handoffs)
+
+| Query prefix | Stock egui | GPUI |
+| --- | --- | --- |
+| rs | [Stock](egui/web-provider-rs.jpg) | [GPUI](gpui/web-provider-rs.jpg) |
+| osrs | [Stock](egui/web-provider-osrs.jpg) | [GPUI](gpui/web-provider-osrs.jpg) |
+| red | [Stock](egui/web-provider-red.jpg) | [GPUI](gpui/web-provider-red.jpg) |
+| yt | [Stock](egui/web-provider-yt.jpg) | [GPUI](gpui/web-provider-yt.jpg) |
+| weather | [Stock](egui/web-provider-weather.jpg) | [GPUI](gpui/web-provider-weather.jpg) |

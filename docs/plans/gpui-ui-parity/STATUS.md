@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `f702abb4c`. G23/P0.17 Timers and Alarms passed 65/65 corrected tests. Paired ordinary Timer controls and Alarm draft replay support Stage 3. Corrected GPUI shows one Play action and checked None feedback across hosts. Audible preview and broader gates remain open. Next G05/P0.15 remaining provider-specific smokes. [Evidence](VALIDATION_LOG.md#g23-p017-timer-controls-and-alarm-draft)
+Branch `feat/gpui-ui-parity` after `35eb5e6ee`. G05/P0.15 scoped paired browser handoffs and 14/14 tests support Stage 3 for RuneScape, YouTube, Reddit and Weather Search. Next G24/P0.10 disposable MultiManager authoring. [Evidence](VALIDATION_LOG.md#g05-p015-web-provider-browser-handoffs)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Timer and Alarm replay windows closed and disposable logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned web provider replay tabs and windows closed and disposable logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 
