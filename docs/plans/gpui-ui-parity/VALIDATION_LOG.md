@@ -7360,3 +7360,23 @@ The Windows system Size command, Right twice and Return persisted native outer b
 Settings search for `utility window sizes` displayed “No available settings match” even though the control was reachable by scrolling. That remains a G06/P0.14 Settings search gap. Positive acquisition on the corrected candidate and formal acceptance remain open.
 
 File → Apps → Edit Apps restored the 840 × 625 App Editor after collapse and expand. New App opened separately within the launcher at 685 × 510. Cancel returned to the catalog without saving. Close Application retired the process. The corrected log contained no panic or abort match. Both disposable diagnostic logs were removed after extraction and no logs remained in this fixture.
+
+## P0.19 Query List Properties Jump Windows replay
+
+At `b9b231eac`, stable executable SHA-256 `CAA51500CCC5EBCEF95BB7293E47C7FC4D6143D551E9FF454458E315A2FE2E98`. Fresh disposable copies under `target/gpui-query-jump-b9b231eac/{egui,gpui}` used the prepared Query List Jump fixture above with matching layout and settings hashes and empty actions. Egui PID 34116 and GPUI PID 48492 opened Settings → Edit Settings, searched for dashboard layout, opened Customize Dashboard, selected slot 1, chose Pop Out and scrolled to the bottom. Both native editors measured 982 × 752.
+
+Shift+Space showed Query B, Count C and Refresh interval D in both. Stock and GPUI respectively showed mode F/E, Minimum H/F, descriptions I/G and Reset ZS/ZL. B, End and x changed only the Query to `f list Mux QueryListx`. GPUI UI Automation still reported Grid rows even though input reached Query.
+
+Both pointer-opened the mode chooser from the dirty Query. Shift+Space showed Auto A, Manual B and Throttled C, with Throttled selected. B then Return selected Manual, hid Minimum and kept the menu open. Escape dismissed it. Both Dock transitions retained the query and Manual. In attached GPUI, scrolling back to Properties and reopening the chooser allowed Shift+Space and Escape to clear hints while retaining the menu. A second Escape dismissed it. Reopening and clicking Throttled closed the menu and restored the 7.5-second minimum.
+
+GPUI explicitly discarded its disposable draft. Stock exited without saving its draft. Both launchers exited. Both layout hashes remained `7BAD20915A8C7FEB0094971EB199759BC0B2AA79E2F668B961D700AD911A3A02`. Live comparison showed matching control order with different clipping. Before edits, stock attached measured about 519 × 420 and GPUI 620 × 420. GPUI showed Cancel and Close in the footer, a wider dropdown and hints that overlapped labels. No captures or development logs were retained. Attached stock chooser and full visual acceptance remain pending. The Folder runtime Jump replay follows.
+
+## P0.19 Query List runtime Jump Windows replay
+
+At `b9b231eac` with the same stable executable as the Properties replay, fresh profiles under `target/gpui-query-runtime-b9b231eac/{egui,gpui}` used the prepared runtime fixture from `target/mux-dashboard-query-list-runtime-20261216`. Both used empty actions, unset Paste Sequence Next and Cancel shortcuts, and folder paths adjusted for the disposable siblings.
+
+Egui PID 50736 and GPUI PID 46264 showed two Manual rows with paths after Refresh, one Auto row without a description, and blank-query guidance. Shift+Space showed D for the Manual `mux-querylist-alpha` row, E for Manual Refresh, A for the Auto alias and B for Auto Refresh. D alone opened no Explorer window. Return opened `MuxQueryList Café Alpha egui - File Explorer` and `MuxQueryList Café Alpha gpui - File Explorer` respectively. Each launcher showed Search and one toast for `mux-querylist-alpha`. Stock Explorer address readback timed out. The receipt verifies the Explorer titles, with exact filesystem path readback still pending.
+
+Both Explorer targets were closed with Ctrl+W and both launchers exited. Both Dashboard files retained SHA-256 `901A27430A01E0AF411677A7C8C5BCD09B8C0E37B1CBE5C6E74A955AF692B2C6`. Both disposable toast logs were removed.
+
+GPUI placed Refresh at the right, clipped the displayed path, and drew the Jump badge over text. Stock placed Refresh next to the title. With `o list MuxUnknown`, stock showed Calendar search and GPUI showed No results. Exact saved document activation and full visual acceptance remain open. No captures were retained.

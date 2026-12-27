@@ -1,5 +1,11 @@
 # GPUI parity continuation status
 
+## Query List Properties Jump Windows replay
+
+On `feat/gpui-ui-parity` at `b9b231eac`, paired Windows replay verified parent and Refresh mode Jump in native Query List Properties, dirty query ownership and draft retention through Dock. Attached GPUI chooser Escape and pointer selection also passed. Stock attached chooser, accessibility focus readback and full visual acceptance remain open. [Windows receipt](VALIDATION_LOG.md#p019-query-list-properties-jump-windows-replay)
+
+Paired runtime replay verified Refresh and keyboard activation of the saved Folder row by the resulting Explorer title. Exact address readback, document activation and full visual acceptance remain open. [Runtime replay](VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
+
 ## Screen Recorder Setup and attached authoring forms
 
 On `feat/gpui-ui-parity` after verified GitLab parent `7c231793f`, Screen Recorder Setup has hosted Pop Out and Dock. Six attached authoring forms share size persistence and reset. Focused verification passed 224/224. The corrected GPUI candidate passed native close and reopen, duration click and wheel input, chooser Cancel, Dock, independent native sizing and live Settings reset with the draft retained. Settings search did not find the visible Utility Window Sizes control. Corrected positive acquisition and formal acceptance remain open. [Checkpoint receipt](VALIDATION_LOG.md#g06g19-screen-recorder-setup-and-attached-forms)
@@ -8,11 +14,11 @@ On `feat/gpui-ui-parity` after verified GitLab parent `7c231793f`, Screen Record
 
 On `feat/gpui-ui-parity` after verified GitLab parent `3a6e70744`, Brightness, Volume, CPU Usage List, Data and Recovery and QR Generator use shared attached sizing. QR Generator and Note Graph keep their saved size through compact viewport fitting and resize within the visible cap. Focused verification passed 95/95 after the QR grip correction. Grouped Windows replay covered Hot Folder Manager, Notification Inbox and compact QR resizing. [Verification](VALIDATION_LOG.md#g06-system-utility-sizing-and-compact-resize)
 
-Continue Screen Recorder Setup Pop Out and Dock. Remaining grouped Windows scenarios, live resets, QR native Pop Out, full visual and formal acceptance remain open.
+Screen Recorder Setup rehosting is recorded above. Remaining grouped Windows scenarios, live resets, QR native Pop Out, full visual and formal acceptance remain open.
 
 ## Attached utility sizing and Macro Windows replay
 
-On `feat/gpui-ui-parity` after verified GitLab parent `aebd10d17`, ten attached utilities use shared size preferences and live reset handling. Focused verification passed 139/139 after review corrections. Continue attached sizing for Brightness, Volume, CPU Usage, Data and Recovery and QR Generator. Group the next stable build and Windows replay with those changes. [Verification](VALIDATION_LOG.md#g06-attached-utility-sizing)
+On `feat/gpui-ui-parity` after verified GitLab parent `aebd10d17`, ten attached utilities use shared size preferences and live reset handling. Focused verification passed 139/139 after review corrections. The next system utility sizing and grouped Windows replay are recorded above. [Verification](VALIDATION_LOG.md#g06-attached-utility-sizing)
 
 Paired Windows replay verified Macro Manager, Text Action Editor and Step Search opening sizes. GPUI retained the Action Editor draft through Dock and Step Search geometry and query through reopen. Catalog sizing differs and stock native content was inconclusive. Remaining prompts, pickers, Recording Review, Annotation, native resets and full visual acceptance stay open. [Macro replay](VALIDATION_LOG.md#g06-macro-child-windows-sizing-replay)
 

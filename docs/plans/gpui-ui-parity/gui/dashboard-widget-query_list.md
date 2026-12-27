@@ -8,7 +8,7 @@ G23 owns `dashboard-widget-query_list`. The `QueryListWidget::settings_ui` callb
 
 Select `manual_query_waits_for_every_exact_ticket_and_consumes_once`, `fresh_manual_query_with_no_ticket_does_not_schedule_follow_up` and `provider_actions_match_on_synchronous_and_snapshot_paths`. Use empty or synthetic-provider query.
 
-Native and GPUI remain pending.
+Provider coverage and full acceptance remain open.
 
 ## Ordinary Properties
 
@@ -32,16 +32,20 @@ The [Omni receipt](../VALIDATION_LOG.md#p103-dashboard-query-list-omni-saved-doc
 
 The [parent Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-parent-jump) passed 83/83 grouped focused tests. Query, Count, Refresh interval, the closed mode selector, conditional Minimum interval, Show descriptions and Reset participate in measured order. Blank Query retains the controls. Invalid settings expose Reset only. A focused control requires separate activation.
 
-The mode popup suppresses the parent as soon as its list owns focus. Stale slot and mount, IME and drag handling have focused coverage. Native paired verification remains pending because foreground access is unavailable. Refresh mode child chooser evidence remains separate.
+The mode popup suppresses the parent as soon as its list owns focus. Stale slot and mount, IME and drag handling have focused coverage. The [paired Windows replay](../VALIDATION_LOG.md#p019-query-list-properties-jump-windows-replay) verified Query focus and editing in the native editor. Accessibility focus readback remains open.
 
 ## Refresh mode child Jump
 
 The [child Jump receipt](../VALIDATION_LOG.md#p019-dashboard-editor-query-list-refresh-mode-child-jump) passed 85/85 focused tests. The shared checked chooser retains exact Query List inputs and mount identity. Focus precedes activation. Keyboard activation keeps the menu open, pointer selection closes it, and Escape clears hints before closing the chooser. Manual to Auto retains the stock no-op behavior.
 
-Native paired verification remains pending. The next scoped runtime Jump covers Refresh and a single checked Folder or saved local document row.
+Both native editors retained Manual and the edited Query through Dock. Attached GPUI also restored the throttle interval after pointer selection. Stock attached replay remains open.
 
 ## Runtime Jump
 
 The [runtime Jump receipt](../VALIDATION_LOG.md#p019-p103-dashboard-query-list-runtime-jump) passed 32/32 focused tests. Refresh and each measured intrinsic row button participate in stock order. Descriptions are excluded. Equivalent repaints retain exact handles; changed pages retire stale hints. Focus precedes separate checked Folder or saved local document activation.
 
-Native paired verification remains pending while foreground access is unavailable. No dispatch or provider selection changed.
+The Windows replay below exercised the Folder route. No dispatch or provider selection changed.
+
+## Folder runtime Jump Windows replay
+
+Both frontends matched the Manual and Auto first-row and Refresh hints and opened the saved Folder row after Return. Exact Explorer address readback, saved document activation, the Omni result difference and full visual acceptance remain open. [Windows receipt](../VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
