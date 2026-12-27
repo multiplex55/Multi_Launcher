@@ -41,3 +41,13 @@ Paired dark Windows captures show the same initial Calendar, Folder, Note and To
 | Mixed results | [Results](egui/omni-mixed.jpg) | [Results](gpui/omni-mixed.jpg) |
 | Included categories | [Settings](egui/omni-settings.jpg) | [Settings](gpui/omni-settings.jpg) |
 | Exact Note | [Note](egui/omni-note.jpg) | [Note](gpui/omni-note.jpg) |
+
+## Timer and Alarm draft
+
+The baseline Alarm draft retained its time and name across host changes. Before correction, GPUI displayed two Play controls. [Replay](../../../VALIDATION_LOG.md#g23-p017-timer-controls-and-alarm-draft)
+
+- [Stock detached Alarm](egui/alarm-draft-detached.jpg)
+- [GPUI duplicate Play](gpui/alarm-draft-duplicate.jpg)
+- [Corrected GPUI detached Alarm](gpui/alarm-draft-detached.jpg)
+
+The three captures measure 482 × 352. The corrected GPUI view has one Play action.

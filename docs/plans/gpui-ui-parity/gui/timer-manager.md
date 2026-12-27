@@ -26,3 +26,7 @@ The [Sound chooser replay](../VALIDATION_LOG.md#p019-timer-sound-chooser-jump-mo
 ## Timer/Alarm Guided Gesture Open
 
 Exact bare Timer/Alarm Guided Open opens the existing dialog through a strict receipt without scheduling. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#exact-timeralarm-guided-gesture-open)
+
+## Timer controls and Alarm draft
+
+Paired Windows verified the active countdown, Pause and Resume, Cancel, and an unscheduled Alarm draft retained through Pop Out and Dock. GPUI baseline showed duplicate Play. Corrected Windows replay verified one Play action, focus-only Jump until fresh Return, and matching None feedback on keyboard and pointer paths. The draft stayed intact through Dock and Cancel. Audible playback and broader acceptance remain open. [Evidence](../VALIDATION_LOG.md#g23-p017-timer-controls-and-alarm-draft)

@@ -10,14 +10,6 @@ use multi_launcher::sound::SOUND_NAMES;
 
 const SURFACE: &str = "timer-sound-chooser";
 
-fn preview_sound_with(observed: usize, selected: usize, current: bool, play: impl FnOnce(&str)) -> Result<(), &'static str> {
-    if !current || observed != selected { return Err("Sound selection changed."); }
-    let Some(&name) = SOUND_NAMES.get(selected) else { return Err("Sound selection changed."); };
-    if name == "None" { return Err("'None' is not a valid sound."); }
-    play(name);
-    Ok(())
-}
-
 fn option_name(index: usize) -> String {
     format!("sound/option/{index}")
 }
@@ -181,7 +173,7 @@ impl TimerView {
             .chooser
             .as_ref()
             .map(|menu| self.sound_rows(menu, cx));
-        let chooser = Popover::new(SharedString::from(format!(
+        Popover::new(SharedString::from(format!(
             "timer-sound-popup-{}",
             self.jump.core.generation
         )))
@@ -214,23 +206,7 @@ impl TimerView {
             });
         })
         .children(content)
-        .into_any_element();
-        let mount = self.mount.clone();
-        let selected = self.sound;
-        div().flex().items_center().gap_2().child(chooser)
-            .child(Button::new("timer-play-sound").label("Play").disabled(disabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !mount.is_current() || !mount.matches(&view.mount) || view.collapsed || view.is_busy()
-                        || view.lost_recovery_pending || view.native_close_requested
-                        || window.has_active_dialog(cx) || window.has_active_prompt() || !view.current(window, cx) { return; }
-                    match preview_sound_with(selected, view.sound, true, multi_launcher::sound::play_sound) {
-                        Ok(()) => {},
-                        Err("'None' is not a valid sound.") => view.feedback = Some("'None' is not a valid sound.".into()),
-                        Err(_) => return,
-                    }
-                    cx.notify();
-                })))
-            .into_any_element()
+        .into_any_element()
     }
 
     #[inline(never)]
@@ -465,12 +441,15 @@ fn next_row(focused: Option<usize>, down: bool) -> usize {
 mod tests {
     #[::core::prelude::v1::test]
     fn preview_plays_only_the_current_selected_sound_per_activation() {
-        use super::{SOUND_NAMES, preview_sound_with};
+        use super::SOUND_NAMES;
+        use super::super::authoring::{PreviewError, preview_sound_with};
         let none = SOUND_NAMES.iter().position(|name| *name == "None").unwrap();
         let sound = SOUND_NAMES.iter().position(|name| *name != "None").unwrap();
-        assert!(preview_sound_with(none, none, true, |_| panic!("None must not play")).is_err());
-        assert!(preview_sound_with(sound, none, true, |_| panic!("changed draft")).is_err());
-        assert!(preview_sound_with(sound, sound, false, |_| panic!("retired mount")).is_err());
+        assert_eq!(preview_sound_with(none, none, true, |_| panic!("None must not play")),
+            Err(PreviewError::Feedback("'None' is not a valid sound.")));
+        assert_eq!(preview_sound_with(sound, none, true, |_| panic!("changed draft")), Err(PreviewError::Stale));
+        assert_eq!(preview_sound_with(sound, sound, false, |_| panic!("retired mount")), Err(PreviewError::Stale));
+        assert_eq!(preview_sound_with(none, none, false, |_| panic!("retired None")), Err(PreviewError::Stale));
         let mut calls = Vec::new();
         for _ in 0..2 {
             preview_sound_with(sound, sound, true, |name| calls.push(name.to_owned())).unwrap();

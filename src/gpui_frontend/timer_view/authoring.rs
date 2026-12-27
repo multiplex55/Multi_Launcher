@@ -8,6 +8,25 @@ fn preview_sound_name(index: usize) -> Result<&'static str, &'static str> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PreviewError {
+    Stale,
+    Feedback(&'static str),
+}
+
+pub(super) fn preview_sound_with(
+    observed: usize,
+    selected: usize,
+    current: bool,
+    play: impl FnOnce(&str),
+) -> Result<(), PreviewError> {
+    if !current || observed != selected || selected >= multi_launcher::sound::SOUND_NAMES.len() {
+        return Err(PreviewError::Stale);
+    }
+    play(preview_sound_name(selected).map_err(PreviewError::Feedback)?);
+    Ok(())
+}
+
 impl TimerView {
     pub(in crate::gpui_frontend) fn form_title(&self) -> &'static str {
         if self.alarm {
@@ -79,6 +98,7 @@ impl TimerView {
         let start = self.mount.clone();
         let close = self.mount.clone();
         let preview = self.mount.clone();
+        let selected_sound = self.sound;
         let rehost_mount = self.mount.clone();
         let rehost_click_mount = rehost_mount.clone();
         let rehost_source_popout = self.host_popout;
@@ -285,20 +305,20 @@ impl TimerView {
                                 .label("Play")
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    if !view.busy.load(Ordering::Acquire)
+                                    let current = !view.is_busy()
                                         && preview.is_current()
                                         && preview.matches(&view.mount)
+                                        && !view.collapsed && !view.rehosting
+                                        && !view.lost_recovery_pending && !view.native_close_requested
                                         && view.current(window, cx)
                                         && window.is_window_active()
                                         && !window.has_active_dialog(cx)
-                                    {
-                                        match preview_sound_name(view.sound) {
-                                            Ok(name) => multi_launcher::sound::play_sound(name),
-                                            Err(error) => {
-                                                view.feedback = Some(error.into());
-                                                cx.notify();
-                                            }
-                                        }
+                                        && !window.has_active_prompt();
+                                    if let Err(PreviewError::Feedback(error)) = preview_sound_with(
+                                        selected_sound, view.sound, current, multi_launcher::sound::play_sound,
+                                    ) {
+                                        view.feedback = Some(error.into());
+                                        cx.notify();
                                     }
                                 })),
                             Role::Play,

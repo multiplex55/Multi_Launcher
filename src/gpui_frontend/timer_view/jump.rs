@@ -442,6 +442,7 @@ mod tests {
         for (key, role) in [
             (b'A', Role::Host),
             (b'F', Role::Name),
+            (b'H', Role::Play),
             (b'I', Role::Start),
             (b'J', Role::Cancel),
         ] {
