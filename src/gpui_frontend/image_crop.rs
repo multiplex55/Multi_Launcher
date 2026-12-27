@@ -164,45 +164,106 @@ impl ImageCrop {
 
 fn crop_transform(
     bounds: Bounds<Pixels>,
-    (width, height): (u32, u32),
+    dimensions: (u32, u32),
     zoom: Option<f32>,
     pan: CropPoint,
 ) -> CropTransform {
+    crop_layout(bounds, dimensions, zoom, pan).0
+}
+
+fn crop_layout(
+    bounds: Bounds<Pixels>,
+    (width, height): (u32, u32),
+    zoom: Option<f32>,
+    pan: CropPoint,
+) -> (CropTransform, CropPoint) {
     let zoom = zoom
         .or_else(|| fit_zoom(bounds, (width, height)))
         .unwrap_or(MIN_CROP_ZOOM);
     let horizontal_space = (bounds.size.width.as_f32() - width as f32 * zoom) / 2.0;
     let vertical_space = (bounds.size.height.as_f32() - height as f32 * zoom) / 2.0;
-    let max_x = (-horizontal_space + 12.0).max(0.0);
-    let max_y = (-vertical_space + 12.0).max(0.0);
-    CropTransform {
+    let max_x = (-horizontal_space).max(0.0);
+    let max_y = (-vertical_space).max(0.0);
+    let pan = CropPoint {
+        x: pan.x.clamp(-max_x, max_x),
+        y: pan.y.clamp(-max_y, max_y),
+    };
+    let transform = CropTransform {
         zoom,
         origin: CropPoint {
-            x: bounds.origin.x.as_f32() + horizontal_space + pan.x.clamp(-max_x, max_x),
-            y: bounds.origin.y.as_f32() + vertical_space + pan.y.clamp(-max_y, max_y),
+            x: bounds.origin.x.as_f32() + horizontal_space + pan.x,
+            y: bounds.origin.y.as_f32() + vertical_space + pan.y,
         },
+    };
+    (transform, pan)
+}
+
+#[cfg(windows)]
+fn crop_wheel_lines() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut lines = 0u32;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT to this live, aligned output.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(std::ptr::addr_of_mut!(lines).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
     }
+    .ok()?;
+    Some(lines)
+}
+
+#[cfg(not(windows))]
+fn crop_wheel_lines() -> Option<u32> {
+    Some(1)
+}
+
+fn crop_zoom_factor(delta: &ScrollDelta, wheel_lines: impl FnOnce() -> Option<u32>) -> Option<f32> {
+    let scroll = match delta {
+        ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+        ScrollDelta::Lines(delta) => {
+            // GPUI Windows multiplies detents by the raw system setting, even
+            // for WHEEL_PAGESCROLL (u32::MAX). Undo that before egui's 40pt step.
+            let lines = wheel_lines().filter(|lines| *lines != 0)?;
+            delta.y / lines as f32 * 40.
+        }
+    };
+    (scroll.is_finite() && scroll != 0.).then(|| (scroll / 240.).exp().clamp(0.5, 2.))
+}
+
+fn anchored_zoom(
+    bounds: Bounds<Pixels>,
+    dimensions: (u32, u32),
+    previous: CropTransform,
+    pointer: CropPoint,
+    factor: f32,
+) -> (f32, CropPoint) {
+    let anchor = display_to_source(pointer, previous);
+    let zoom = (previous.zoom * factor).clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM);
+    let centered = crop_transform(bounds, dimensions, Some(zoom), CropPoint::default());
+    let shifted = source_to_display(anchor, centered);
+    let desired = CropPoint {
+        x: pointer.x - shifted.x,
+        y: pointer.y - shifted.y,
+    };
+    (zoom, crop_layout(bounds, dimensions, Some(zoom), desired).1)
 }
 
 impl ImageCrop {
     fn zoom_at(&mut self, bounds: Bounds<Pixels>, pointer: Point<Pixels>, factor: f32) {
-        let previous = self.transform(bounds);
-        let anchor = display_to_source(crop_point(pointer), previous);
-        self.zoom = Some((previous.zoom * factor).clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM));
-        let next = self.transform(bounds);
-        let shifted = source_to_display(anchor, next);
-        self.pan.x += pointer.x.as_f32() - shifted.x;
-        self.pan.y += pointer.y.as_f32() - shifted.y;
-        self.clamp_pan(bounds);
-    }
-
-    fn clamp_pan(&mut self, bounds: Bounds<Pixels>) {
-        let (width, height) = self.source.pixels.dimensions();
-        let zoom = self.transform(bounds).zoom;
-        let max_x = ((width as f32 * zoom - bounds.size.width.as_f32()) / 2.0 + 12.0).max(0.0);
-        let max_y = ((height as f32 * zoom - bounds.size.height.as_f32()) / 2.0 + 12.0).max(0.0);
-        self.pan.x = self.pan.x.clamp(-max_x, max_x);
-        self.pan.y = self.pan.y.clamp(-max_y, max_y);
+        let (zoom, pan) = anchored_zoom(
+            bounds,
+            self.source.pixels.dimensions(),
+            self.transform(bounds),
+            crop_point(pointer),
+            factor,
+        );
+        self.zoom = Some(zoom);
+        self.pan = pan;
     }
 
     fn begin_drag(&mut self, pointer: Point<Pixels>, button: MouseButton) -> bool {
@@ -268,7 +329,8 @@ impl ImageCrop {
                     y: original.y + (pointer.y - start.y).as_f32(),
                 };
                 if let Some(bounds) = self.viewport {
-                    self.clamp_pan(bounds);
+                    self.pan =
+                        crop_layout(bounds, self.source.pixels.dimensions(), self.zoom, self.pan).1;
                 }
             }
             _ => {}
@@ -911,7 +973,9 @@ fn render_viewport(mount: MountIdentity, cx: &mut Context<RootWindow>) -> impl I
                         bounds,
                         crop.source.pixels.dimensions(),
                     );
-                    let transform = crop.transform(bounds);
+                    let (transform, pan) =
+                        crop_layout(bounds, crop.source.pixels.dimensions(), crop.zoom, crop.pan);
+                    crop.pan = pan;
                     Some((
                         display_bounds(full_selection(crop.source.pixels.dimensions()), transform),
                         display_bounds(crop.selection, transform),
@@ -998,13 +1062,10 @@ fn render_viewport(mount: MountIdentity, cx: &mut Context<RootWindow>) -> impl I
             let Some(bounds) = crop.viewport else {
                 return;
             };
-            let steps = event.delta.pixel_delta(px(40.0)).y.as_f32() / 40.0;
-            crop.zoom_at(
-                bounds,
-                event.position,
-                1.15_f32.powf(steps.clamp(-8.0, 8.0)),
-            );
-            cx.notify();
+            if let Some(factor) = crop_zoom_factor(&event.delta, crop_wheel_lines) {
+                crop.zoom_at(bounds, event.position, factor);
+                cx.notify();
+            }
             cx.stop_propagation();
         }));
     for button in [MouseButton::Left, MouseButton::Middle] {
@@ -1444,6 +1505,79 @@ mod tests {
         assert!((start.y - selection.y as f32).abs() < 0.001);
         assert!((end.x - (selection.x + selection.width) as f32).abs() < 0.001);
         assert!((end.y - (selection.y + selection.height) as f32).abs() < 0.001);
+    }
+
+    #[test]
+    fn crop_wheel_normalizes_detents_fractional_lines_and_page_mode() {
+        use super::{ScrollDelta, crop_zoom_factor};
+        let factor = |y, lines| crop_zoom_factor(&ScrollDelta::Lines(point(0., y)), || lines);
+        for lines in [1, 3, 6, u32::MAX] {
+            for detents in [-1., 0.25, 1.] {
+                let zoom = factor(lines as f32 * detents, Some(lines)).unwrap();
+                assert_eq!(zoom, (detents * 40. / 240.).exp());
+            }
+        }
+        assert_eq!(factor(0., Some(3)), None);
+        assert_eq!(factor(3., Some(0)), None);
+        assert_eq!(factor(3., None), None);
+        assert_eq!(factor(f32::NAN, Some(3)), None);
+    }
+
+    #[test]
+    fn crop_wheel_preserves_pixel_deltas_and_limits_zoom() {
+        use super::{MAX_CROP_ZOOM, MIN_CROP_ZOOM, ScrollDelta, anchored_zoom, crop_zoom_factor};
+        let factor = |y| {
+            crop_zoom_factor(&ScrollDelta::Pixels(point(px(0.), px(y))), || panic!("pixel event"))
+                .unwrap()
+        };
+        assert_eq!(factor(10.), (10_f32 / 240.).exp());
+        assert_eq!(factor(-1000.), 0.5);
+        assert_eq!(factor(1000.), 2.);
+        let bounds = viewport(100., 100.);
+        for (zoom, delta) in [(MIN_CROP_ZOOM, -1000.), (MAX_CROP_ZOOM, 1000.)] {
+            let previous = crop_transform(bounds, (100, 100), Some(zoom), CropPoint::default());
+            let (limited, _) = anchored_zoom(bounds, (100, 100), previous, CropPoint::default(), factor(delta));
+            assert_eq!(limited, zoom);
+        }
+    }
+
+    #[test]
+    fn crop_pan_centers_fitted_axes_and_stops_at_overflow_edges() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+        for sign in [-1., 1.] {
+            let drag = CropPoint { x: sign * 900., y: sign * 900. };
+            let (wide, pan) = super::crop_layout(bounds, (160, 76), Some(1.), drag);
+            assert_eq!(pan, CropPoint { x: sign * 30., y: 0. });
+            assert_eq!(wide.origin.x, 10. - 30. + sign * 30.);
+            assert_eq!(wide.origin.y, 22.);
+            let (tall, pan) = super::crop_layout(bounds, (100, 120), Some(1.), drag);
+            assert_eq!(pan, CropPoint { x: 0., y: sign * 20. });
+            assert_eq!(tall.origin.x, 10.);
+            assert_eq!(tall.origin.y, 20. - 20. + sign * 20.);
+        }
+    }
+
+    #[test]
+    fn crop_pan_zoom_uses_displayed_origin_and_resize_retires_hidden_pan() {
+        let bounds = viewport(100., 100.);
+        let dimensions = (100, 100);
+        let previous = crop_transform(bounds, dimensions, Some(3.), CropPoint { x: 70., y: -70. });
+        let pointer = CropPoint { x: 6., y: 94. };
+        let anchor = display_to_source(pointer, previous);
+        let (zoom, pan) = super::anchored_zoom(bounds, dimensions, previous, pointer, 2. / 3.);
+        assert_eq!(pan, CropPoint { x: 32., y: -32. });
+        let next = crop_transform(bounds, dimensions, Some(zoom), pan);
+        assert_eq!(source_to_display(anchor, next), pointer);
+        let selection = ImageCropRect { x: 12, y: 16, width: 55, height: 47 };
+        assert_selection_at_source_bounds(selection, previous);
+        assert_selection_at_source_bounds(selection, next);
+        let (_, resized_pan) = super::crop_layout(viewport(210., 200.), dimensions, Some(zoom), pan);
+        assert_eq!(resized_pan, CropPoint::default());
+        let restored = crop_transform(bounds, dimensions, Some(zoom), resized_pan);
+        assert_eq!(restored.origin, CropPoint { x: -50., y: -50. });
+        let reset = crop_transform(bounds, dimensions, fit_zoom(bounds, dimensions), resized_pan);
+        assert_eq!(reset.origin, CropPoint::default());
+        assert_eq!(reset.zoom, 1.);
     }
 
     #[test]

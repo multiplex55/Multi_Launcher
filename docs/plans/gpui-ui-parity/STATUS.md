@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `7e00b321f`. G05/P1.06 Window Search Action Sheet activation passed 30/30 corrected focused tests. Windows verified exact Beta activation, retained search without History or Usage, and checked Close Cancel and Confirm. Execute and Pin/Recompute remain absent in GPUI. Next G18/P1.14 Image Crop pan bounds. [Evidence](VALIDATION_LOG.md#g05-p106-window-search-action-sheet-activate)
+Branch `feat/gpui-ui-parity` after `6d0f26443`. G18/P1.14 Crop Editor passed 10/10 focused tests. Windows verified wheel scaling, Reset, compact layout and exact selected-pixel output. Held middle drag and positive screenshot-source replay remain pending. Next investigate G05 Window Search Action Sheet Execute and pinning. [Evidence](VALIDATION_LOG.md#g18-p114-image-crop-zoom-and-pan-bounds)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-The owned Window Search replay windows closed and diagnostic logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+The owned Crop Editor replay windows closed with no fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

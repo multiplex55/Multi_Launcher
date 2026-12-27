@@ -22,3 +22,7 @@ Screenshot and Clip now uses the stock native selector and delivers the checked 
 Stock file and screenshot Crop call the same attached, movable and resizable window. The matched reference exposed the attached window and no native presentation controls. The attached presentation is the Crop windowing target under the [windowing contract](../DAILY_DRIVER_WINDOWING.md). Middle-button pan remains open for native verification.
 
 The shared Crop canvas now measures and retains its initial fit. Paired Windows verified local Reset and exact full-selection PNG output. GPUI frame shrink kept the same zoom and source coordinates before Reset recomputed the fit. Compact default placement and output controls remained reachable in both frontends. [Paired fit evidence](../evidence/visual/image-crop/README.md#paired-fit-resize-and-reset)
+
+## Zoom, pan bounds and exact output
+
+Windows replay verified line-wheel zoom near the cursor, Reset, separate metadata scrolling and crop selection retained through compact resize. The saved image matched the exact selected source pixels. Held middle drag, positive screenshot-source replay and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g18-p114-image-crop-zoom-and-pan-bounds)
