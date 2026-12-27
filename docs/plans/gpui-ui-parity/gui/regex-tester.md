@@ -71,3 +71,7 @@ Oversized drafts retain their content across history, presets and rehost, with b
 ## Test Text highlights and match reveal
 
 Paired Windows replay verified Unicode match highlighting and reveal to distant results. Corrected GPUI replay showed zero-width line markers, navigation wrap, Dock and Pop Out retention, invalid-pattern clearing and Undo. Revealing another match left Test Text typing at the prior caret. UI Automation reported Pattern focus. Full Jump and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-tester-highlights-and-match-reveal)
+
+## Selectable match previews
+
+Paired Ctrl+A reached EOF independently in the read-only previews. Typing and Backspace left source and preview unchanged. GPUI retained the highlight where stock cleared it. Selected-substring Copy has mock clipboard coverage, including a stale selection refusal. Real clipboard delivery and Capture group Jump remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-selectable-previews)

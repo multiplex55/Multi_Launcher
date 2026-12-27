@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod diagnostic;
 mod highlighting;
+mod preview_editor;
 mod information;
 pub(super) use information::Section;
 pub(super) mod floating;
@@ -102,18 +103,6 @@ fn selected_detail_current(
             .is_some_and(|matched| matched.id == match_id)
 }
 
-fn full_text_preview(id: SharedString, text: &str) -> AnyElement {
-    div()
-        .id(id)
-        .min_w(px(0.))
-        .min_h(px(60.))
-        .max_h(px(120.))
-        .overflow_x_scroll()
-        .overflow_y_scroll()
-        .child(Label::new(text.to_owned()).font_family("monospace"))
-        .into_any_element()
-}
-
 #[inline(never)]
 fn render_match_copy_and_disclosure(
     view: &RegexWorkspace,
@@ -183,15 +172,7 @@ fn render_match_copy_and_disclosure(
         });
     })
     .into_any_element();
-    let preview = expanded.then(|| {
-        full_text_preview(
-            SharedString::from(format!(
-                "regex-selected-match-full-text-{revision}-{}",
-                match_id.index()
-            )),
-            &matched.text,
-        )
-    });
+    let preview = view.mount.previews.match_text(view, cx);
     (copy, disclosure, preview)
 }
 
@@ -314,15 +295,7 @@ fn render_selected_capture(
                 });
             });
             details = details.child(disclosure);
-            if expanded {
-                details = details.child(full_text_preview(
-                    SharedString::from(format!(
-                        "regex-selected-capture-full-text-{revision}-{}-{capture_group}",
-                        match_id.index()
-                    )),
-                    text,
-                ));
-            }
+            details = details.children(view.mount.previews.capture_text(view, cx));
         }
     }
 
@@ -522,6 +495,7 @@ pub(super) struct RegexMount {
     pub(super) pattern: Entity<InputState>,
     pub(super) text: Entity<TextareaState>,
     highlights: highlighting::Highlights,
+    previews: preview_editor::Editors,
     pub(super) replacement: Entity<TextareaState>,
     pub(super) preset_name: Entity<InputState>,
     pub(super) jump: super::regex_jump::RegexJump,
@@ -854,6 +828,7 @@ impl RegexMount {
             pattern,
             text,
             highlights: Default::default(),
+            previews: Default::default(),
             replacement,
             preset_name,
             jump,
@@ -1804,6 +1779,7 @@ impl RegexWorkspace {
             .unwrap_or_default();
         self.sync_capture_selector(choices, window, cx);
 
+        self.sync_preview_editors(window, cx);
         let Some((index, _, _)) = selected_stamp else {
             return div()
                 .id("regex-selected-match")
@@ -1897,6 +1873,9 @@ impl RegexWorkspace {
 
     #[inline(never)]
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.showing(Section::SelectedMatch) {
+            self.mount.previews = Default::default();
+        }
         let scope = super::regex_jump::Scope::new(self);
         let jump_draft = self.mount.jump.begin(scope, window);
         let jump_publisher = jump_draft.clone().map(|draft| {

@@ -9,6 +9,13 @@ pub(super) enum Action {
     Pattern,
     Match,
     Capture,
+    Preview {
+        revision: u64,
+        matched: multi_launcher::regex_tester::MatchId,
+        group: Option<usize>,
+        start: usize,
+        end: usize,
+    },
     All,
     Information,
     Replacement,
@@ -33,8 +40,8 @@ impl Epochs {
             Action::Import => self.source.clone(),
             Action::Pattern => self.pattern.clone(),
             Action::All => self.matches.clone(),
-            Action::Match | Action::Information => self.selection.clone(),
-            Action::Capture => self.capture.clone(),
+            Action::Match | Action::Information | Action::Preview { group: None, .. } => self.selection.clone(),
+            Action::Capture | Action::Preview { group: Some(_), .. } => self.capture.clone(),
             Action::Replacement => self.replacement.clone(),
             Action::Cases => self.cases.clone(),
             Action::Reference(_) => self.reference.clone(),
@@ -65,12 +72,36 @@ fn available(session: &multi_launcher::regex_tester::RegexSession, capture: usiz
     match action {
         Action::Import | Action::Pattern | Action::Cases | Action::Reference(_) => true,
         Action::Match | Action::Information => selected.is_some(),
+        Action::Preview { .. } => preview_selection(session, capture, action).is_some(),
         Action::Capture => selected.and_then(|item| item.captures.get(capture))
             .is_some_and(|capture| matches!(&capture.value, CaptureValue::Matched { .. })),
         Action::All => !session.matches().is_empty(),
         Action::Replacement => session.substitution_enabled()
             && matches!(session.substitution_result(), Some(SubstitutionEvaluationResult::Success(_))),
     }
+}
+
+fn preview_selection(
+    session: &multi_launcher::regex_tester::RegexSession,
+    capture: usize,
+    action: Action,
+) -> Option<&str> {
+    let Action::Preview { revision, matched, group, start, end } = action else { return None };
+    if start >= end || session.revision() != revision || session.evaluated_revision() != Some(revision) {
+        return None;
+    }
+    let item = session.matches().get(session.selected_index()?)?;
+    if item.id != matched { return None; }
+    let text = match group {
+        None => &item.text,
+        Some(group) => {
+            let current = item.captures.get(capture)?;
+            if current.group_index != group { return None; }
+            let CaptureValue::Matched { text, .. } = &current.value else { return None };
+            text
+        }
+    };
+    text.get(start..end)
 }
 
 fn payload(session: &multi_launcher::regex_tester::RegexSession, capture: usize, action: Action) -> Option<String> {
@@ -80,6 +111,7 @@ fn payload(session: &multi_launcher::regex_tester::RegexSession, capture: usize,
         Action::Reference(text) => Some(text.to_owned()),
         Action::Pattern => Some(session.draft.pattern.clone()),
         Action::Match => selected.map(|item| item.text.clone()),
+        Action::Preview { .. } => preview_selection(session, capture, action).map(str::to_owned),
         Action::Capture => match &selected?.captures.get(capture)?.value {
             CaptureValue::Matched { text, .. } => Some(text.clone()),
             CaptureValue::Unmatched => None,
@@ -236,6 +268,45 @@ mod tests {
         assert_eq!(pattern.load(Ordering::Acquire), 0);
         let session = multi_launcher::regex_tester::RegexSession::default();
         assert_eq!(super::payload(&session, 0, super::Action::Reference("\\p{Greek}")).as_deref(), Some("\\p{Greek}"));
+    }
+
+    #[test]
+    fn preview_copy_requires_a_live_nonempty_utf8_selection_and_uses_detail_epochs() {
+        let mut session = multi_launcher::regex_tester::RegexSession::default();
+        session.draft.pattern = "x(é🦀z)(!)".into();
+        session.draft.test_text = "xé🦀z! xé🦀z!".into();
+        let now = Instant::now();
+        session.mark_changed(now);
+        assert!(session.tick(now + Duration::from_millis(200)));
+        session.select_match(0);
+        let revision = session.revision();
+        let matched = session.matches()[0].id;
+        let selection = |group, start, end| Action::Preview { revision, matched, group, start, end };
+        let full = selection(None, 1, 7);
+        let capture = selection(Some(1), 2, 6);
+        assert_eq!(payload(&session, 0, full).as_deref(), Some("é🦀"));
+        let text = payload(&session, 0, capture).unwrap();
+        assert_eq!(text, "🦀");
+        let clipboard = CountingClipboard::default();
+        assert!(execute(&clipboard, Some(&text), &|| false).is_err());
+        assert_eq!(clipboard.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(execute(&clipboard, Some(&text), &|| true).unwrap(), None);
+        assert_eq!(clipboard.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(clipboard.reads.load(Ordering::SeqCst), 0);
+        assert!(payload(&session, 1, capture).is_none());
+        for (start, end) in [(0, 0), (7, 1), (2, 7), (1, 4), (0, usize::MAX)] {
+            assert!(payload(&session, 0, selection(None, start, end)).is_none());
+        }
+        let epochs = Epochs::default();
+        assert!(std::sync::Arc::ptr_eq(&epochs.for_action(full), &epochs.selection));
+        assert!(std::sync::Arc::ptr_eq(&epochs.for_action(capture), &epochs.capture));
+        session.select_match(1);
+        assert!(payload(&session, 0, full).is_none());
+        session.select_match(0);
+        session.mark_changed(now);
+        assert!(payload(&session, 0, capture).is_none());
+        assert!(session.tick(now + Duration::from_millis(200)));
+        assert!(payload(&session, 0, full).is_none());
     }
 
     #[test]
