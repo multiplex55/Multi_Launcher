@@ -7944,3 +7944,21 @@ After `35eb5e6ee`, stable SHA-256 `CAD0C6833C82ED3AA9F574B5BD15F484FD02909310F9B
 In both, Enter on `rs Café+Tea` and click on `osrs Café+Tea` opened matching Edge results titles. Enter on `red Café+Tea` opened Reddit's verification challenge, which was closed without interaction. Click on `yt Café+Tea` opened youtube.com/results. Enter on `weather 10001` opened the Manhattan 10001 forecast title. This verifies launcher browser handoff. Browser page behavior is outside scope. All test tabs closed and both launchers exited. The disposable logs recorded five launches each and were removed and rechecked. [Paired visual evidence](evidence/visual/launcher/README.md#web-provider-browser-handoffs).
 
 With isolated TEMP and TMP, `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(web_association) | test(web_provider) | test(web_membership) | test(provider_association) | test(runescape) | test(youtube) | test(reddit) | test(weather)'` passed 14/14 with 2956 skipped in run `ef2c728e-c610-4f11-ae06-80e4f59dcaeb`, tests 1.163s.
+
+## G24 P0.10 MultiManager workspace authoring baseline
+
+At `7b5e7c350`, stable SHA-256 `CAD0C6833C82ED3AA9F574B5BD15F484FD02909310F9B79F7FE4AE3C8CC1A686`. Isolated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::multi_manager::) | test(multi_manager_workspace)'` passed 27/27 with 2943 skipped in run `490662f0-6464-4721-b8e9-d9e10893f710`, tests 2.164s.
+
+Matched dark 1518 × 969 profiles under `target/gpui-mm-7b5e7c350/{egui,gpui}` ran stock PID 16160 and GPUI PID 61356. MultiManager only, Paste Sequence Next and Cancel unset, runtime disabled, and auto-save, save on exit and reconnect off. Each used an absolute disposable work.json with two empty workspaces Alpha Empty and Beta Empty, SHA-256 `44190708CE7A9D676FF071E3687B8A0EFF56DF91E100917BD0C77D82E6004033`, and empty bind.json.
+
+Both clicked the `mm` result, added and expanded New Workspace, renamed it Parity Added, applied Rotate and moved it up. Stock needed scrolling to reach the controls and kept the row expanded. GPUI folded all rows and needed a reopen. Delete Cancel preserved the draft. Save wrote Alpha, rotating Parity Added and Beta. The files were byte-identical after normalizing only the generated ID, and bindings stayed unchanged. Confirming Delete removed only the draft middle row. Reload Confirm restored the saved middle row. Stock kept its disclosure and GPUI collapsed its rows on replacement. Stock logged Saved and Reloaded MultiManager workspaces. GPUI logged only Saved.
+
+Both launchers exited and the disposable logs were removed and rechecked. The corrected replay follows. [Visual baseline](evidence/visual/multi-manager/README.md#workspace-authoring-baseline).
+
+### Corrected workspace disclosure and Reload
+
+The same focused command passed 29/29 with 2943 skipped in run `f1123fdc-f18b-41a9-a69b-2bb621d6f1e1`, tests 2.167s. The stable fast-dev build took 4m 01s with 29 warnings, SHA-256 `49CDB13D6CA13FD6AC271E5B3E6E5DC191824FBFD3DBFC0C7C421FEB378AED9D`. Independent review cleared the change.
+
+GPUI PID 58828 under `target/gpui-mm-order-7b5e7c350/gpui` used the same seeds. Up, Down and Up kept the edited row open and its neighbors closed. Delete Cancel preserved the draft. Save matched stock after normalizing the generated ID. GPUI saved SHA-256 `9E09900E47A7440FF3F79D725ECDA27A13F5CBA872BF09D82FC2871949D65756`. Expanding and deleting Alpha in the draft kept Parity Added open and Beta collapsed.
+
+Temporary malformed work.json containing `[{` produced a parse EOF on Reload Confirm. The draft stayed intact and no success feedback appeared. Restoring the exact bytes and confirming Reload succeeded. Deleting the middle row and confirming Reload again restored the saved order. One Saved and two Reloaded notifications appeared and bindings stayed unchanged. GPUI still resets expansion on full reload, while stock retains it. The owned launcher exited and disposable logs and witness were removed and checked. [Corrected captures](evidence/visual/multi-manager/README.md#workspace-authoring-baseline).

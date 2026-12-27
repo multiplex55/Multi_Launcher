@@ -25,3 +25,7 @@ Windows replay verified saved chord Home and Target movement, disabled runtime, 
 The independent attached Settings form supports checked source paths, startup Reconnect, capture exclusion, Enabled, the hotkey poll interval, Auto-save, and Save on launcher exit. Its collapsible title bar retains unsaved fields. Live Windows replay verified the Auto-save settings round trip, conflict-safe workspace and Reconnect binding writes, and persistence on both ordinary exit and confirmed restart into egui. Other settings remain open. [Settings and persistence replay](../evidence/visual/multi-manager/README.md#attached-settings-collapse)
 
 Virtual Desktop bindings use retained draft ownership and checked persistence. [Verification](../VALIDATION_LOG.md#regex-oversized-drafts-and-workspace-bindings)
+
+## Workspace authoring baseline
+
+Paired Windows replay verified Add, Rename, Rotate, Move up, Delete Cancel, Save and Reload against disposable workspace files. Saved contents matched after normalizing the generated ID. Corrected GPUI retained disclosure on reorder and delete, preserved the draft and showed an error after failed Reload, and reported success after restoring the saved file. Full Reload still collapses GPUI rows while stock retains disclosure. [Evidence](../VALIDATION_LOG.md#g24-p010-multimanager-workspace-authoring-baseline)

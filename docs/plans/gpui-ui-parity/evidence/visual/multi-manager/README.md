@@ -316,3 +316,14 @@ A configured planner defined the checked completion handoff, a configured implem
 - Disabled. Both modes saved and showed the saved state with no success toast. All four workspace files were byte-identical, and all four HWND binding files preserved the fixture bytes. [egui](egui/dec05-workspace-toast-disabled.jpg) · [GPUI](gpui/dec05-workspace-toast-disabled.jpg)
 
 The shared GPUI toast still differs from stock in screen offset, width and progress decoration. Stock also records the success in the notification inbox. The GPUI root has no inbox service or view wiring, so inbox publication remains open under shared notification parity.
+
+## Workspace authoring baseline
+
+The baseline compares stock expanded disclosure after Move up with GPUI folded rows, and shows the stock Reload review. [Replay](../../../VALIDATION_LOG.md#g24-p010-multimanager-workspace-authoring-baseline)
+
+- [Stock Move up](egui/workspace-move-up.jpg)
+- [GPUI before disclosure correction](gpui/workspace-move-up-before.jpg)
+- [Stock Reload review](egui/workspace-reload-review.jpg)
+- [Corrected GPUI Move up](gpui/workspace-move-up.jpg)
+- [GPUI Reload review](gpui/workspace-reload-review.jpg)
+- [GPUI Reload feedback](gpui/workspace-reload-feedback.jpg)

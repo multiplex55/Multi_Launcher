@@ -65,6 +65,13 @@ enum WorkspaceLoad {
     Reload,
 }
 
+impl WorkspaceLoad {
+    fn success_notice(self, current: bool, loaded: bool, bindings_loaded: bool, restore_ok: bool) -> Option<&'static str> {
+        (matches!(self, Self::Reload) && current && loaded && bindings_loaded && restore_ok)
+            .then_some("Reloaded MultiManager workspaces")
+    }
+}
+
 enum ReloadOrigin {
     Search,
     Toolbar,
@@ -257,6 +264,24 @@ fn row_current(
     current: u64,
 ) -> bool {
     issued == current && rows.get(index) == Some(expected)
+}
+
+// Overrides are exceptions to Expand All, so only their indices move.
+fn swap_disclosures(overrides: &mut HashSet<usize>, from: usize, to: usize) {
+    let moved = overrides.remove(&from);
+    if overrides.remove(&to) {
+        overrides.insert(from);
+    }
+    if moved {
+        overrides.insert(to);
+    }
+}
+
+fn remove_disclosure(overrides: &mut HashSet<usize>, deleted: usize) {
+    *overrides = overrides.iter().copied()
+        .filter(|&index| index != deleted)
+        .map(|index| if index > deleted { index - 1 } else { index })
+        .collect();
 }
 
 fn attempt_current(
@@ -1879,6 +1904,7 @@ impl MultiManagerView {
                         match reason {
                             WorkspaceLoad::Open => view.adopt_auto_reconnect(cx),
                             WorkspaceLoad::Reload => {
+                                let restore_requested = restored.is_some();
                                 let restored = match restored {
                                     Some(Ok(plan)) if view.binding_source.as_ref()
                                         .is_some_and(|source| plan.matches_binding_source(source)) =>
@@ -1897,6 +1923,14 @@ impl MultiManagerView {
                                     }
                                     None => None,
                                 };
+                                if let Some(message) = reason.success_notice(
+                                    view.current(window, cx), loaded, view.binding_source.is_some(),
+                                    !restore_requested || restored.is_some(),
+                                ) {
+                                    let _ = view.root.update(cx, |root, cx| {
+                                        root.multi_manager_workspace_notification(message, window, cx);
+                                    });
+                                }
                                 if view.root.upgrade().is_some_and(|root| {
                                     root.read(cx).search_catalog.multi_manager_settings.auto_reconnect_on_load
                                 }) {
@@ -2324,7 +2358,7 @@ impl MultiManagerView {
             {
                 let _ = notification_window.update(cx, |_, window, app| {
                     let _ = root.update(app, |root, cx| {
-                        root.multi_manager_save_notification(window, cx);
+                        root.multi_manager_workspace_notification("Saved MultiManager workspaces", window, cx);
                     });
                 });
             }
@@ -2558,14 +2592,14 @@ impl MultiManagerView {
             RowAction::Up if index > 0 => {
                 self.overlays.clear();
                 self.workspace_draft.rows_mut().swap(index, index - 1);
+                swap_disclosures(&mut self.expansion_overrides, index, index - 1);
                 self.workspace_edited(cx);
-                self.expansion_overrides.clear();
             }
             RowAction::Down if index + 1 < self.workspace_draft.rows().len() => {
                 self.overlays.clear();
                 self.workspace_draft.rows_mut().swap(index, index + 1);
+                swap_disclosures(&mut self.expansion_overrides, index, index + 1);
                 self.workspace_edited(cx);
-                self.expansion_overrides.clear();
             }
             RowAction::Delete => {
                 self.review_epoch = self.review_epoch.wrapping_add(1);
@@ -2725,7 +2759,7 @@ impl MultiManagerView {
                 if row_current(&self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
             {
                 self.workspace_draft.rows_mut().remove(*index);
-                self.expansion_overrides.clear();
+                remove_disclosure(&mut self.expansion_overrides, *index);
             }
             Review::DeleteMember { index, member, expected, revision }
                 if row_current(&self.workspace_draft.rows(), *index, expected, *revision, self.workspace_draft.revision()) =>
@@ -4667,6 +4701,39 @@ mod tests {
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
     use std::sync::Arc;
+    #[test]
+    fn workspace_reload_notice_requires_current_complete_explicit_load() {
+        use super::WorkspaceLoad::{Open, Reload};
+        assert_eq!(Reload.success_notice(true, true, true, true), Some("Reloaded MultiManager workspaces"));
+        assert_eq!(Open.success_notice(true, true, true, true), None);
+        assert_eq!(Reload.success_notice(false, true, true, true), None);
+        assert_eq!(Reload.success_notice(true, false, true, true), None);
+        assert_eq!(Reload.success_notice(true, true, false, true), None);
+        assert_eq!(Reload.success_notice(true, true, true, false), None);
+    }
+
+    #[test]
+    fn workspace_disclosure_follows_moves_and_deletions_under_both_defaults() {
+        for all_expanded in [false, true] {
+            let mut overrides = HashSet::from([0, 2, 4]);
+            let expanded = |set: &HashSet<usize>, index: usize| all_expanded != set.contains(&index);
+            super::swap_disclosures(&mut overrides, 2, 1);
+            assert_eq!(overrides, HashSet::from([0, 1, 4]));
+            assert_eq!(expanded(&overrides, 1), !all_expanded);
+            assert_eq!(expanded(&overrides, 2), all_expanded);
+            super::swap_disclosures(&mut overrides, 0, 1);
+            assert_eq!(overrides, HashSet::from([0, 1, 4]));
+            super::swap_disclosures(&mut overrides, 1, 2);
+            assert_eq!(overrides, HashSet::from([0, 2, 4]));
+            super::remove_disclosure(&mut overrides, 2);
+            assert_eq!(overrides, HashSet::from([0, 3]));
+            super::remove_disclosure(&mut overrides, 1);
+            assert_eq!(overrides, HashSet::from([0, 2]));
+            assert_eq!(expanded(&overrides, 2), !all_expanded);
+            assert_eq!(expanded(&overrides, 3), all_expanded);
+        }
+    }
+
     #[test]
     fn stock_bare_provider_rejects_forged_disabled_and_typed_actions() {
         let stock = multi_launcher::plugins::multi_manager::MultiManagerPlugin.search("mm");

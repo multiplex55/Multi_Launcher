@@ -3540,9 +3540,9 @@ fn virtual_desktop_mutation_settlement(
 
 struct ExternalNotification;
 struct NoteRemovalNotification;
-struct MultiManagerSaveNotification;
+struct MultiManagerWorkspaceNotification;
 
-static NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MULTI_MANAGER_WORKSPACE_NOTIFICATION_ID: AtomicU64 = AtomicU64::new(1);
 
 impl RootWindow {
     #[cfg(windows)]
@@ -7474,8 +7474,9 @@ impl RootWindow {
         );
     }
 
-    pub(super) fn multi_manager_save_notification(
+    pub(super) fn multi_manager_workspace_notification(
         &self,
+        message: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7483,10 +7484,9 @@ impl RootWindow {
             return;
         }
 
-        let message = "Saved MultiManager workspaces";
         multi_launcher::toast_log::append_toast_log(message);
-        let ticket = NEXT_MULTI_MANAGER_SAVE_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
-        self.present_notification::<MultiManagerSaveNotification>(
+        let ticket = NEXT_MULTI_MANAGER_WORKSPACE_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+        self.present_notification::<MultiManagerWorkspaceNotification>(
             ticket,
             0,
             message.to_owned(),
