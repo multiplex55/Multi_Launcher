@@ -25,4 +25,8 @@ The shared Crop canvas now measures and retains its initial fit. Paired Windows 
 
 ## Zoom, pan bounds and exact output
 
-Windows replay verified line-wheel zoom near the cursor, Reset, separate metadata scrolling and crop selection retained through compact resize. The saved image matched the exact selected source pixels. Held middle drag, positive screenshot-source replay and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g18-p114-image-crop-zoom-and-pan-bounds)
+Windows replay verified line-wheel zoom near the cursor, Reset, separate metadata scrolling and crop selection retained through compact resize. The saved image matched the exact selected source pixels. Held middle drag and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g18-p114-image-crop-zoom-and-pan-bounds)
+
+## Screenshot-source replay
+
+Both frontends cropped a disposable launcher header and exported a 168 × 70 image. GPUI also replaced a file-backed crop with a capture from the owned grid and saved to a separate output. Both source grids remained unchanged. Rendering, Search access while file Crop is open, and launcher Escape behavior differed or remain unverified for physical input. [Evidence](../VALIDATION_LOG.md#g18-p114-image-crop-screenshot-source-replay)

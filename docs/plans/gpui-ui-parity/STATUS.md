@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `51675010b`. G18/P1.15 shared Screen and Trail hue passed 34/34 corrected focused tests. Paired Windows verified gray hue transfer and identical RGB after increasing saturation. Cancel and Discard preserved the saved gray arrays. Next G18/P1.14 Crop synthetic source native check. [Evidence](VALIDATION_LOG.md#g18-p115-screen-and-gesture-trail-shared-hue)
+Branch `feat/gpui-ui-parity` after `ccf44cf28`. G18/P1.14 paired Windows verified Crop Image screenshot-source delivery and Save As using only disposable launcher regions. Active file Crop Search behavior, physical Escape and middle pan remain open. Next G18/P1.13 Screenshot of an owned disposable active window with Editor enabled, if the capture can stay isolated. [Evidence](VALIDATION_LOG.md#g18-p114-image-crop-screenshot-source-replay)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -28,3 +28,7 @@ Both modes used the same linked SHA-256 `8F7AF0A78AA8579EC077A90AE6FBEF71A7D2417
 
 - Stock [Initial fit](egui/p114-fit-egui-initial.jpg) · [Reset](egui/p114-fit-egui-reset.jpg) · [Compact fit](egui/p114-fit-egui-compact.jpg)
 - GPUI [Initial fit](gpui/p114-fit-gpui-initial.jpg) · [Retained scale](gpui/p114-fit-gpui-retained.jpg) · [Reset](gpui/p114-fit-gpui-reset.jpg) · [Compact fit](gpui/p114-fit-gpui-compact.jpg)
+
+## Screenshot and Clip exports
+
+Both frontends captured the same 168 × 70 launcher region. Compare the [stock header](egui/p114-header.png) and [GPUI header](gpui/p114-header.png). GPUI also replaced an open file selection with a [rectangle from the displayed grid](gpui/p114-grid.png). The exported images include the controller pointer. [Replay and hashes](../../../VALIDATION_LOG.md#g18-p114-image-crop-screenshot-source-replay)
