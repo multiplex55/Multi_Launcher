@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `88d245f9a`. G12 Markdown Studio dirty export passed 28/28 focused tests. Paired Windows verified exact Markdown and Static HTML output, canceled-picker feedback, occupied and active-target refusal, and preserved Undo. Next G05/P0.06 paired Omni mixed categories. [Evidence](VALIDATION_LOG.md#g12-markdown-studio-dirty-export)
+Branch `feat/gpui-ui-parity` after `3a6bfef7d`. G05/P0.06 Omni Search passed 37/37 focused tests and paired mixed-category Windows replay. Category settings, exact Note, Todo, Folder and Calendar routes and scoped visual evidence support Stage 3. Refresh timing and immediate checked-row order differ. Next P0.17 active timer controls. [Evidence](VALIDATION_LOG.md#g05-p006-omni-mixed-categories)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Markdown Studio replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Omni replay windows closed and disposable toast logs were removed and rechecked. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

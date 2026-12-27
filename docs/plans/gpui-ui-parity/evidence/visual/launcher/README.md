@@ -31,3 +31,13 @@ Paired captures show the MultiManager catalog, usage examples and shared Help fi
 | MultiManager | [Catalog](egui/help-mm.jpg) | [Catalog](gpui/help-mm.jpg) |
 | Examples | [Examples](egui/help-mm-examples.jpg) | [Examples](gpui/help-mm-examples.jpg) |
 | Shared filtering | [Help](egui/help-shared.jpg) | [Help](gpui/help-shared.jpg) |
+
+## Omni mixed categories
+
+Paired dark Windows captures show the same initial Calendar, Folder, Note and Todo order, included-category Settings and the exact Note. Stock uses general Save and GPUI saves the Omni section. [Replay](../../../VALIDATION_LOG.md#g05-p006-omni-mixed-categories)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| Mixed results | [Results](egui/omni-mixed.jpg) | [Results](gpui/omni-mixed.jpg) |
+| Included categories | [Settings](egui/omni-settings.jpg) | [Settings](gpui/omni-settings.jpg) |
+| Exact Note | [Note](egui/omni-note.jpg) | [Note](gpui/omni-note.jpg) |
