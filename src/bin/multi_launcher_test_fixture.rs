@@ -1,7 +1,7 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
+const USAGE: &str = "multi_launcher_test_fixture [--cwd-witness] [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -17,10 +17,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut windows = Vec::new();
+    let mut cwd_witness = false;
     let mut input_witness = false;
     let mut editable_witness = false;
     let mut editable_key_witness = false;
     while let Some(flag) = args.next() {
+        if flag == "--cwd-witness" {
+            ensure!(!cwd_witness, "Specify --cwd-witness only once");
+            cwd_witness = true;
+            continue;
+        }
         if flag == "--input-witness" {
             ensure!(!input_witness, "Specify --input-witness only once");
             input_witness = true;
@@ -65,6 +71,14 @@ fn main() -> anyhow::Result<()> {
         });
     }
     ensure!(!windows.is_empty(), "{USAGE}");
+    if cwd_witness {
+        let cwd = std::env::current_dir().context("Read fixture working directory")?;
+        let path = cwd.to_str().context("Fixture path is not Unicode")?;
+        for window in &mut windows {
+            window.title.push_str(" | ");
+            window.title.push_str(path);
+        }
+    }
     if input_witness || editable_witness || editable_key_witness {
         for window in &mut windows {
             window.input_witness = true;

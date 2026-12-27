@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `d310ad353`. G13/P0.16 Temporary Files passed both 23/23 focused runs. Paired Windows verified numbered creation, exact VS Code delivery, list, alias collision and retry, and exact removal. The provider has Stage 3 evidence. Next P0.01/G05 direct saved executable History with Args and working directory, then stale replay. [Evidence](VALIDATION_LOG.md#g13-p016-temporary-files-catalog-and-alias)
+Branch `feat/gpui-ui-parity` after `7a47c3c2b`. G05/P0.01 direct executable History passed 12/12 focused tests. Paired Windows verified exact Args and working directory. GPUI intentionally refused stale History while stock replayed. History provider has Stage 3 evidence. Next G05 Help paired navigation. [Evidence](VALIDATION_LOG.md#g05-p001-direct-history-executable-replay)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Temporary Files replay tabs and windows closed and both disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned History replay windows closed and disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 
