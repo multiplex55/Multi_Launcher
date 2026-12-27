@@ -101,3 +101,7 @@ The [containing directory receipt](../VALIDATION_LOG.md#p104-file-search-open-co
 The exact menu, row, page, mount and returned focus guard the single worker and final association effect. Missing or invalid parents produce scoped feedback. Native paired Explorer verification remains pending.
 
 Ripgrep recovery supports checked one-time Locate or Dismiss without interrupting the current search. [Verification](../VALIDATION_LOG.md#search-recovery-and-activity-navigation)
+
+## Nested, Show All and context delivery
+
+Corrected GPUI native replay verified first right press and nested filename and content scopes. Show All retained the selected file only and exposed every match. The configured editor received the exact file and line and column, and Explorer opened the expected corpus. Both frontends passed the terminal directory argument to the owned fixture for file and folder rows. Working directory, Content Calculate hash and Inspect file users, and visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-nested-and-show-all-windows-baseline)

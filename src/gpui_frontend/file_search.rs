@@ -309,7 +309,8 @@ fn match_excerpt(found: &ContentMatch) -> String {
 
 fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(PathIdentity, usize, usize, usize), usize>, mut file: ContentFileResult) -> result_sort::ContentGroup {
     let identity = PathIdentity::from_path(&file.path);
-    let heading = format!("{} — {} · {} matches{}", file.file_name, file.path.display(), file.total_matches,
+    let heading = format!("{} — {} · {} {}{}", file.file_name, file.path.display(), file.total_matches,
+        if file.total_matches == 1 { "match" } else { "matches" },
         if file.truncated { " (per-file limit reached)" } else { "" });
     let group_start = rows.len();
     let matches = std::mem::take(&mut file.matches);
@@ -4195,6 +4196,12 @@ mod typed_tests {
             assert!(matches!(&row.key, FileSearchResultKey::Content { occurrence, .. } if *occurrence == index));
         }
         assert_eq!(rows.iter().map(|row| row.group_start).collect::<Vec<_>>(), [0, 0, 2, 2]);
+        assert!(rows[0].heading.ends_with(" · 2 matches"));
+        let single = ContentFileResult { path: PathBuf::from("folder/one.txt"), file_name: "one.txt".into(),
+            modified: None, filename_relevance: None, arrival_index: 1, total_matches: 1,
+            matches: vec![found], truncated: false };
+        append_content_rows(&mut rows, &mut occurrences, single);
+        assert!(rows[4].heading.ends_with(" · 1 match"));
     }
 
     #[test]

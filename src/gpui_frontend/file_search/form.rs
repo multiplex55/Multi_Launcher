@@ -217,6 +217,18 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.form_host_current(mount, window, cx) && self.root.upgrade().is_some_and(|root| {
+            root.read(cx)
+                .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        })
+    }
+
+    pub(super) fn form_host_current(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !mount.is_current()
             || !mount.matches(&self.mount_receipt)
             || self.rehosting
@@ -232,10 +244,7 @@ impl FileSearchView {
         {
             return false;
         }
-        self.root.upgrade().is_some_and(|root| {
-            root.read(cx)
-                .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-        })
+        true
     }
 
     fn choose_directory_root(

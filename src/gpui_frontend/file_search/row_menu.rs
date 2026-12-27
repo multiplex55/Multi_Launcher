@@ -1,5 +1,12 @@
 use super::*;
 
+// Selection may change between paint and a right press. The displayed row
+// itself must still be the same occurrence, including its literal path.
+fn same_rendered_row(mut rendered: SelectionReceipt, live: &SelectionReceipt) -> bool {
+    rendered.selection_revision = live.selection_revision;
+    rendered == *live && rendered.path.as_os_str() == live.path.as_os_str()
+}
+
 #[derive(Clone)]
 pub(super) struct RowMenuReceipt {
     serial: u64,
@@ -345,7 +352,9 @@ impl FileSearchView {
     ) -> AnyElement {
         let mount = self.mount_receipt.clone();
         let projection = self.page_revision();
-        let search = self.active;
+        let Some(rendered) = self.raw_row_receipt(cx.entity_id(), index) else {
+            return button.into_any_element();
+        };
         div()
             .flex_shrink_0()
             .when_some(table_width, |row, width| row.w(px(width)).min_w_full())
@@ -353,25 +362,41 @@ impl FileSearchView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                    if view.active != search
+                    if view.active != Some(rendered.search)
                         || view.page_revision() != projection
                         || !view.visible_rows().contains(&position)
                         || !view
                             .refinement
                             .rendered_index_matches(projection.1, position, index)
-                        || !view.form_gesture_current(&mount, window, cx)
-                        || !view.raise_attached_row_menu(window, cx)
+                        || !view.form_host_current(&mount, window, cx)
+                        || window.has_active_prompt()
+                        || view.row_menu.is_open()
+                        || view.root.upgrade().is_none_or(|root| {
+                            let contexts = window.context_stack();
+                            root.read(cx).root_menu_or_dialog_open(&contexts)
+                                || context_stack_has_primary(&contexts, "PopupMenu")
+                        })
                     {
                         return;
                     }
-                    view.select_row(index, cx);
-                    let Some(row) = view.selected_receipt(cx.entity_id()) else {
+                    // A right press does not give a GPUI button default focus.
+                    // Acquire the exact mounted row before checking focus ownership,
+                    // without changing selection on a rejected gesture.
+                    let Some(row) = view.raw_row_receipt(cx.entity_id(), index) else {
                         return;
                     };
+                    if !same_rendered_row(rendered.clone(), &row) || !view.raise_attached_row_menu(window, cx) {
+                        return;
+                    }
                     let Some(row_focus) = view.row_focus(&row) else {
                         return;
                     };
                     row_focus.focus(window, cx);
+                    if !row_focus.is_focused(window) || !view.form_gesture_current(&mount, window, cx) {
+                        return;
+                    }
+                    view.select_row(index, cx);
+                    let Some(row) = view.selected_receipt(cx.entity_id()) else { return; };
                     view.open_row_menu(row, row_focus, event.position, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
@@ -844,6 +869,10 @@ mod tests {
         assert!(!request.menu.is_current(9, &mount, (3, 2, 0), Some(&row)));
         assert!(!request.menu.is_current(8, &mount, (3, 3, 0), Some(&row)));
         let reselected = SelectionReceipt { selection_revision: 5, ..row.clone() };
+        assert!(super::same_rendered_row(row.clone(), &reselected));
+        assert!(!super::same_rendered_row(row.clone(), &SelectionReceipt { index: 1, ..reselected.clone() }));
+        assert!(!super::same_rendered_row(row.clone(), &SelectionReceipt { path: file.clone(), ..reselected.clone() }));
+        assert!(!super::same_rendered_row(row.clone(), &SelectionReceipt { search: SearchId(8), ..reselected.clone() }));
         assert!(!request.menu.is_current(8, &mount, (3, 2, 0), Some(&reselected)));
         let content = SelectionReceipt {
             path: file.clone(),
