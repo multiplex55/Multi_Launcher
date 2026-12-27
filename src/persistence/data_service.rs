@@ -54,6 +54,32 @@ pub struct StoreHealthReport {
     pub health: StoreHealth,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreOpenTarget {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+/// Derive inspectable paths from the last health scan without probing the filesystem.
+pub fn store_open_targets(report: &StoreHealthReport) -> Vec<StoreOpenTarget> {
+    let mut targets = Vec::new();
+    let exists = !matches!(report.health, StoreHealth::Missing);
+    match report.kind {
+        StoreKind::File if exists => targets.push(StoreOpenTarget::File(report.path.clone())),
+        StoreKind::Directory if exists => {
+            targets.push(StoreOpenTarget::Folder(report.path.clone()));
+            return targets;
+        }
+        _ => {}
+    }
+    if report.parent_exists
+        && let Some(parent) = report.path.parent()
+    {
+        targets.push(StoreOpenTarget::Folder(parent.to_path_buf()));
+    }
+    targets
+}
+
 #[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,

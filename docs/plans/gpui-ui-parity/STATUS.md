@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `5a893302f`. G14/P1.12 Regex Tester passed 22/22 before the canvas inset correction. Windows verified Unicode highlights, distant match reveal, empty match markers, caret preservation and Dock/Pop Out. UI Automation focus readback and full Jump and visual acceptance remain open. Next G06 Storage Health per-store Open. [Evidence](VALIDATION_LOG.md#g14-p112-regex-tester-highlights-and-match-reveal)
+Branch `feat/gpui-ui-parity` after `e08469823`. G06 Storage Health passed 25/25 focused tests, including the final G14 highlights rerun. Paired Windows verified exact per-store file and folder paths. Next verify Copy diagnostics. [Evidence](VALIDATION_LOG.md#g06-storage-health-per-store-open)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Regex Tester replay windows closed and no development logs remained. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Storage Health replay tabs and windows closed, with no logs or pending recovery. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

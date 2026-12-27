@@ -7,7 +7,8 @@ use crate::persistence::{
     BackupPolicy, DataRequestId, DataService, DataServiceActivity, DataServiceFailure,
     DataServiceRequest, DataServiceResult, PersistentStoreId, RecoveryReviewSource,
     SafeStartupDiagnostic, SnapshotRecord, SnapshotStatus, StagedRecoveryAction, StoreHealth,
-    StoreHealthReport, StoreKind, StoreOwnership, diagnostics_header, startup_notice,
+    StoreHealthReport, StoreOpenTarget, StoreOwnership, diagnostics_header, startup_notice,
+    store_open_targets,
 };
 use crate::platform::app_data::AppDataRoot;
 use crate::settings::Settings;
@@ -1001,12 +1002,6 @@ impl DataRecoveryDialog {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum StoreOpenTarget {
-    File(PathBuf),
-    Folder(PathBuf),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListRequestPlan {
     AlreadyRunning,
@@ -1030,25 +1025,6 @@ fn snapshot_list_plan(activity: DataServiceActivity) -> ListRequestPlan {
     } else {
         ListRequestPlan::Submit
     }
-}
-
-fn store_open_targets(report: &StoreHealthReport) -> Vec<StoreOpenTarget> {
-    let mut targets = Vec::new();
-    let exists = !matches!(report.health, StoreHealth::Missing);
-    match report.kind {
-        StoreKind::File if exists => targets.push(StoreOpenTarget::File(report.path.clone())),
-        StoreKind::Directory if exists => {
-            targets.push(StoreOpenTarget::Folder(report.path.clone()));
-            return targets;
-        }
-        _ => {}
-    }
-    if report.parent_exists
-        && let Some(parent) = report.path.parent()
-    {
-        targets.push(StoreOpenTarget::Folder(parent.to_path_buf()));
-    }
-    targets
 }
 
 fn health_label(health: &StoreHealth) -> String {
@@ -1079,8 +1055,8 @@ fn failure_message(request: &DataServiceRequest, failure: DataServiceFailure) ->
 mod tests {
     use super::*;
     use crate::persistence::{
-        RecoveryGroupId, RecoveryTarget, SnapshotEntry, SnapshotManifest, recovery_target_for_row,
-        recovery_target_label, restore_enabled,
+        RecoveryGroupId, RecoveryTarget, SnapshotEntry, SnapshotManifest, StoreKind,
+        recovery_target_for_row, recovery_target_label, restore_enabled,
     };
 
     fn record(id: &str, store: PersistentStoreId) -> SnapshotRecord {

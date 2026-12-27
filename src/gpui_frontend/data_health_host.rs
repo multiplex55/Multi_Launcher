@@ -9,7 +9,7 @@ use multi_launcher::{
     persistence::{
         DataRequestId, DataService, DataServiceCompletion, DataServiceFailure, DataServiceRequest,
         DataServiceResult, RecoveryCleanupError, SafeStartupDiagnostic, SnapshotRecord,
-        StoreHealthReport,
+        PersistentStoreId, StoreHealthReport, StoreOpenTarget, store_open_targets,
     },
     plugin::Plugin,
     plugins::data::DataPlugin,
@@ -145,6 +145,21 @@ fn open_data_folder_with(
     anyhow::ensure!(current(), "Data Folder request is no longer current");
     anyhow::ensure!(path.is_dir(), "The application data folder is unavailable");
     launch(path, &mut || current() && path.is_dir() && claim())
+}
+
+fn open_dialog_target_with(
+    target: &StoreOpenTarget,
+    current: &dyn Fn() -> bool,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&std::path::Path, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match target {
+        StoreOpenTarget::Folder(path) => open_data_folder_with(path, current, claim, launch),
+        StoreOpenTarget::File(path) => {
+            anyhow::ensure!(current() && path.is_file(), "Store file is unavailable");
+            launch(path, &mut || current() && path.is_file() && claim())
+        }
+    }
 }
 
 fn folder_focus_current(active: bool, focus_current: bool, entered: bool, succeeded: bool, foreground_departed: bool) -> bool {
@@ -291,7 +306,7 @@ impl Host {
 
     pub(super) fn retire(&mut self) {
         if let Some(view) = self.view.as_mut() {
-            view.report.folder = None;
+            view.report.pending_open = None;
         }
         self.owner.retire();
         self.cancel_stage();
@@ -331,18 +346,19 @@ enum ReportAction {
     Refresh,
     CreateBackup,
     OpenFolder,
+    OpenStore(DataRequestId, PersistentStoreId, StoreOpenTarget),
     RefreshSnapshots,
     SelectSnapshot(DataRequestId, String),
 }
 
 // The attached dialog owns its effect independently of Search generations.
-// Leaving Diagnostics or retiring the mount drops this authority immediately.
+// Leaving the section or retiring the mount drops this authority immediately.
 #[derive(Default)]
-struct DialogFolder {
+struct DialogOpen {
     gate: Arc<external_launch::EffectGate>,
 }
 
-impl Drop for DialogFolder {
+impl Drop for DialogOpen {
     fn drop(&mut self) {
         self.gate.revoke_pending();
     }
@@ -382,8 +398,8 @@ struct Report {
     snapshots: Snapshots,
     backup: Scan,
     backup_summary: Option<String>,
-    folder: Option<DialogFolder>,
-    folder_failed: bool,
+    pending_open: Option<DialogOpen>,
+    open_failed: bool,
 }
 
 impl Report {
@@ -411,9 +427,9 @@ impl Report {
     }
 
     fn select_section(&mut self, section: Section) {
-        if section != Section::Diagnostics {
-            self.folder = None;
-            self.folder_failed = false;
+        if section != self.section {
+            self.pending_open = None;
+            self.open_failed = false;
         }
         self.section = section;
     }
@@ -422,8 +438,45 @@ impl Report {
         if self.section != Section::Diagnostics {
             return None;
         }
-        self.folder_failed = false;
-        Some(self.folder.insert(DialogFolder::default()).gate.clone())
+        Some(self.begin_open())
+    }
+
+    fn begin_open(&mut self) -> Arc<external_launch::EffectGate> {
+        self.open_failed = false;
+        self.pending_open.insert(DialogOpen::default()).gate.clone()
+    }
+
+    fn begin_store_open(
+        &mut self,
+        request: DataRequestId,
+        id: PersistentStoreId,
+        target: &StoreOpenTarget,
+    ) -> Option<Arc<external_launch::EffectGate>> {
+        if self.section != Section::Health || self.health_published != Some(request)
+            || self.scan.busy() || self.error.is_some()
+        {
+            return None;
+        }
+        let mut rows = self.rows.iter().filter(|row| row.id == id);
+        let row = rows.next()?;
+        if rows.next().is_some() || !store_open_targets(row).iter().any(|candidate| {
+            match (candidate, target) {
+                (StoreOpenTarget::File(a), StoreOpenTarget::File(b))
+                | (StoreOpenTarget::Folder(a), StoreOpenTarget::Folder(b)) =>
+                    a.as_os_str() == b.as_os_str(),
+                _ => false,
+            }
+        }) {
+            return None;
+        }
+        Some(self.begin_open())
+    }
+
+    fn retire_store_open(&mut self) {
+        if self.section == Section::Health {
+            self.pending_open = None;
+            self.open_failed = false;
+        }
     }
 
     // Health and Diagnostics share a report. Backups and Recovery request a
@@ -440,6 +493,7 @@ impl Report {
                 }
             }
             ReportAction::Refresh if self.section == Section::Health && !self.busy() => {
+                self.retire_store_open();
                 self.error = None;
                 return self.scan.queue();
             }
@@ -517,6 +571,7 @@ impl Report {
                             summary.push_str(&format!(". {warning}"));
                         }
                         self.backup_summary = Some(summary);
+                        self.retire_store_open();
                         self.scan.queue();
                         self.snapshots.list.queue();
                     }
@@ -530,6 +585,7 @@ impl Report {
                 }
             }
             DataServiceRequest::ScanHealth if self.scan.settle(mount, id) => {
+                self.retire_store_open();
                 match completion.result {
                     Ok(DataServiceResult::Health(rows)) => {
                         self.rows = rows.into();
@@ -587,7 +643,7 @@ fn drain_service(mut service: DataService) -> CleanupJob {
 impl RootWindow {
     pub(super) fn revoke_data_folder(&mut self) {
         if let Some(view) = self.data_health.view.as_mut() {
-            view.report.folder = None;
+            view.report.pending_open = None;
         }
         if let Some(guard) = self.data_health.folder_guard.take() {
             guard.lease.store(false, Ordering::Release);
@@ -1027,16 +1083,29 @@ impl RootWindow {
         {
             return;
         }
-        if matches!(action, ReportAction::OpenFolder) {
-            self.open_diagnostics_folder(receipt, window, cx);
-        } else if view.report.apply(action) {
-            self.ensure_data_health_driver(cx);
+        match action {
+            ReportAction::OpenFolder => {
+                let Some(gate) = view.report.begin_folder() else { return; };
+                let target = StoreOpenTarget::Folder(self.app_data_root.path().to_owned());
+                self.open_dialog_target(receipt, target, gate, window, cx);
+            }
+            ReportAction::OpenStore(request, id, target) => {
+                let Some(gate) = view.report.begin_store_open(request, id, &target) else { return; };
+                self.open_dialog_target(receipt, target, gate, window, cx);
+            }
+            other => {
+                if view.report.apply(other) {
+                    self.ensure_data_health_driver(cx);
+                }
+            }
         }
         cx.notify();
     }
-    fn open_diagnostics_folder(
+    fn open_dialog_target(
         &mut self,
         receipt: &MountReceipt,
+        target: StoreOpenTarget,
+        gate: Arc<external_launch::EffectGate>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1044,7 +1113,6 @@ impl RootWindow {
         let Some(native) = self.native_window else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(view) = self.data_health.view.as_mut() else { return; };
-        let Some(gate) = view.report.begin_folder() else { return; };
         let guard = external_launch::OmniGuard {
             catalog: Arc::new(AtomicBool::new(true)),
             lease: Arc::new(AtomicBool::new(true)),
@@ -1055,7 +1123,7 @@ impl RootWindow {
             admission: self.restart_admission.clone(),
         };
         if !guard.current() || folder_visibility_pending(&guard.visibility) {
-            view.report.folder = None;
+            view.report.pending_open = None;
             return;
         }
         let blur_guard = guard.clone();
@@ -1070,15 +1138,14 @@ impl RootWindow {
                 activation_guard.effect_gate.revoke_pending();
             }
         });
-        let path = self.app_data_root.path().to_owned();
         let worker = guard.clone();
         let worker_mount = receipt.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || worker_mount.is_current()
                 && worker.current()
                 && !folder_visibility_pending(&worker.visibility);
-            open_data_folder_with(
-                &path,
+            open_dialog_target_with(
+                &target,
                 &current,
                 || worker.effect_gate.claim(&current),
                 |path, claim| multi_launcher::actions::exec::launch_association_if_current(path, claim),
@@ -1102,11 +1169,11 @@ impl RootWindow {
                         && focus.is_focused(window);
                     let Some(view) = root.data_health.view.as_mut() else { return; };
                     if view.mount.matches(&receipt)
-                        && view.report.folder.as_ref().is_some_and(|live| Arc::ptr_eq(&live.gate, &gate))
+                        && view.report.pending_open.as_ref().is_some_and(|live| Arc::ptr_eq(&live.gate, &gate))
                     {
-                        view.report.folder = None;
+                        view.report.pending_open = None;
                         if show_error {
-                            view.report.folder_failed = true;
+                            view.report.open_failed = true;
                             cx.notify();
                         }
                     }
@@ -1325,15 +1392,32 @@ pub(super) fn render_current_frame(
                 })),
         );
     }
+    let published = state.report.health_published;
+    let store_receipt = state.mount.clone();
+    let store_owner = cx.weak_entity();
     let content = match state.report.section {
         Section::Health => data_health_view::render_storage_health(
             &state.report.rows,
             state.report.busy(),
             state.report.error.as_deref(),
+            published.is_some() && !state.report.scan.busy() && state.report.error.is_none(),
+            state.report.open_failed,
             cx,
             cx.listener(move |root, _, window, cx| {
                 root.apply_data_report_action(&refresh_receipt, ReportAction::Refresh, window, cx);
             }),
+            move |id, target, window, app| {
+                if let Some(request) = published {
+                    let _ = store_owner.update(app, |root, cx| {
+                        root.apply_data_report_action(
+                            &store_receipt,
+                            ReportAction::OpenStore(request, id, target),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            },
         ),
         Section::Backups => {
             let current = state.report.snapshots.published;
@@ -1388,7 +1472,7 @@ pub(super) fn render_current_frame(
             state.report.scan.busy(),
             state.report.error.is_some(),
             cx,
-            state.report.folder_failed,
+            state.report.open_failed,
             cx.listener(move |root, _, window, cx| {
                 root.apply_data_report_action(&refresh_receipt, ReportAction::OpenFolder, window, cx);
             }),
@@ -1498,6 +1582,97 @@ mod tests {
         });
         assert!(!report.apply(ReportAction::CreateBackup));
         report.submit_next(|_| panic!("duplicate dialog backup"));
+    }
+
+    #[test]
+    fn data_health_store_open_requires_exact_report_row_and_target() {
+        use multi_launcher::persistence::{
+            BackupPolicy, PersistentStoreId, StoreCriticality, StoreHealth, StoreHealthReport,
+            StoreKind, StoreOpenTarget, StoreOwnership, StorePrivacy,
+        };
+        let id = PersistentStoreId::Settings;
+        let request = DataRequestId(21);
+        let row = StoreHealthReport {
+            id,
+            label: "Settings",
+            path: "profile/settings.json".into(),
+            kind: StoreKind::File,
+            parent_exists: true,
+            restore_eligible: false,
+            reset_eligible: false,
+            criticality: StoreCriticality::Critical,
+            ownership: StoreOwnership::External,
+            backup_policy: BackupPolicy::Include,
+            privacy: StorePrivacy::UserContent,
+            externally_configured: true,
+            health: StoreHealth::Healthy,
+        };
+        let file = StoreOpenTarget::File(row.path.clone());
+        let folder = StoreOpenTarget::Folder("profile".into());
+        let mut report = Report {
+            health_published: Some(request),
+            rows: vec![row.clone()].into(),
+            ..Report::default()
+        };
+        assert!(report.begin_store_open(DataRequestId(20), id, &file).is_none());
+        assert!(report.begin_store_open(request, PersistentStoreId::Actions, &file).is_none());
+        for wrong in [
+            StoreOpenTarget::Folder(row.path.clone()),
+            StoreOpenTarget::File("profile/./settings.json".into()),
+        ] {
+            assert!(report.begin_store_open(request, id, &wrong).is_none());
+        }
+        let first = report.begin_store_open(request, id, &file).unwrap();
+        let second = report.begin_store_open(request, id, &folder).unwrap();
+        assert!(!first.claim(|| true));
+        assert!(report.apply(ReportAction::Refresh));
+        assert!(!second.claim(|| true));
+        assert!(report.begin_store_open(request, id, &file).is_none());
+        let owner = MountOwner::default();
+        let next = DataRequestId(22);
+        report.submit_next(|_| Ok(next));
+        let missing = StoreHealthReport { health: StoreHealth::Missing, ..row };
+        assert!(report.accept(&owner.attach(), DataServiceCompletion {
+            request_id: next,
+            request: DataServiceRequest::ScanHealth,
+            result: Ok(DataServiceResult::Health(vec![missing])),
+        }));
+        assert!(report.begin_store_open(request, id, &folder).is_none());
+        assert!(report.begin_store_open(next, id, &file).is_none());
+        let parent = report.begin_store_open(next, id, &folder).unwrap();
+        report.apply(ReportAction::Select(Section::Diagnostics));
+        assert!(!parent.claim(|| true));
+        assert!(report.begin_store_open(next, id, &folder).is_none());
+    }
+
+    #[test]
+    fn data_health_store_open_rechecks_kind_and_authority_before_claim() {
+        use super::{StoreOpenTarget, open_dialog_target_with};
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fixture");
+        std::fs::write(&path, b"fixture").unwrap();
+        for wrong in [
+            StoreOpenTarget::File(temp.path().into()),
+            StoreOpenTarget::Folder(path.clone()),
+            StoreOpenTarget::File(temp.path().join("missing")),
+        ] {
+            assert!(open_dialog_target_with(&wrong, &|| true, || true, |_, _| panic!("wrong kind")).is_err());
+        }
+        let file = StoreOpenTarget::File(path.clone());
+        let live = Cell::new(true);
+        open_dialog_target_with(&file, &|| live.get(), || panic!("stale"), |_, claim| {
+            live.set(false);
+            assert!(!claim());
+            Ok(())
+        }).unwrap();
+        open_dialog_target_with(&file, &|| true, || panic!("replaced"), |resolved, claim| {
+            assert_eq!(resolved, path);
+            std::fs::remove_file(resolved)?;
+            std::fs::create_dir(resolved)?;
+            assert!(!claim());
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

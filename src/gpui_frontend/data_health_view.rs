@@ -8,7 +8,7 @@ use super::*;
 use multi_launcher::gui::theme::SemanticPalette;
 use multi_launcher::persistence::{
     PersistentStoreId, SafeStartupDiagnostic, StoreHealth, StoreHealthReport, StoreOwnership,
-    diagnostics_header,
+    StoreOpenTarget, diagnostics_header, store_open_targets,
 };
 
 use multi_launcher::platform::app_data::AppDataRoot;
@@ -20,11 +20,11 @@ const ERROR_ID: &str = "data-health-error";
 const TABLE_ID: &str = "data-health-table-scroll";
 const HEADER_ID: &str = "data-health-table-header";
 
-const STORE_WIDTH: f32 = 156.0;
-const STATUS_WIDTH: f32 = 224.0;
+const STORE_WIDTH: f32 = 136.0;
+const STATUS_WIDTH: f32 = 180.0;
 const OWNERSHIP_WIDTH: f32 = 150.0;
-const BACKUP_WIDTH: f32 = 114.0;
-const ACTIONS_WIDTH: f32 = 112.0;
+const BACKUP_WIDTH: f32 = 110.0;
+const ACTIONS_WIDTH: f32 = 128.0;
 const MIN_PATH_WIDTH: f32 = 440.0;
 
 type CellId = (&'static str, usize);
@@ -50,13 +50,17 @@ pub(super) fn render_storage_health<F>(
     rows: &[StoreHealthReport],
     busy: bool,
     error: Option<&str>,
+    open_enabled: bool,
+    open_failed: bool,
     cx: &App,
     on_refresh: F,
+    on_open: impl Fn(PersistentStoreId, StoreOpenTarget, &mut Window, &mut App) + 'static,
 ) -> AnyElement
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let theme = appearance::current(cx);
+    let on_open = std::rc::Rc::new(on_open);
     let palette = theme.palette;
     let text_size = theme.metrics.body_text_size;
     let border = appearance::to_hsla(palette.control_border);
@@ -79,6 +83,11 @@ where
         .child(refresh);
     if busy {
         toolbar = toolbar.child(Label::new("Checking storage…").id(PENDING_ID));
+    }
+    if open_failed {
+        toolbar = toolbar.child(Label::new("Could not open the store path.")
+            .id("data-health-open-error")
+            .text_color(appearance::to_hsla(palette.error)));
     }
 
     // The final column shares the table's horizontal scroll. Reserve room for
@@ -132,6 +141,33 @@ where
                     let row_background = if index % 2 == 0 { background } else { panel };
                     let [store, status, ownership, backup, actions, path] =
                         cell_ids(Some(report.id));
+                    let targets = store_open_targets(report);
+                    let id = report.id;
+                    let controls = div()
+                        .id(actions)
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .when(report.ownership == StoreOwnership::External, |column| {
+                            column.child(Label::new("Inspect only").id(("data-health-inspect", id as usize)))
+                        })
+                        .when(targets.is_empty(), |column| {
+                            column.child(Label::new("Unavailable").id(("data-health-unavailable", id as usize)))
+                        })
+                        .children(targets.into_iter().map(|target| {
+                            let (key, label) = match &target {
+                                StoreOpenTarget::File(_) => ("data-health-open-file", "Open file"),
+                                StoreOpenTarget::Folder(_) => ("data-health-open-folder", "Open folder"),
+                            };
+                            let open = on_open.clone();
+                            Button::new((key, id as usize))
+                                .label(label)
+                                .small()
+                                .compact()
+                                .disabled(!open_enabled)
+                                .on_click(move |_, window, app| open(id, target.clone(), window, app))
+                        }));
                     div()
                         .id(("data-health-row", report.id as usize))
                         .flex()
@@ -167,14 +203,7 @@ where
                                     .min_w(px(0.0))
                                     .whitespace_normal(),
                             ),
-                            data_cell(
-                                ACTIONS_WIDTH,
-                                Label::new(actions_summary(report))
-                                    .id(actions)
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .whitespace_normal(),
-                            ),
+                            data_cell(ACTIONS_WIDTH, controls),
                             div()
                                 .min_w(px(path_width))
                                 .flex_shrink_0()
@@ -375,7 +404,8 @@ fn health_status(id: CellId, report: &StoreHealthReport, palette: SemanticPalett
 
     let diagnostic = matches!(
         report.health,
-        StoreHealth::Malformed { .. }
+        StoreHealth::Missing
+            | StoreHealth::Malformed { .. }
             | StoreHealth::Unreadable { .. }
             | StoreHealth::UnsupportedSchema { .. }
     );
@@ -401,15 +431,6 @@ fn health_status(id: CellId, report: &StoreHealthReport, palette: SemanticPalett
                 .when(diagnostic, |label| label.whitespace_normal())
                 .when(!diagnostic, |label| label.whitespace_nowrap()),
         )
-}
-
-fn actions_summary(report: &StoreHealthReport) -> &'static str {
-    // This view never opens files or folders, even for a healthy owned store.
-    if report.ownership == StoreOwnership::External {
-        "Inspect only"
-    } else {
-        "Unavailable"
-    }
 }
 
 #[cfg(test)]

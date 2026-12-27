@@ -15,3 +15,7 @@ The attached GPUI Storage Health route reuses the canonical scan service. Paired
 ## Mounted backup and diagnostics actions
 
 Paired Windows replay verified Diagnostics Open data folder against the exact disposable roots. Backups Create backup produced one Complete six-store manifest per profile, with byte-identical Bookmarks source and backup copies. GPUI disabled Create and Refresh until completion and retained Search. Copy diagnostics, per-store actions and formal acceptance remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-data-and-recovery-backup-and-folder-actions)
+
+## Storage Health per-store Open
+
+Paired Windows replay verified missing Folders opens its exact parent and healthy Bookmarks opens the exact file. GPUI also opened the empty Note templates directory after scrolling the row into view. Copy diagnostics and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g06-storage-health-per-store-open)
