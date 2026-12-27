@@ -121,15 +121,21 @@ impl Rows {
                 // Resolve presentation independently of replay permission. Like the
                 // stock lookup, prefer the last saved ID, then the first exact
                 // command. The receipt still uses the original history payload.
-                let resolved = saved
-                    .iter()
-                    .rev()
-                    .find(|action| action.action == entry.action.action)
-                    .or_else(|| {
-                        commands.iter().find(|action| {
-                            action.action == entry.action.action && action.args == entry.action.args
+                let resolved = if matches!(row, Row::Pin(_))
+                    && history_search::is_window_operation_id(&entry.action.action)
+                {
+                    None
+                } else {
+                    saved
+                        .iter()
+                        .rev()
+                        .find(|action| action.action == entry.action.action)
+                        .or_else(|| {
+                            commands.iter().find(|action| {
+                                action.action == entry.action.action && action.args == entry.action.args
+                            })
                         })
-                    });
+                };
                 let action = resolved.unwrap_or(&entry.action);
                 (filter.is_empty()
                     || entry.query_lc.contains(&filter)
@@ -583,6 +589,31 @@ mod tests {
             },
             timestamp,
             source: None,
+        }
+    }
+
+    #[test]
+    fn window_pin_dashboard_keeps_metadata_missing_despite_catalog_collisions() {
+        for id in ["window:close:42", "window:switch:42"] {
+            let mut original = entry("win Editor", Some("fixture"), 7);
+            original.action.action = id.into();
+            let collision = Action {
+                label: "Unrelated saved label".into(),
+                desc: "Unrelated description".into(),
+                ..original.action.clone()
+            };
+            let rows = Rows {
+                pins: Arc::new(VecDeque::from([original.clone()])),
+                history: Arc::default(),
+            };
+            let catalog = std::slice::from_ref(&collision);
+            for saved in [catalog, &[][..]] {
+                let presented = rows.visible(&CommandHistoryConfig::default(), "", saved, catalog);
+                assert_eq!(presented.len(), 1);
+                assert!(presented[0].missing);
+                assert_eq!(presented[0].action, &original.action);
+                assert!(rows.receipt(Row::Pin(0), vec![original.action.clone()].into(), 1, &[]).is_none());
+            }
         }
     }
 

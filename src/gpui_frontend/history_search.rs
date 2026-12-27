@@ -14,6 +14,12 @@ pub(super) enum ReplayStore {
     Pins,
 }
 
+// HWNDs are transient. Persisted window commands retain display metadata only,
+// even if a saved action or catalog command happens to share their ID.
+pub(super) fn is_window_operation_id(id: &str) -> bool {
+    id.starts_with("window:switch:") || id.starts_with("window:close:")
+}
+
 // HistoryPin equality only compares target and args. Use the complete, ordered
 // entry representation for painted snapshots, mutation checks and replay.
 pub(super) fn pin_entries(pins: &[multi_launcher::history::HistoryPin]) -> VecDeque<HistoryEntry> {
@@ -76,6 +82,9 @@ fn saved_kind(action: &Action) -> Option<SavedKind> {
 }
 
 fn unique_saved<'a>(entry: &HistoryEntry, saved: &'a [Action]) -> Option<(&'a Action, SavedKind)> {
+    if is_window_operation_id(&entry.action.action) {
+        return None;
+    }
     let mut matches = saved.iter().filter_map(|action| {
         if !(entry.action.label == action.label
             || entry.action.label.strip_prefix("app ") == Some(action.label.as_str()))
@@ -308,6 +317,19 @@ impl Plugin for Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_pin_raw_ids_never_authorize_history_replay() {
+        for id in ["window:close:42", "window:switch:42"] {
+            for args in [None, Some("collision".to_owned())] {
+                let action = Action { action: id.into(), args, ..saved() };
+                let rows = Arc::new(VecDeque::from([entry(action.clone())]));
+                let catalog: Arc<[Action]> = vec![action.clone()].into();
+                assert!(Receipt::from_snapshot(rows, 0, catalog, 1, &[action]).is_none());
+            }
+        }
+        assert!(!is_window_operation_id("window:switcher:42"));
+    }
 
     #[test]
     fn isolated_rows_keep_absolute_indexes_and_reject_stale_snapshots() {

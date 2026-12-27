@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `785556e5c`. G05/P1.06 Window Search Action Sheet Execute passed 31/31 focused tests. Paired Windows replay verified exact Switch and Close execution and matching History, Usage and launch feedback. Next investigate checked Window pinning and recompute without replaying a saved HWND. Full acceptance remains open. [Evidence](VALIDATION_LOG.md#g05-p106-window-search-action-sheet-execute)
+Branch `feat/gpui-ui-parity` after `9b65b448f`. G05/P1.06 Window Search pinning passed 47/47 focused tests. Paired Windows verified exact metadata persistence, stock missing-result recompute, replace and unpin without target activation. Collision guards have focused evidence only. Next G14/P1.11 XML compact schema validation. [Evidence](VALIDATION_LOG.md#g05-p106-window-search-pin-and-recompute)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-The owned Window Search replay windows closed and both disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+The owned Window Search replay windows closed and the disposable stock toast log was removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

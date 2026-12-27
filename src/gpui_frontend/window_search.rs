@@ -38,6 +38,28 @@ pub(super) struct SheetWindow {
 }
 
 impl SheetWindow {
+    // Keep disabled registry choices visible when the pin store is read-only.
+    // Dispatch separately checks availability and the current publication.
+    pub(super) fn matches_pin_choice(&self, choice: &UniversalAction, query: &str, pinned: bool) -> bool {
+        let ActionTarget::Window { hwnd } = &choice.target else { return false };
+        if choice.safety != ActionSafety::Normal
+            || usize::try_from(*hwnd).ok() != Some(self.row.identity.native.hwnd)
+        {
+            return false;
+        }
+        let UniversalActionOperation::UiIntent(intent) = &choice.operation else { return false };
+        match intent {
+            UniversalUiIntent::PinResult { action, query: issued } =>
+                !pinned && choice.id == action_ids::RESULT_PIN && action == &self.row.action && issued == query,
+            UniversalUiIntent::ReplacePin { action, query: issued } =>
+                pinned && choice.id == action_ids::RESULT_REPLACE_PIN && action == &self.row.action && issued == query,
+            UniversalUiIntent::UnpinResult { action } =>
+                pinned && choice.id == action_ids::RESULT_UNPIN && action == &self.row.action,
+            UniversalUiIntent::RecomputePins => choice.id == action_ids::RESULT_RECOMPUTE_PINS,
+            _ => false,
+        }
+    }
+
     pub(super) fn admits(&self, choice: &UniversalAction) -> bool {
         self.operation(choice).is_some()
     }
@@ -361,6 +383,15 @@ impl Owner {
             owner: self.epoch.clone(),
             row: row.clone(),
         })
+    }
+
+    pub(super) fn sheet_pin_current(
+        &self, receipt: &SheetWindow, generation: u64, index: usize,
+        choice: &UniversalAction, query: &str, pinned: bool,
+    ) -> bool {
+        choice.is_available()
+            && self.sheet_window_current(receipt, generation, index)
+            && receipt.matches_pin_choice(choice, query, pinned)
     }
 
     fn sheet_window_current(&self, receipt: &SheetWindow, generation: u64, index: usize) -> bool {
@@ -1046,6 +1077,42 @@ mod tests {
             let target = ActionTargetResolver.resolve(
                 &action, &ActionTargetResolverContext::new(&empty, &empty, &[]),
             );
+            let query = "win Editor";
+            let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, query);
+            use multi_launcher::universal_actions::{PinCapability, UniversalUiIntent};
+            context.pin = PinCapability::Writable { is_pinned: false };
+            let unpinned = UniversalActionRegistry.resolve(&target, &context);
+            let pin = unpinned.iter().find(|choice| choice.id == action_ids::RESULT_PIN).unwrap();
+            assert!(owner.sheet_pin_current(&receipt, 11, 1, pin, query, false));
+            assert!(!owner.sheet_pin_current(&receipt, 11, 1, pin, "changed", false));
+            assert!(!owner.sheet_pin_current(&receipt, 11, 1, pin, query, true));
+            assert!(!owner.sheet_pin_current(&receipt, 10, 1, pin, query, false));
+            assert!(!owner.sheet_pin_current(&receipt, 11, 0, pin, query, false));
+            assert!(!receipt.admits(pin));
+            assert!(!unpinned.iter().any(|choice| choice.id == action_ids::RESULT_FAVORITE));
+            let mut wrong_pin = pin.clone();
+            wrong_pin.target = ActionTarget::Window { hwnd: 43 };
+            assert!(!receipt.matches_pin_choice(&wrong_pin, query, false));
+            wrong_pin = pin.clone();
+            wrong_pin.id = action_ids::RESULT_UNPIN;
+            assert!(!receipt.matches_pin_choice(&wrong_pin, query, false));
+            wrong_pin = pin.clone();
+            if let UniversalActionOperation::UiIntent(UniversalUiIntent::PinResult { action, .. }) = &mut wrong_pin.operation {
+                action.label.push('!');
+            }
+            assert!(!receipt.matches_pin_choice(&wrong_pin, query, false));
+            context.pin = PinCapability::Writable { is_pinned: true };
+            let pinned = UniversalActionRegistry.resolve(&target, &context);
+            for id in [action_ids::RESULT_UNPIN, action_ids::RESULT_REPLACE_PIN, action_ids::RESULT_RECOMPUTE_PINS] {
+                let choice = pinned.iter().find(|choice| choice.id == id).unwrap();
+                assert!(owner.sheet_pin_current(&receipt, 11, 1, choice, query, true));
+                assert!(!receipt.admits(choice));
+            }
+            context.pin = PinCapability::ReadOnly { is_pinned: false, reason: "fixture".into() };
+            let disabled = UniversalActionRegistry.resolve(&target, &context);
+            let unavailable = disabled.iter().find(|choice| choice.id == action_ids::RESULT_PIN).unwrap();
+            assert!(receipt.matches_pin_choice(unavailable, query, false));
+            assert!(!owner.sheet_pin_current(&receipt, 11, 1, unavailable, query, false));
             let choices = UniversalActionRegistry.resolve(
                 &target, &ActionResolutionContext::new(ActionSurface::ActionSheet, "win Editor"),
             );
@@ -1134,8 +1201,10 @@ mod tests {
             owner.rows.insert(1, receipt.row.clone());
             assert!(owner.sheet_window_current(&receipt, 11, 1));
             owner.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            assert!(!owner.sheet_pin_current(&receipt, 11, 1, pin, query, false));
             assert!(!owner.sheet_window_current(&receipt, 11, 1));
             owner.retire();
+            assert!(!owner.sheet_pin_current(&receipt, 11, 1, pin, query, false));
             assert!(!owner.sheet_window_current(&receipt, 11, 1));
         }
     }

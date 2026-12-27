@@ -177,6 +177,21 @@ fn catalog_action_for_pin<'a>(
     saved.iter().chain(indexed).find(|action| pin.matches_action(action))
 }
 
+fn resolve_pin_metadata(pin: &HistoryPin, resolve: impl FnOnce() -> Option<Action>) -> Option<Action> {
+    if history_search::is_window_operation_id(&pin.action_id) {
+        return None;
+    }
+    resolve()
+}
+
+fn missing_pin_message(updated: usize, missing: usize) -> String {
+    if updated == 0 {
+        format!("{missing} pinned results missing.")
+    } else {
+        format!("Updated {updated} pinned results ({missing} missing).")
+    }
+}
+
 pub(super) fn resolve_pin_capability(
     context: &mut ActionResolutionContext<'_>,
     result: &LauncherSearchResult,
@@ -184,7 +199,15 @@ pub(super) fn resolve_pin_capability(
     if !context.can_add_favorite || matches!(result.origin, LauncherResultOrigin::Missing { .. }) {
         return None;
     }
-    match capture_pin(history::HISTORY_PINS_FILE, &result.action) {
+    resolve_result_pin(context, &result.action, history::HISTORY_PINS_FILE)
+}
+
+fn resolve_result_pin(
+    context: &mut ActionResolutionContext<'_>,
+    action: &Action,
+    path: &str,
+) -> Option<HistoryPin> {
+    match capture_pin(path, action) {
         Ok(current) => {
             context.pin = PinCapability::Writable { is_pinned: current.is_some() };
             current
@@ -212,6 +235,17 @@ pub(super) fn pin_operation(
         UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action: candidate })
             if candidate == action => Some(true),
         _ => None,
+    }
+}
+
+fn result_pin(action: &Action, query: String) -> HistoryPin {
+    HistoryPin {
+        action_id: action.action.clone(),
+        label: action.label.clone(),
+        desc: action.desc.clone(),
+        args: action.args.clone(),
+        query,
+        timestamp: chrono::Utc::now().timestamp(),
     }
 }
 
@@ -553,6 +587,10 @@ impl RootWindow {
         let result = action;
         let action = &result.action;
         let window_target = self.window_search.sheet_window(generation, row, &result);
+        let window_provider = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows");
+        if window_provider && (window_target.is_none() || !self.window_search_membership_enabled()) {
+            return;
+        }
         let omni_child = match &result.origin {
             LauncherResultOrigin::Omni(source @ (multi_launcher::plugins::omni_search::OmniSource::Folder | multi_launcher::plugins::omni_search::OmniSource::Bookmark)) => self.search_catalog.providers.omni.projection(&query).filter(|projection| self.search_catalog.providers.omni.child_is_current(&query, action, source.clone(), projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())).map(|projection| (source.clone(), projection)),
             _ => None,
@@ -588,8 +626,12 @@ impl RootWindow {
         target.custom_action_index = saved_row.as_ref().map(|(_, index, _)| *index);
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
-        context.can_add_favorite = target.target.persistent_ref().is_some();
-        let pin = resolve_pin_capability(&mut context, &result);
+        context.can_add_favorite = !window_provider && target.target.persistent_ref().is_some();
+        let pin = if window_provider {
+            resolve_result_pin(&mut context, action, history::HISTORY_PINS_FILE)
+        } else {
+            resolve_pin_capability(&mut context, &result)
+        };
         let mut actions = UniversalActionRegistry.resolve(&target, &context);
         if omni_child.is_some() {
             let child_resolver = ActionTargetResolverContext::new(
@@ -604,7 +646,8 @@ impl RootWindow {
             }
         }
         actions.retain(|choice| match &choice.operation {
-            _ if window_target.as_ref().is_some_and(|target| target.admits(choice)) => true,
+            _ if let Some(target) = &window_target => target.admits(choice)
+                || target.matches_pin_choice(choice, &query, pin.is_some()),
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
                 matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
                     if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
@@ -998,11 +1041,18 @@ impl RootWindow {
                     return;
                 }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
-                if let Some(target) = &sheet.window_target
-                    && target.admits(&selected)
-                {
-                    root.activate_sheet_window(target, &selected, sheet.row, sheet.query, source, window, cx);
-                    return;
+                if let Some(target) = &sheet.window_target {
+                    if target.admits(&selected) {
+                        root.activate_sheet_window(target, &selected, sheet.row, sheet.query, source, window, cx);
+                        return;
+                    }
+                    if !root.window_search_membership_enabled()
+                        || !root.window_search.sheet_pin_current(
+                            target, sheet.generation, sheet.row, &selected, &sheet.query, sheet.pin.is_some(),
+                        )
+                    {
+                        return;
+                    }
                 }
                 if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
                     && !matches!(&selected.operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
@@ -1093,14 +1143,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(permit) = self.restart_admission.admit() else { return; };
-        let replacement = (!remove).then(|| HistoryPin {
-            action_id: action.action.clone(),
-            label: action.label.clone(),
-            desc: action.desc.clone(),
-            args: action.args.clone(),
-            query,
-            timestamp: chrono::Utc::now().timestamp(),
-        });
+        let replacement = (!remove).then(|| result_pin(&action, query));
         let label = action.label.clone();
         let replacing = expected.is_some();
         let task = cx.background_executor().spawn(async move {
@@ -1132,11 +1175,11 @@ impl RootWindow {
         let task = cx.background_executor().spawn(async move {
             let sources = multi_launcher::dashboard::data_cache::DashboardDataSnapshot::load_pin_sources()?;
             let result = history::recompute_pins(history::HISTORY_PINS_FILE, |pin| {
-                sources.resolve_pin_action(
+                resolve_pin_metadata(pin, || sources.resolve_pin_action(
                     pin,
                     || catalog_action_for_pin(pin, &saved, &projected[saved_count..]).cloned(),
                     || commands.iter().find(|action| pin.matches_action(action)).cloned(),
-                )
+                ))
             });
             drop(permit);
             result
@@ -1145,10 +1188,8 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             use gpui_kit::component::notification::{Notification, NotificationDelivery};
             let notification = match task.await {
-                Ok(report) if report.missing > 0 => Notification::warning(format!(
-                    "Updated {} pinned results. {} could not be resolved.",
-                    report.updated, report.missing
-                )),
+                Ok(report) if report.missing > 0 =>
+                    Notification::warning(missing_pin_message(report.updated, report.missing)),
                 Ok(report) if report.updated > 0 => Notification::success(format!(
                     "Updated {} pinned results.", report.updated
                 )),
@@ -1384,6 +1425,52 @@ mod tests {
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
         }
+    }
+
+    #[test]
+    fn window_pin_metadata_round_trips_and_recompute_skips_catalog_collisions() {
+        use multi_launcher::history;
+        use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, PinCapability};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pins.json");
+        let path = path.to_str().unwrap();
+        let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, "win Editor");
+        for id in ["window:switch:42", "window:close:42"] {
+            let action = Action { label: "Editor".into(), desc: "Windows".into(), action: id.into(), args: None };
+            assert!(super::resolve_result_pin(&mut context, &action, path).is_none());
+            assert_eq!(context.pin, PinCapability::Writable { is_pinned: false });
+            assert!(!context.can_add_favorite);
+            let pin = super::result_pin(&action, "win Editor".into());
+            super::commit_pin(path, &action, None, Some(pin.clone())).unwrap();
+            let saved = super::resolve_result_pin(&mut context, &action, path).unwrap();
+            assert_eq!(context.pin, PinCapability::Writable { is_pinned: true });
+            assert_eq!(saved.action_id, id);
+            assert_eq!(saved.label, action.label);
+            assert_eq!(saved.desc, action.desc);
+            assert_eq!(saved.query, "win Editor");
+            assert_eq!(saved.timestamp, pin.timestamp);
+            let sibling = Action { args: Some("other".into()), ..action.clone() };
+            super::commit_pin(path, &sibling, None, Some(super::result_pin(&sibling, "other".into()))).unwrap();
+            let renamed = Action { label: "Changed".into(), ..action.clone() };
+            super::commit_pin(path, &renamed, Some(&saved), Some(super::result_pin(&renamed, "new".into()))).unwrap();
+            let current = super::capture_pin(path, &action).unwrap().unwrap();
+            assert_eq!(current.label, "Changed");
+            super::commit_pin(path, &action, Some(&current), None).unwrap();
+            assert!(super::capture_pin(path, &sibling).unwrap().is_some());
+        }
+        let before = std::fs::read(path).unwrap();
+        let report = history::recompute_pins(path, |pin| {
+            super::resolve_pin_metadata(pin, || panic!("window ID reached catalog lookup"))
+        }).unwrap();
+        assert_eq!((report.updated, report.missing), (0, 2));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(super::missing_pin_message(0, 1), "1 pinned results missing.");
+        assert_eq!(super::missing_pin_message(2, 1), "Updated 2 pinned results (1 missing).");
+        std::fs::write(path, b"{broken").unwrap();
+        let action = Action { label: "Editor".into(), desc: "Windows".into(), action: "window:close:42".into(), args: None };
+        assert!(super::resolve_result_pin(&mut context, &action, path).is_none());
+        assert!(matches!(context.pin, PinCapability::ReadOnly { .. }));
+        assert_eq!(std::fs::read(path).unwrap(), b"{broken");
     }
 
     #[test]
