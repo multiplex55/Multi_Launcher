@@ -63,3 +63,7 @@ Ten paired dark 1518 × 969 captures show the launcher results for five exercise
 | red | [Stock](egui/web-provider-red.jpg) | [GPUI](gpui/web-provider-red.jpg) |
 | yt | [Stock](egui/web-provider-yt.jpg) | [GPUI](gpui/web-provider-yt.jpg) |
 | weather | [Stock](egui/web-provider-weather.jpg) | [GPUI](gpui/web-provider-weather.jpg) |
+
+## Help minimize and restore
+
+Paired 1518 × 969 captures show the retained Help query, filter and result after restoring the exact minimized launcher. [Stock](egui/help-restored.jpg) · [GPUI](gpui/help-restored.jpg) · [Replay](../../../VALIDATION_LOG.md#g05-help-minimize-and-restore)
