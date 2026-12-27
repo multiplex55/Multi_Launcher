@@ -7400,3 +7400,31 @@ Run `715360ff-abe8-4eac-9e97-8a73819912c3` passed 109/109 with 2762 skipped and 
 Both attached Settings views showed “No matching settings.” for `utility window sizes`. Escape cleared the filter and typing x left it empty. The next Escape closed GPUI Settings. Both native Pop Outs showed the same feedback. Escape cleared the filter, and a subsequent Escape closed only the popup. GPUI also ignored x between those two Escape presses. Both roots exited and no development logs remained.
 
 Both native windows measured 642 × 502, with matching heading and help text order. GPUI showed taller controls and top Settings, Dock and Close controls. Stock placed Dock in the footer. UI Automation focus readback remained discrepant. IME and full visual acceptance remain open.
+
+## G23 Query List Calendar Search
+
+Based on `e02135762`. The isolated Query List Omni projection admits typed Calendar Search alongside checked saved local documents. Delivery rechecks the current row and publication, Omni authority and Calendar source. Direct pinned Calendar Open retains its existing route. Query List and Pinned Results place Refresh beside the heading as in stock. The initial 109/109 shared focused run and stable executable `A4D1AC30E00A2537E0B91F58E1FEEDB96288A34E233FA9DEFB42B2D0C4AFCBED` are recorded in the [G06 build receipt](#g06-settings-search-feedback-and-escape).
+
+On the preceding stable `55F24534BE14B0E65226389B82F8816153DCEE2A08429A2DDD8B6ABE874F4580`, stock PID 55156 in `target/gpui-query-calendar-1c002e25b/egui` clicked “Search calendar for MuxUnknown.” Launcher Search became `cal find MuxUnknown` and showed “Found 0 events.”
+
+On the shared candidate, stock PID 38000 and GPUI PID 42008 used matched disposable `target/gpui-query-event-1c002e25b/{egui,gpui}` profiles with Paste Sequence Next and Cancel unset. Manual Refresh showed two rows. Shift+Space exposed identical A–I hints across four query cards and Search. Refresh appeared beside the heading. GPUI hint badges still overlaid text and path text clipped.
+
+F moved focus without firing the action. Return opened `cal find MuxUnknown`, showing “Found 1 events” and the MuxUnknown Café fixture for 2027-01-04 at 10:30. Clicking the event wrote `last_viewed_day` as 2027-01-04 and showed “Jumped to 2027-01-04” in both. Stock cleared the query and returned to Dashboard. GPUI remained in results. The event file SHA-256 remained `CFE2AFB71EFABF833744162C6B05619703321C46CD001AF9F713F9F8DEDB9CF7`. Both launchers exited and logs were removed. Corrected Dashboard return and full visual acceptance remain pending.
+
+## G23 Query List saved document Jump Windows replay
+
+The same `A4D1AC30E00A2537E0B91F58E1FEEDB96288A34E233FA9DEFB42B2D0C4AFCBED` candidate used fresh copies of the prepared Query List Omni fixture under `target/gpui-query-omni-1c002e25b/{egui,gpui}`. Stock PID 44304 and GPUI PID 59036 both showed Beta followed by Café Alpha, each with the muxdoc description, after Manual Refresh. The Auto card showed only Café Alpha without a description. The unrelated Folder was excluded.
+
+Shift+Space showed identical A–H hints. G focused the Manual Café Alpha result. Fresh Return opened the document. VS Code UI Automation identified each frontend’s exact disposable path for `MuxQueryOmni Café Alpha.txt`. Each launcher showed MuxQueryOmni Café Alpha in Search and exactly one Launched toast. Refresh appeared beside the heading in both. GPUI hint badges still overlaid text.
+
+Only the owned document tabs were closed with Ctrl+W. Both launchers exited, and both layout files retained SHA-256 `9AD650F96373D454A6C67453A68CB3CE1BDAD6EB2721B49A59023E28E50155FB`. Both disposable toast logs were removed. Full visual acceptance is open.
+
+### Calendar Jump completion correction
+
+A successful, current Calendar Jump receipt now checks `dashboard.enabled` at completion to match stock. When Dashboard is enabled the launcher clears Search and returns to Dashboard. When disabled it retains Calendar results.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::external_launch) | test(gpui_frontend::calendar_results) | test(gpui_frontend::dashboard::pinned_query_results) | test(gpui_frontend::dashboard::query_list) | test(gpui_frontend::omni_search)'`
+
+Run `b1f67439-4499-427c-b0a3-da556a7b9bc4` passed 122/122 with 2750 skipped and exit 0. Build 2m 36s, tests 7.988s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 2m 10s with 29 warnings. Stable executable SHA-256 `3AD04BD19250524311BA6E3C486146E397854CBFDCBB13D0FB790767B8D3880B`.
+
+Paired disposable profiles under `target/gpui-query-{on,off}-e02135762/{egui,gpui}` exercised both settings. With Dashboard on, GPUI PID 41236 and stock PID 36984 clicked Search calendar for MuxUnknown from Dashboard, then clicked the fixture event. Both returned to Dashboard with blank Search. With Dashboard off, stock PID 50764 and GPUI PID 52552 used launcher `o list MuxUnknown`, Search Calendar, then the event. Both retained `cal find MuxUnknown` and the event result. Each run showed one Found and one Jumped toast, and `calendar/state.json` recorded `last_viewed_day` 2027-01-04. All original event files retained SHA-256 `CFE2AFB71EFABF833744162C6B05619703321C46CD001AF9F713F9F8DEDB9CF7`. All four launchers exited and the four disposable logs were removed. Hint placement and full visual acceptance remain open.

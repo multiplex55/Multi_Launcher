@@ -1,6 +1,6 @@
 //! Each card owns its request and immutable results. Search keeps its own projection.
 use super::*;
-use multi_launcher::commands::ExternalCommand;
+use multi_launcher::commands::{CalendarCommand, ExternalCommand};
 use multi_launcher::common::persistence::LoadState;
 use multi_launcher::dashboard::widgets::{
     ClickBehavior, jump_action_identity, opaque_dashboard_action_identity,
@@ -13,7 +13,7 @@ use std::time::Instant;
 use super::super::search_providers;
 
 /// A result card's full typed settings are part of its publication authority.
-/// Query List admits only explicitly routed documents or Folders, never Fill.
+/// Query List admits only checked documents, Folders and Calendar searches, never Fill.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Spec {
     Pinned(PinnedQueryResultsConfig),
@@ -142,7 +142,7 @@ enum Engine {
         folders: Arc<[Action]>,
     },
     Omni(Arc<omni_search::Provider>),
-    OmniApps(Apps),
+    QueryOmni(Apps),
     Folders(Arc<multi_launcher::plugins::folders::FoldersPlugin>),
     Bookmarks(Arc<bookmarks::BookmarksPlugin>),
     Todos(search_providers::TodoOwnerSlot, Arc<AtomicU64>, u64),
@@ -164,10 +164,11 @@ enum Stamp {
     Bookmarks(u64),
     Todos(Option<u64>),
     Notes(u64, bool, bool, bool, Option<u64>),
-    OmniApps {
+    QueryOmni {
         catalog: (u64, u64),
         generation: u64,
         actions: u64,
+        calendar: Option<u64>,
     },
     Omni {
         catalog: (u64, u64),
@@ -192,14 +193,14 @@ impl Provider {
     fn installed(root: &RootWindow, cfg: &Spec) -> Self {
         let providers = &root.search_catalog.providers;
         let id = cfg.engine().unwrap_or_default();
-        let apps_only = matches!(cfg, Spec::QueryList(_)) && id == "omni_search";
+        let query_omni = matches!(cfg, Spec::QueryList(_)) && id == "omni_search";
         let enabled = plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
         )
         .as_deref()
         .is_none_or(|set| set.contains(id))
-            && (!apps_only
+            && (!query_omni
                 || (!root.plugin_membership_uncertain
                     && root
                         .enabled_plugins
@@ -217,11 +218,11 @@ impl Provider {
                 revision: root.search_catalog.canonical_revision,
                 folders: root.search_catalog.verified_folders.clone().into(),
             },
-            "omni_search" if apps_only => root
+            "omni_search" if query_omni => root
                 .omni_search
                 .app_lease()
                 .map(|(generation, authority)| {
-                    Engine::OmniApps(Apps {
+                    Engine::QueryOmni(Apps {
                         owner: providers.omni.clone(),
                         generation,
                         authority,
@@ -274,14 +275,20 @@ impl Provider {
                 let (version, backlinks, aliases, templates, todo_generation) = owner.pinned_stamp(query, todos);
                 Stamp::Notes(version, backlinks, aliases, templates, todo_generation)
             },
-            Engine::OmniApps(apps) => {
-                if !apps.authority.load(Ordering::Acquire) || !apps.owner.settings().include_apps {
+            Engine::QueryOmni(apps) => {
+                let settings = apps.owner.settings();
+                let calendar = settings.include_calendar
+                    .then(|| apps.owner.query_list_calendar())
+                    .flatten()
+                    .map(|(_, snapshot)| snapshot.revision);
+                if !apps.authority.load(Ordering::Acquire) || (!settings.include_apps && calendar.is_none()) {
                     return Stamp::Unavailable;
                 }
-                Stamp::OmniApps {
+                Stamp::QueryOmni {
                     catalog: apps.owner.catalog_stamp(),
                     generation: apps.generation,
                     actions: self.actions.load(Ordering::Acquire),
+                    calendar,
                 }
             }
             Engine::Omni(provider) => {
@@ -311,7 +318,7 @@ impl Provider {
         self.enabled
             && match &self.engine {
                 Engine::Omni(owner) => owner.settings().include_apps && !owner.catalog_ready(),
-                Engine::OmniApps(apps) => {
+                Engine::QueryOmni(apps) => {
                     apps.authority.load(Ordering::Acquire)
                         && apps.owner.settings().include_apps
                         && !apps.owner.catalog_ready()
@@ -357,15 +364,15 @@ impl Provider {
                     }
                     Ok((actions, None))
                 }
-                Engine::OmniApps(apps)
+                Engine::QueryOmni(apps)
                     if matches!(config, Spec::QueryList(_))
                         && apps.owner.name() == id
                         && apps.authority.load(Ordering::Acquire) =>
                 {
                     let (actions, projection) = apps
                         .owner
-                        .project_apps_only(query)
-                        .ok_or("apps unavailable")?;
+                        .project_query_list(query)
+                        .ok_or("Query List providers unavailable")?;
                     Ok((actions, Some(projection)))
                 }
                 Engine::Omni(owner) if matches!(config, Spec::Pinned(_)) && owner.name() == id => {
@@ -464,12 +471,22 @@ impl Provider {
                         ))
                     )).then_some(RowSource::TodoNavigation)
                 });
-                if let Engine::OmniApps(apps) = &self.engine {
-                    let RowSource::Omni(issued) = source.as_ref()? else {
-                        return None;
-                    };
-                    apps.document(&action, issued)?;
-                }
+                let source = if let Engine::QueryOmni(apps) = &self.engine {
+                    match source.as_ref()? {
+                        RowSource::Omni(OmniSource::Calendar) => {
+                            let issued = QueryCalendar(projection.as_ref()?.clone());
+                            issued.command(&action, apps)?;
+                            Some(RowSource::QueryCalendar(issued))
+                        }
+                        RowSource::Omni(issued) => {
+                            apps.document(&action, issued)?;
+                            source
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    source
+                };
                 let occurrence = occurrences
                     .entry((
                         action.action.clone(),
@@ -489,9 +506,44 @@ impl Provider {
     }
 }
 
+struct QueryCalendar(Arc<omni_search::Projection>);
+
+impl QueryCalendar {
+    fn command(&self, action: &Action, apps: &Apps) -> Option<CalendarCommand> {
+        let (owner, snapshot, _, _) = self.0.calendar_for(action)?;
+        let (live_owner, live_snapshot) = apps.owner.query_list_calendar()?;
+        if !apps.authority.load(Ordering::Acquire)
+            || !apps.owner.settings().include_calendar
+            || !Arc::ptr_eq(&owner, &live_owner)
+            || !Arc::ptr_eq(&snapshot, &live_snapshot)
+        {
+            return None;
+        }
+        match multi_launcher::commands::parse_action(action).ok()? {
+            Command::Calendar(command @ CalendarCommand::Search { .. }) => Some(command),
+            _ => None,
+        }
+    }
+}
+
+// A fresh projection of the same snapshot may keep its Jump hint. Activation
+// still requires the exact row and publication that supplied the control.
+impl PartialEq for QueryCalendar {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_other_sources(&other.0)
+    }
+}
+impl Eq for QueryCalendar {}
+impl std::fmt::Debug for QueryCalendar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QueryCalendar")
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     CalendarOpen,
+    QueryCalendar(QueryCalendar),
     History {
         snapshot: Arc<std::collections::VecDeque<multi_launcher::history::HistoryEntry>>,
         receipt: Option<Arc<super::super::history_search::Receipt>>,
@@ -922,6 +974,7 @@ impl Origin {
                 || self.todo_source().is_some()
                 || self.todo_navigation().is_some()
                 || self.calendar_source_current()
+                || self.query_calendar().is_some()
                 || self.history_receipt().is_some()
                 || (matches!(
                     self.row.source,
@@ -936,6 +989,33 @@ impl Origin {
                 .visible()
                 .get(self.index)
                 .is_some_and(|row| Arc::ptr_eq(row, &self.row))
+    }
+
+    fn query_calendar(&self) -> Option<(&QueryCalendar, CalendarCommand)> {
+        let RowSource::QueryCalendar(receipt) = self.row.source.as_ref()? else { return None; };
+        let Engine::QueryOmni(apps) = &self.publication.provider.engine else { return None; };
+        if !matches!(self.scope.config.as_ref(), Spec::QueryList(_))
+            || self.scope.config.engine() != Some("omni_search")
+            || !matches!(self.publication.stamp, Stamp::QueryOmni { generation, calendar: Some(_), .. }
+                if generation == apps.generation)
+            || !self.published_row()
+        {
+            return None;
+        }
+        Some((receipt, receipt.command(self.action(), apps)?))
+    }
+
+    pub(in crate::gpui_frontend) fn calendar_query(
+        &self,
+        root: &RootWindow,
+    ) -> Option<(Arc<omni_search::Projection>, CalendarCommand)> {
+        let (receipt, command) = self.query_calendar()?;
+        let Engine::QueryOmni(apps) = &self.publication.provider.engine else { return None; };
+        let authority = root.omni_search.authority(apps.generation)?;
+        (root.omni_search_enabled()
+            && Arc::ptr_eq(&apps.owner, &root.search_catalog.providers.omni)
+            && Arc::ptr_eq(&authority, &apps.authority))
+            .then(|| (receipt.0.clone(), command))
     }
 
     fn document_receipt(&self) -> Option<(u64, usize)> {
@@ -959,8 +1039,8 @@ impl Origin {
             (Spec::Pinned(_), Engine::Omni(_), Stamp::Omni { .. }) => {}
             (
                 Spec::QueryList(_),
-                Engine::OmniApps(apps),
-                Stamp::OmniApps {
+                Engine::QueryOmni(apps),
+                Stamp::QueryOmni {
                     generation: issued, ..
                 },
             ) if issued == *generation && self.scope.config.engine() == Some("omni_search") => {
@@ -1513,6 +1593,8 @@ impl RootWindow {
                     );
                 } else if origin.calendar_source_current() {
                     self.open_pinned_calendar(origin, window, cx);
+                } else if matches!(origin.row.source, Some(RowSource::QueryCalendar(_))) {
+                    self.start_dashboard_calendar_query(origin, window, cx);
                 } else if let Some(receipt) = origin.history_receipt() {
                     self.start_pinned_history_replay(receipt, origin, window, cx);
                 } else if let Some(command) = origin.document(self) {
@@ -1621,6 +1703,98 @@ mod tests {
         assert!(provider.query(&Spec::Pinned(config)).is_err());
     }
 
+    #[test]
+    fn query_list_calendar_search_requires_exact_visible_row_and_live_isolated_snapshot() {
+        use super::{Apps, CalendarCommand, Origin, QueryListConfig, Scope, SlotIdentity, Source};
+        use crate::gpui_frontend::wake::HashWakeSignal;
+        use multi_launcher::commands::{QueryPolicy, ResultsPolicy};
+        use multi_launcher::plugins::calendar::CheckedCalendarOwner;
+        let dir = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        ).unwrap();
+        let calendar = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        let omni = Arc::new(omni_search::Provider::new(
+            None, None, Arc::new(Mutex::new(None)), Arc::new(Default::default()),
+        ));
+        let mut settings = omni.settings();
+        settings.include_apps = false;
+        assert!(omni.apply_categories(settings.clone()));
+        let apps = Apps {
+            owner: omni.clone(),
+            generation: 7,
+            authority: Arc::new(super::AtomicBool::new(true)),
+            visible: Arc::new(Vec::new()),
+            saved_count: 0,
+            canonical: Arc::from([]),
+        };
+        let provider = Provider { engine: Engine::QueryOmni(apps.clone()), ..provider() };
+        assert_eq!(provider.stamp(), Stamp::Unavailable);
+        let slot = Arc::new(Mutex::new(Some(Ok(calendar.clone()))));
+        omni.attach_calendar(slot.clone());
+        assert!(!provider.waiting_for_apps());
+        omni.search("o launcher");
+        let search = omni.projection("o launcher").unwrap();
+        let spec = |query: &str| Spec::QueryList(QueryListConfig {
+            query: query.into(), count: 1, ..Default::default()
+        });
+        assert!(provider.query(&spec("o list")).unwrap().is_empty(), "no Open or Upcoming");
+        assert!(provider.query(&spec("o list MuxUnknown kind:muxdoc")).unwrap().is_empty());
+        let config = Arc::new(spec("o list MuxUnknown"));
+        let rows = provider.query(&config).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action.action, "calendar:search:MuxUnknown");
+        assert!(Arc::ptr_eq(&search, &omni.projection("o launcher").unwrap()));
+        let mut dashboard = multi_launcher::settings::DashboardSettings::default();
+        dashboard.enabled = false;
+        dashboard.config_path = Some(dir.path().join("dashboard.json").to_string_lossy().into_owned());
+        let source = Arc::new(Source::start(dashboard, true, dir.path().join("clipboard.json"),
+            Arc::new(HashWakeSignal::default())));
+        let stamp = provider.stamp();
+        let mut origin = Origin {
+            scope: Scope {
+                source: source.clone(),
+                slot: SlotIdentity::Id { id: "list".into(), widget: "query_list".into(), occurrence: 0 },
+                config: config.clone(), generation: 1, epoch: 1, revision: 1,
+            },
+            authority: Arc::new(super::AtomicBool::new(true)),
+            index: 0,
+            row: rows[0].clone(),
+            publication: Arc::new(Publication {
+                config: config.clone(), provider: provider.clone(), stamp, rows: Ok(rows),
+            }),
+        };
+        assert!(origin.offered(true, stamp, || false));
+        assert!(!origin.offered(true, Stamp::Disabled, || false));
+        let Some((_, CalendarCommand::Search { input })) = origin.query_calendar() else {
+            panic!("fresh calendar search receipt");
+        };
+        let outcome = multi_launcher::commands::handlers::calendar_search_outcome(&[], &input, true);
+        assert_eq!(outcome.query, QueryPolicy::Set("cal find MuxUnknown".into()));
+        assert!(matches!(outcome.results, ResultsPolicy::Replace(rows) if rows.is_empty()));
+        let original = origin.row.clone();
+        origin.row = provider.query(&config).unwrap()[0].clone();
+        assert!(!origin.offered(true, stamp, || false), "equivalent row from a new publication");
+        origin.row = original;
+        origin.index = 1;
+        assert!(origin.query_calendar().is_none());
+        origin.index = 0;
+        *slot.lock().unwrap() = None;
+        assert!(origin.query_calendar().is_none());
+        *slot.lock().unwrap() = Some(Ok(calendar.clone()));
+        std::fs::create_dir_all(dir.path().join("calendar")).unwrap();
+        std::fs::write(dir.path().join("calendar/events.json"), b"[]").unwrap();
+        calendar.refresh().unwrap();
+        assert_ne!(provider.stamp(), stamp);
+        assert!(origin.query_calendar().is_none());
+        settings.include_calendar = false;
+        assert!(omni.apply_categories(settings));
+        assert_eq!(provider.stamp(), Stamp::Unavailable);
+        assert!(provider.query(&config).is_err());
+        source.shutdown();
+        calendar.shutdown();
+    }
+
     #[cfg(windows)]
     #[test]
     fn query_list_apps_filter_before_count_and_require_the_live_saved_prefix() {
@@ -1661,7 +1835,7 @@ mod tests {
             canonical: Arc::from(&visible[..6]),
         };
         let provider = Provider {
-            engine: Engine::OmniApps(apps.clone()),
+            engine: Engine::QueryOmni(apps.clone()),
             ..provider()
         };
         let config = Spec::QueryList(QueryListConfig {
@@ -1794,7 +1968,7 @@ mod tests {
             OmniAppCatalog::build(visible.clone(), 31, || true).unwrap(),
         )));
         let provider = Provider {
-            engine: Engine::OmniApps(Apps {
+            engine: Engine::QueryOmni(Apps {
                 owner: owner.clone(),
                 generation: 31,
                 authority: Arc::new(super::AtomicBool::new(true)),

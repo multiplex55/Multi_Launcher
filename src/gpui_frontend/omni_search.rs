@@ -862,24 +862,37 @@ impl Provider {
         (actions, indexed)
     }
 
-    /// A Query List reads only the installed app catalog. It must not acquire
-    /// child snapshots, issue child searches or publish over launcher Search.
-    pub(super) fn project_apps_only(&self, query: &str) -> Option<(Vec<Action>, Arc<Projection>)> {
+    pub(super) fn query_list_calendar(&self) -> Option<(
+        Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>,
+        Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>,
+    )> {
+        let slot = self.calendar.read().ok()?.clone()?;
+        let owner = slot.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+        let snapshot = owner.snapshot();
+        (snapshot.actionable && snapshot.status.is_none()).then_some((owner, snapshot))
+    }
+
+    /// Query List can consume saved documents and checked Calendar searches.
+    /// Keep its receipts separate from the launcher's interactive projection.
+    pub(super) fn project_query_list(&self, query: &str) -> Option<(Vec<Action>, Arc<Projection>)> {
         let (settings, revision) = self.settings.read().ok().map(|settings| {
             (settings.clone(), self.settings_revision.load(Ordering::Acquire))
         })?;
-        if !settings.include_apps { return None; }
+        let calendar = settings.include_calendar.then(|| self.query_list_calendar()).flatten();
+        if !settings.include_apps && calendar.is_none() { return None; }
         let (catalog, catalog_revision) = {
             let catalog = self.catalog.read().ok()?;
-            (catalog.clone()?, self.catalog_revision.load(Ordering::Acquire))
+            let apps = if settings.include_apps { Some(catalog.clone()?) } else { None };
+            (apps, self.catalog_revision.load(Ordering::Acquire))
         };
         let rows = project_omni(query, &settings, &OmniSources {
-            apps: Some(&catalog),
-            folders: None, bookmarks: None, notes: None, todos: None, calendar: None,
+            apps: catalog.as_deref(),
+            folders: None, bookmarks: None, notes: None, todos: None,
+            calendar: calendar.as_ref().map(|_| &multi_launcher::plugins::calendar::CalendarPlugin as &dyn Plugin),
         });
         let (actions, rows) = Self::index_rows(rows);
         Some((actions, Arc::new(Projection {
-            query: query.to_owned(), rows, notes: None, todos: None, calendar: None,
+            query: query.to_owned(), rows, notes: None, todos: None, calendar,
             settings_revision: (self.settings_revision.clone(), revision), catalog_revision,
         })))
     }
@@ -1143,7 +1156,7 @@ mod tests {
         let all = provider.search("o shared");
         let original = provider.projection("o shared").unwrap();
         assert!(all.iter().any(|row| original.source_for(row) == Some(OmniSource::Folder)));
-        let (apps, receipt) = provider.project_apps_only("o list shared").unwrap();
+        let (apps, receipt) = provider.project_query_list("o list shared").unwrap();
         assert_eq!(apps, [app.clone()]);
         assert_eq!(receipt.source_for(&app), Some(OmniSource::App { generation: 19, ordinal: 0 }));
         assert!(Arc::ptr_eq(&original, &provider.projection("o shared").unwrap()));

@@ -2,37 +2,37 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list and o list saved documents.";
+const UNSUPPORTED: &str = "Query List supports f list and o list for saved documents and Calendar searches.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
 const UNAVAILABLE: &str = "Folders search is unavailable.";
 const OMNI_DISABLED: &str = "Omni Search is disabled in plugin settings.";
-const OMNI_UNAVAILABLE: &str = "Omni Search apps are unavailable.";
+const OMNI_UNAVAILABLE: &str = "Omni Search results are unavailable.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Folders,
-    OmniApps,
+    Omni,
 }
 
 impl Route {
     pub(super) fn engine(self) -> &'static str {
         match self {
             Self::Folders => "folders",
-            Self::OmniApps => "omni_search",
+            Self::Omni => "omni_search",
         }
     }
 
     fn disabled(self) -> &'static str {
         match self {
             Self::Folders => DISABLED,
-            Self::OmniApps => OMNI_DISABLED,
+            Self::Omni => OMNI_DISABLED,
         }
     }
 
     fn unavailable(self) -> &'static str {
         match self {
             Self::Folders => UNAVAILABLE,
-            Self::OmniApps => OMNI_UNAVAILABLE,
+            Self::Omni => OMNI_UNAVAILABLE,
         }
     }
 }
@@ -42,7 +42,7 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let mut tokens = clean.split_whitespace();
     let (route, prefix) = match tokens.next()? {
         "f" | "F" => (Route::Folders, "f list"),
-        "o" | "O" => (Route::OmniApps, "o list"),
+        "o" | "O" => (Route::Omni, "o list"),
         _ => return None,
     };
     if !tokens.next()?.eq_ignore_ascii_case("list") {

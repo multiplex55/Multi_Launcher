@@ -48,4 +48,12 @@ The Windows replay below exercised the Folder route. No dispatch or provider sel
 
 ## Folder runtime Jump Windows replay
 
-Both frontends matched the Manual and Auto first-row and Refresh hints and opened the saved Folder row after Return. Exact Explorer address readback, saved document activation, the Omni result difference and full visual acceptance remain open. [Windows receipt](../VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
+Both frontends matched the Manual and Auto first-row and Refresh hints and opened the saved Folder row after Return. Exact Explorer address readback and full visual acceptance remain open. See the separate Calendar Search and saved-document receipts. [Windows receipt](../VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
+
+## Calendar Search
+
+Query List can run a checked Omni Calendar Search. Refresh sits beside the heading. Paired Windows replay verified Jump activation and a persisted Calendar day after event selection. Corrected Windows replay matched stock completion with Dashboard enabled and disabled. Hint placement and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g23-query-list-calendar-search)
+
+## Saved document Jump
+
+Both frontends showed the same saved document rows and Jump order. A fresh Return on the focused Manual Café Alpha row opened the exact disposable path in VS Code. Each launcher showed a single Launched toast and retained its layout file. GPUI hint badges still overlaid text. [Evidence](../VALIDATION_LOG.md#g23-query-list-saved-document-jump-windows-replay)

@@ -6235,7 +6235,7 @@ impl RootWindow {
     fn apply_external_receipt(
         &mut self,
         ticket: u64,
-        receipt: Receipt,
+        mut receipt: Receipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6740,6 +6740,13 @@ impl RootWindow {
             self.settle_virtual_desktop_mutation(&receipt, visible, cx);
             cx.notify();
             return;
+        }
+        if matches!(&receipt.request.command, RunCommand::CalendarJump { .. })
+            && let Ok(outcome) = &mut receipt.result.outcome
+        {
+            // Use the live Dashboard preference only after the exact query,
+            // generation, window and foreground checks above have settled.
+            finish_calendar_jump(outcome, self.dashboard_source.settings.enabled);
         }
         if receipt.result.outcome.is_ok() {
             if let RunCommand::RecycleClean { delivery, .. } = &receipt.request.command {
@@ -7458,6 +7465,15 @@ fn bookkeep_action(
     WorkerResult { outcome, history_error, usage_result }
 }
 
+fn finish_calendar_jump(outcome: &mut CommandOutcome, dashboard_enabled: bool) {
+    if dashboard_enabled {
+        outcome.query = multi_launcher::commands::QueryPolicy::Set(String::new());
+        outcome.search = true;
+        outcome.invalidate_results = true;
+        outcome.focus = true;
+    }
+}
+
 pub(super) fn bookkeep_checked_action(outcome: Result<CommandOutcome, CommandError>, action: Action,
     query: String, source: ActivationSource, limit: usize) -> WorkerResult {
     bookkeep_action(outcome, action, query, source, limit,
@@ -7476,6 +7492,32 @@ pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_jump_returns_to_enabled_dashboard_only_for_the_current_search() {
+        use multi_launcher::commands::{QueryPolicy, ToastPolicy};
+        let day = chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+        let stamp = Stamp {
+            root: WindowId::from(1), generation: 4, visibility_revision: 8,
+            query: "cal find MuxUnknown".into(), focus: None,
+        };
+        let settle = |enabled, generation, query: &str| {
+            let mut outcome = multi_launcher::commands::handlers::calendar_jump_outcome(day, true, None);
+            if stamp.presentation_is_current(stamp.root, generation, 8, query, true) {
+                finish_calendar_jump(&mut outcome, enabled);
+            }
+            outcome
+        };
+        let returned = settle(true, 4, &stamp.query);
+        assert_eq!(returned.query, QueryPolicy::Set(String::new()));
+        assert!(returned.search && returned.invalidate_results && returned.focus);
+        assert!(matches!(returned.toasts.as_slice(),
+            [ToastPolicy::Success(message)] if message == "Jumped to 2027-01-04"));
+        for kept in [settle(false, 4, &stamp.query), settle(true, 5, &stamp.query), settle(true, 4, "edited")] {
+            assert_eq!(kept.query, QueryPolicy::Keep);
+            assert!(!kept.search && !kept.invalidate_results);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn checked_provider_copy_rejects_stale_and_forged_payloads() {

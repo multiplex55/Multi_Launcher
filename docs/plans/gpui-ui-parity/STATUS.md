@@ -1,5 +1,9 @@
 # GPUI parity continuation status
 
+## Query List Calendar Search
+
+On `feat/gpui-ui-parity` after `e02135762`, Query List admits checked Calendar Search. Paired Windows replay verified the same Jump hint, Calendar query, fixture event and persisted day. The corrected candidate matched both stock outcomes. Event selection returned to Dashboard with a blank search when enabled, and retained Calendar results when disabled. Focused verification passed 122/122. Continue with Jump hint placement. Paired saved-document Jump opened the exact disposable VS Code tab in both frontends. [Document replay](VALIDATION_LOG.md#g23-query-list-saved-document-jump-windows-replay) · [Calendar replay](VALIDATION_LOG.md#g23-query-list-calendar-search)
+
 ## Utility Window Sizes search
 
 Matched egui and GPUI exclude Utility Window Sizes from Settings search, while the control remains available by scrolling. The GPUI-only search result experiment was removed. GPUI now aligns search feedback and releases the edit on Escape while keeping Settings open. Shared focused verification passed 109/109. Paired Windows replay verified no-match feedback and Escape focus release in attached and native Settings. IME, UI Automation focus readback and full visual acceptance remain open. [Evidence](VALIDATION_LOG.md#g06-settings-search-feedback-and-escape)
@@ -8,7 +12,7 @@ Matched egui and GPUI exclude Utility Window Sizes from Settings search, while t
 
 On `feat/gpui-ui-parity` at `b9b231eac`, paired Windows replay verified parent and Refresh mode Jump in native Query List Properties, dirty query ownership and draft retention through Dock. Attached GPUI chooser Escape and pointer selection also passed. Stock attached chooser, accessibility focus readback and full visual acceptance remain open. [Windows receipt](VALIDATION_LOG.md#p019-query-list-properties-jump-windows-replay)
 
-Paired runtime replay verified Refresh and keyboard activation of the saved Folder row by the resulting Explorer title. Exact address readback, document activation and full visual acceptance remain open. [Runtime replay](VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
+Paired runtime replay verified Refresh and keyboard activation of the saved Folder row by the resulting Explorer title. Exact Explorer address readback and full visual acceptance remain open. The later saved-document replay is recorded above. [Runtime replay](VALIDATION_LOG.md#p019-query-list-runtime-jump-windows-replay)
 
 ## Screen Recorder Setup and attached authoring forms
 

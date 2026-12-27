@@ -9,6 +9,34 @@ type Source = (
     Arc<AtomicU64>,
     u64,
 );
+
+enum QueryOrigin {
+    Search,
+    Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
+    Dashboard(dashboard::PinnedResultOrigin),
+}
+
+impl QueryOrigin {
+    fn current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        match self {
+            Self::Search => true,
+            Self::Gesture(receipt) => receipt.presentation_current(root, window, cx),
+            Self::Dashboard(origin) => {
+                !window.has_active_prompt()
+                    && !root.external_launch.operation_pending()
+                    && origin.current(root, window, cx)
+            }
+        }
+    }
+
+    fn projection(&self, root: &RootWindow, query: &str) -> Option<Arc<omni_search::Projection>> {
+        match self {
+            Self::Search | Self::Gesture(_) => root.search_catalog.providers.omni.projection(query),
+            Self::Dashboard(origin) => origin.calendar_query(root).map(|(projection, _)| projection),
+        }
+    }
+}
+
 fn exact_row(actions: &[Action], expected: &Action, index: usize) -> bool {
     actions.get(index) == Some(expected)
 }
@@ -201,8 +229,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_calendar_query_with_gesture(action, command, owner, snapshot, scope, revision, catalog,
-            query, native, None, window, cx);
+        self.start_calendar_query_from(action, command, owner, snapshot, scope, revision, catalog,
+            query, native, QueryOrigin::Search, window, cx);
     }
 
     pub(super) fn start_gesture_calendar_query(
@@ -211,21 +239,39 @@ impl RootWindow {
         query: String, native: NativeWindow, gesture: Arc<super::gesture_query::GestureOmniReceipt>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_calendar_query_with_gesture(action, command, owner, snapshot, scope, revision, catalog,
-            query, native, Some(gesture), window, cx);
+        self.start_calendar_query_from(action, command, owner, snapshot, scope, revision, catalog,
+            query, native, QueryOrigin::Gesture(gesture), window, cx);
     }
 
-    fn start_calendar_query_with_gesture(
+    pub(super) fn start_dashboard_calendar_query(
+        &mut self,
+        origin: dashboard::PinnedResultOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = origin.action().clone();
+        let Some((projection, command)) = origin.calendar_query(self) else { return; };
+        let Some((owner, snapshot, scope, revision)) = projection.calendar_for(&action) else { return; };
+        let Some(catalog) = self.omni_search.current_authority() else { return; };
+        let Some(native) = self.native_window else { return; };
+        // The widget's query belongs to its isolated publication. Keep the
+        // actual launcher query intact until the checked replacement settles.
+        let query = self.query.read(cx).value().to_string();
+        self.start_calendar_query_from(action, command, owner, snapshot, scope, revision, catalog,
+            query, native, QueryOrigin::Dashboard(origin), window, cx);
+    }
+
+    fn start_calendar_query_from(
         &mut self, action: Action, command: CalendarCommand, owner: Arc<CheckedCalendarOwner>,
         snapshot: Arc<CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, catalog: Arc<AtomicBool>,
-        query: String, native: NativeWindow, gesture: Option<Arc<super::gesture_query::GestureOmniReceipt>>,
+        query: String, native: NativeWindow, origin: QueryOrigin,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if !self.omni_search_enabled()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || gesture.as_ref().is_some_and(|receipt| !receipt.presentation_current(self, window, cx))
+            || !origin.current(self, window, cx)
         {
             return;
         }
@@ -259,7 +305,10 @@ impl RootWindow {
         let source = (owner.clone(), snapshot.clone(), scope.clone(), revision);
         let worker_lease = lease.clone();
         let worker_catalog = catalog.clone();
-        let worker_gesture = gesture.clone();
+        let worker_gesture = match &origin {
+            QueryOrigin::Gesture(receipt) => Some(receipt.clone()),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let current = || {
@@ -321,7 +370,7 @@ impl RootWindow {
                         return;
                     };
                     if root.restart_admission.is_fenced()
-                        || gesture.as_ref().is_some_and(|receipt| !receipt.presentation_current(root, window, cx))
+                        || !origin.current(root, window, cx)
                         || window.has_active_dialog(cx)
                         || !window.is_window_active()
                         || root.launcher_results.generation != generation
@@ -344,11 +393,7 @@ impl RootWindow {
                             .omni
                             .settings()
                             .include_calendar
-                        || root
-                            .search_catalog
-                            .providers
-                            .omni
-                            .projection(&query)
+                        || origin.projection(root, &query)
                             .and_then(|projection| projection.calendar_for(&action))
                             .is_none_or(|(owner, snapshot, scope, revision)| {
                                 !Arc::ptr_eq(&owner, &source.0)

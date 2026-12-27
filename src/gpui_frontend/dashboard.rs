@@ -1601,7 +1601,7 @@ impl RootWindow {
                         .flex_shrink_0()
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .when(refresh.is_some(), |header| header.flex().items_center().justify_between())
+                        .when(refresh.is_some(), |header| header.flex().items_center().gap_2())
                         .child(Label::new(heading).text_size(px(metrics.heading_text_size)))
                         .children(refresh),
                 )
