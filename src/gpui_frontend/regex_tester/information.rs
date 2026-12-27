@@ -242,7 +242,12 @@ impl RegexWorkspace {
             .flex()
             .flex_1()
             .min_w(px(0.))
-            .min_h(px(if stacked { 180. } else { 100. }))
+            .min_h(px(match (stacked, self.showing(Section::TestCases)) {
+                (true, true) => 248.,
+                (false, true) => 176.,
+                (true, false) => 180.,
+                (false, false) => 100.,
+            }))
             .gap_2()
             .when(stacked, |area| area.flex_col())
             .child(self.render_test_editor(jump_draft.clone(), cx));
@@ -286,7 +291,10 @@ impl RegexWorkspace {
                 Layout::Beside(width) => panel.w(px(width)),
                 Layout::Stacked(fraction) => {
                     let minimum =
-                        if self.section == Section::Matches && self.clipboard_feedback.is_some() {
+                        if self.section == Section::TestCases {
+                            // Keep a usable body below the selector and two wrapped toolbar rows.
+                            148.
+                        } else if self.section == Section::Matches && self.clipboard_feedback.is_some() {
                             104.
                         } else {
                             80.
@@ -323,7 +331,7 @@ impl RegexWorkspace {
             Section::Presets => regex_presets::render(self, jump_draft, cx),
             Section::Substitution => regex_substitution::render(self, jump_draft, cx),
             Section::Clipboard => regex_clipboard::render(self, jump_draft, cx),
-            Section::TestCases => regex_cases::render(self, cx),
+            Section::TestCases => return regex_cases::render(self, jump_draft, &self.mount.information_scroll, cx),
         };
         if self.presets.has_confirmation() && self.showing(Section::Presets) {
             // Review starts at its own origin, independently of the scrolled editor.

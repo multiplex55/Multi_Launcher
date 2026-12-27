@@ -619,8 +619,22 @@ pub(super) fn observe_editor_focus(
     cx: &mut Context<RegexWorkspace>,
 ) -> Subscription {
     let receipt = receipt.clone();
-    cx.on_focus(focus, window, move |view, _, _| {
-        if receipt.matches(&view.mount.receipt) && receipt.is_current() && !view.rehosting {
+    let observed = focus.clone();
+    cx.on_focus(focus, window, move |view, _, cx| {
+        let current = match editor {
+            EditorFocus::CaseLabel(id) | EditorFocus::CaseText(id) => {
+                view.showing(Section::TestCases) && view.cases_expanded && view.mount.case_receipt.is_current()
+                    && view.mount.cases.get(&id).is_some_and(|case| {
+                        if matches!(editor, EditorFocus::CaseLabel(_)) {
+                            case.label.focus_handle(cx) == observed
+                        } else {
+                            case.input.focus_handle(cx) == observed
+                        }
+                    })
+            }
+            _ => true,
+        };
+        if current && receipt.matches(&view.mount.receipt) && receipt.is_current() && !view.rehosting {
             view.editor_focus = editor;
         }
     })
@@ -1587,7 +1601,7 @@ impl RegexWorkspace {
             return div().flex().flex_col().gap_1()
                 .child(Label::new(format!("Pattern retained ({} bytes), above the {limit}-byte evaluation limit.", self.session.draft.pattern.len())))
                 .child(Label::new(oversized_pattern_preview(&self.session.draft.pattern)).id("regex-pattern-oversize-preview"))
-                .child(Button::new("regex-pattern-clear").label("Clear pattern")
+                .child(self.mount.jump.button(self.mount.jump.compact_button("regex-pattern-clear", cx).label("Clear pattern")
                     .disabled(self.rehosting || self.admission.is_fenced())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !receipt.is_current() || !receipt.matches(&view.mount.receipt)
@@ -1600,7 +1614,7 @@ impl RegexWorkspace {
                         view.mount.pattern.update(cx, |input, cx| input.set_value("", window, cx));
                         view.changed(true, cx);
                         view.mount.pattern.focus_handle(cx).focus(window, cx);
-                    })))
+                    })), JumpControl::ClearPattern, jump_draft, cx))
                 .into_any_element();
         }
         let pattern_geometry = self.mount.pattern_geometry.clone();
@@ -1657,6 +1671,7 @@ impl RegexWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let clear_source_receipt = self.mount.receipt.clone();
+        let clear_source_epoch = self.clipboard_epochs.source.load(Ordering::Acquire);
         div()
             .flex()
             .flex_col()
@@ -1698,17 +1713,18 @@ impl RegexWorkspace {
                                     .id("regex-test-text-oversize-preview"),
                             )
                             .child(
-                                Button::new("regex-test-text-clear")
+                                self.mount.jump.button(self.mount.jump.compact_button("regex-test-text-clear", cx)
                                     .label("Clear Test Text")
                                     .disabled(self.rehosting || self.admission.is_fenced())
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if clear_source_receipt.is_current()
-                                            && view.open
-                                            && !view.rehosting
-                                            && !view.admission.is_fenced()
+                                            && clear_source_receipt.matches(&view.mount.receipt)
+                                            && view.information_change_current(window, cx) && window.is_window_active()
+                                            && oversized_clear_current(clear_source_epoch,
+                                                view.clipboard_epochs.source.load(Ordering::Acquire),
+                                                view.session.draft.test_text.len(), view.session.policy().text_bytes)
                                         {
                                             view.session.draft.test_text.clear();
-                                            view.focus_anchor(window, cx);
                                             view.clipboard_epochs
                                                 .source
                                                 .fetch_add(1, Ordering::AcqRel);
@@ -1716,8 +1732,9 @@ impl RegexWorkspace {
                                                 input.set_value("", window, cx)
                                             });
                                             view.changed(false, cx);
+                                            view.mount.text.focus_handle(cx).focus(window, cx);
                                         }
-                                    })),
+                                    })), JumpControl::ClearText, jump_draft.clone(), cx),
                             ),
                     )
                 },

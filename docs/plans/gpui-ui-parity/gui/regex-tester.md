@@ -102,4 +102,8 @@ Paired Windows replay verified selection independent of Load, and confirmation-o
 
 ## Substitution and Clipboard Jump
 
-Paired Windows replay verified exact preview text, unchanged input and focus-only Copy Replacement Result. GPUI removed the hint when Preview was off and retained that state through Dock and Pop Out. Clipboard writes have mock evidence only. GPUI omits the stock explanatory text. Test Cases and oversized editor Clear hints remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-substitution-and-clipboard-jump)
+Paired Windows replay verified exact preview text, unchanged input and focus-only Copy Replacement Result. GPUI removed the hint when Preview was off and retained that state through Dock and Pop Out. Clipboard writes have mock evidence only. A later replay verified restored GPUI Clipboard guidance. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-substitution-and-clipboard-jump)
+
+## Test Cases Jump and oversized editor recovery
+
+Paired Windows replay verified Add, named inputs, Match and No match, duplication, removal and fold retention. Corrected GPUI kept the footer visible and retained both test inputs and outcomes through Dock and Pop Out. Oversized Pattern and Test Text Clear guards have automated and static evidence only. Native held-key and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-test-cases-jump)

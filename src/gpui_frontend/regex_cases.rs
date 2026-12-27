@@ -1,7 +1,11 @@
 //! Window-local case editors backed by the retained RegexSession.
+use super::regex_jump::{Control, Role};
 use super::regex_tester::{EditorFocus, RegexWorkspace, Section, observe_editor_focus};
 use super::*;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::base::Selectable;
+use multi_launcher::launcher::jump_mode::TargetKind;
+type Draft = Option<std::rc::Rc<std::cell::RefCell<JumpGeometryDraft>>>;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use multi_launcher::regex_tester::{
     RegexTestCase, RegexTestCaseCollectionError, RegexTestCaseExpectation, RegexTestCaseId,
     RegexTestCaseStatus, RegexTestCases,
@@ -40,7 +44,9 @@ impl CaseEditor {
         let label_sub = cx.subscribe(
             &label,
             move |view: &mut RegexWorkspace, input: Entity<InputState>, event: &InputEvent, cx| {
-                if !case_live(view, &label_receipt, &label_case_receipt, id) || !matches!(event, InputEvent::Change) {
+                if !case_live(view, &label_receipt, &label_case_receipt, id)
+                    || !matches!(event, InputEvent::Change)
+                {
                     return;
                 }
                 let value = input.read(cx).value().to_string();
@@ -53,15 +59,29 @@ impl CaseEditor {
                 }
             },
         );
-        let label_focus = observe_editor_focus(&label.focus_handle(cx), EditorFocus::CaseLabel(id), &receipt, window, cx);
-        let input_focus = observe_editor_focus(&input.focus_handle(cx), EditorFocus::CaseText(id), &receipt, window, cx);
+        let label_focus = observe_editor_focus(
+            &label.focus_handle(cx),
+            EditorFocus::CaseLabel(id),
+            &receipt,
+            window,
+            cx,
+        );
+        let input_focus = observe_editor_focus(
+            &input.focus_handle(cx),
+            EditorFocus::CaseText(id),
+            &receipt,
+            window,
+            cx,
+        );
         let input_sub = cx.subscribe(
             &input,
             move |view: &mut RegexWorkspace,
                   input: Entity<TextareaState>,
                   event: &InputEvent,
                   cx| {
-                if !case_live(view, &receipt, &case_receipt, id) || !matches!(event, InputEvent::Change) {
+                if !case_live(view, &receipt, &case_receipt, id)
+                    || !matches!(event, InputEvent::Change)
+                {
                     return;
                 }
                 let value = input.read(cx).value().to_string();
@@ -87,7 +107,12 @@ fn case_live(
     case_receipt: &utility_mount::MountReceipt,
     id: RegexTestCaseId,
 ) -> bool {
-    receipt.is_current() && case_receipt.is_current()
+    receipt.is_current()
+        && case_receipt.is_current()
+        && receipt.matches(&view.mount.receipt)
+        && case_receipt.matches(&view.mount.case_receipt)
+        && view.cases_expanded
+        && !view.presets.has_confirmation()
         && view.showing(Section::TestCases)
         && view.open
         && !view.rehosting
@@ -102,10 +127,12 @@ fn case_changed(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) {
     cx.notify();
 }
 pub(super) fn editor_focused(view: &RegexWorkspace, window: &Window, cx: &App) -> bool {
-    view.mount.cases.values().any(|editor| {
-        editor.label.focus_handle(cx).is_focused(window)
-            || editor.input.focus_handle(cx).is_focused(window)
-    })
+    view.showing(Section::TestCases)
+        && view.cases_expanded
+        && view.mount.cases.values().any(|editor| {
+            editor.label.focus_handle(cx).is_focused(window)
+                || editor.input.focus_handle(cx).is_focused(window)
+        })
 }
 pub(super) fn sync_editors(
     view: &mut RegexWorkspace,
@@ -129,10 +156,25 @@ pub(super) fn sync_editors(
         .cloned()
         .collect();
     for case in missing {
-        let editor = CaseEditor::new(&case, view.mount.receipt.clone(), view.mount.case_receipt.clone(), window, cx);
+        let editor = CaseEditor::new(
+            &case,
+            view.mount.receipt.clone(),
+            view.mount.case_receipt.clone(),
+            window,
+            cx,
+        );
         view.mount.cases.insert(case.id, editor);
     }
 }
+fn failure_detail(expected: RegexTestCaseExpectation) -> &'static str {
+    match expected {
+        RegexTestCaseExpectation::Match => "Expected a substring match, but none was found.",
+        RegexTestCaseExpectation::NoMatch => {
+            "Expected no match, but the pattern matched part of the input."
+        }
+    }
+}
+
 fn status_text(status: Option<&RegexTestCaseStatus>) -> String {
     match status {
         None | Some(RegexTestCaseStatus::Pending) => "Pending".into(),
@@ -144,13 +186,202 @@ fn status_text(status: Option<&RegexTestCaseStatus>) -> String {
         Some(RegexTestCaseStatus::Unevaluated(reason)) => format!("Not evaluated: {reason:?}"),
     }
 }
-#[derive(Clone, Copy)]
-enum CaseAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JumpScope {
+    generation: u64,
+    information: u64,
+    revision: u64,
+    epoch: u64,
+    count: usize,
+    expanded: bool,
+    at_limit: bool,
+    copying: bool,
+}
+impl JumpScope {
+    pub fn new(view: &RegexWorkspace) -> Self {
+        let cases = &view.session.draft.test_cases;
+        Self {
+            generation: view.mount.case_receipt.generation(),
+            information: view.information_generation,
+            revision: view.session.test_case_revision(),
+            epoch: view.clipboard_epochs.cases.load(Ordering::Acquire),
+            count: cases.len(),
+            expanded: view.cases_expanded,
+            at_limit: cases.len() >= view.session.test_case_policy().maximum_cases,
+            copying: view.clipboard_pending,
+        }
+    }
+    fn current(self, view: &RegexWorkspace, window: &mut Window, cx: &mut App) -> bool {
+        self == Self::new(view)
+            && view.mount.case_receipt.is_current()
+            && view.showing(Section::TestCases)
+            && !view.presets.has_confirmation()
+            && view.is_mounted_in(window.window_handle().window_id(), view.popout)
+            && !view.rehosting
+            && !view.admission.is_fenced()
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+    }
+    pub fn allows(self, target: Target) -> bool {
+        match target {
+            Target::Disclosure => true,
+            Target::Add => !self.at_limit,
+            Target::Run => self.count != 0,
+            Target::Summary => !self.copying,
+            Target::Row(row, action) => {
+                self.contains(row)
+                    && match action {
+                        CaseAction::Up => row.index > 0,
+                        CaseAction::Down => row.index + 1 < self.count,
+                        _ => true,
+                    }
+            }
+        }
+    }
+    pub fn contains(self, row: Row) -> bool {
+        self.expanded && row.generation == self.generation && row.index < self.count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Row {
+    generation: u64,
+    id: RegexTestCaseId,
+    index: usize,
+}
+impl Row {
+    fn matches(self, cases: &RegexTestCases) -> bool {
+        cases
+            .as_slice()
+            .get(self.index)
+            .is_some_and(|case| case.id == self.id)
+    }
+    pub fn field_name(self, text: bool) -> String {
+        format!(
+            "case-field-{}-{}-{}",
+            self.generation,
+            self.id.value(),
+            if text { "input" } else { "label" }
+        )
+    }
+    pub fn field_order(self, text: bool) -> u64 {
+        11 + self.index as u64 * 4 + u64::from(text) * 2
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Disclosure,
+    Add,
+    Run,
+    Summary,
+    Row(Row, CaseAction),
+}
+impl Target {
+    pub fn name(self) -> String {
+        match self {
+            Self::Row(row, action) => format!(
+                "case-action-{}-{}-{}",
+                row.generation,
+                row.id.value(),
+                action.token()
+            ),
+            _ => format!("cases-{self:?}"),
+        }
+    }
+    pub fn metadata(self) -> (&'static str, TargetKind, u64) {
+        match self {
+            Self::Disclosure => ("Toggle test cases", TargetKind::Button, 10),
+            Self::Add => ("Add test case", TargetKind::Button, 12),
+            Self::Run => ("Run test cases", TargetKind::Button, 14),
+            Self::Summary => ("Copy test summary", TargetKind::Button, 16),
+            Self::Row(row, action) => {
+                let (label, kind, offset) = match action {
+                    CaseAction::Up => ("Move test case up", TargetKind::Button, 0),
+                    CaseAction::Down => ("Move test case down", TargetKind::Button, 1),
+                    CaseAction::Duplicate => ("Duplicate test case", TargetKind::Button, 2),
+                    CaseAction::Remove => ("Remove test case", TargetKind::Button, 3),
+                    CaseAction::Match => ("Expect a match", TargetKind::Selectable, 4),
+                    CaseAction::NoMatch => ("Expect no match", TargetKind::Selectable, 5),
+                };
+                (label, kind, 18 + row.index as u64 * 12 + offset * 2)
+            }
+        }
+    }
+    pub fn retained(self, view: &RegexWorkspace) -> bool {
+        match self {
+            Self::Row(row, _) => {
+                view.cases_expanded
+                    && view.mount.case_receipt.generation() == row.generation
+                    && view.mount.cases.contains_key(&row.id)
+            }
+            _ => true,
+        }
+    }
+    pub fn current(self, view: &RegexWorkspace) -> bool {
+        self.retained(view)
+            && match self {
+                Self::Row(row, _) => row.matches(&view.session.draft.test_cases),
+                _ => true,
+            }
+    }
+}
+
+pub(super) fn field_focus(view: &RegexWorkspace, name: &str, cx: &App) -> Option<FocusHandle> {
+    if !name.starts_with("case-field-")
+        || !view.cases_expanded
+        || !view.showing(Section::TestCases)
+        || !view.mount.case_receipt.is_current()
+    {
+        return None;
+    }
+    for (index, case) in view.session.draft.test_cases.iter().enumerate() {
+        let row = Row {
+            id: case.id,
+            index,
+            generation: view.mount.case_receipt.generation(),
+        };
+        let Some(editor) = view.mount.cases.get(&case.id) else {
+            continue;
+        };
+        if row.field_name(false) == name {
+            return Some(editor.label.focus_handle(cx));
+        }
+        if row.field_name(true) == name {
+            return Some(editor.input.focus_handle(cx));
+        }
+    }
+    None
+}
+
+fn button(
+    view: &RegexWorkspace,
+    button: Button,
+    target: Target,
+    draft: Draft,
+    cx: &App,
+) -> AnyElement {
+    let jump = &view.mount.jump;
+    let button = button
+        .small()
+        .pl(px(4.))
+        .when(jump.core.controller.enabled(), |button| {
+            let metrics = appearance::current(cx).metrics;
+            button
+                .min_h(px(super::jump_mode::jump_badge_height(metrics)))
+                .pr(px(super::jump_mode::jump_badge_width(2, metrics) + 4.))
+        });
+    jump.button(button, Control::Cases(target), draft, cx)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CaseAction {
     Duplicate,
     Remove,
     Up,
     Down,
-    Toggle,
+    Match,
+    NoMatch,
 }
 impl CaseAction {
     fn token(self) -> &'static str {
@@ -159,7 +390,8 @@ impl CaseAction {
             Self::Remove => "remove",
             Self::Up => "up",
             Self::Down => "down",
-            Self::Toggle => "expectation",
+            Self::Match => "match",
+            Self::NoMatch => "no-match",
         }
     }
 }
@@ -199,14 +431,19 @@ fn apply_action(
             }
             Ok(cases.move_to(id, target))
         }
-        CaseAction::Toggle => {
+        CaseAction::Match | CaseAction::NoMatch => {
             let case = cases
                 .get_mut(id)
                 .ok_or(RegexTestCaseCollectionError::MissingCase)?;
-            case.expected = match case.expected {
-                RegexTestCaseExpectation::Match => RegexTestCaseExpectation::NoMatch,
-                RegexTestCaseExpectation::NoMatch => RegexTestCaseExpectation::Match,
+            let expected = if action == CaseAction::Match {
+                RegexTestCaseExpectation::Match
+            } else {
+                RegexTestCaseExpectation::NoMatch
             };
+            if case.expected == expected {
+                return Ok(false);
+            }
+            case.expected = expected;
             Ok(true)
         }
     }
@@ -242,10 +479,21 @@ fn apply(
         }
     }
 }
-pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
+#[inline(never)]
+pub(super) fn render(
+    view: &RegexWorkspace,
+    draft: Draft,
+    scroll: &ScrollHandle,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
+    view.mount.jump.prune_cases(view);
     let receipt = view.mount.receipt.clone();
     let case_receipt = view.mount.case_receipt.clone();
-    let enabled = view.open && !view.rehosting && !view.admission.is_fenced();
+    let enabled = view.open
+        && !view.rehosting
+        && !view.admission.is_fenced()
+        && !view.presets.has_confirmation();
+    let scope = JumpScope::new(view);
     let expanded = view.cases_expanded;
     let at_limit =
         view.session.draft.test_cases.len() >= view.session.test_case_policy().maximum_cases;
@@ -262,17 +510,22 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
     let add_cases = case_receipt.clone();
     let run_cases = case_receipt.clone();
     let copy_cases = case_receipt.clone();
-    let mut panel = div()
+    let panel = div()
         .id("regex-test-cases")
         .flex()
         .flex_col()
-        .gap_2()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .gap_1()
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .flex_wrap()
-                .gap_2()
-                .child(
+                .gap_1()
+                .child(button(
+                    view,
                     Button::new("regex-cases-disclosure")
                         .label(if expanded {
                             "▾ Test Cases"
@@ -280,24 +533,42 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                             "▸ Test Cases"
                         })
                         .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !scope.current(view, window, cx) || !scope.allows(Target::Disclosure)
+                            {
+                                return;
+                            }
                             if toggle_receipt.is_current()
                                 && view.showing(Section::TestCases)
                                 && view.open
                                 && !view.rehosting
                                 && !view.admission.is_fenced()
                             {
+                                if editor_focused(view, window, cx) {
+                                    view.mount
+                                        .jump
+                                        .control_focus(Control::Cases(Target::Disclosure), cx)
+                                        .focus(window, cx);
+                                }
                                 view.cases_expanded = !view.cases_expanded;
                                 cx.notify();
                             }
                         })),
-                )
-                .child(
+                    Target::Disclosure,
+                    draft.clone(),
+                    cx,
+                ))
+                .child(button(
+                    view,
                     Button::new("regex-cases-add")
-                        .label("Add")
+                        .label("+ Add")
                         .disabled(!enabled || at_limit)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if !add_receipt.is_current() || !add_cases.is_current()
+                            if !scope.current(view, window, cx) || !scope.allows(Target::Add) {
+                                return;
+                            }
+                            if !add_receipt.is_current()
+                                || !add_cases.is_current()
                                 || !view.showing(Section::TestCases)
                                 || !view.open
                                 || view.rehosting
@@ -320,8 +591,12 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                                 }
                             }
                         })),
-                )
-                .child(
+                    Target::Add,
+                    draft.clone(),
+                    cx,
+                ))
+                .child(button(
+                    view,
                     Button::new("regex-cases-run")
                         .label(
                             if view.session.test_case_revision() == 0 || summary.pending > 0 {
@@ -331,8 +606,12 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                             },
                         )
                         .disabled(!enabled || !has_cases)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if run_receipt.is_current() && run_cases.is_current()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !scope.current(view, window, cx) || !scope.allows(Target::Run) {
+                                return;
+                            }
+                            if run_receipt.is_current()
+                                && run_cases.is_current()
                                 && view.showing(Section::TestCases)
                                 && view.open
                                 && !view.rehosting
@@ -342,48 +621,98 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                                 case_changed(view, cx);
                             }
                         })),
-                )
-                .child(
+                    Target::Run,
+                    draft.clone(),
+                    cx,
+                ))
+                .child(button(
+                    view,
                     Button::new("regex-cases-copy-summary")
                         .label("Copy summary")
                         .disabled(!enabled || view.clipboard_pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if copy_receipt.is_current() && copy_cases.is_current() && view.showing(Section::TestCases) {
-                                view.clipboard_action(super::regex_clipboard::Action::Cases, window, cx);
+                            if !scope.current(view, window, cx) || !scope.allows(Target::Summary) {
+                                return;
+                            }
+                            if copy_receipt.is_current()
+                                && copy_cases.is_current()
+                                && view.showing(Section::TestCases)
+                            {
+                                view.clipboard_action(
+                                    super::regex_clipboard::Action::Cases,
+                                    window,
+                                    cx,
+                                );
                             }
                         })),
-                ),
+                    Target::Summary,
+                    draft.clone(),
+                    cx,
+                )),
         );
+    let viewport = div()
+        .id("regex-cases-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .overflow_y_scroll()
+        .track_scroll(scroll);
+    let palette = appearance::current(cx).palette;
+    let error = appearance::to_hsla(palette.error);
+    let muted = cx.theme().muted_foreground;
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w(px(0.))
+        .text_sm()
+        .line_height(px(18.))
+        .children(
+            view.clipboard_feedback
+                .as_ref()
+                .map(|message| Label::new(message.clone()).id("regex-clipboard-feedback")),
+        )
+        .children(view.cases_error.as_ref().map(|message| {
+            Label::new(message.clone())
+                .id("regex-cases-error")
+                .text_color(error)
+        }));
     if !expanded {
-        return panel.into_any_element();
+        return panel.child(viewport.child(body)).into_any_element();
     }
     let cases = view.session.draft.test_cases.as_slice();
     let results = view.session.test_case_evaluation();
-    panel = panel
+    body = body
         .child(
-            Label::new(format!(
-                "{} cases · {} passed · {} failed · {} errors · {} pending",
-                summary.total,
-                summary.passed,
-                summary.failed,
-                summary.pattern_errors + summary.unevaluated,
-                summary.pending
-            ))
-            .id("regex-cases-summary"),
+            Label::new(multi_launcher::regex_tester::clipboard_format::case_summary(summary))
+                .id("regex-cases-summary")
+                .text_color(muted),
         )
-        .child(Label::new(
-            "Match means any substring. Use ^…$ for a whole-input match.",
-        ))
-        .children(
-            view.cases_error
-                .as_ref()
-                .map(|error| Label::new(error.clone()).id("regex-cases-error")),
+        .child(
+            Label::new(
+                "Match means any substring. Use ^…$ anchors to require a whole-input match.",
+            )
+            .id("regex-cases-help")
+            .text_color(muted),
         );
-    let mut body = div()
-        .id("regex-cases-scroll")
-        .flex()
-        .flex_col()
-        .gap_2();
+    if let Some(multi_launcher::regex_tester::EvaluationResult::InvalidPattern(invalid)) =
+        view.session.result()
+    {
+        body = body.child(
+            Label::new(format!("Pattern error: {}", invalid.message))
+                .id("regex-cases-pattern-error")
+                .text_color(error),
+        );
+    }
+    if cases.is_empty() {
+        body = body.child(
+            Label::new(
+                "No test cases yet. Add one to check whether the pattern matches a sample input.",
+            )
+            .id("regex-cases-empty")
+            .text_color(muted),
+        );
+    }
     for (index, case) in cases.iter().enumerate() {
         let Some(editor) = view.mount.cases.get(&case.id) else {
             continue;
@@ -392,37 +721,57 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
             .and_then(|result| result.results.iter().find(|item| item.case_id == case.id))
             .map(|item| &item.status);
         let id = case.id;
+        let row = Row {
+            id,
+            index,
+            generation: scope.generation,
+        };
         let mut controls = div().flex().flex_wrap().gap_1();
-        for (action, label, disabled) in [
-            (CaseAction::Duplicate, "Duplicate", at_limit),
-            (CaseAction::Remove, "Remove", false),
-            (CaseAction::Up, "Move Up", index == 0),
-            (CaseAction::Down, "Move Down", index + 1 == cases.len()),
-            (
-                CaseAction::Toggle,
-                if case.expected == RegexTestCaseExpectation::Match {
-                    "Expected: Match"
-                } else {
-                    "Expected: No match"
-                },
-                false,
-            ),
+        let mut expectations =
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .child(Label::new("Expected:").id(SharedString::from(format!(
+                    "regex-case-expected-{}",
+                    id.value()
+                ))));
+        for (action, label) in [
+            (CaseAction::Up, "↑"),
+            (CaseAction::Down, "↓"),
+            (CaseAction::Duplicate, "Duplicate"),
+            (CaseAction::Remove, "Remove"),
+            (CaseAction::Match, "Match"),
+            (CaseAction::NoMatch, "No match"),
         ] {
             let captured = receipt.clone();
             let captured_case = case_receipt.clone();
-            controls = controls.child(
-                Button::new(SharedString::from(format!(
-                    "regex-case-{}-{}",
-                    id.value(),
-                    action.token()
-                )))
-                .label(label)
-                .small()
-                .disabled(!enabled || disabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    apply(view, &captured, &captured_case, id, action, window, cx)
-                })),
+            let target = Target::Row(row, action);
+            let selected = matches!(
+                (action, case.expected),
+                (CaseAction::Match, RegexTestCaseExpectation::Match)
+                    | (CaseAction::NoMatch, RegexTestCaseExpectation::NoMatch)
             );
+            let item = Button::new(SharedString::from(format!(
+                "regex-case-{}-{}",
+                id.value(),
+                action.token()
+            )))
+            .label(label)
+            .selected(selected)
+            .disabled(!enabled || !scope.allows(target))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if scope.current(view, window, cx) && scope.allows(target) && target.current(view) {
+                    apply(view, &captured, &captured_case, id, action, window, cx);
+                }
+            }));
+            let item = button(view, item, target, draft.clone(), cx);
+            if matches!(action, CaseAction::Match | CaseAction::NoMatch) {
+                expectations = expectations.child(item);
+            } else {
+                controls = controls.child(item);
+            }
         }
         body = body.child(
             div()
@@ -432,25 +781,50 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                 .flex_col()
                 .gap_1()
                 .child(
-                    Input::new(&editor.label)
-                        .disabled(!enabled)
-                        .aria_label("Test case label"),
+                    view.mount.jump.wrap(
+                        Input::new(&editor.label)
+                            .disabled(!enabled)
+                            .aria_label("Test case label"),
+                        Role::CaseField(row, false),
+                        draft.clone(),
+                        cx,
+                    ),
+                )
+                .child(controls)
+                .child(expectations)
+                .child(
+                    view.mount.jump.wrap(
+                        Textarea::new(&editor.input)
+                            .readonly(!enabled)
+                            .aria_label("Test case input"),
+                        Role::CaseField(row, true),
+                        draft.clone(),
+                        cx,
+                    ),
                 )
                 .child(
-                    Textarea::new(&editor.input)
-                        .readonly(!enabled)
-                        .aria_label("Test case input"),
+                    Label::new(status_text(status))
+                        .id(SharedString::from(format!(
+                            "regex-case-status-{}",
+                            id.value()
+                        )))
+                        .text_color(match status {
+                            None | Some(RegexTestCaseStatus::Pending) => muted,
+                            Some(RegexTestCaseStatus::Pass) => appearance::to_hsla(palette.success),
+                            _ => error,
+                        }),
                 )
-                .child(
-                    Label::new(status_text(status)).id(SharedString::from(format!(
-                        "regex-case-status-{}",
-                        id.value()
-                    ))),
-                )
-                .child(controls),
+                .children(matches!(status, Some(RegexTestCaseStatus::Fail)).then(|| {
+                    Label::new(failure_detail(case.expected))
+                        .text_color(error)
+                        .id(SharedString::from(format!(
+                            "regex-case-failure-{}",
+                            id.value()
+                        )))
+                })),
         );
     }
-    panel.child(body).into_any_element()
+    panel.child(viewport.child(body)).into_any_element()
 }
 #[cfg(test)]
 mod tests {
@@ -459,8 +833,126 @@ mod tests {
         RegexTestCaseExpectation, RegexTestCaseStatus, RegexTestCases,
     };
     #[test]
+    fn case_jump_interleaves_forms_and_actions_and_retires_removed_or_replaced_fields() {
+        use super::{JumpScope, Row, Target};
+        let mut cases = RegexTestCases::default();
+        let id = cases
+            .add(None, "a42".into(), RegexTestCaseExpectation::Match)
+            .unwrap();
+        let second = cases.duplicate(id).unwrap();
+        let row = Row {
+            generation: 4,
+            id,
+            index: 0,
+        };
+        let next = Row {
+            generation: 4,
+            id: second,
+            index: 1,
+        };
+        let scope = JumpScope {
+            generation: 4,
+            information: 1,
+            revision: 2,
+            epoch: 3,
+            count: 2,
+            expanded: true,
+            at_limit: false,
+            copying: false,
+        };
+        let orders = [
+            Target::Disclosure.metadata().2,
+            row.field_order(false),
+            Target::Add.metadata().2,
+            row.field_order(true),
+            Target::Run.metadata().2,
+            next.field_order(false),
+            Target::Summary.metadata().2,
+            next.field_order(true),
+            Target::Row(row, CaseAction::Down).metadata().2,
+            Target::Row(row, CaseAction::Duplicate).metadata().2,
+            Target::Row(row, CaseAction::Remove).metadata().2,
+            Target::Row(row, CaseAction::Match).metadata().2,
+            Target::Row(row, CaseAction::NoMatch).metadata().2,
+            Target::Row(next, CaseAction::Up).metadata().2,
+        ];
+        assert!(orders.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!scope.allows(Target::Row(row, CaseAction::Up)));
+        assert!(!scope.allows(Target::Row(next, CaseAction::Down)));
+        let collapsed = JumpScope {
+            expanded: false,
+            ..scope
+        };
+        assert!(!collapsed.contains(row) && collapsed.allows(Target::Run));
+        assert!(!collapsed.allows(Target::Row(next, CaseAction::Duplicate)));
+        assert!(
+            !JumpScope {
+                copying: true,
+                ..scope
+            }
+            .allows(Target::Summary)
+        );
+        assert!(!JumpScope { count: 0, ..scope }.allows(Target::Run));
+        assert!(
+            !JumpScope {
+                generation: 5,
+                ..scope
+            }
+            .contains(row)
+        );
+        let replaced = Row {
+            generation: 5,
+            ..row
+        };
+        assert_ne!(row.field_name(true), replaced.field_name(true));
+        assert_ne!(row.field_name(true), row.field_name(false));
+        assert!(row.matches(&cases));
+        assert!(apply_action(&mut cases, id, CaseAction::Down).unwrap());
+        assert!(!row.matches(&cases));
+        let moved = Row { index: 1, ..row };
+        assert_eq!(moved.field_name(true), row.field_name(true));
+        assert!(moved.matches(&cases));
+        assert!(apply_action(&mut cases, id, CaseAction::Remove).unwrap());
+        assert!(!moved.matches(&cases));
+    }
+
+    #[test]
+    fn case_limit_disables_add_but_duplicate_reports_the_checked_collection_error() {
+        use super::{JumpScope, RegexTestCaseCollectionError, Row, Target};
+        use multi_launcher::regex_tester::policy::MAX_TEST_CASES;
+        let mut cases = RegexTestCases::default();
+        for _ in 0..MAX_TEST_CASES {
+            cases
+                .add(None, String::new(), RegexTestCaseExpectation::Match)
+                .unwrap();
+        }
+        let row = Row {
+            generation: 1,
+            id: cases.as_slice()[0].id,
+            index: 0,
+        };
+        let scope = JumpScope {
+            generation: 1,
+            information: 0,
+            revision: 1,
+            epoch: 1,
+            count: cases.len(),
+            expanded: true,
+            at_limit: true,
+            copying: false,
+        };
+        assert!(!scope.allows(Target::Add));
+        assert!(scope.allows(Target::Row(row, CaseAction::Duplicate)));
+        assert_eq!(
+            apply_action(&mut cases, row.id, CaseAction::Duplicate),
+            Err(RegexTestCaseCollectionError::LimitReached)
+        );
+        assert_eq!(cases.len(), MAX_TEST_CASES);
+    }
+
+    #[test]
     fn case_actions_preserve_exact_ids_and_reject_removed_case() {
-        assert_eq!(CaseAction::Toggle.token(), "expectation");
+        assert_ne!(CaseAction::Match.token(), CaseAction::NoMatch.token());
         let mut cases = RegexTestCases::default();
         let first = cases
             .add(None, "a".into(), RegexTestCaseExpectation::Match)
@@ -470,7 +962,8 @@ mod tests {
         assert_ne!(first, second);
         assert!(apply_action(&mut cases, second, CaseAction::Up).unwrap());
         assert_eq!(cases.as_slice()[0].id, second);
-        assert!(apply_action(&mut cases, first, CaseAction::Toggle).unwrap());
+        assert!(apply_action(&mut cases, first, CaseAction::NoMatch).unwrap());
+        assert!(!apply_action(&mut cases, first, CaseAction::NoMatch).unwrap());
         assert_eq!(
             cases.get(first).unwrap().expected,
             RegexTestCaseExpectation::NoMatch
@@ -484,5 +977,7 @@ mod tests {
         assert_eq!(status_text(None), "Pending");
         assert_eq!(status_text(Some(&RegexTestCaseStatus::Pass)), "Pass");
         assert_eq!(status_text(Some(&RegexTestCaseStatus::Fail)), "Fail");
+        assert!(super::failure_detail(RegexTestCaseExpectation::Match).contains("none was found"));
+        assert!(super::failure_detail(RegexTestCaseExpectation::NoMatch).contains("matched part"));
     }
 }

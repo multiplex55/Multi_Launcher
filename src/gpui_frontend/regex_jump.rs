@@ -36,6 +36,9 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    cases: Option<regex_cases::JumpScope>,
+    clear_pattern: Option<u64>,
+    clear_text: Option<u64>,
     clipboard: Option<regex_clipboard::JumpScope>,
     substitution: Option<regex_substitution::JumpScope>,
     presets: Option<regex_presets::JumpScope>,
@@ -55,6 +58,11 @@ impl Scope {
             details: if view.showing(Section::SelectedMatch) {
                 details(&view.session, view.information_generation, view.selected_capture)
             } else { None },
+            cases: view.showing(Section::TestCases).then(|| regex_cases::JumpScope::new(view)),
+            clear_pattern: (view.session.draft.pattern.len() > view.session.policy().pattern_bytes)
+                .then(|| view.clipboard_epochs.pattern.load(Ordering::Acquire)),
+            clear_text: (view.session.draft.test_text.len() > view.session.policy().text_bytes)
+                .then(|| view.clipboard_epochs.source.load(Ordering::Acquire)),
             clipboard: view.showing(Section::Clipboard).then(|| regex_clipboard::JumpScope::new(view)),
             substitution: view.showing(Section::Substitution).then(|| regex_substitution::JumpScope::new(view)),
             presets,
@@ -75,6 +83,9 @@ impl Scope {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
+    Cases(regex_cases::Target),
+    ClearPattern,
+    ClearText,
     Clipboard(regex_clipboard::Command),
     Substitution,
     ClearReplacement,
@@ -96,6 +107,9 @@ pub(super) enum Control {
 impl Control {
     fn name(self) -> String {
         match self {
+            Self::Cases(target) => return target.name(),
+            Self::ClearPattern => "clear-pattern",
+            Self::ClearText => "clear-text",
             Self::Clipboard(command) => return format!("clipboard-{}", command.metadata(false).0),
             Self::Substitution => "substitution",
             Self::ClearReplacement => "clear-replacement",
@@ -116,7 +130,7 @@ impl Control {
         }.into()
     }
     fn is_inspector(self) -> bool {
-        matches!(self, Self::Clipboard(_) | Self::Substitution | Self::ClearReplacement | Self::Preset(_) | Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
+        matches!(self, Self::Cases(_) | Self::Clipboard(_) | Self::Substitution | Self::ClearReplacement | Self::Preset(_) | Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
     }
     fn is_detail(self) -> bool {
         matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
@@ -125,6 +139,7 @@ impl Control {
 #[derive(Clone, Copy)]
 pub(super) enum Role {
     Control(Control),
+    CaseField(regex_cases::Row, bool),
     Replacement,
     PresetName,
     Pattern,
@@ -142,6 +157,7 @@ impl Role {
     fn name(self) -> String {
         match self {
             Self::Control(control) => control.name(),
+            Self::CaseField(row, text) => row.field_name(text),
             Self::Replacement => "replacement".into(),
             Self::PresetName => "preset-name".into(),
             Self::Pattern => "pattern".into(),
@@ -162,6 +178,10 @@ impl Role {
             Self::Control(Control::Flag(index)) => ("Regex flag", TargetKind::Checkbox, 2 * index as u64),
             Self::Control(Control::Toggle) => ("Toggle match information", TargetKind::Button, 1),
             Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
+            Self::Control(Control::Cases(target)) => target.metadata(),
+            Self::CaseField(row, text) => (if text { "Test case input" } else { "Test case label" }, TargetKind::TextEntry, row.field_order(text)),
+            Self::Control(Control::ClearPattern) => ("Clear pattern", TargetKind::Button, 0),
+            Self::Control(Control::ClearText) => ("Clear Test Text", TargetKind::Button, 10),
             Self::Control(Control::Clipboard(command)) => (command.metadata(false).1, TargetKind::Button, 10 + command as u64),
             Self::Control(Control::Substitution) => ("Enable substitution preview", TargetKind::Checkbox, 10),
             Self::Control(Control::ClearReplacement) => ("Clear replacement", TargetKind::Button, 11),
@@ -212,7 +232,11 @@ impl Role {
                 Self::Control(Control::ClearReplacement) => scope.substitution.is_some_and(|panel| panel.blocked),
                 Self::Replacement => scope.substitution.is_some_and(|panel| !panel.blocked),
                 Self::PresetName => scope.presets.is_some_and(regex_presets::JumpScope::editor),
-                Self::Pattern => true,
+                Self::Control(Control::Cases(target)) => scope.cases.is_some_and(|cases| cases.allows(target)),
+                Self::CaseField(row, _) => scope.cases.is_some_and(|cases| cases.contains(row)),
+                Self::Control(Control::ClearPattern) => scope.clear_pattern.is_some(),
+                Self::Control(Control::ClearText) => scope.clear_text.is_some(),
+                Self::Pattern => scope.clear_pattern.is_none(),
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
                 Self::Control(Control::Flag(_) | Control::Toggle | Control::Visualize) => true,
@@ -296,6 +320,12 @@ impl RegexJump {
             *self.core.frame.borrow_mut() = None;
         }
     }
+    pub fn prune_cases(&self, view: &RegexWorkspace) {
+        self.controls.borrow_mut().retain(|_, (control, _)| match control {
+            Control::Cases(target) => target.retained(view),
+            _ => true,
+        });
+    }
     pub fn retiring_row_focus(&self, scope: Scope, window: &Window) -> bool {
         if scope.blocked { return false; }
         if let Some(presets) = scope.presets {
@@ -358,16 +388,20 @@ impl RegexJump {
         }
     }
     pub fn control_focus(&self, control: Control, app: &App) -> FocusHandle {
-        self.controls.borrow_mut().entry(control.name()).or_insert_with(|| (control, app.focus_handle())).1.clone()
+        self.controls.borrow_mut().entry(control.name()).and_modify(|entry| entry.0 = control).or_insert_with(|| (control, app.focus_handle())).1.clone()
     }
     pub fn compact_button(&self, id: &'static str, app: &App) -> Button {
         // Reserve space before hinting so opening Jump cannot reflow the rows.
         Button::new(id).when(self.core.controller.enabled(), |button| {
             let metrics = appearance::current(app).metrics;
-            let symbols = if self.scope.is_some_and(|scope| scope.syntax.is_some())
-                && matches!(id, "regex-previous" | "regex-next")
-            {
-                regex_syntax::badge_symbols(&self.core.controller)
+            let symbols = if matches!(id, "regex-previous" | "regex-next") {
+                match self.scope.and_then(|scope| scope.section) {
+                    Some(Section::Syntax) => regex_syntax::badge_symbols(&self.core.controller),
+                    // These lists can push navigation past the single-letter hints.
+                    Some(Section::TestCases | Section::History | Section::Presets
+                        | Section::Reference | Section::Examples) => 2,
+                    _ => 1,
+                }
             } else {
                 1
             };
@@ -396,10 +430,21 @@ impl RegexJump {
         {
             label = command.metadata(panel.truncated).1;
         }
+        if let Some(scope) = self.scope {
+            let pattern = u64::from(scope.clear_pattern.is_some()) * 2;
+            let text = u64::from(scope.clear_text.is_some()) * 2;
+            order = match role {
+                Role::Control(Control::Flag(_) | Control::ClearText) => order + pattern,
+                Role::Control(Control::Cases(_)) => order + pattern + text,
+                Role::Text => order - pattern,
+                Role::Information | Role::CaseField(..) => order - pattern - text,
+                _ => order,
+            };
+        }
         if let Some(presets) = self.scope.and_then(|scope| scope.presets) {
             order = role.preset_order(presets.count);
         }
-        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History | Section::Clipboard | Section::Substitution)))
+        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History | Section::Clipboard | Section::Substitution | Section::TestCases)))
             && matches!(role, Role::Previous | Role::Next)
         {
             order = if matches!(role, Role::Previous) { u64::MAX - 1 } else { u64::MAX };
@@ -534,7 +579,7 @@ impl RegexWorkspace {
             return false;
         }
         if (self.mount.jump.syntax.focused(window) || self.mount.jump.controls.borrow().values()
-            .any(|(control, focus)| control.is_inspector() && focus.is_focused(window)))
+            .any(|(control, focus)| (control.is_inspector() || matches!(control, Control::ClearPattern | Control::ClearText)) && focus.is_focused(window)))
             && !self.mount.jump.core.controller.is_active()
             && receipt.modifiers == Modifiers::default()
             && matches!(receipt.virtual_key, 0x0d | 0x20)
@@ -592,13 +637,18 @@ impl RegexWorkspace {
             .filter(|target| frame.as_ref().is_some_and(|frame| frame.has_target(target)))
         {
             match target.semantic() {
+                SemanticTargetId::Named(name) if live.cases.is_some() && name.starts_with("case-field-") => {
+                    if let Some(focus) = regex_cases::field_focus(self, name, cx) {
+                        focus.focus(window, cx);
+                    }
+                }
                 SemanticTargetId::Named(name) if name == "replacement" && Role::Replacement.allowed(live) => {
                     self.mount.replacement.focus_handle(cx).focus(window, cx)
                 }
                 SemanticTargetId::Named(name) if name == "preset-name" && Role::PresetName.allowed(live) => {
                     self.mount.preset_name.focus_handle(cx).focus(window, cx)
                 }
-                SemanticTargetId::Named(name) if name == "pattern" => {
+                SemanticTargetId::Named(name) if name == "pattern" && Role::Pattern.allowed(live) => {
                     self.mount.pattern.focus_handle(cx).focus(window, cx)
                 }
                 SemanticTargetId::Named(name) if name == "text" && live.text => {
@@ -635,6 +685,7 @@ impl RegexWorkspace {
                     let row = self.mount.jump.rows.borrow().get(&target).cloned();
                     if let Some((control, focus)) = control {
                         if Role::Control(control).allowed(live) && match control {
+                            Control::Cases(target) => target.current(self),
                             Control::Preset(regex_presets::Action::Row(generation, index, id)) =>
                                 self.select_saved_preset(generation, index, id, window, cx),
                             _ => true,
@@ -724,7 +775,7 @@ mod tests {
         use multi_launcher::launcher::jump_mode::TargetMetadata;
         let history = regex_history::JumpScope { generation: 5, count: 2, reload: true, retry: false };
         let scope = Scope {
-            section: Some(Section::History), clipboard: None, substitution: None, presets: None, history: Some(history), inspector: None, revision: None,
+            section: Some(Section::History), cases: None, clear_pattern: None, clear_text: None, clipboard: None, substitution: None, presets: None, history: Some(history), inspector: None, revision: None,
             count: 0, syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let load = |generation, index| Role::Control(Control::HistoryLoad(generation, index));
@@ -749,7 +800,7 @@ mod tests {
     #[test]
     fn inspector_controls_follow_filtered_order_and_pending_copy_without_an_evaluation() {
         let reference = Scope {
-            section: Some(Section::Reference), clipboard: None, substitution: None, presets: None, history: None, inspector: Some(4), revision: None, count: 0,
+            section: Some(Section::Reference), cases: None, clear_pattern: None, clear_text: None, clipboard: None, substitution: None, presets: None, history: None, inspector: Some(4), revision: None, count: 0,
             syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let append = Role::Control(Control::Append("digit", 0));
@@ -813,7 +864,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
-            clipboard: None, substitution: None, presets: None, history: None,
+            cases: None, clear_pattern: None, clear_text: None, clipboard: None, substitution: None, presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,
@@ -875,7 +926,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
-            clipboard: None, substitution: None, presets: None, history: None,
+            cases: None, clear_pattern: None, clear_text: None, clipboard: None, substitution: None, presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,
@@ -884,6 +935,14 @@ mod tests {
             blocked: false,
         };
         assert!(Role::Match(7, MatchId::new(1)).allowed(live));
+        let recovery = Scope { clear_pattern: Some(4), clear_text: Some(9), text: false, ..live };
+        assert!(!Role::Pattern.allowed(recovery) && !Role::Text.allowed(recovery));
+        for action in [Control::ClearPattern, Control::ClearText] {
+            assert!(Role::Control(action).allowed(recovery));
+            assert!(!Role::Control(action).allowed(live));
+            assert!(!Role::Control(action).allowed(Scope { blocked: true, ..recovery }));
+        }
+        assert_ne!(recovery, Scope { clear_text: Some(10), ..recovery });
         assert!(!Role::Match(6, MatchId::new(1)).allowed(live));
         assert!(Role::Information.allowed(live));
         let details = Scope {

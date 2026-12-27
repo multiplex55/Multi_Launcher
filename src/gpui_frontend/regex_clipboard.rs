@@ -1,6 +1,7 @@
 //! Explicit protected clipboard actions for the retained Regex workspace.
 use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
+use gpui_kit::component::{ActiveTheme, Sizable as _};
 use multi_launcher::regex_tester::{CaptureValue, MatchCompleteness, EvaluationResult, SubstitutionEvaluationResult};
 
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +228,18 @@ impl RegexWorkspace {
 #[cfg(test)]
 mod tests {
     use super::{Action, Epochs, available, execute, payload};
+
+    #[test]
+    fn match_help_describes_only_the_values_available_to_copy() {
+        assert_eq!(
+            super::matches_help(0, false),
+            "0 current values, joined with newlines; zero-width matches keep empty values."
+        );
+        assert_eq!(
+            super::matches_help(17, true),
+            "17 displayed values, joined with newlines; zero-width matches keep empty values."
+        );
+    }
     use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -447,17 +460,31 @@ impl JumpScope {
     pub fn allows(self, command: Command) -> bool { self.enabled[command as usize] }
 }
 
+fn matches_help(count: usize, truncated: bool) -> String {
+    let scope = if truncated { "displayed" } else { "current" };
+    format!("{count} {scope} values, joined with newlines; zero-width matches keep empty values.")
+}
+
 pub(super) fn render(view: &mut RegexWorkspace,
     draft: Option<std::rc::Rc<std::cell::RefCell<JumpGeometryDraft>>>,
     cx: &mut Context<RegexWorkspace>) -> AnyElement {
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced() && !view.presets.has_confirmation();
     let scope = JumpScope::new(view);
     let jump = &view.mount.jump;
-    let mut buttons = div().flex().flex_wrap().gap_2();
+    let muted = cx.theme().muted_foreground;
+    let help = |id: &'static str, text: SharedString| {
+        Label::new(text).id(id).text_sm().text_color(muted)
+            .w_full().min_w(px(0.)).whitespace_normal()
+    };
+    let mut panel = div().id("regex-clipboard").flex().flex_col().items_start()
+        .min_w(px(0.)).gap(px(2.))
+        .child(help("regex-clipboard-access-help",
+            "Clipboard access happens only when you press an action.".into()));
     for command in Command::ALL {
         let (key, label, action) = command.metadata(scope.truncated);
         let current = view.mount.receipt.clone();
         let button = Button::new(SharedString::from(format!("regex-clipboard-{key}")))
+            .small()
             .when(jump.core.controller.enabled(), |button| {
                 button.pr(px(super::jump_mode::jump_badge_width(1, appearance::current(cx).metrics) + 4.))
             })
@@ -471,10 +498,19 @@ pub(super) fn render(view: &mut RegexWorkspace,
                     view.clipboard_action(action, window, cx);
                 }
             }));
-        buttons = buttons.child(jump.button(button, super::regex_jump::Control::Clipboard(command),
+        panel = panel.child(jump.button(button, super::regex_jump::Control::Clipboard(command),
             draft.clone(), cx));
+        panel = match command {
+            Command::Import => panel.child(help("regex-clipboard-import-help",
+                "Replaces only input / test text; keeps pattern, flags and replacement.".into())),
+            Command::Capture => panel.child(help("regex-clipboard-capture-help",
+                "Choose the capture in Selected match.".into())),
+            Command::All => panel.child(help("regex-clipboard-all-help",
+                matches_help(view.session.matches().len(), scope.truncated).into())),
+            Command::Replacement => panel.child(help("regex-clipboard-result-help",
+                "Copies the complete current output, including content beyond the preview.".into())),
+            Command::Pattern | Command::Match | Command::Information => panel,
+        };
     }
-    div().id("regex-clipboard").flex().flex_col().gap_2()
-        .child(buttons)
-        .into_any_element()
+    panel.into_any_element()
 }
