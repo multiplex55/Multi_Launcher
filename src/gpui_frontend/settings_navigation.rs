@@ -366,6 +366,10 @@ pub(super) struct SettingsNavigation {
     catalog: SettingsCatalog,
     plugin_catalog: std::cell::OnceCell<SettingsCatalog>,
 }
+fn search_escape_clears(owns_focus: bool, query: &str) -> bool {
+    owns_focus && !query.trim().is_empty()
+}
+
 impl SettingsNavigation {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
@@ -387,7 +391,7 @@ impl SettingsNavigation {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         let sub = cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 view.query_epoch = view.query_epoch.wrapping_add(1);
@@ -449,7 +453,7 @@ impl SettingsNavigation {
     ) -> settings_host::InputControl {
         let value = self.input.read(cx).value().to_string();
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Search settings");
+            let mut input = InputState::new(window, cx).placeholder("Search settings…");
             input.set_value(value, window, cx);
             input.set_readonly(true, cx);
             input
@@ -499,19 +503,19 @@ impl SettingsNavigation {
     pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.focus_handle(cx).focus(window, cx);
     }
+    pub(super) fn filter_composing(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window) && self.input.read(cx).has_active_composition()
+    }
     pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.focus.contains_focused(window, cx) || self.input.read(cx).value().trim().is_empty()
-        {
+        if !search_escape_clears(self.owns_focus(window, cx), self.input.read(cx).value().as_str()) {
             return false;
         }
-        let filter_focus = self.input.focus_handle(cx);
-        let result_owned_focus = !filter_focus.is_focused(window);
         self.query_epoch = self.query_epoch.wrapping_add(1);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        if result_owned_focus {
-            filter_focus.focus(window, cx);
-        }
+        // Stock releases the edit on Escape. Keep the next Escape in Settings
+        // without sending unprompted typing to either search field.
+        self.focus.focus(window, cx);
         cx.notify();
         true
     }
@@ -1219,9 +1223,11 @@ impl Render for SettingsNavigation {
                     view.submit_first(window, cx);
                 }
             }))
-            .child(Input::new(&self.input).aria_label("Search settings"));
+            .child(Label::new("Search settings").font_weight(gpui_kit::FontWeight::SEMIBOLD))
+            .child(Input::new(&self.input).aria_label("Search settings"))
+            .child(Label::new("Enter focuses or opens the selected setting without changing it. With search focused, Escape clears it. Unavailable results stay disabled and are never enabled automatically.").text_sm());
         if !query.trim().is_empty() && matches.is_empty() {
-            panel = panel.child(Label::new("No available settings match."));
+            panel = panel.child(Label::new("No matching settings.").text_sm());
         }
         for (target, label, availability) in matches.into_iter().take(16) {
             let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
@@ -1320,6 +1326,14 @@ mod tests {
     use super::{InstalledLauncherProviders, SettingsCatalog};
     use multi_launcher::settings_editor::catalog::PluginEditorControlKind;
     use multi_launcher::settings::PluginCapabilityLeaf;
+
+    #[test]
+    fn search_escape_only_clears_a_focused_nonblank_query() {
+        assert!(super::search_escape_clears(true, " utility window sizes "));
+        assert!(!super::search_escape_clears(false, "theme"));
+        assert!(!super::search_escape_clears(true, "  "));
+        assert!(!super::search_escape_clears(true, ""));
+    }
 
     #[test]
     fn plugin_editor_search_resolves_distinct_stock_hash_controls() {

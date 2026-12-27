@@ -1,5 +1,9 @@
 # GPUI parity continuation status
 
+## Utility Window Sizes search
+
+Matched egui and GPUI exclude Utility Window Sizes from Settings search, while the control remains available by scrolling. The GPUI-only search result experiment was removed. GPUI now aligns search feedback and releases the edit on Escape while keeping Settings open. Shared focused verification passed 109/109. Paired Windows replay verified no-match feedback and Escape focus release in attached and native Settings. IME, UI Automation focus readback and full visual acceptance remain open. [Evidence](VALIDATION_LOG.md#g06-settings-search-feedback-and-escape)
+
 ## Query List Properties Jump Windows replay
 
 On `feat/gpui-ui-parity` at `b9b231eac`, paired Windows replay verified parent and Refresh mode Jump in native Query List Properties, dirty query ownership and draft retention through Dock. Attached GPUI chooser Escape and pointer selection also passed. Stock attached chooser, accessibility focus readback and full visual acceptance remain open. [Windows receipt](VALIDATION_LOG.md#p019-query-list-properties-jump-windows-replay)
@@ -8,7 +12,7 @@ Paired runtime replay verified Refresh and keyboard activation of the saved Fold
 
 ## Screen Recorder Setup and attached authoring forms
 
-On `feat/gpui-ui-parity` after verified GitLab parent `7c231793f`, Screen Recorder Setup has hosted Pop Out and Dock. Six attached authoring forms share size persistence and reset. Focused verification passed 224/224. The corrected GPUI candidate passed native close and reopen, duration click and wheel input, chooser Cancel, Dock, independent native sizing and live Settings reset with the draft retained. Settings search did not find the visible Utility Window Sizes control. Corrected positive acquisition and formal acceptance remain open. [Checkpoint receipt](VALIDATION_LOG.md#g06g19-screen-recorder-setup-and-attached-forms)
+On `feat/gpui-ui-parity` after verified GitLab parent `7c231793f`, Screen Recorder Setup has hosted Pop Out and Dock. Six attached authoring forms share size persistence and reset. Focused verification passed 224/224. The corrected GPUI candidate passed native close and reopen, duration click and wheel input, chooser Cancel, Dock, independent native sizing and live Settings reset with the draft retained. Matched stock confirmed Utility Window Sizes is outside the search catalog. Corrected positive acquisition and formal acceptance remain open. [Checkpoint receipt](VALIDATION_LOG.md#g06g19-screen-recorder-setup-and-attached-forms)
 
 ## System utility sizing and compact resize
 

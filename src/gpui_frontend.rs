@@ -12866,8 +12866,10 @@ impl RootWindow {
         if self.settings_restart_dialog_active(window.window_handle().window_id()) {
             return false;
         }
-        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx)) {
-            // Let the focused popup input handle composition cancellation.
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx))
+            || self.settings_navigation.as_ref().is_some_and(|view| view.read(cx).filter_composing(window, cx))
+        {
+            // Let the focused input handle composition cancellation.
             return false;
         }
         let Some(mount) = self.settings_editor.mount_identity() else { return false; };

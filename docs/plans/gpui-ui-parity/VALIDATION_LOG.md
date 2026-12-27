@@ -7380,3 +7380,23 @@ Egui PID 50736 and GPUI PID 46264 showed two Manual rows with paths after Refres
 Both Explorer targets were closed with Ctrl+W and both launchers exited. Both Dashboard files retained SHA-256 `901A27430A01E0AF411677A7C8C5BCD09B8C0E37B1CBE5C6E74A955AF692B2C6`. Both disposable toast logs were removed.
 
 GPUI placed Refresh at the right, clipped the displayed path, and drew the Jump badge over text. Stock placed Refresh next to the title. With `o list MuxUnknown`, stock showed Calendar search and GPUI showed No results. Exact saved document activation and full visual acceptance remain open. No captures were retained.
+
+## G06 Utility Window Sizes search
+
+The exploratory GPUI-only result passed 40/40 in `06ad73aa-4db3-46de-b684-f972ce5597bc` and reached the size picker in Windows. Matched stock PID 32356 returned “No matching settings.” Stock excludes this control from search. The extra result was removed before commit.
+
+## G06 Settings search feedback and Escape
+
+Based on `1c002e25b`. GPUI aligns heading, placeholder, help and no-match feedback. The composing filter gets the first opportunity to handle Escape. Clearing a nonblank filter releases edit focus while keeping Settings open. E0599 for `Label::font_semibold` was resolved by using `font_weight`.
+
+Stock PID 42320 verified attached and native Escape cleared the nonblank filter before a second Escape closed Settings. Stock PID 55156 verified that x reached neither search field after Escape cleared q.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::settings_navigation) | test(gpui_frontend::settings_editor) | test(gpui_frontend::settings_host) | test(gpui_frontend::dashboard::pinned_query_results) | test(gpui_frontend::dashboard::query_list) | test(gpui_frontend::omni_search) | test(gpui_frontend::calendar_results) | test(gpui_frontend::gesture_query)'`
+
+Run `715360ff-abe8-4eac-9e97-8a73819912c3` passed 109/109 with 2762 skipped and exit 0. Build 4m 32s with 21 binary test warnings, tests 8.061s. The run covered the shared candidate.
+
+`cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 4m 30s with 29 warnings. Stable SHA-256 `A4D1AC30E00A2537E0B91F58E1FEEDB96288A34E233FA9DEFB42B2D0C4AFCBED`. Computer Use app `process:D:\dev\rust\multi_launcher\target\fast-dev\multi_launcher.exe`. GPUI PID 36576 and egui PID 34896 used `target/gpui-settings-escape-1c002e25b/{gpui,egui}`, settings SHA-256 `EB003BCF9E8671AF8FFEFFF86DE94EC7920DE7D9D27A2C9E7030815AFC4F1E35`.
+
+Both attached Settings views showed “No matching settings.” for `utility window sizes`. Escape cleared the filter and typing x left it empty. The next Escape closed GPUI Settings. Both native Pop Outs showed the same feedback. Escape cleared the filter, and a subsequent Escape closed only the popup. GPUI also ignored x between those two Escape presses. Both roots exited and no development logs remained.
+
+Both native windows measured 642 × 502, with matching heading and help text order. GPUI showed taller controls and top Settings, Dock and Close controls. Stock placed Dock in the footer. UI Automation focus readback remained discrepant. IME and full visual acceptance remain open.
