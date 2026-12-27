@@ -94,22 +94,31 @@ fn description<'a>(config: &QueryListConfig, action: &'a Action) -> Option<&'a s
     config.show_desc.then_some(&action.desc)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BadgeSide { Left, Right }
+
 fn badge_bounds(
     visible: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     inside: Bounds<Pixels>,
     scale: f32,
+    side: BadgeSide,
 ) -> Option<Bounds<Pixels>> {
     if !jump_mode::bounds_are_contained_by(&inside, &visible.intersect(&clip)) {
         return None;
     }
     let snap_up = |x: Pixels| px((x.as_f32() * scale).ceil() / scale);
-    let right = Bounds {
-        origin: point(snap_up(visible.right() + px(2.)), snap_up(inside.top())),
-        size: size(snap_up(inside.size.width), snap_up(inside.size.height)),
+    let width = snap_up(inside.size.width);
+    let x = match side {
+        BadgeSide::Right => snap_up(visible.right() + px(2.)),
+        BadgeSide::Left => -snap_up(-visible.left() + px(2.) + width),
     };
-    if jump_mode::bounds_are_contained_by(&right, &clip) {
-        return Some(right);
+    let adjacent = Bounds {
+        origin: point(x, snap_up(inside.top())),
+        size: size(width, snap_up(inside.size.height)),
+    };
+    if jump_mode::bounds_are_contained_by(&adjacent, &clip) {
+        return Some(adjacent);
     }
     Some(inside)
 }
@@ -119,6 +128,7 @@ fn badge_bounds(
 pub(super) fn jump_badge(
     core: &scoped_jump::ScopedJump,
     id: &multi_launcher::launcher::jump_mode::TargetId,
+    side: BadgeSide,
 ) -> Option<AnyElement> {
     let hint = core.controller.hint_for(id)?.clone();
     let frame = core.frame.clone();
@@ -139,7 +149,7 @@ pub(super) fn jump_badge(
                 size: size(px(position.width), px(position.height)),
             };
             let Some(bounds) = badge_bounds(target.visible_bounds, window.content_mask().bounds,
-                inside, window.scale_factor()) else { return; };
+                inside, window.scale_factor(), side) else { return; };
             let run = gpui::TextRun {
                 len: hint.as_str().len(),
                 font: window.text_style().font(),
@@ -204,13 +214,21 @@ mod tests {
         let inside = rect(91.5, 7., 15.5, 21.);
         for scale in [1., 1.25, 1.5, 2.] {
             let clip = rect(0., 0., 180., 40.);
-            let right = super::badge_bounds(visible, clip, inside, scale).unwrap();
+            let right = super::badge_bounds(visible, clip, inside, scale, super::BadgeSide::Right).unwrap();
             assert!(right.left() >= visible.right() + px(2.));
             assert!(crate::gpui_frontend::jump_mode::bounds_are_contained_by(&right, &clip));
             let tight = rect(0., 0., right.right().as_f32() - 0.1, 40.);
-            assert_eq!(super::badge_bounds(visible, tight, inside, scale), Some(inside));
-            assert!(super::badge_bounds(visible, rect(0., 0., 90., 40.), inside, scale).is_none());
-            assert!(super::badge_bounds(visible, rect(108., 0., 60., 40.), inside, scale).is_none());
+            assert_eq!(super::badge_bounds(visible, tight, inside, scale, super::BadgeSide::Right), Some(inside));
+            for side in [super::BadgeSide::Right, super::BadgeSide::Left] {
+                assert!(super::badge_bounds(visible, rect(0., 0., 90., 40.), inside, scale, side).is_none());
+                assert!(super::badge_bounds(visible, rect(108., 0., 60., 40.), inside, scale, side).is_none());
+            }
+            let left = super::BadgeSide::Left;
+            assert_eq!(super::badge_bounds(visible, clip, inside, scale, left), Some(inside));
+            let wide = rect(-20., 0., 200., 40.);
+            let badge = super::badge_bounds(visible, wide, inside, scale, left).unwrap();
+            assert!(badge.right() <= visible.left() - px(2.));
+            assert!(crate::gpui_frontend::jump_mode::bounds_are_contained_by(&badge, &wide));
         }
     }
 

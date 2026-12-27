@@ -52,7 +52,16 @@ impl Status {
         if frame.generation != core.generation {
             return None;
         }
-        let Some(session) = &core.controller.session else {
+        self.controller_indicator(&core.controller, frame, metrics)
+    }
+
+    fn controller_indicator(
+        &self,
+        controller: &JumpModeController,
+        frame: &JumpGeometryFrame,
+        metrics: ThemeMetrics,
+    ) -> Option<Indicator> {
+        let Some(session) = &controller.session else {
             return match self.warning {
                 Some(JumpFeedback::NoTargets) if frame.targets.is_empty() => {
                     Some(Indicator::warning("JUMP MODE | NO TARGETS"))
@@ -63,8 +72,8 @@ impl Status {
                 _ => None,
             };
         };
-        if core.controller.session_generation() != Some(frame.generation)
-            || core.controller.target_ids() != frame.target_ids()
+        if controller.session_generation() != Some(frame.generation)
+            || controller.target_ids() != frame.target_ids()
         {
             return None;
         }
@@ -162,6 +171,36 @@ pub(in crate::gpui_frontend) struct ChildResult<T> {
 }
 
 impl Status {
+    // Root Search and Dashboard always include a query target. Their banner
+    // lives only for the active session and never acquires keyboard ownership.
+    pub(in crate::gpui_frontend) fn record_root(&mut self, result: &JumpKeyResult) -> bool {
+        self.record(result, true)
+    }
+
+    pub(in crate::gpui_frontend) fn search_overlay(
+        cx: &Context<RootWindow>,
+        generation: u64,
+    ) -> AnyElement {
+        let root = cx.weak_entity();
+        status_canvas(move |window, app, metrics| {
+            root.update(app, |root, cx| {
+                if window.has_active_dialog(cx) || window.has_active_prompt()
+                    || root.restart_admission.is_fenced() || root.dashboard_body_owned(cx)
+                    || !root.search_input_is_live(window, cx)
+                    || root.launcher_results.generation != generation
+                    || root.launcher_results.query != root.query.read(cx).value().as_str()
+                    || !root.search_jump_mode.is_active()
+                {
+                    return None;
+                }
+                let frame = root.search_jump_geometry_frame.borrow();
+                root.search_jump_status.controller_indicator(
+                    &root.search_jump_mode, frame.as_ref().filter(|frame| frame.generation == generation)?, metrics,
+                )
+            }).ok().flatten()
+        })
+    }
+
     pub(in crate::gpui_frontend) fn retire_child(
         &mut self,
         core: &mut scoped_jump::ScopedJump,
@@ -393,6 +432,26 @@ mod tests {
             .process_key_down(event, Some(frame), core.generation);
         assert!(result.consumed);
         status.record(&result, result.selected_target.is_some())
+    }
+
+    #[test]
+    fn root_jump_invalid_feedback_repaints_without_prefix_change_and_retires_with_owner() {
+        let mut core = mounted();
+        let frame = measured(&core, ready(), 96.);
+        let mut status = Status::default();
+        let metrics = resolve_theme(&Default::default(), SystemAppearance::Dark).metrics;
+        let press = |core: &mut ScopedJump, key| {
+            core.controller.process_key_down(key, Some(&frame), core.generation)
+        };
+        assert!(status.record_root(&press(&mut core, leader())));
+        let invalid = press(&mut core, key(b'Z' as u16));
+        assert!(!invalid.repaint);
+        assert!(status.record_root(&invalid));
+        assert!(status.controller_indicator(&core.controller, &frame, metrics).unwrap().warning);
+        assert!(status.record_root(&press(&mut core, key(0x08))));
+        assert!(!status.controller_indicator(&core.controller, &frame, metrics).unwrap().warning);
+        assert!(core.controller.retire());
+        assert_eq!(status.controller_indicator(&core.controller, &frame, metrics), None);
     }
 
     #[test]

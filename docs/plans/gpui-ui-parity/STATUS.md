@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `70b9e26d5`. G23 Scratchpad Properties and recovery passed 103/103 before the presentation-only corrections. Final Windows replay matched stock Properties hints in Throttled and Manual without corrective scrolling. GPUI verified successful Retry and discard review. Copy, IME and visual acceptance remain open. Next replay Active Timers Jump Pause and Cancel in both frontends. [Evidence](VALIDATION_LOG.md#g23-scratchpad-properties-and-recovery-baseline)
+Branch `feat/gpui-ui-parity` after `32ba5815d`. G23 Active Timers Jump and timer search passed 140/140 initial and 95/95 corrected focused tests. Windows verified the root Jump prompt, fresh Return for Pause and Cancel, paused-timer cancellation and ticking list rows. Next fix the stale list launch label, inspect empty timer command suggestions, then continue P1.04. [Evidence](VALIDATION_LOG.md#g23-p017p019-active-timers-jump-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Scratchpad Properties replay launchers exited. The log sweep was clean. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Active Timers replay launchers exited and disposable logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

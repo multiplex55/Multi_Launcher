@@ -105,6 +105,7 @@ struct JumpScope {
 
 struct PinnedJump {
     core: ScopedJump,
+    status: dashboard_editor::DashboardJumpStatus,
     scope: JumpScope,
     opening_focus: Option<FocusHandle>,
     blur: Option<Subscription>,
@@ -153,13 +154,37 @@ fn painted_target<T: Clone>(
 }
 
 impl PinnedJump {
+    fn measured_button(
+        &self, button: Button, name: String, label: &str, order: usize, draft: Draft,
+        side: query_list::BadgeSide,
+    ) -> AnyElement {
+        let id = self.core.id(name.clone());
+        let body = div().id(SharedString::from(format!("dashboard-pinned-jump-{name}")))
+            .relative().child(button).children(query_list::jump_badge(&self.core, &id, side));
+        let metadata = multi_launcher::launcher::jump_mode::TargetMetadata::new(
+            id, label, TargetKind::Button, order as u64,
+        );
+        JumpGeometryElement::new(body, metadata, draft).into_any_element()
+    }
+
     fn command_button(
         &mut self, button: Button, name: String, label: &str, order: usize,
         origin: JumpOrigin, draft: Draft, cx: &App,
     ) -> AnyElement {
         let id = self.core.id(name.clone());
         let focus = self.focuses.entry(id.clone()).or_insert_with(|| cx.focus_handle()).clone();
+        let side = match &origin {
+            JumpOrigin::Scratchpad(_) if label != "Copy" => Some(query_list::BadgeSide::Right),
+            // Timer actions are emitted in Pause, Cancel pairs. Keep both
+            // badges outside the pair so neither covers the other button.
+            JumpOrigin::Timer(_) if order % 2 == 0 => Some(query_list::BadgeSide::Left),
+            JumpOrigin::Timer(_) => Some(query_list::BadgeSide::Right),
+            _ => None,
+        };
         self.rows.insert(id, (origin, focus.clone()));
+        if let Some(side) = side {
+            return self.measured_button(button.track_focus(&focus), name, label, order, draft, side);
+        }
         self.core.wrap(button.track_focus(&focus), name, label, TargetKind::Button, order as u64, Some(draft), cx)
     }
 
@@ -232,7 +257,7 @@ impl UiState {
         }
         let id = state.core.id(name.clone());
         let focus = state.focuses.entry(id.clone()).or_insert_with(|| cx.focus_handle()).clone();
-        let mut badge = query_list::jump_badge(&state.core, &id);
+        let mut badge = query_list::jump_badge(&state.core, &id, query_list::BadgeSide::Right);
         let header = matches!(target, super::pinned_query_results::Target::Refresh(_));
         state.rows.insert(id.clone(), (JumpOrigin::Result(target), focus.clone()));
         let body = div().id(SharedString::from(format!("dashboard-pinned-jump-{name}")))
@@ -624,6 +649,7 @@ impl RootWindow {
             }
             *jump = Some(PinnedJump {
                 core: ScopedJump::new("dashboard-pinned", controller),
+                status: Default::default(),
                 scope, opening_focus: None, blur: None, rows: HashMap::new(), focuses: HashMap::new(), timer_focuses: HashMap::new(),
                 history: None, history_pins: None, favorites_stamp: None, timer_cards: HashMap::new(),
             });
@@ -680,7 +706,7 @@ impl RootWindow {
         let focus = state.timer_focuses.entry(slot.clone()).or_insert_with(|| cx.focus_handle()).clone();
         let name = stock_target_name(slot, "header", "timer:new");
         state.rows.insert(state.core.id(name.clone()), (JumpOrigin::NewTimer(slot.clone(), state.scope), focus.clone()));
-        state.core.wrap(button.track_focus(&focus), name, "New Timer", TargetKind::Button, 0, Some(draft), cx)
+        state.measured_button(button.track_focus(&focus), name, "New Timer", 0, draft, query_list::BadgeSide::Right)
     }
 
     pub(super) fn wrap_dashboard_jump_quick_tool(
@@ -739,6 +765,18 @@ impl RootWindow {
         }))
     }
 
+    pub(in crate::gpui_frontend) fn dashboard_jump_status_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let state = self.dashboard_ui.pinned_commands.jump.as_ref()?;
+        if !state.core.controller.is_active() { return None; }
+        state.status.child_overlay(&state.core, cx, |root, window, app| {
+            if window.has_active_dialog(app) || window.has_active_prompt()
+                || !root.dashboard_body_owned(app) || !root.dashboard_pinned_jump_live(window, app)
+            { return None; }
+            let live = root.dashboard_ui.pinned_commands.jump.as_ref()?;
+            live.core.controller.is_active().then_some((&live.status, &live.core))
+        })
+    }
+
     fn dashboard_pinned_jump_live(&self, window: &Window, cx: &App) -> bool {
         let Some(state) = self.dashboard_ui.pinned_commands.jump.as_ref() else { return false; };
         let Some(focus) = window.focused(cx) else { return false; };
@@ -782,6 +820,7 @@ impl RootWindow {
         let frame = frame_slot.borrow();
         let retired = state.core.controller.reconcile_frame(frame.as_ref());
         let outcome = state.core.controller.process_key_down(receipt, frame.as_ref(), state.core.generation);
+        let feedback_changed = state.status.record_root(&outcome);
         let chosen = outcome.selected_target.as_ref().and_then(|target| {
             painted_target(frame.as_ref(), state.core.generation, &state.rows, target)
         });
@@ -800,7 +839,7 @@ impl RootWindow {
         if let Some((origin, focus)) = chosen && origin.current(self, window, cx) {
             focus.focus(window, cx);
         }
-        if retired || outcome.repaint || outcome.session_transition { cx.notify(); }
+        if retired || feedback_changed || outcome.repaint || outcome.session_transition { cx.notify(); }
         outcome.consumed
     }
 

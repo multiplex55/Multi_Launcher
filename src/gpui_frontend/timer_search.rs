@@ -1,10 +1,11 @@
-//! Checked Pause and Resume results projected from the retained Timer session.
+//! Checked Search results projected from the retained Timer session.
 use super::*;
 use multi_launcher::commands::TimerCommand;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
 use multi_launcher::radial::dynamic::FrozenBinding;
 use multi_launcher::universal_actions::{ActionTarget, action_ids};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -90,12 +91,45 @@ pub(super) struct SearchRow {
     pub occurrence: Option<Occurrence>,
     operation: Operation,
     id: u64,
+    timed_label: Option<String>,
 }
 
 impl SearchRow {
     pub(super) fn occurrence(&self) -> Option<Occurrence> { self.occurrence }
     pub(super) fn command(&self) -> TimerCommand {
         self.operation.command(self.id)
+    }
+
+    // The painted label is checked exactly against the published result. A
+    // fresh session read can cross a second boundary before activation.
+    fn matches_live(&self, live: &Self) -> bool {
+        if !matches!(self.operation, Operation::Remove | Operation::List) {
+            return self == live;
+        }
+        self.operation == live.operation && self.id == live.id
+            && self.occurrence.is_some() && self.occurrence == live.occurrence
+            && self.action.action == live.action.action && self.action.args == live.action.args
+            && self.action.desc == live.action.desc
+            && self.timed_label.is_some() && self.timed_label == live.timed_label
+    }
+
+    pub(super) fn show_command(&self) -> Option<(Occurrence, multi_launcher::commands::ExternalCommand)> {
+        let exact = self.occurrence?;
+        if !self.is_show() || self.id != exact.id || self.action.args.is_some() || self.action.desc != "Timer" {
+            return None;
+        }
+        let command = multi_launcher::commands::ExternalCommand {
+            target: format!("timer:show:{}", exact.id), namespace: None, args: None,
+        };
+        (self.action.action == command.target).then_some((exact, command))
+    }
+
+    pub(super) fn mutation_occurrence(&self) -> Option<Occurrence> {
+        if !self.is_cancel() { return self.gesture_occurrence(); }
+        let occurrence = self.occurrence?;
+        (occurrence.id == self.id && self.action.desc == "Timer" && self.action.args.is_none()
+            && multi_launcher::commands::parse_action(&self.action).ok() == Some(Command::Timer(self.command())))
+            .then_some(occurrence)
     }
 
     /// Only an exact live Pause or Resume occurrence can enter the Gesture lane.
@@ -179,7 +213,8 @@ fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
             };
             let mut action = operation.action(row.id, &row.label);
             action.label = label;
-            SearchRow { action, occurrence: Some(Occurrence::from(row)), operation, id: row.id }
+            SearchRow { action, occurrence: Some(Occurrence::from(row)), operation, id: row.id,
+                timed_label: matches!(operation, Operation::List | Operation::Remove).then(|| row.label.clone()) }
         }).collect();
     }
     let eligible = |row: &&TimerRow| row.paused == operation.expected_paused();
@@ -194,6 +229,7 @@ fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
             occurrence,
             operation,
             id,
+            timed_label: None,
         }];
     }
     rows.iter()
@@ -203,6 +239,7 @@ fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
             occurrence: Some(Occurrence::from(row)),
             operation,
             id: row.id,
+            timed_label: None,
         })
         .collect()
 }
@@ -241,7 +278,8 @@ fn selection_is_current(
 ) -> bool {
     selected.action == entry.action
         && selected.origin == LauncherResultOrigin::TimerMutation(entry.clone())
-        && live.contains(entry)
+        && live.iter().filter(|row| row.id == entry.id).count() == 1
+        && live.iter().any(|row| entry.matches_live(row))
 }
 
 /// A terminal, read-only projection of the exact retained Timer session.
@@ -326,6 +364,37 @@ enum Projection {
     Contended,
 }
 
+pub(super) struct ListRefresh {
+    interval: Option<Duration>,
+    task: Option<gpui::Task<()>>,
+}
+
+impl ListRefresh {
+    pub(super) fn new(interval: Option<Duration>) -> Self {
+        Self { interval, task: None }
+    }
+}
+
+pub(super) fn list_interval(seconds: f32, disabled: bool) -> Option<Duration> {
+    if disabled || !seconds.is_finite() { return None; }
+    Duration::try_from_secs_f32(seconds.max(0.05)).ok()
+}
+
+fn ticking_list(query: &str, actions: &[LauncherSearchResult]) -> bool {
+    let query = query.trim();
+    (query.starts_with("timer list") || query.starts_with("alarm list"))
+        && actions.iter().any(|row| matches!(&row.origin, LauncherResultOrigin::TimerMutation(entry)
+            if entry.is_show() && entry.occurrence.is_some_and(|exact| !exact.paused)))
+}
+
+fn published_timers_current(actions: &[LauncherSearchResult], live: &[SearchRow]) -> bool {
+    // Search may have filtered or truncated the session projection.
+    actions.iter().all(|row| match &row.origin {
+        LauncherResultOrigin::TimerMutation(entry) => selection_is_current(entry, row, live),
+        _ => true,
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Retry {
     query: String,
@@ -352,6 +421,49 @@ impl Retry {
 }
 
 impl RootWindow {
+    pub(super) fn arm_timer_list_refresh(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.timer_list_refresh.task = None;
+        let Some(interval) = self.timer_list_refresh.interval else { return; };
+        if !ticking_list(query, &self.launcher_results.actions) { return; }
+        let generation = self.launcher_results.generation;
+        let query = query.to_owned();
+        self.timer_list_refresh.task = Some(cx.spawn(async move |root, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                let ticking = root.update(cx, |root, cx| {
+                    if root.launcher_results.generation != generation || root.launcher_results.query != query
+                        || root.query.read(cx).value().as_str() != query { return false; }
+                    if root.timer_busy.load(Ordering::Acquire) || !root.root_visibility.visible.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    let live = match root.project_timer_search_mutations(&query) {
+                        Projection::Inactive => return false,
+                        Projection::Contended => return true,
+                        Projection::Ready(rows) => rows,
+                    };
+                    if !published_timers_current(&root.launcher_results.actions, &live) {
+                        root.refresh_launcher_results_with_viewport(query.clone(), false, cx);
+                        return false;
+                    }
+                    // Elapsed seconds change presentation only. Keep selection,
+                    // publication generation and outstanding click receipts intact.
+                    let mut changed = false;
+                    for row in &mut root.launcher_results.actions {
+                        let LauncherResultOrigin::TimerMutation(entry) = &row.origin else { continue; };
+                        let Some(now) = live.iter().find(|now| entry.matches_live(now)) else { continue; };
+                        if row.label() != now.action.label {
+                            row.display_label = Some(now.action.label.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed { cx.notify(); }
+                    true
+                });
+                if !matches!(ticking, Ok(true)) { break; }
+            }
+        }));
+    }
+
     pub(super) fn gesture_timer_mutation_current(&self, query: &str, row: &LauncherSearchResult,
         generation: u64, cx: &App) -> Option<SearchRow> {
         if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -362,7 +474,8 @@ impl RootWindow {
     }
 
     fn project_timer_search_mutations(&self, query: &str) -> Projection {
-        if !requires_owner(query)
+        if search_request(query).is_none()
+            || self.plugin_membership_uncertain
             || self
                 .plugin_membership_pending
                 .is_some_and(|plugin| plugin.id() == "timer")
@@ -449,7 +562,8 @@ impl RootWindow {
                 _ => None,
             })
             .collect();
-        if published.len() != live.len() || live.iter().any(|entry| !published.contains(&entry)) {
+        if published.len() != live.len()
+            || live.iter().any(|entry| !published.iter().any(|row| row.matches_live(entry))) {
             self.refresh_launcher_results_with_viewport(query, false, cx);
         } else {
             self.timer_search_retry.settle();
@@ -543,6 +657,102 @@ mod tests {
         ));
         selected.action.label = "forged".into();
         assert!(!selection_is_current(&resume[0], &selected, &resume));
+    }
+
+    #[test]
+    fn launcher_cancel_remove_and_list_require_exact_current_timer() {
+        let timers = [
+            row(12, 7, TimerKind::Countdown, false),
+            row(13, 8, TimerKind::Alarm, true),
+            row(14, 9, TimerKind::Countdown, true),
+        ];
+        let caps = HashMap::from([("timer".into(), vec!["completion_dialog".into()])]);
+        for query in ["timer cancel", "timer rm", "timer list", "alarm list"] {
+            let entries = routed_rows(query, &timers, None, None);
+            assert_eq!(entries.len(), timers.len(), "{query}");
+            assert!(routed_rows(query, &timers, Some(&HashSet::new()), None).is_empty());
+            assert!(routed_rows(query, &timers, None, Some(&caps)).is_empty());
+            for (entry, timer) in entries.iter().zip(&timers) {
+                let exact = super::Occurrence::from(timer);
+                let mut selected = LauncherSearchResult {
+                    action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry.clone()),
+                    display_label: None, hide_description: false,
+                };
+                assert!(entry.gesture_occurrence().is_none());
+                if query.ends_with("list") {
+                    assert!(entry.mutation_occurrence().is_none());
+                    let (actual, command) = entry.show_command().unwrap();
+                    assert_eq!(actual, exact);
+                    assert_eq!(command.target, format!("timer:show:{}", timer.id));
+                    assert!(command.args.is_none() && command.namespace.is_none());
+                    assert_eq!(multi_launcher::commands::parse_action(&entry.action).unwrap(),
+                        super::Command::External(command));
+                } else {
+                    assert!(entry.show_command().is_none());
+                    assert_eq!(entry.mutation_occurrence(), Some(exact));
+                    assert_eq!(entry.command(), super::TimerCommand::Cancel(timer.id));
+                }
+                let mut forged = entry.clone();
+                forged.action.action.push_str(":extra");
+                assert!(forged.show_command().is_none() && forged.mutation_occurrence().is_none());
+                let mut forged = entry.clone();
+                forged.action.args = Some("unexpected".into());
+                assert!(forged.show_command().is_none() && forged.mutation_occurrence().is_none());
+                let mut tick = timer.clone();
+                tick.remaining = Duration::from_secs(17);
+                assert!(selection_is_current(entry, &selected, &project(query, &[tick])));
+                assert!(!selection_is_current(entry, &selected, &project(query, &[timer.clone(), timer.clone()])));
+                for replacement in [
+                    row(timer.id, timer.generation + 1, timer.kind, timer.paused),
+                    row(timer.id, timer.generation, timer.kind, !timer.paused),
+                    TimerRow { label: "changed".into(), ..timer.clone() },
+                ] {
+                    assert!(!selection_is_current(entry, &selected, &project(query, &[replacement])));
+                }
+                selected.action.label = "forged".into();
+                assert!(!selection_is_current(entry, &selected, &entries));
+            }
+        }
+    }
+
+    #[test]
+    fn timer_list_tick_republishes_only_when_visible_occurrences_change() {
+        let timer = row(12, 7, TimerKind::Countdown, false);
+        let entry = project("timer list", std::slice::from_ref(&timer)).remove(0);
+        let published = [LauncherSearchResult {
+            action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry),
+            display_label: Some("same label (19 left)".into()), hide_description: false,
+        }];
+        let tick = TimerRow { remaining: Duration::from_secs(18), ..timer.clone() };
+        let extra = row(13, 9, TimerKind::Alarm, false);
+        assert!(super::published_timers_current(&published, &project("timer list", &[extra.clone(), tick])));
+        assert!(!super::published_timers_current(&published, &[]));
+        for changed in [
+            extra, row(12, 8, TimerKind::Countdown, false), row(12, 7, TimerKind::Countdown, true),
+            row(12, 7, TimerKind::Alarm, false),
+        ] {
+            assert!(!super::published_timers_current(&published, &project("timer list", &[changed])));
+        }
+        assert!(!super::published_timers_current(&published, &project("timer list", &[timer.clone(), timer])));
+    }
+
+    #[test]
+    fn timer_list_refresh_only_for_stock_live_queries() {
+        assert_eq!(super::list_interval(1.5, false), Some(Duration::from_millis(1500)));
+        assert_eq!(super::list_interval(1.5, true), None);
+        assert_eq!(super::list_interval(f32::NAN, false), None);
+        for (query, paused, expected) in [
+            (" timer list ", false, true), ("alarm list", false, true),
+            ("timer list", true, false), ("Timer list", false, false),
+            ("timer rm", false, false), ("timer cancel", false, false),
+        ] {
+            let entry = project(query, &[row(12, 7, TimerKind::Countdown, paused)]).remove(0);
+            let selected = LauncherSearchResult {
+                action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry),
+                display_label: None, hide_description: false,
+            };
+            assert_eq!(super::ticking_list(query, &[selected]), expected);
+        }
     }
 
     #[test]

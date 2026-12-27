@@ -3188,6 +3188,7 @@ struct RootWindow {
     query_history: QueryHistoryNavigator,
     fresh_search_enter: Option<FreshSearchEnter>,
     search_jump_mode: JumpModeController,
+    search_jump_status: dashboard_editor::DashboardJumpStatus,
     search_jump_geometry_frame: Rc<RefCell<Option<JumpGeometryFrame>>>,
     search_completion: SearchCompletion,
     search_completion_focus_revision: Option<u64>,
@@ -3484,6 +3485,7 @@ struct RootWindow {
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     timer_wake: Arc<HashWakeSignal>,
     timer_search_retry: timer_search::Retry,
+    timer_list_refresh: timer_search::ListRefresh,
     stopwatch_search_refresh: stopwatch_search::Refresh,
     timer_busy: Arc<AtomicBool>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
@@ -13699,6 +13701,7 @@ impl RootWindow {
             self.launcher_results.replace(query.clone(), actions, layout, self.search_catalog.page_jump);
         }
         self.arm_stopwatch_search_refresh(&query, &stopwatch_rows, cx);
+        self.arm_timer_list_refresh(&query, cx);
         if let Some(index) = ocr_selection { self.launcher_results.selected = Some(index); }
         self.screen_draw_host.observe_search_publication(self.launcher_results.generation);
         self.recording.observe_search_publication(self.launcher_results.generation);
@@ -13823,6 +13826,7 @@ impl RootWindow {
             frame,
             self.launcher_results.generation,
         );
+        let feedback_changed = self.search_jump_status.record_root(&result);
         if result.session_transition {
             self.fresh_search_enter = None;
         }
@@ -13852,7 +13856,7 @@ impl RootWindow {
             );
         }
 
-        if retired || result.repaint || result.session_transition || result.selected_target.is_some()
+        if retired || feedback_changed || result.repaint || result.session_transition || result.selected_target.is_some()
         {
             cx.notify();
         }
@@ -21170,6 +21174,11 @@ impl Render for RootWindow {
             ));
         }
         workspace = workspace.child(root_scroll);
+        if jump_mode_enabled && self.search_jump_mode.is_active() {
+            workspace = workspace.child(dashboard_editor::DashboardJumpStatus::search_overlay(cx, result_generation));
+        } else if !jump_mode_enabled {
+            workspace = workspace.children(self.dashboard_jump_status_overlay(cx));
+        }
         let mut floating_qr_frame = floating_qr_frame;
         let mut floating_table_frame = table_utility::render_current_frame(self, cx, metrics, palette);
         let mut floating_convert_frame = convert_panel::render_current_frame(self, cx, metrics, palette);
@@ -23944,6 +23953,7 @@ pub(crate) fn run_foundation_window(
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
     let screenshot_history_limit_for_root = startup_settings.history_limit;
+    let timer_list_interval = timer_search::list_interval(startup_settings.timer_refresh, startup_settings.disable_timer_updates);
     let clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings = startup_settings.plugin_settings.get("clipboard_modify")
         .and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     let table_resources = startup_settings.table_utility_resources;
@@ -24607,6 +24617,7 @@ pub(crate) fn run_foundation_window(
                     QueryHistoryNavigator::default(),
                 fresh_search_enter: None,
                 search_jump_mode: search_jump_mode_for_root,
+                search_jump_status: Default::default(),
                 search_jump_geometry_frame: Rc::clone(&search_jump_geometry_frame_for_root),
                 search_completion: SearchCompletion::default(),
                 search_completion_focus_revision: None,
@@ -24907,6 +24918,7 @@ pub(crate) fn run_foundation_window(
                 timer_session: timer_session_for_run.clone(),
                 timer_wake: timer_wake_for_run.clone(),
                 timer_search_retry: timer_search::Retry::default(),
+                timer_list_refresh: timer_search::ListRefresh::new(timer_list_interval),
                 stopwatch_search_refresh: stopwatch_search::Refresh::default(),
                 timer_busy: timer_busy_for_run.clone(),
                 timer_finished: timer_finished::State::default(),

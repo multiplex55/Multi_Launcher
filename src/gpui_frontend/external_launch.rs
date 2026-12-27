@@ -1799,6 +1799,7 @@ impl ExternalLaunch {
                 RunCommand::WindowClose(_, window_search::CloseInvocation::ActionSheet(_))
                 | RunCommand::VirtualDesktop { .. } | RunCommand::SystemSearch { .. } | RunCommand::ProcessKill { .. } | RunCommand::ProcessSwitch { .. } | RunCommand::DashboardWindowSwitch { .. } | RunCommand::GestureWindowSwitch { .. } | RunCommand::DashboardWindowClose { .. } | RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::KeysSearch { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::DashboardLayout { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::RecycleClean { .. } | RunCommand::TempfileMutation { dashboard: Some(_), .. }),
             shell_handoff: matches!(&request.command, RunCommand::Omni { target, .. } if target.gesture_provider()) || matches!(&request.command, RunCommand::VirtualDesktop { .. } | RunCommand::KeysSearch { .. } | RunCommand::TaskManagerSearch { .. } | RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+                || matches!(&request.command, RunCommand::TimerSearchMutation { entry, gesture: None, .. } if entry.is_show())
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
         });
@@ -2309,6 +2310,25 @@ impl ExternalCommandHost for FavoriteHost<'_> {
     fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
     fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
 }
+// Only a retained list occurrence may launch stock's timer:show URI.
+struct TimerShowHost<'a> {
+    host: &'a Host,
+    occurrence: super::timer_search::Occurrence,
+    claim: &'a dyn Fn() -> bool,
+}
+
+impl ExternalCommandHost for TimerShowHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        let target = format!("timer:show:{}", self.occurrence.id);
+        anyhow::ensure!(command.namespace.is_none() && command.args.is_none() && command.target == target
+            && action.action == target && action.args.is_none() && action.desc == "Timer", "Invalid Timer list command");
+        multi_launcher::actions::exec::launch_with_identity_if_current(&target, None, self.claim).map(|_| ())
+    }
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { self.host.external_hide_after_run() }
+    fn external_launcher_should_refocus(&self) -> bool { self.host.external_launcher_should_refocus() }
+}
+
 impl ExternalCommandHost for IndexedHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         anyhow::ensure!(command.namespace.is_none() && command.args.is_none() && command.target == action.action, "Invalid indexed application command");
@@ -2800,7 +2820,19 @@ fn execute_request(
             )
         }
         RunCommand::TimerSearchMutation { session, entry, input_epoch, input_epoch_signal, guard, gesture, .. } => {
-            let Some(exact) = entry.occurrence else {
+            if entry.is_show() {
+                let Some((occurrence, command)) = entry.show_command().filter(|_| gesture.is_none()
+                    && matches!(request.source, ActivationSource::Click | ActivationSource::Enter)
+                    && request.action == entry.action) else {
+                    return Err(CommandError::new("launcher", "Invalid checked Timer list action"));
+                };
+                let claim = || input_epoch_signal.load(Ordering::Acquire) == *input_epoch
+                    && super::timer_search::current_occurrence(session, occurrence).is_some()
+                    && guard.effect_current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
+                return CommandBus.dispatch_external(&command, &request.action, request.source, None,
+                    &mut TimerShowHost { host, occurrence, claim: &claim });
+            }
+            let Some(exact) = entry.mutation_occurrence() else {
                 return Err(CommandError::new("launcher", "The exact Timer result is no longer available."));
             };
             if request.action != entry.action || !match gesture {
@@ -2824,7 +2856,11 @@ fn execute_request(
             } else {
                 let current = || guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
                 let claim = || current() && guard.effect_current();
-                session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                if entry.is_cancel() {
+                    session.cancel_typed_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                } else {
+                    session.set_timer_paused_if(exact.id, exact.generation, exact.kind, exact.paused, current, claim)
+                }
                     .map_err(anyhow::Error::msg).and_then(|changed| {
                         anyhow::ensure!(changed, "Timer changed; choose the current result again.");
                         Ok(())
@@ -3770,7 +3806,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
-            || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx) || window.has_active_prompt()
             || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.timer_search_selection_current(&entry, &query, generation, index, cx)
         {
@@ -5836,8 +5872,10 @@ impl RootWindow {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
-                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::DashboardLayout { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
+                let timer_link = matches!(&request.command, RunCommand::TimerSearchMutation { entry, gesture: None, .. } if entry.is_show());
+                let strict_focus = !timer_link && matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. } | RunCommand::CheckedProviderCopy { .. } | RunCommand::MediaSearch { .. } | RunCommand::DashboardMedia { .. } | RunCommand::DashboardSystem { .. } | RunCommand::DashboardLayout { .. } | RunCommand::StopwatchSearch { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. } | RunCommand::RecycleClean { .. });
                 let shell_focus = matches!(&request.command, RunCommand::BrowserSwitch { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
+                    || timer_link
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
                 let task_manager = matches!(&request.command, RunCommand::TaskManagerSearch { .. });
@@ -6022,7 +6060,7 @@ impl RootWindow {
                                 RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, gesture, .. } => {
                                     guard.current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                                         && root.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
-                                        && !window.has_active_dialog(cx)
+                                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
                                         && root.timer_search_selection_current(entry, &request.query, *generation, *index, cx)
                                         && gesture.as_ref().is_none_or(|g| request.source == ActivationSource::Gesture
                                             && g.current(guard) && g.matches(&request.query, &request.action) && g.ui_current(root, entry, cx)
@@ -6318,6 +6356,10 @@ impl RootWindow {
                     && self.native_window == Some(guard.native) && gesture_copy_visibility_current(&guard.visibility)
                     && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     && !self.root_menu_or_dialog_open(&window.context_stack()));
+        let timer_shell_handoff = matches!(&receipt.request.command,
+            RunCommand::TimerSearchMutation { entry, guard, gesture: None, .. }
+                if entry.is_show() && receipt.result.outcome.is_ok() && guard.effect_gate.is_entered()
+                    && guard.receipt_current() && self.native_window == Some(guard.native));
         let favorite_shell_handoff = matches!(&receipt.request.command,
             RunCommand::FavoriteAssociation { guard, .. }
                 if receipt.result.outcome.is_ok() && guard.effect_gate.is_entered() && guard.receipt_current());
@@ -6545,7 +6587,10 @@ impl RootWindow {
             RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
             RunCommand::DashboardClipboardCopy { guard, origin } => guard.current()
                 && !window.has_active_dialog(cx) && self.dashboard_clipboard_history_origin_current(origin, window, cx),
-            RunCommand::TimerSearchMutation { session, input_epoch, input_epoch_signal, guard, gesture, .. } => guard.current()
+            RunCommand::TimerSearchMutation { session, entry, generation, index, input_epoch, input_epoch_signal, guard, gesture, .. } =>
+                (guard.current() || timer_shell_handoff)
+                && (!entry.is_show() || (!window.has_active_prompt()
+                    && self.timer_search_selection_current(entry, &receipt.request.query, *generation, *index, cx)))
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch && !window.has_active_dialog(cx)
                 && self.timer_session.as_ref().is_some_and(|live| Arc::ptr_eq(live, session))
                 && gesture.as_ref().is_none_or(|g| receipt.request.source == ActivationSource::Gesture
@@ -6693,7 +6738,7 @@ impl RootWindow {
             && !matches!(&receipt.request.command, RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. }
                 if window.has_active_dialog(cx) || window.has_active_prompt())
             && (local_focus_owned || native_switch_handoff || system_settlement || desktop_gesture_terminal
-                || ((desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff || tempfile_gesture_handoff) && !window.is_window_active())) && switch_current;
+                || ((timer_shell_handoff || desktop_handoff || favorite_shell_handoff || dashboard_shell_handoff || provider_shell_handoff || browser_handoff || task_manager_handoff || keys_handoff || tempfile_gesture_handoff) && !window.is_window_active())) && switch_current;
         if let RunCommand::DashboardSystem { origin, .. } = &receipt.request.command {
             origin.settle(self);
         }
@@ -6762,6 +6807,7 @@ impl RootWindow {
             receipt.stamp.may_refocus(root.window_id(), window.is_window_active())
         };
         let focus_owned = !desktop_gesture && may_refocus
+            && (!timer_shell_handoff || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)))
             && local_focus_owned
             && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::FavoriteAssociation { .. } | RunCommand::DashboardDocument { .. } | RunCommand::TempfileOpen { .. }
                     | RunCommand::TaskManagerSearch { gesture: Some(_), .. })
@@ -7229,6 +7275,8 @@ impl RootWindow {
         {
             let message = if matches!(&receipt.request.command, RunCommand::TimerCreate { .. }) {
                 format!("Timer or alarm started, but bookkeeping failed: {error}")
+            } else if matches!(&receipt.request.command, RunCommand::TimerSearchMutation { entry, .. } if entry.is_show()) {
+                format!("Timer link launched, but bookkeeping failed: {error}")
             } else if matches!(&receipt.request.command, RunCommand::DashboardTimer { .. } | RunCommand::TimerSearchMutation { .. }) {
                 format!("Timer updated, but bookkeeping failed: {error}")
             } else if matches!(&receipt.request.command, RunCommand::StopwatchSearch { .. }) {
