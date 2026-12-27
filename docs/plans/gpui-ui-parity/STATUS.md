@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `4c0186980`. G06 Copy diagnostics passed 24/24 focused tests, including one mock clipboard write, stale reply fencing and report redaction. Windows verified the mounted enabled control and redacted diagnostics. Real clipboard delivery remains pending. Next P1.06 Window Search Activate Window from Action Sheet. [Evidence](VALIDATION_LOG.md#g06-copy-diagnostics)
+Branch `feat/gpui-ui-parity` after `7e00b321f`. G05/P1.06 Window Search Action Sheet activation passed 30/30 corrected focused tests. Windows verified exact Beta activation, retained search without History or Usage, and checked Close Cancel and Confirm. Execute and Pin/Recompute remain absent in GPUI. Next G18/P1.14 Image Crop pan bounds. [Evidence](VALIDATION_LOG.md#g05-p106-window-search-action-sheet-activate)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-The owned diagnostics replay launcher closed with no development logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+The owned Window Search replay windows closed and diagnostic logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

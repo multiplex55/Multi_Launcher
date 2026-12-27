@@ -311,3 +311,7 @@ Effective membership gates File Search query, native and radial activation. Reti
 ## Diff membership
 
 Effective membership gates the Diff opener and radial publication. Existing Activity folder navigation uses the retained workspace receipt. Generic saved and pinned Diff routes remain unsupported. [Verification](../VALIDATION_LOG.md#diff-membership-and-dashboard-process-kill)
+
+## Window Search Action Sheet activation
+
+Paired Windows replay verified exact Activate Window from a Window Search result, with the query retained and no History or Usage. GPUI verified Close Cancel and Confirm against two owned windows. Execute and Pin/Recompute remain absent in GPUI, and visual acceptance is open. [Evidence](../VALIDATION_LOG.md#g05-p106-window-search-action-sheet-activate)

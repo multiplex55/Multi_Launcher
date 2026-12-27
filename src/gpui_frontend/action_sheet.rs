@@ -147,7 +147,7 @@ pub(super) struct Sheet {
     filter_focus: FocusHandle,
     shell: Option<FocusHandle>,
     choices: ActionSheetChoices,
-    window_close: Option<window_search::SheetClose>,
+    window_target: Option<window_search::SheetWindow>,
     close_review: Option<(UniversalAction, ActivationSource)>,
     pin: Option<HistoryPin>,
     _subscription: Subscription,
@@ -550,7 +550,7 @@ impl RootWindow {
         .is_some();
         let result = action;
         let action = &result.action;
-        let window_close = self.window_search.sheet_close(generation, row, &result);
+        let window_target = self.window_search.sheet_window(generation, row, &result);
         let omni_child = match &result.origin {
             LauncherResultOrigin::Omni(source @ (multi_launcher::plugins::omni_search::OmniSource::Folder | multi_launcher::plugins::omni_search::OmniSource::Bookmark)) => self.search_catalog.providers.omni.projection(&query).filter(|projection| self.search_catalog.providers.omni.child_is_current(&query, action, source.clone(), projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())).map(|projection| (source.clone(), projection)),
             _ => None,
@@ -602,7 +602,7 @@ impl RootWindow {
             }
         }
         actions.retain(|choice| match &choice.operation {
-            _ if window_close.as_ref().is_some_and(|target| target.admits(choice)) => true,
+            _ if window_target.as_ref().is_some_and(|target| target.admits(choice)) => true,
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
                 matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
                     if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
@@ -676,7 +676,7 @@ impl RootWindow {
             filter_focus: filter.focus_handle(cx),
             shell: None,
             choices,
-            window_close,
+            window_target,
             close_review: None,
             pin,
             _subscription: subscription,
@@ -961,7 +961,7 @@ impl RootWindow {
         }
         if !confirming && self.require_confirm_destructive
             && selected.as_ref().is_some_and(|(choice, _)| {
-                sheet.window_close.as_ref().is_some_and(|target| target.admits(choice))
+                sheet.window_target.as_ref().is_some_and(|target| target.admits_close(choice))
             })
         {
             self.action_sheet.as_mut().unwrap().close_review = selected;
@@ -996,10 +996,10 @@ impl RootWindow {
                     return;
                 }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
-                if let Some(target) = &sheet.window_close
+                if let Some(target) = &sheet.window_target
                     && target.admits(&selected)
                 {
-                    root.activate_window_sheet_close(target, sheet.row, sheet.query, source, window, cx);
+                    root.activate_sheet_window(target, &selected, sheet.row, sheet.query, source, window, cx);
                     return;
                 }
                 if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })

@@ -5,38 +5,69 @@ use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow, Wind
 use multi_launcher::universal_actions::{ActionSafety, ActionTarget, UniversalAction, action_ids};
 
 #[derive(Clone)]
-pub(super) enum CloseInvocation {
+pub(super) enum WindowInvocation {
     Search,
-    ActionSheet(Arc<AtomicBool>),
+    ActionSheet(Arc<AtomicBool>, Arc<external_launch::EffectGate>),
 }
 
-impl CloseInvocation {
+impl WindowInvocation {
     pub(super) fn focus_lease(&self) -> Option<&Arc<AtomicBool>> {
         match self {
             Self::Search => None,
-            Self::ActionSheet(lease) => Some(lease),
+            Self::ActionSheet(lease, _) => Some(lease),
         }
     }
 }
 
-pub(super) struct SheetClose {
+pub(super) struct SheetWindow {
+    generation: u64,
+    index: usize,
     epoch: u64,
     owner: Arc<AtomicU64>,
     row: WindowOperationRow,
 }
 
-impl SheetClose {
+impl SheetWindow {
     pub(super) fn admits(&self, choice: &UniversalAction) -> bool {
+        self.operation(choice).is_some()
+    }
+
+    pub(super) fn admits_close(&self, choice: &UniversalAction) -> bool {
+        self.operation(choice) == Some(WindowOperation::Close)
+    }
+
+    fn operation(&self, choice: &UniversalAction) -> Option<WindowOperation> {
+        use multi_launcher::commands::SystemCommand;
         let UniversalActionOperation::Command {
-            command: Command::System(multi_launcher::commands::SystemCommand::WindowClose(hwnd)),
+            command: Command::System(command),
             original_action,
-        } = &choice.operation else { return false };
-        choice.id == action_ids::WINDOW_CLOSE
-            && choice.safety == ActionSafety::Destructive
-            && choice.is_available()
+        } = &choice.operation else { return None };
+        let (operation, hwnd) = match command {
+            SystemCommand::WindowSwitch(hwnd) if choice.id == action_ids::WINDOW_ACTIVATE
+                && choice.safety == ActionSafety::Normal => (WindowOperation::Switch, hwnd),
+            SystemCommand::WindowClose(hwnd) if choice.id == action_ids::WINDOW_CLOSE
+                && choice.safety == ActionSafety::Destructive => (WindowOperation::Close, hwnd),
+            _ => return None,
+        };
+        (choice.is_available()
             && choice.target == (ActionTarget::Window { hwnd: *hwnd })
             && usize::try_from(*hwnd).ok() == Some(self.row.identity.native.hwnd)
-            && original_action == &self.row.action
+            && original_action == &self.row.action).then_some(operation)
+    }
+
+    fn dispatch_row(&self, choice: &UniversalAction) -> Option<WindowOperationRow> {
+        let mut row = self.row.clone();
+        row.operation = self.operation(choice)?;
+        if row.operation == WindowOperation::Switch {
+            // The registry preserves the source action, which may be Close.
+            row.action = Action {
+                label: format!("Switch to {}", row.published_title),
+                desc: "Windows".into(),
+                action: format!("window:switch:{}", row.identity.native.hwnd),
+                args: None,
+            };
+        }
+        Some(row)
     }
 }
 
@@ -292,27 +323,31 @@ impl Owner {
             && matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "windows")
             && self.rows.get(&0).is_some_and(|row| row.operation == WindowOperation::Switch && row_matches_action(row, &first.action))
     }
-    pub(super) fn sheet_close(
+    pub(super) fn sheet_window(
         &self,
         generation: u64,
         index: usize,
         result: &LauncherSearchResult,
-    ) -> Option<SheetClose> {
+    ) -> Option<SheetWindow> {
         if self.generation != generation
             || !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows")
         {
             return None;
         }
         let row = self.rows.get(&index)?;
-        row_matches_action(row, &result.action).then(|| SheetClose {
+        row_matches_action(row, &result.action).then(|| SheetWindow {
+            generation,
+            index,
             epoch: self.epoch.load(Ordering::Acquire),
             owner: self.epoch.clone(),
             row: row.clone(),
         })
     }
 
-    fn sheet_close_current(&self, receipt: &SheetClose, generation: u64, index: usize) -> bool {
+    fn sheet_window_current(&self, receipt: &SheetWindow, generation: u64, index: usize) -> bool {
         self.generation == generation
+            && receipt.generation == generation
+            && receipt.index == index
             && Arc::ptr_eq(&self.epoch, &receipt.owner)
             && self.epoch.load(Ordering::Acquire) == receipt.epoch
             && self.rows.get(&index) == Some(&receipt.row)
@@ -618,19 +653,20 @@ impl RootWindow {
         else {
             return;
         };
-        self.run_window_operation(row, CloseInvocation::Search, query, source, window, cx);
+        self.run_window_operation(row, WindowInvocation::Search, query, source, window, cx);
     }
 
-    pub(super) fn activate_window_sheet_close(
+    pub(super) fn activate_sheet_window(
         &mut self,
-        receipt: &SheetClose,
+        receipt: &SheetWindow,
+        choice: &UniversalAction,
         index: usize,
         query: String,
         source: ActivationSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.window_search.sheet_close_current(receipt, self.launcher_results.generation, index)
+        if !self.window_search.sheet_window_current(receipt, self.launcher_results.generation, index)
             || !self.window_search_membership_enabled()
             || self.restart_admission.is_fenced()
             || self.external_launch.operation_pending()
@@ -640,16 +676,15 @@ impl RootWindow {
         {
             return;
         }
-        // A secondary Close may originate on either the Switch or the Close row.
-        // Preserve its original action and use the captured target for the effect.
-        let invocation = CloseInvocation::ActionSheet(Arc::new(AtomicBool::new(true)));
-        self.run_window_operation(receipt.row.clone(), invocation, query, source, window, cx);
+        let Some(row) = receipt.dispatch_row(choice) else { return; };
+        let invocation = WindowInvocation::ActionSheet(Arc::new(AtomicBool::new(true)), Arc::default());
+        self.run_window_operation(row, invocation, query, source, window, cx);
     }
 
     fn run_window_operation(
         &mut self,
         row: WindowOperationRow,
-        invocation: CloseInvocation,
+        invocation: WindowInvocation,
         query: String,
         source: ActivationSource,
         window: &mut Window,
@@ -693,12 +728,12 @@ impl RootWindow {
                         && visibility.visible.load(Ordering::Acquire)
                         && visibility.request_revision.load(Ordering::Acquire) == revision
                 });
-            match (&invocation, row.operation) {
-                (CloseInvocation::Search, WindowOperation::Switch) => {
+            match row.operation {
+                WindowOperation::Switch => {
                     let checked = multi_launcher::window_activation::CheckedWindowSwitch { initiating, selected: row.identity, is_current };
-                    self.start_window_switch(row.action, checked, query, source, window, cx);
+                    self.start_window_switch(row.action, checked, invocation, query, source, window, cx);
                 }
-                (CloseInvocation::ActionSheet(_), _) | (CloseInvocation::Search, WindowOperation::Close) => {
+                WindowOperation::Close => {
                     let checked = multi_launcher::window_close::CheckedWindowClose {
                         initiating, selected: row.identity, published_title: row.published_title, is_current,
                     };
@@ -910,11 +945,11 @@ mod tests {
         let first = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("windows".into()), display_label: None, hide_description: false };
         owner.generation = 6;
         owner.rows.insert(0, row.clone());
-        let sheet = owner.sheet_close(6, 0, &first).unwrap();
+        let sheet = owner.sheet_window(6, 0, &first).unwrap();
         let mut replacement = super::Owner::default();
         replacement.generation = 6;
         replacement.rows.insert(0, row.clone());
-        assert!(!replacement.sheet_close_current(&sheet, 6, 0));
+        assert!(!replacement.sheet_window_current(&sheet, 6, 0));
         assert!(owner.quick_tool_switch_current(&request, 6, query, &first));
         assert!(owner.quick_tool_request(query, 5).is_some());
         owner.defer_update(true);
@@ -924,7 +959,7 @@ mod tests {
         assert!(!owner.take_deferred_update());
         assert!(Arc::ptr_eq(owner.catalog.as_ref().unwrap(), &catalog));
         assert!(owner.quick_tool_request(query, 5).is_none());
-        assert!(!owner.sheet_close_current(&sheet, 6, 0));
+        assert!(!owner.sheet_window_current(&sheet, 6, 0));
         assert!(!owner.quick_tool_switch_current(&request, 6, query, &first));
         assert!(!publication_current(0, owner.epoch.load(Ordering::Acquire), 5, 5, query, query, query, true, false, true));
         assert!(!publication_current(1, 1, 5, 5, query, query, query, true, false, enabled(Some(pending.as_ref()), None)));
@@ -938,7 +973,7 @@ mod tests {
         assert_eq!(enabled(Some(&canonical), None), cfg!(windows));
         assert!(owner.quick_tool_switch_current(&current, 8, query, &first));
         assert!(!owner.quick_tool_switch_current(&request, 8, query, &first));
-        assert!(!owner.sheet_close_current(&sheet, 8, 0));
+        assert!(!owner.sheet_window_current(&sheet, 8, 0));
         assert!(Arc::ptr_eq(owner.catalog.as_ref().unwrap(), &catalog));
     }
 
@@ -979,11 +1014,11 @@ mod tests {
                 operation, action: action.clone(), identity: identity.clone(),
                 published_title: descriptor.title.clone(),
             });
-            let receipt = owner.sheet_close(11, 1, &result).unwrap();
-            assert!(owner.sheet_close(10, 1, &result).is_none());
-            assert!(owner.sheet_close(11, 0, &result).is_none());
+            let receipt = owner.sheet_window(11, 1, &result).unwrap();
+            assert!(owner.sheet_window(10, 1, &result).is_none());
+            assert!(owner.sheet_window(11, 0, &result).is_none());
             result.origin = LauncherResultOrigin::Saved;
-            assert!(owner.sheet_close(11, 1, &result).is_none());
+            assert!(owner.sheet_window(11, 1, &result).is_none());
             let empty = HashMap::new();
             let target = ActionTargetResolver.resolve(
                 &action, &ActionTargetResolverContext::new(&empty, &empty, &[]),
@@ -993,7 +1028,39 @@ mod tests {
             );
             let close = choices.iter().find(|choice| choice.id == action_ids::WINDOW_CLOSE).unwrap();
             assert!(receipt.admits(close));
-            assert_eq!(choices.iter().filter(|choice| receipt.admits(choice)).count(), 1);
+            assert_eq!(choices.iter().filter(|choice| receipt.admits_close(choice)).count(), 1);
+            assert_eq!(receipt.dispatch_row(close).unwrap().operation, WindowOperation::Close);
+            let activate = choices.iter().find(|choice| choice.id == action_ids::WINDOW_ACTIVATE).unwrap();
+            assert!(receipt.admits(activate));
+            assert!(!receipt.admits_close(activate));
+            assert_eq!(choices.iter().filter(|choice| receipt.admits(choice)).count(), 2);
+            let switch = receipt.dispatch_row(activate).unwrap();
+            assert_eq!(switch.identity, identity);
+            assert_eq!(switch.operation, WindowOperation::Switch);
+            assert_eq!(switch.action.action, "window:switch:42");
+            assert_eq!(switch.action.label, "Switch to Editor");
+            assert!(row_matches_action(&switch, &switch.action));
+            let mut wrong = activate.clone();
+            wrong.id = action_ids::WINDOW_CLOSE;
+            assert!(receipt.dispatch_row(&wrong).is_none());
+            wrong = activate.clone();
+            wrong.safety = ActionSafety::Destructive;
+            assert!(!receipt.admits(&wrong));
+            wrong = activate.clone();
+            wrong.operation = close.operation.clone();
+            assert!(!receipt.admits(&wrong));
+            wrong = activate.clone();
+            wrong.target = ActionTarget::Window { hwnd: 43 };
+            assert!(!receipt.admits(&wrong));
+            wrong.operation = UniversalActionOperation::Command {
+                command: Command::System(SystemCommand::WindowSwitch(43)), original_action: action.clone(),
+            };
+            assert!(!receipt.admits(&wrong));
+            wrong = activate.clone();
+            if let UniversalActionOperation::Command { original_action, .. } = &mut wrong.operation {
+                original_action.label.push('!');
+            }
+            assert!(!receipt.admits(&wrong));
             let mut forged = close.clone();
             forged.target = ActionTarget::Window { hwnd: 43 };
             assert!(!receipt.admits(&forged));
@@ -1004,15 +1071,24 @@ mod tests {
             let mut unsafe_choice = close.clone();
             unsafe_choice.safety = ActionSafety::Normal;
             assert!(!receipt.admits(&unsafe_choice));
-            assert!(owner.sheet_close_current(&receipt, 11, 1));
-            assert!(!owner.sheet_close_current(&receipt, 12, 1));
+            assert!(owner.sheet_window_current(&receipt, 11, 1));
+            assert!(!owner.sheet_window_current(&receipt, 12, 1));
+            owner.generation = 12;
+            assert!(!owner.sheet_window_current(&receipt, 12, 1));
+            owner.generation = 11;
+            owner.rows.insert(2, receipt.row.clone());
+            assert!(!owner.sheet_window_current(&receipt, 11, 2));
             owner.rows.get_mut(&1).unwrap().published_title = "Changed".into();
-            assert!(!owner.sheet_close_current(&receipt, 11, 1));
+            assert!(!owner.sheet_window_current(&receipt, 11, 1));
             owner.rows.get_mut(&1).unwrap().published_title = descriptor.title.clone();
             owner.rows.get_mut(&1).unwrap().identity.native.tid += 1;
-            assert!(!owner.sheet_close_current(&receipt, 11, 1));
+            assert!(!owner.sheet_window_current(&receipt, 11, 1));
+            owner.rows.insert(1, receipt.row.clone());
+            assert!(owner.sheet_window_current(&receipt, 11, 1));
+            owner.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            assert!(!owner.sheet_window_current(&receipt, 11, 1));
             owner.retire();
-            assert!(!owner.sheet_close_current(&receipt, 11, 1));
+            assert!(!owner.sheet_window_current(&receipt, 11, 1));
         }
     }
 
