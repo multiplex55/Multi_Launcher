@@ -26,5 +26,8 @@ The local changes are limited to:
   composition callbacks mask that authorization.
 - `src/gpui_windows.rs` re-exports the keydown receipt and the scoped character
   accessor used by the Pad's optional typed-character policy.
+- `src/window.rs` and `src/events.rs` retire deferred activation and visibility
+  callbacks when the GPUI window drops or the HWND is destroyed. A callback
+  that closes its own window cannot rearm itself after removal.
 
 No additional keyboard hook, queue, text filtering, or input logging is added.

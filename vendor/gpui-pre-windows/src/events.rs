@@ -918,10 +918,8 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
-                if let Some(mut func) = this.state.callbacks.active_status_change.take() {
-                    func(activated);
-                    this.state.callbacks.active_status_change.set(Some(func));
-                }
+                let callbacks = &this.state.callbacks;
+                callbacks.deliver_status(&callbacks.active_status_change, activated);
             })
             .detach();
 
@@ -1380,10 +1378,8 @@ impl WindowsWindowInner {
                     return;
                 }
                 this.state.last_visibility.set(Some(visibility));
-                if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
-                    callback(visibility);
-                    this.state.callbacks.visibility_change.set(Some(callback));
-                }
+                let callbacks = &this.state.callbacks;
+                callbacks.deliver_status(&callbacks.visibility_change, visibility);
             })
             .detach();
     }

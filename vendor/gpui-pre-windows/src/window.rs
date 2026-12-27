@@ -398,6 +398,7 @@ impl WindowsWindowInner {
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    status_retired: Cell<bool>,
     pub(crate) request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     pub(crate) input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
     pub(crate) active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -410,6 +411,24 @@ pub(crate) struct Callbacks {
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+}
+
+impl Callbacks {
+    fn retire_status(&self) {
+        self.status_retired.set(true);
+        self.active_status_change.take();
+        self.visibility_change.take();
+    }
+
+    pub(crate) fn deliver_status<T>(&self, slot: &Cell<Option<Box<dyn FnMut(T)>>>, value: T) {
+        if let Some(mut callback) = slot.take() {
+            callback(value);
+            // The callback may have removed its own window while the slot was empty.
+            if !self.status_retired.get() {
+                slot.set(Some(callback));
+            }
+        }
+    }
 }
 
 struct WindowCreateContext {
@@ -612,11 +631,11 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        // Queued WM_ACTIVATE and WM_SHOWWINDOW reports can outlive the GPUI
+        // window while the HWND waits for native dialogs to finish.
+        self.0.state.callbacks.retire_status();
         self.0.dialog_owner.close();
         unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
-        // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
-        // resulting visibility report has nothing to notify.
-        self.0.state.callbacks.visibility_change.take();
         // clone this `Rc` to prevent early release of the pointer
         let this = self.0.clone();
         self.0
@@ -1472,6 +1491,7 @@ unsafe extern "system" fn window_procedure(
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
         if msg == WM_NCDESTROY {
+            inner.state.callbacks.retire_status();
             inner.dialog_owner.close();
         }
         inner.handle_msg(hwnd, msg, wparam, lparam)
@@ -1687,9 +1707,39 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{Callbacks, ClickState};
+    use gpui::{DevicePixels, MouseButton, WindowVisibility, point};
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[test]
+    fn window_status_callbacks_stop_after_retirement() {
+        let callbacks = Callbacks::default();
+        let count = Rc::new(Cell::new(0));
+        let active = count.clone();
+        let visible = count.clone();
+        callbacks.active_status_change.set(Some(Box::new(move |_| active.set(active.get() + 1))));
+        callbacks.visibility_change.set(Some(Box::new(move |_| visible.set(visible.get() + 1))));
+        callbacks.deliver_status(&callbacks.active_status_change, true);
+        callbacks.deliver_status(&callbacks.active_status_change, false);
+        callbacks.deliver_status(&callbacks.visibility_change, WindowVisibility::Visible);
+        assert_eq!(count.get(), 3);
+        callbacks.retire_status();
+        callbacks.retire_status();
+        callbacks.deliver_status(&callbacks.active_status_change, false);
+        callbacks.deliver_status(&callbacks.visibility_change, WindowVisibility::Hidden);
+        assert_eq!(count.get(), 3);
+    }
+
+    #[test]
+    fn window_status_callbacks_cannot_rearm_during_close() {
+        let callbacks = Rc::new(Callbacks::default());
+        let owner = Rc::downgrade(&callbacks);
+        callbacks.active_status_change.set(Some(Box::new(move |_| {
+            owner.upgrade().unwrap().retire_status();
+        })));
+        callbacks.deliver_status(&callbacks.active_status_change, false);
+        assert!(callbacks.active_status_change.take().is_none());
+    }
 
     #[test]
     fn test_double_click_interval() {

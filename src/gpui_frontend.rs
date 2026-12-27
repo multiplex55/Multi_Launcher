@@ -2,6 +2,7 @@ use std::pin::Pin;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender, channel};
 mod action_sheet;
+mod quit_drain;
 mod context_authoring;
 mod folder_authoring;
 mod folder_bookmark_forms;
@@ -12184,7 +12185,7 @@ impl RootWindow {
                 "The GPUI root window could not be closed during restart: {error}. No egui process was started; manually close Multi Launcher and rerun with {}.",
                 Frontend::Egui.selector_argument()
             ));
-            let _ = cx.update(|app| app.quit());
+            cx.update(quit_drain::request);
             return;
         }
 
@@ -12198,7 +12199,7 @@ impl RootWindow {
                 "The GPUI root window did not retire before restart. No egui process was started; manually close Multi Launcher and rerun with {}.",
                 Frontend::Egui.selector_argument()
             ));
-            let _ = cx.update(|app| app.quit());
+            cx.update(quit_drain::request);
             return;
         }
 
@@ -12206,7 +12207,7 @@ impl RootWindow {
             .restart_exit
             .borrow_mut()
             .replace((accepted.context, accepted.native_windows));
-        let _ = cx.update(|app| app.quit());
+        cx.update(quit_drain::request);
     }
 
     fn run_hash_generator_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19697,7 +19698,7 @@ impl RootWindow {
                     cx.background_executor().timer(Duration::from_millis(40)).await;
                 }
             }
-            cx.update(|app| app.quit());
+            cx.update(quit_drain::request);
         }).detach();
     }
 
@@ -24138,11 +24139,14 @@ pub(crate) fn run_foundation_window(
     let restart_context = RestartContext::capture().ok();
     let restart_exit = Rc::new(RefCell::new(None));
     let restart_exit_after_run = Rc::clone(&restart_exit);
+    let quit_receipt = quit_drain::Receipt::default();
+    let quit_receipt_after_run = quit_receipt.clone();
     let startup_error = Rc::new(RefCell::new(None));
     let startup_error_sink = Rc::clone(&startup_error);
     let subscriptions = Rc::new(RefCell::new(Vec::new()));
     let subscription_sink = Rc::clone(&subscriptions);
-    let root_for_quit = Rc::new(RefCell::new(None::<WeakEntity<RootWindow>>));
+    // The last native window may be gone by the time its deferred drain runs.
+    let root_for_quit = Rc::new(RefCell::new(None::<Entity<RootWindow>>));
     let root_for_quit_callback = Rc::clone(&root_for_quit);
     let app_data_root_for_hotkey = app_data_root.clone();
     #[cfg(windows)]
@@ -24357,7 +24361,10 @@ pub(crate) fn run_foundation_window(
         let volume_for_quit = volume_for_root.clone();
         let cpu_list_for_quit = cpu_list_for_root.clone();
         let data_health_for_quit = data_health_for_root.clone();
-        let quit_subscription = cx.on_app_quit(move |app| {
+        let quit_subscription = quit_drain::install(cx, quit_receipt, move |app, path| {
+            restart_admission_for_quit.fence();
+            visibility_for_quit.deactivate();
+            settings_save_workers_for_quit.begin_shutdown();
             brightness_for_quit.request_shutdown();
             volume_for_quit.request_shutdown();
             let cpu_list_task = cpu_list_for_quit.shutdown();
@@ -24382,8 +24389,8 @@ pub(crate) fn run_foundation_window(
             let mut recording_shutdown = None;
             let mut pin_shutdown = None;
             let mut table_windows = Vec::new();
-            if let Some(root) = root_for_quit_callback.borrow().clone() {
-                let _ = root.update(app, |root, cx| {
+            if let Some(root) = root_for_quit_callback.borrow_mut().take() {
+                root.update(app, |root, cx| {
                     #[cfg(windows)]
                     if let Err(error) = root.radial_runtime.shutdown() {
                         root.restart_failure.borrow_mut().replace(error);
@@ -24516,9 +24523,6 @@ pub(crate) fn run_foundation_window(
                 let _ = retiring.window.update(app, |_, window, _| window.remove_window());
             }
             let table_executor = app.background_executor().clone();
-            settings_save_workers_for_quit.begin_shutdown();
-            visibility_for_quit.deactivate();
-            restart_admission_for_quit.fence();
             coordinate_hud_probe_closing_for_quit.store(true, Ordering::Release);
             hash_wake_signal_for_quit.close();
             hash_window_revision_for_quit.fetch_add(1, Ordering::AcqRel);
@@ -24534,6 +24538,8 @@ pub(crate) fn run_foundation_window(
             let timer_task = timer.map(|timer| app.background_executor().spawn(async move { timer.shutdown() }));
             let gesture_task = gesture.map(|gesture| app.background_executor().spawn(async move { gesture.shutdown_checked() }));
             let recovery_task = pad_recovery.map(|recovery| app.background_executor().spawn(async move { recovery.finish(true) }));
+            let [recording_shutdown, cpu_list_task, data_health_task, network_task, layout_task] =
+                path.foreground(app, [recording_shutdown, cpu_list_task, data_health_task, network_task, layout_task]);
             async move {
                 async fn trace_shutdown<F: std::future::Future>(name: &'static str, future: F) -> F::Output {
                     let started = tracing::enabled!(target: "multi_launcher::shutdown", tracing::Level::DEBUG)
@@ -24549,7 +24555,11 @@ pub(crate) fn run_foundation_window(
                 let started = tracing::enabled!(target: "multi_launcher::shutdown", tracing::Level::DEBUG)
                     .then(std::time::Instant::now);
                 tracing::debug!(target: "multi_launcher::shutdown", "Shutdown awaits started");
+                if let Some(task) = recovery_task && let Err(error) = trace_shutdown("calculation_pad_recovery", task).await {
+                    tracing::warn!(%error, "Calculation Pad recovery shutdown failed");
+                }
                 for _ in 0..100 {
+                    if path == quit_drain::Path::Platform { break; }
                     if table_native_windows.iter().all(|window| !native_window_is_valid(*window)) { break; }
                     table_executor.timer(Duration::from_millis(10)).await;
                 }
@@ -24570,9 +24580,6 @@ pub(crate) fn run_foundation_window(
                 if let Some(task) = layout_task { trace_shutdown("layout", task).await; }
                 if let Some(task) = timer_task { let _ = trace_shutdown("timer", task).await; }
                 if let Some(task) = gesture_task { let _ = trace_shutdown("gesture", task).await; }
-                if let Some(task) = recovery_task && let Err(error) = trace_shutdown("calculation_pad_recovery", task).await {
-                    tracing::warn!(%error, "Calculation Pad recovery shutdown failed");
-                }
                 if let Some(started) = started {
                     tracing::debug!(target: "multi_launcher::shutdown", elapsed_us = started.elapsed().as_micros(), "Shutdown awaits completed");
                 }
@@ -25722,11 +25729,11 @@ pub(crate) fn run_foundation_window(
             Ok((window, view)) => (window, view),
             Err(error) => {
                 *startup_error_sink.borrow_mut() = Some(error.to_string());
-                cx.quit();
+                quit_drain::startup_failed(cx);
                 return;
             }
         };
-        *root_for_quit.borrow_mut() = Some(root_view.downgrade());
+        *root_for_quit.borrow_mut() = Some(root_view.clone());
         root_view.update(cx, |root, cx| root.start_gesture_dispatch(gesture_start_error, cx));
         root_view.update(cx, |root, cx| root.start_timer_wake(timer_restore_for_run, timer_start_error, cx));
 
@@ -25771,19 +25778,19 @@ pub(crate) fn run_foundation_window(
                         "GPUI did not expose a checked Windows window handle for the launcher."
                             .to_owned(),
                     );
-                    cx.quit();
+                    quit_drain::startup_failed(cx);
                     return;
                 }
                 Ok(Err(error)) => {
                     *startup_error_sink.borrow_mut() = Some(error);
-                    cx.quit();
+                    quit_drain::startup_failed(cx);
                     return;
                 }
                 Err(error) => {
                     *startup_error_sink.borrow_mut() = Some(format!(
                         "GPUI could not initialize its root window: {error}"
                     ));
-                    cx.quit();
+                    quit_drain::startup_failed(cx);
                     return;
                 }
             };
@@ -25818,7 +25825,7 @@ pub(crate) fn run_foundation_window(
                     hash_rehost_pending_for_root_close.store(false, Ordering::Release);
                     hash_rehost_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
                     if !restart_retiring_for_root_close.load(Ordering::Acquire) {
-                        cx.quit();
+                        quit_drain::request(cx);
                     }
                 }
             }));
@@ -25901,7 +25908,7 @@ pub(crate) fn run_foundation_window(
                 *startup_error_sink.borrow_mut() = Some(
                     "GPUI did not provide a Windows window handle for the launcher.".to_owned(),
                 );
-                cx.quit();
+                quit_drain::startup_failed(cx);
                 return;
             };
             let hotkey_wake = event_tx.clone();
@@ -25932,28 +25939,28 @@ pub(crate) fn run_foundation_window(
                     *startup_error_sink.borrow_mut() = Some(format!(
                         "Could not start the configured launcher hotkey: {error}"
                     ));
-                    cx.quit();
+                    quit_drain::startup_failed(cx);
                     return;
                 }
             };
             if invocation_for_run.install(listener, trigger, quick_help_trigger, stock).is_err() {
                 *startup_error_sink.borrow_mut() =
                     Some("Could not initialize the GPUI hotkey owner.".to_owned());
-                cx.quit();
+                quit_drain::startup_failed(cx);
                 return;
             }
             let hotkey_receiver = match multi_launcher::hotkey::reconfiguration::install_main_runtime(hotkey_wake.clone()) {
                 Ok(receiver) => receiver,
-                Err(error) => { *startup_error_sink.borrow_mut() = Some(format!("Could not install GPUI hotkey reconfiguration: {error}")); cx.quit(); return; }
+                Err(error) => { *startup_error_sink.borrow_mut() = Some(format!("Could not install GPUI hotkey reconfiguration: {error}")); quit_drain::startup_failed(cx); return; }
             };
             let hotkey_runtime = invocation_reconfigure::Runtime::new(invocation_for_run.clone(), app_data_root_for_hotkey.clone(), settings_path_for_hotkey.clone(), visibility.clone(), native_window, restart_admission_for_hotkey.clone(), hotkey_wake.clone(), jump_for_runtime);
             if let Ok(mut slot) = hotkey_coordinator_for_run.lock() {
                 *slot = Some(invocation_reconfigure::Coordinator::new(hotkey_receiver, hotkey_runtime));
-            } else { *startup_error_sink.borrow_mut() = Some("Could not initialize GPUI hotkey settlement owner.".into()); cx.quit(); return; }
+            } else { *startup_error_sink.borrow_mut() = Some("Could not initialize GPUI hotkey settlement owner.".into()); quit_drain::startup_failed(cx); return; }
             if !visibility.activate() {
                 *startup_error_sink.borrow_mut() =
                     Some("Could not activate the GPUI visibility owner.".to_owned());
-                cx.quit();
+                quit_drain::startup_failed(cx);
                 return;
             }
             if let Ok(mut origin) = visibility.snippet_origin.lock() {
@@ -27307,7 +27314,9 @@ pub(crate) fn run_foundation_window(
                         }
                         _ => {
                             tracing::warn!("GPUI root window closed before hotkey presentation");
-                            cx.update(|cx| cx.quit());
+                            if !restart_retiring.load(Ordering::Acquire) {
+                                cx.update(quit_drain::request);
+                            }
                             break;
                         }
                     };
@@ -28165,6 +28174,7 @@ pub(crate) fn run_foundation_window(
     }
 
     if restart_exit.is_some() {
+        quit_receipt_after_run.ensure_restart_ready()?;
         let status = utility_size_store_after_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
