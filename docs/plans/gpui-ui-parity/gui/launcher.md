@@ -314,4 +314,8 @@ Effective membership gates the Diff opener and radial publication. Existing Acti
 
 ## Window Search Action Sheet activation
 
-Paired Windows replay verified exact Activate Window from a Window Search result, with the query retained and no History or Usage. GPUI verified Close Cancel and Confirm against two owned windows. Execute and Pin/Recompute remain absent in GPUI, and visual acceptance is open. [Evidence](../VALIDATION_LOG.md#g05-p106-window-search-action-sheet-activate)
+Paired Windows replay verified exact Activate Window from a Window Search result, with the query retained and no History or Usage. GPUI verified Close Cancel and Confirm against two owned windows. Checked Pin/Recompute and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g05-p106-window-search-action-sheet-activate)
+
+## Window Search Action Sheet Execute
+
+Paired Windows replay verified exact primary Switch and Close from the sheet with matching History, Usage and launch feedback. Execute on the primary Close row acted immediately. The secondary Close Window action keeps its separate confirmation and Cancel behavior. Checked pinning and recompute remain open. [Evidence](../VALIDATION_LOG.md#g05-p106-window-search-action-sheet-execute)

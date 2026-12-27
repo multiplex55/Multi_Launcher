@@ -366,7 +366,9 @@ fn primary_allowed(
     let saved_shortcut = result.saved_shortcut().is_some();
     #[cfg(not(windows))]
     let saved_shortcut = false;
-    !matches!(result.origin, LauncherResultOrigin::Missing { .. })
+    // Windows Execute requires the exact published identity held by SheetWindow.
+    !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows")
+        && !matches!(result.origin, LauncherResultOrigin::Missing { .. })
         && !matches!(parse_action(candidate), Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }) | Command::Calendar(_)))
         && candidate == &result.action
         && (parse_installed_search_invocation(candidate.clone(), ActivationSource::Enter).is_ok()
@@ -961,7 +963,7 @@ impl RootWindow {
         }
         if !confirming && self.require_confirm_destructive
             && selected.as_ref().is_some_and(|(choice, _)| {
-                sheet.window_target.as_ref().is_some_and(|target| target.admits_close(choice))
+                sheet.window_target.as_ref().is_some_and(|target| target.admits_secondary_close(choice))
             })
         {
             self.action_sheet.as_mut().unwrap().close_review = selected;
@@ -1563,6 +1565,21 @@ mod tests {
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
         result.origin = LauncherResultOrigin::Provider("foreign".into());
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+    }
+
+    #[test]
+    fn window_sheet_execute_cannot_fall_back_to_generic_primary() {
+        for command in ["window:switch:42", "window:close:42"] {
+            let action = Action {
+                label: "Editor".into(), desc: "Windows".into(), action: command.into(), args: None,
+            };
+            let result = LauncherSearchResult {
+                action: action.clone(), origin: LauncherResultOrigin::Provider("windows".into()),
+                display_label: None, hide_description: false,
+            };
+            assert!(!primary_allowed(&result, &action, false, &[]));
+            assert!(!primary_allowed(&result, &action, true, &[]));
+        }
     }
 
     #[test]

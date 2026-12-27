@@ -1799,7 +1799,7 @@ impl ExternalLaunch {
                 _ => None,
             },
             sheet_switch: match &request.command {
-                RunCommand::WindowSwitch(checked, window_search::WindowInvocation::ActionSheet(_, gate)) => {
+                RunCommand::WindowSwitch(checked, window_search::WindowInvocation::ActionSheet(_, _, gate)) => {
                     let target = checked.selected.native;
                     Some(SheetSwitch {
                         gate: gate.clone(),
@@ -2417,9 +2417,10 @@ fn window_operation_outcome(
     outcome: CommandOutcome,
 ) -> CommandOutcome {
     match invocation {
-        window_search::WindowInvocation::Search => outcome,
+        window_search::WindowInvocation::Search
+        | window_search::WindowInvocation::ActionSheet(window_search::SheetRole::Execute, ..) => outcome,
         // Stock universal secondary commands keep the launcher and skip run bookkeeping.
-        window_search::WindowInvocation::ActionSheet(..) => CommandOutcome {
+        window_search::WindowInvocation::ActionSheet(window_search::SheetRole::Secondary, ..) => CommandOutcome {
             toasts: outcome.toasts.into_iter().filter(|toast| {
                 !matches!(toast, multi_launcher::commands::ToastPolicy::Launched(_))
             }).collect(),
@@ -3222,7 +3223,7 @@ fn execute_request(
         }
         RunCommand::WindowSwitch(checked, invocation) => {
             let effect = (|| {
-                if let window_search::WindowInvocation::ActionSheet(_, gate) = invocation {
+                if let window_search::WindowInvocation::ActionSheet(_, _, gate) = invocation {
                     let issuer = checked.initiating;
                     anyhow::ensure!(gate.claim(|| {
                         (checked.is_current)() && current_foreground_identity() == Some(ForegroundIdentity {
@@ -3278,7 +3279,12 @@ fn execute_request(
             )
         }
         RunCommand::WindowClose(checked, invocation) => {
-            let effect = multi_launcher::window_close::post_checked_window_close(checked.clone())
+            let effect = multi_launcher::window_close::post_checked_window_close_with_claim(checked.clone(), &|| {
+                match invocation {
+                    window_search::WindowInvocation::Search => true,
+                    window_search::WindowInvocation::ActionSheet(_, _, gate) => gate.claim(|| (checked.is_current)()),
+                }
+            })
                 .map_err(anyhow::Error::new);
             CommandBus.complete_checked_window_close(
                 checked.selected.native.hwnd as isize, &request.action, request.source, effect,
@@ -8370,12 +8376,13 @@ mod tests {
             title: "Editor".into(), hwnd: 42, pid: 7,
             executable: None, process_path: None, class_name: None,
         };
-        for (sheet, switch) in [(true, false), (false, false), (true, true), (false, true)] {
-            let invocation = if sheet {
-                WindowInvocation::ActionSheet(Arc::new(AtomicBool::new(true)), Arc::default())
-            } else {
-                WindowInvocation::Search
-            };
+        use window_search::SheetRole::{Execute, Secondary};
+        for (role, switch) in [
+            (Some(Secondary), false), (Some(Execute), false), (None, false),
+            (Some(Secondary), true), (Some(Execute), true), (None, true),
+        ] {
+            let sheet = role.is_some();
+            let invocation = role.map_or(WindowInvocation::Search, WindowInvocation::sheet);
             let lease = invocation.focus_lease().cloned();
             let checked = multi_launcher::window_close::CheckedWindowClose {
                 initiating: WindowNativeIdentity { hwnd: 1, pid: 2, tid: 3 },
@@ -8441,12 +8448,15 @@ mod tests {
         assert_eq!(ordinary.history, HistoryPolicy::Record);
         assert_eq!(ordinary.visibility, VisibilityPolicy::Hide);
         assert_eq!(window_operation_outcome(&WindowInvocation::Search, ordinary.clone()), ordinary);
-        let sheet = WindowInvocation::ActionSheet(Arc::new(AtomicBool::new(true)), Arc::default());
+        let sheet = WindowInvocation::sheet(window_search::SheetRole::Secondary);
+        let execute = WindowInvocation::sheet(window_search::SheetRole::Execute);
+        assert_eq!(window_operation_outcome(&execute, ordinary.clone()), ordinary);
         let switched = CommandBus.complete_checked_window_switch(
             42, &action, ActivationSource::Click, Ok(()),
             LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: false },
         ).unwrap();
         assert_eq!(window_operation_outcome(&WindowInvocation::Search, switched.clone()), switched);
+        assert_eq!(window_operation_outcome(&execute, switched.clone()), switched);
         assert_eq!(window_operation_outcome(&sheet, switched), CommandOutcome::default());
         let secondary = window_operation_outcome(&sheet, ordinary);
         assert_eq!(secondary, CommandOutcome::default());

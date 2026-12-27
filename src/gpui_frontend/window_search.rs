@@ -4,17 +4,27 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow, WindowSwitchCatalog};
 use multi_launcher::universal_actions::{ActionSafety, ActionTarget, UniversalAction, action_ids};
 
+#[derive(Clone, Copy)]
+pub(super) enum SheetRole {
+    Execute,
+    Secondary,
+}
+
 #[derive(Clone)]
 pub(super) enum WindowInvocation {
     Search,
-    ActionSheet(Arc<AtomicBool>, Arc<external_launch::EffectGate>),
+    ActionSheet(SheetRole, Arc<AtomicBool>, Arc<external_launch::EffectGate>),
 }
 
 impl WindowInvocation {
+    pub(super) fn sheet(role: SheetRole) -> Self {
+        Self::ActionSheet(role, Arc::new(AtomicBool::new(true)), Arc::default())
+    }
+
     pub(super) fn focus_lease(&self) -> Option<&Arc<AtomicBool>> {
         match self {
             Self::Search => None,
-            Self::ActionSheet(lease, _) => Some(lease),
+            Self::ActionSheet(_, lease, _) => Some(lease),
         }
     }
 }
@@ -32,12 +42,21 @@ impl SheetWindow {
         self.operation(choice).is_some()
     }
 
-    pub(super) fn admits_close(&self, choice: &UniversalAction) -> bool {
-        self.operation(choice) == Some(WindowOperation::Close)
+    pub(super) fn admits_secondary_close(&self, choice: &UniversalAction) -> bool {
+        choice.id == action_ids::WINDOW_CLOSE && self.operation(choice) == Some(WindowOperation::Close)
     }
 
     fn operation(&self, choice: &UniversalAction) -> Option<WindowOperation> {
         use multi_launcher::commands::SystemCommand;
+        if let UniversalActionOperation::InvokePrimary(action) = &choice.operation {
+            let ActionTarget::Window { hwnd } = &choice.target else { return None };
+            return (choice.id == action_ids::RESULT_EXECUTE
+                && choice.is_available()
+                && choice.safety == ActionSafety::Normal
+                && usize::try_from(*hwnd).ok() == Some(self.row.identity.native.hwnd)
+                && row_matches_action(&self.row, action))
+                .then_some(self.row.operation);
+        }
         let UniversalActionOperation::Command {
             command: Command::System(command),
             original_action,
@@ -58,7 +77,7 @@ impl SheetWindow {
     fn dispatch_row(&self, choice: &UniversalAction) -> Option<WindowOperationRow> {
         let mut row = self.row.clone();
         row.operation = self.operation(choice)?;
-        if row.operation == WindowOperation::Switch {
+        if choice.id == action_ids::WINDOW_ACTIVATE {
             // The registry preserves the source action, which may be Close.
             row.action = Action {
                 label: format!("Switch to {}", row.published_title),
@@ -677,7 +696,11 @@ impl RootWindow {
             return;
         }
         let Some(row) = receipt.dispatch_row(choice) else { return; };
-        let invocation = WindowInvocation::ActionSheet(Arc::new(AtomicBool::new(true)), Arc::default());
+        let invocation = WindowInvocation::sheet(if choice.id == action_ids::RESULT_EXECUTE {
+            SheetRole::Execute
+        } else {
+            SheetRole::Secondary
+        });
         self.run_window_operation(row, invocation, query, source, window, cx);
     }
 
@@ -1028,12 +1051,37 @@ mod tests {
             );
             let close = choices.iter().find(|choice| choice.id == action_ids::WINDOW_CLOSE).unwrap();
             assert!(receipt.admits(close));
-            assert_eq!(choices.iter().filter(|choice| receipt.admits_close(choice)).count(), 1);
+            assert!(receipt.admits_secondary_close(close));
+            let execute = choices.iter().find(|choice| choice.id == action_ids::RESULT_EXECUTE).unwrap();
+            assert!(receipt.admits(execute));
+            assert_eq!(receipt.dispatch_row(execute).as_ref(), Some(&receipt.row));
+            let closes = operation == WindowOperation::Close;
+            assert!(!receipt.admits_secondary_close(execute));
+            assert_eq!(choices.iter().filter(|choice| receipt.admits_secondary_close(choice)).count(), 1);
+            let mut altered = execute.clone();
+            altered.target = ActionTarget::Window { hwnd: 43 };
+            assert!(receipt.dispatch_row(&altered).is_none());
+            altered = execute.clone();
+            altered.id = action_ids::WINDOW_ACTIVATE;
+            assert!(!receipt.admits(&altered));
+            altered = execute.clone();
+            altered.safety = ActionSafety::Destructive;
+            assert!(!receipt.admits(&altered));
+            altered = execute.clone();
+            altered.availability = multi_launcher::universal_actions::ActionAvailability::Disabled {
+                reason: "disabled".into(),
+            };
+            assert!(!receipt.admits(&altered));
+            altered = execute.clone();
+            if let UniversalActionOperation::InvokePrimary(candidate) = &mut altered.operation {
+                candidate.action = if closes { "window:switch:42" } else { "window:close:42" }.into();
+            }
+            assert!(receipt.dispatch_row(&altered).is_none());
             assert_eq!(receipt.dispatch_row(close).unwrap().operation, WindowOperation::Close);
             let activate = choices.iter().find(|choice| choice.id == action_ids::WINDOW_ACTIVATE).unwrap();
             assert!(receipt.admits(activate));
-            assert!(!receipt.admits_close(activate));
-            assert_eq!(choices.iter().filter(|choice| receipt.admits(choice)).count(), 2);
+            assert!(!receipt.admits_secondary_close(activate));
+            assert_eq!(choices.iter().filter(|choice| receipt.admits(choice)).count(), 3);
             let switch = receipt.dispatch_row(activate).unwrap();
             assert_eq!(switch.identity, identity);
             assert_eq!(switch.operation, WindowOperation::Switch);
