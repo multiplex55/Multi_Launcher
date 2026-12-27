@@ -48,17 +48,38 @@ impl StepColumn {
         Self::Status,
     ];
 
-    pub(super) fn size_cell<T: Styled>(self, cell: T) -> T {
+    pub(super) const GAP: f32 = 4.;
+
+    fn minimum(self) -> f32 {
         match self {
-            // The number column includes the drag grip.
-            Self::Breakpoint => cell.w(px(26.)).flex_shrink_0(),
-            Self::Action => cell.w(px(94.)).min_w(px(40.)),
-            Self::Detail => cell.flex_1().min_w(px(32.)).max_w(px(190.)),
-            Self::Status => cell.w(px(74.)).min_w(px(41.)),
-            Self::Number => cell.w(px(39.)).flex_shrink_0(),
-            Self::Enabled => cell.w(px(55.)).flex_shrink_0(),
-            Self::Repeat => cell.w(px(50.)).flex_shrink_0(),
-            Self::Delay => cell.w(px(57.)).flex_shrink_0(),
+            Self::Breakpoint => 26.,
+            Self::Number => 39., // Includes the drag grip.
+            Self::Enabled => 55.,
+            Self::Action => 40.,
+            Self::Detail => 32.,
+            Self::Repeat => 50.,
+            Self::Delay => 57.,
+            Self::Status => 41.,
+        }
+    }
+
+    pub(super) fn table_minimum() -> f32 {
+        Self::ALL.into_iter().map(Self::minimum).sum::<f32>()
+            + (Self::ALL.len() - 1) as f32 * Self::GAP
+            + STEP_EDIT_WIDTH
+            + STEP_EDIT_GAP
+    }
+
+    pub(super) fn size_cell<T: Styled>(self, cell: T) -> T {
+        let width = px(self.minimum());
+        // Headers and rows use identical bases independent of their contents.
+        // Details takes all remaining space once Action and Status reach their caps.
+        let cell = cell.flex_basis(width).min_w(width);
+        match self {
+            Self::Action => cell.flex_grow(2.).max_w(px(94.)),
+            Self::Detail => cell.flex_grow(9.),
+            Self::Status => cell.flex_grow(1.).max_w(px(74.)),
+            _ => cell.w(width).flex_shrink_0(),
         }
     }
 }
@@ -1330,7 +1351,7 @@ pub(super) fn finish_step_clipboard_edit(
             .flex_1()
             .min_w(px(0.))
             .items_center()
-            .gap_1()
+            .gap(px(StepColumn::GAP))
             .child(self.breakpoint_cell(&receipt, step.breakpoint, locked, breakpoints_locked, cx))
             .child(number)
             .child(
@@ -1662,6 +1683,9 @@ pub(super) fn finish_step_clipboard_edit(
                     .bg(theme.accent)
                     .text_color(theme.accent_foreground)
             })
+            .flex()
+            .text_size(px(12.))
+            .line_height(px(14.))
             .items_center()
             .justify_center()
             .child(if enabled { "✓" } else { "" });
@@ -1694,6 +1718,11 @@ pub(super) fn finish_step_clipboard_edit(
 #[cfg(test)]
 mod tests {
     use super::{Common, MkAction, MkDelayPayload, MkMacroDocument, MkStep, add_macro, exact_step};
+
+    #[test]
+    fn mkmacro_step_table_preserves_compact_width_with_edit_and_grip() {
+        assert_eq!(super::StepColumn::table_minimum(), 424.);
+    }
 
     #[test]
     fn mkmacro_while_marker_lifecycle_is_exact_with_nested_repeat_witness() {

@@ -19,4 +19,8 @@ Checked membership reserves the macro-only poller and retains the runtime pair. 
 
 ## Step table pointer reorder
 
-GPUI Windows replay verified individual, folded-block and selected-block moves with selection and fold retention. Outside drop canceled, dropping into the selected fragment was rejected, and Dock kept the unsaved order. Save produced byte-identical disposable files to stock keyboard reorder. Stock pointer commit, modifier-click, live invalid hover, drag Escape and compact detail readability remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-step-reorder-stock-baseline)
+GPUI Windows replay verified individual, folded-block and selected-block moves with selection and fold retention. Outside drop canceled, dropping into the selected fragment was rejected, and Dock kept the unsaved order. Save produced byte-identical disposable files to stock keyboard reorder. Stock pointer commit, modifier-click, live invalid hover, drag Escape and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-step-reorder-stock-baseline)
+
+## Compact step table
+
+GPUI default native size shows all Delay details and aligns the eight headers and controls. At 700 × 492 attached, details ellipsize while UI Automation retains the full values. The visible controls remain aligned. Windows replay verified toggle, reorder, Pop Out and discard with no saved-file change. [Evidence](../VALIDATION_LOG.md#g19-mkmacro-step-table-layout)

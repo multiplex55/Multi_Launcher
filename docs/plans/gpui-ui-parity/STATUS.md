@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `4da5429a9`. G19/P1.08 MkMacro pointer reorder passed 31/31 focused tests. GPUI Windows verified individual, folded-block and selected-block moves, outside cancellation, rehost retention and explicit Save. Saved bytes matched stock keyboard reorder. Stock pointer commit and full visual acceptance remain open. Next improve compact step table alignment and readable details. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-step-reorder-stock-baseline)
+Branch `feat/gpui-ui-parity` after `901c90a05`. G19 MkMacro step table alignment passed 32/32 tests. Windows showed full Delay details at the default native size and aligned controls at compact attached size, with full accessible values and expected ellipses. Reorder and discard preserved the saved file. Next P0.14/G06 Data and Recovery Create backup and Diagnostics Open data folder. [Evidence](VALIDATION_LOG.md#g19-mkmacro-step-table-layout)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -2340,7 +2340,7 @@ impl Manager {
         let breakpoint_header_color =
             appearance::to_hsla(appearance::current(cx).palette.primary_text);
         let cells = |id: ElementId, values: [String; 8]| {
-            let mut row = div().id(id).flex().items_center().gap_1();
+            let mut row = div().id(id).flex().items_center().gap(px(step_fields::StepColumn::GAP));
             for (column, value) in step_fields::StepColumn::ALL.into_iter().zip(values) {
                 let heading = SharedString::from(value);
                 let tooltip = heading.clone();
@@ -2779,6 +2779,9 @@ impl Manager {
                     .bg(theme.accent)
                     .text_color(theme.accent_foreground)
             })
+            .flex()
+            .text_size(px(12.))
+            .line_height(px(14.))
             .items_center()
             .justify_center()
             .child(if enabled { "✓" } else { "" });
@@ -3053,7 +3056,15 @@ impl Manager {
             .min_h(px(0.))
             .gap_3()
             .child(list)
-            .child(div().flex().flex_col().flex_1().min_w(px(424.)).min_h(px(0.)).child(properties))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(step_fields::StepColumn::table_minimum()))
+                    .min_h(px(0.))
+                    .child(properties),
+            )
             .children((!self.draft.macros.is_empty()).then(|| self.outline_rail(cx)))
             .into_any_element()
     }
