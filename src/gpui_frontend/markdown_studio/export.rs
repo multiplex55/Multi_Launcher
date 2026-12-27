@@ -137,20 +137,14 @@ impl Studio {
             .set_parent(&*window)
             .add_filter("Markdown export", &[extension])
             .set_file_name(format!("{stem}.{extension}"));
-        let fallback = std::env::current_dir().ok();
-        if let Some(directory) = request
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|path| path.is_dir())
-            .or(fallback.as_deref())
-        {
-            picker = picker.set_directory(directory);
-        }
+        let fallback = self.picker_default_directory(cx);
+        let expected_revision = request.expected_revision;
         self.export = Some(cancelled.clone());
-        self.message = None;
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
+            if let Some(directory) = picker_directory(request.path.as_deref(), fallback) {
+                picker = picker.set_directory(directory);
+            }
             if !request.current() || current_foreground_identity() != Some(request.native.identity)
             {
                 return Ok(None);
@@ -185,10 +179,8 @@ impl Studio {
                 {
                     studio.export = None;
                     if studio.open && !cancelled.load(Ordering::Acquire) {
-                        match result {
-                            Ok(Some(message)) | Err(message) => studio.message = Some(message),
-                            Ok(None) => {}
-                        }
+                        settle_export_message(&mut studio.message, result,
+                            studio.print_revision.load(Ordering::Acquire) == expected_revision);
                     }
                     cx.notify();
                 }
@@ -196,6 +188,12 @@ impl Studio {
         })
         .detach();
         cx.notify();
+    }
+}
+
+fn settle_export_message(message: &mut Option<String>, result: Result<Option<String>, String>, current: bool) {
+    if current && let Ok(Some(text)) | Err(text) = result {
+        *message = Some(text);
     }
 }
 
@@ -227,6 +225,18 @@ fn prepare_artifact(
 mod tests {
     use super::{MarkdownExportFormat, prepare_artifact, publish_export_if};
     use multi_launcher::markdown_studio::MarkdownDocument;
+
+    #[test]
+    fn export_cancel_keeps_feedback_without_restoring_it_after_an_edit() {
+        let mut message = Some("Saved.".to_owned());
+        super::settle_export_message(&mut message, Ok(None), true);
+        assert_eq!(message.as_deref(), Some("Saved."));
+        message = None;
+        super::settle_export_message(&mut message, Err("Old draft".into()), false);
+        assert_eq!(message, None);
+        super::settle_export_message(&mut message, Err("Destination exists".into()), true);
+        assert_eq!(message.as_deref(), Some("Destination exists"));
+    }
 
     #[test]
     fn exports_dirty_markdown_without_consuming_history_or_overwriting() {

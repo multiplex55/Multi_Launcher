@@ -1341,6 +1341,10 @@ impl Studio {
         cx.stop_propagation();
     }
 
+    fn picker_default_directory(&self, cx: &App) -> Option<PathBuf> {
+        self.root.upgrade().map(|root| root.read(cx).app_data_root.path().to_path_buf())
+    }
+
     fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.export.is_some() {
             return;
@@ -1371,10 +1375,11 @@ impl Studio {
             let dialog = rfd::FileDialog::new()
                 .set_parent(&*window)
                 .add_filter("Markdown (*.md)", &["md"]);
-            let default_directory = self.root.upgrade().map(|root| root.read(cx).app_data_root.path().to_path_buf());
-            (dialog, default_directory)
+            (dialog, self.picker_default_directory(cx))
         });
-        self.message = None;
+        if !choose {
+            self.message = None;
+        }
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let result = if !worker_mount.is_current() || !native_window_is_valid(native) {
@@ -1400,6 +1405,7 @@ impl Studio {
                     studio.document = Some(document);
                     match result {
                         Ok(FileOutcome::Changed) => {
+                            studio.message = None;
                             studio.document_epoch = studio.document_epoch.wrapping_add(1).max(1);
                             studio.close_print_preview(cx);
                             if studio
@@ -1419,6 +1425,10 @@ impl Studio {
                             studio.refresh_preview(cx);
                             studio.refresh_print_draft(cx);
                             studio.message = Some("Saved.".into());
+                        }
+                        Ok(FileOutcome::Cancelled) if matches!(action, FileAction::Open) && studio.pending() => {
+                            // A chosen Open path started a dirty-document review.
+                            studio.message = None;
                         }
                         Ok(FileOutcome::Cancelled) => {}
                         Err(error) => studio.message = Some(error.to_string()),
@@ -1492,14 +1502,18 @@ fn textarea_matches_source(text: &gpui_kit::base::input::Rope, source: &str) -> 
 }
 
 // Directory probes can touch remote paths. Only call on the picker worker.
+fn picker_directory(path: Option<&std::path::Path>, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    path.and_then(|path| path.parent())
+        .filter(|parent| parent.is_dir()).map(|parent| parent.to_path_buf())
+        .or_else(|| fallback.filter(|path| path.is_dir()))
+}
+
 fn picker_defaults(
     document: &MarkdownDocument,
     action: FileAction,
     default_directory: Option<PathBuf>,
 ) -> (Option<PathBuf>, Option<String>) {
-    let directory = document.path().and_then(|path| path.parent())
-        .filter(|parent| parent.is_dir()).map(|parent| parent.to_path_buf())
-        .or_else(|| default_directory.filter(|path| path.is_dir()));
+    let directory = picker_directory(document.path(), default_directory);
     let name = matches!(action, FileAction::Save | FileAction::SaveAs | FileAction::ResolveSaveAs)
         .then(|| document.save_picker_name());
     (directory, name)
@@ -2175,6 +2189,7 @@ mod tests {
         assert_eq!(picker_defaults(&document, FileAction::SaveAs, default.clone()), (Some(parent), Some("saved.md".into())));
         folder.close().unwrap();
         assert_eq!(picker_defaults(&document, FileAction::Open, default.clone()), (default, None));
+        assert_eq!(super::picker_directory(document.path(), Some(root.path().join("missing"))), None);
     }
 
     #[test]

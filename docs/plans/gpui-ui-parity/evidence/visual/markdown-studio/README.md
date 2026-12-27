@@ -28,3 +28,12 @@ Stock baseline and corrected GPUI show the dirty Open prompt, resumed clean docu
 | Pending Open | [Review](egui/pending-open.jpg) | [Review](gpui/pending-open.jpg) |
 | Resumed Open | [Document](egui/pending-saved.jpg) | [Document](gpui/pending-saved.jpg) |
 | Stacked Split | [Compact](egui/pending-stacked.jpg) | [Compact](gpui/pending-stacked.jpg) |
+
+## Dirty Markdown and Static HTML export
+
+Paired captures show successful Static HTML export and refusal of an occupied target. Status color, path presentation and typography differ. [Replay](../../../VALIDATION_LOG.md#g12-markdown-studio-dirty-export)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| Static HTML | [Success](egui/dirty-export-html.jpg) | [Success](gpui/dirty-export-html.jpg) |
+| Occupied output | [Refusal](egui/dirty-export-occupied.jpg) | [Refusal](gpui/dirty-export-occupied.jpg) |

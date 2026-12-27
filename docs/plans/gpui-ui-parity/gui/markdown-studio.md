@@ -26,4 +26,8 @@ Explicit safe link activation checks rendered document and native ownership thro
 
 ## Dirty Save As and pending Open
 
-Paired Windows replay verified dirty review, canceled picker retention, identical saved bytes and resumed Open of the same next document. Corrected GPUI matched the stock prompt and chooser basename. Compact Split stacks. Dirty Markdown and Static HTML publication remain open. [Evidence](../VALIDATION_LOG.md#g12-p009-markdown-studio-pending-open)
+Paired Windows replay verified dirty review, canceled picker retention, identical saved bytes and resumed Open of the same next document. Corrected GPUI matched the stock prompt and chooser basename. Compact Split stacks. Dirty Markdown and Static HTML publication are recorded below. [Evidence](../VALIDATION_LOG.md#g12-p009-markdown-studio-pending-open)
+
+## Dirty Markdown and Static HTML export
+
+Paired Windows replay verified exact exported bytes, canceled-picker feedback, refusal to write over the active source or an occupied file, and retained dirty state and Undo. Distinct working-directory and profile fallback has automated evidence only. [Evidence](../VALIDATION_LOG.md#g12-markdown-studio-dirty-export)
