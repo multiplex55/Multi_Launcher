@@ -36,12 +36,14 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    syntax: Option<regex_syntax::JumpScope>,
     copying: bool,
     blocked: bool,
 }
 impl Scope {
-    pub fn new(view: &RegexWorkspace) -> Self {
+    pub fn new(view: &RegexWorkspace, cx: &App) -> Self {
         Self {
+            syntax: regex_syntax::JumpScope::new(view, cx),
             revision: view.session.evaluated_revision(),
             section: view.active_section(),
             details: if view.showing(Section::SelectedMatch) {
@@ -171,6 +173,7 @@ pub(super) struct RegexJump {
     popup: Option<Opening>,
     pub previous: FocusHandle,
     pub next: FocusHandle,
+    pub syntax: regex_syntax::JumpTargets,
     controls: RefCell<HashMap<String, (Control, FocusHandle)>>,
     rows: Rc<RefCell<HashMap<TargetId, (u64, MatchId, FocusHandle)>>>,
     focus: Rc<RefCell<HashMap<RowKey, FocusHandle>>>,
@@ -184,6 +187,7 @@ impl RegexJump {
             popup: None,
             previous: cx.focus_handle(),
             next: cx.focus_handle(),
+            syntax: Default::default(),
             controls: Default::default(),
             rows: Default::default(),
             focus: Default::default(),
@@ -209,6 +213,11 @@ impl RegexJump {
         drop(rendered);
         self.rendered.borrow_mut().clear();
         if self.scope != Some(scope) {
+            if self.scope.and_then(|prior| prior.syntax).is_some_and(|prior| {
+                scope.syntax.is_none_or(|next| !prior.same_editor(next))
+            }) {
+                self.syntax.clear();
+            }
             if self.scope.is_none_or(|prior| prior.revision != scope.revision || prior.details != scope.details) {
                 self.controls.borrow_mut().retain(|_, (control, _)| !control.is_detail());
             }
@@ -233,7 +242,14 @@ impl RegexJump {
         // Reserve space before hinting so opening Jump cannot reflow the rows.
         Button::new(id).when(self.core.controller.enabled(), |button| {
             let metrics = appearance::current(app).metrics;
-            button.pr(px(super::jump_mode::jump_badge_width(1, metrics) + 4.))
+            let symbols = if self.scope.is_some_and(|scope| scope.syntax.is_some())
+                && matches!(id, "regex-previous" | "regex-next")
+            {
+                regex_syntax::badge_symbols(&self.core.controller)
+            } else {
+                1
+            };
+            button.pr(px(super::jump_mode::jump_badge_width(symbols, metrics) + 4.))
         })
     }
     pub fn button(
@@ -252,7 +268,12 @@ impl RegexJump {
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
     ) -> AnyElement {
-        let (label, kind, order) = role.metadata();
+        let (label, kind, mut order) = role.metadata();
+        if self.scope.is_some_and(|scope| scope.section == Some(Section::Syntax))
+            && matches!(role, Role::Previous | Role::Next)
+        {
+            order = if matches!(role, Role::Previous) { u64::MAX - 1 } else { u64::MAX };
+        }
         let draft = draft.filter(|_| self.scope.is_some_and(|scope| role.allowed(scope)));
         if matches!(role, Role::Text) {
             self.core
@@ -292,10 +313,11 @@ impl RegexJump {
                     || host != window.window_handle().window_id()
                     || view.mount.jump.scope != Some(scope)
                     || view.selector_popup_open(cx).is_some()
-                    || Scope::new(view) != scope
+                    || Scope::new(view, cx) != scope
                 {
                     return;
                 }
+                view.mount.jump.syntax.retain_frame(frame);
                 view.mount
                     .jump
                     .rows
@@ -362,7 +384,7 @@ impl RegexWorkspace {
                 receipt,
             );
         }
-        let live = Scope::new(self);
+        let live = Scope::new(self, cx);
         let popup = self.selector_popup_open(cx);
         self.mount.jump.set_popup(popup);
         if let Some(opening) = popup {
@@ -380,6 +402,16 @@ impl RegexWorkspace {
         {
             self.retire_jump(cx);
             return false;
+        }
+        if self.mount.jump.syntax.focused(window)
+            && !self.mount.jump.core.controller.is_active()
+            && receipt.modifiers == Modifiers::default()
+            && matches!(receipt.virtual_key, 0x0d | 0x20)
+        {
+            // Let Kit activate the focused control once. A constructor or node
+            // can move focus to Pattern before the first repeat arrives.
+            self.mount.jump.core.controller.held_owned_vkeys.insert(receipt.virtual_key);
+            return receipt.held || self.mount.jump.scope != Some(live);
         }
         let activation_focused = (live.count > 0
             && (self.mount.jump.previous.is_focused(window) || self.mount.jump.next.is_focused(window)))
@@ -459,6 +491,8 @@ impl RegexWorkspace {
                         if Role::Control(control).allowed(live) {
                             focus.focus(window, cx);
                         }
+                    } else if let Some(focus) = self.mount.jump.syntax.focus_for(&target, self, cx) {
+                        focus.focus(window, cx);
                     } else if let Some((revision, id, focus)) = row {
                         if self.select_exact_match(revision, id, cx) {
                             focus.focus(window, cx);
@@ -520,6 +554,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
+            syntax: None,
             copying: false,
             blocked: false,
         };
@@ -579,6 +614,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
+            syntax: None,
             copying: false,
             count: 2,
             text: true,

@@ -769,7 +769,12 @@ impl RegexMount {
                 let editor = input.read(cx);
                 if editor.value().as_ref() == view.session.draft.pattern.as_str() {
                     let selected = view.session.visualization().and_then(|result| result.tree()).and_then(|tree| tree.best_node_for_selection(editor.selected_range()));
-                    if view.syntax.selected != selected { view.syntax.selected = selected; cx.notify(); }
+                    let range = editor.selected_range();
+                    if view.syntax.selected != selected || view.syntax.editor_selection.as_ref() != Some(&range) {
+                        view.syntax.selected = selected;
+                        view.syntax.editor_selection = Some(range);
+                        cx.notify();
+                    }
                 }
             }
         });
@@ -1916,7 +1921,7 @@ impl RegexWorkspace {
         if !self.showing(Section::SelectedMatch) {
             self.mount.previews = Default::default();
         }
-        let scope = super::regex_jump::Scope::new(self);
+        let scope = super::regex_jump::Scope::new(self, cx);
         let popup = self.selector_popup_open(cx);
         self.mount.jump.set_popup(popup);
         let jump_draft = self.mount.jump.begin(scope, window);

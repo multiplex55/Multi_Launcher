@@ -82,4 +82,8 @@ Corrected Windows replay verified popup-only hints, fresh Return selecting the c
 
 ## Parent and Information Jump
 
-Paired Windows replay verified parent flags, section navigation and match disclosures, and popup-only Information Jump. GPUI scrolling retires clipped hints before a fresh Jump. Escape preserves the section and Return applies it on the checked host. Final Windows replay verified readable labels with badges and retained Information and Capture Jump through Dock and Pop Out. Syntax-body Jump and formal acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-parent-and-information-jump)
+Paired Windows replay verified parent flags, section navigation and match disclosures, and popup-only Information Jump. GPUI scrolling retires clipped hints before a fresh Jump. Escape preserves the section and Return applies it on the checked host. Final Windows replay verified readable labels with badges and retained Information and Capture Jump through Dock and Pop Out. Syntax structure Jump is recorded below. Formal acceptance remains open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-parent-and-information-jump)
+
+## Syntax structure Jump
+
+Paired Windows replay verified focus-only constructor hints, explicit activation, fold and reopen, literal selection and Undo. GPUI Explanation opened for the exact byte range. Corrected GPUI replay kept focus in Information and allowed immediate Jump back to Syntax, retaining selection through Dock and Pop Out. Fast Jump immediately after typing can still miss. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-syntax-structure-jump)

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `31c87d5fd`. G14/P1.12 Regex parent and Information Jump passed 35/35 focused tests. Paired Windows verified parent target order, disclosure and flag activation, and popup-only Information Jump. The final padding correction passed 35/35 and kept tested labels readable in native and attached views. Next Syntax structure Jump. [Evidence](VALIDATION_LOG.md#g14-p112-regex-parent-and-information-jump)
+Branch `feat/gpui-ui-parity` after `8edc559fb`. G14/P1.12 Syntax structure Jump passed 39/39 focused tests. Windows verified paired constructor, fold, selection and Undo. The corrected Explanation retained focus for immediate Jump back to Syntax. Fast Jump directly after typing can still miss. Next Reference and Examples Jump. [Evidence](VALIDATION_LOG.md#g14-p112-regex-syntax-structure-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

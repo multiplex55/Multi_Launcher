@@ -7712,3 +7712,17 @@ J then Return opened Information and Shift+Space showed popup-only A–F from Ma
 The same focused filter passed 35/35 with 2893 skipped in run `9b55fe62-f151-4099-8c05-bbe1900d1f46`, build 1m 48s and tests 2.201s. The stable build took 1m 29s, SHA-256 `5D83463C04D23AFB7F377658EF6401465E14683A2BEB4E4B4CC6213E6D921520`. GPUI PID 33376 used `target/gpui-regex-padding-31c87d5fd/gpui`. The compact button labels were fully readable at 962 × 712 and in the attached view.
 
 Using Shift+Space, the hint and fresh Return at each level, J then B selected Selected match, and M then B selected unmatched #2 without Capture Copy or disclosure hints. O then Return advanced to bytes 5–6. Dock retained the selection. M then A selected bytes 3–5, and J then A selected Matches. After Pop Out, J then B returned to Selected match and M then B selected bytes 5–6. UI Automation reported Pattern or launcher Search focus. The owned window closed without logs or clipboard use. Syntax structure Jump and full acceptance remain open.
+
+## G14 P1.12 Regex Syntax structure Jump
+
+Based on `8edc559fb`. The previous isolated Regex focused command added `test(regex_syntax)` to the filter. Run `a6f650fb-75f3-4428-913d-3f26f20bb4c9` passed 39/39 with 2892 skipped, build 4m 20s and tests 2.467s. The stable build took 3m 53s, SHA-256 `9D4AABE61FA870044CCB90846409443D9390AFDF16F3B4E2C2265173128380E8`.
+
+Stock PID 35668 on the prior `5D83463C` build and GPUI PID 57516 used matched `target/gpui-regex-syntax-8edc559fb/{egui,gpui}` profiles with the prior sanitized settings and 962 × 712 viewport. With `é+` and empty Test Text, Home and Shift+Right selected é. Jump D then Return opened Visualize. R focused Group without editing. Return produced `(?:é)+`. U then Return collapsed the node and removed descendant hints. Repeating it reopened the node. Y then Return selected the literal é. R then Return applied a nested group. Immediate Ctrl+Z restored `(?:é)+` and its selection. A GPUI Jump started immediately after the first constructor retired during refresh. A fresh Jump worked.
+
+After scrolling in GPUI, ZB then Return opened Explanation for bytes 3–5, but Shift+Space failed until Pattern was clicked. Invalid `(` removed stale structure hints while enabled constructor hints remained. Owned windows closed without development logs.
+
+### Corrected Syntax Explanation focus
+
+The same focused command passed 39/39 with 2892 skipped in run `60b069ab-8c51-4bbb-bca9-15b16b912636`, build 1m 54s and tests 2.549s. The stable build took 1m 30s, SHA-256 `6E04EBF4B23BBABA11943F198809564DB606A53EBAA217591B545C3E77D5EB9D`. GPUI PID 20760 used `target/gpui-regex-explain-8edc559fb/gpui`.
+
+Fast Shift+Space immediately after typing `(?:é)+` did not enter Jump. The following d went into Pattern and was removed with Backspace. After a fresh Jump, D then Return opened Syntax and Y then Return selected é. Scrolling and using ZB then Return opened Explanation for bytes 3–5 and focused Information. Immediate Shift+Space worked. D then Return went back to Syntax with selection retained. Dock, followed by V then Return, collapsed the node. Pop Out retained the collapse and selection, and V then Return restored the literal. The owned window closed with no development logs or clipboard use. Jump immediately after pattern evaluation remains a timing gap. Reference and Examples Jump and full acceptance remain open.

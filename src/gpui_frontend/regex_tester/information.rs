@@ -312,7 +312,7 @@ impl RegexWorkspace {
         let contents = match self.section {
             Section::Matches => return self.render_matches(jump_draft, cx),
             Section::SelectedMatch => self.render_selected_match(jump_draft, window, cx),
-            Section::Syntax => regex_syntax::render(self, cx),
+            Section::Syntax => regex_syntax::render(self, jump_draft, cx),
             Section::Explanation | Section::Reference | Section::Examples => {
                 regex_inspectors::render(self, cx)
             }
