@@ -430,7 +430,7 @@ impl FileSearchView {
             row,
             settings: Arc::new(self.settings.clone()),
         };
-        let plain_file = receipt.row.kind == FileKind::File && receipt.row.content_key.is_none();
+        let inspection_file = self.eligible_inspection_receipt(&receipt.row, cx.entity_id());
         let directory = receipt.row.kind == FileKind::Directory;
         let choices = [
             (
@@ -445,7 +445,7 @@ impl FileSearchView {
             (
                 "Inspect file users…",
                 Choice::FileUsers,
-                cfg!(windows) && plain_file,
+                cfg!(windows) && inspection_file,
             ),
             ("Open containing directory", Choice::ContainingDirectory, true),
             ("Analyze folder size…", Choice::FolderSize, directory),
@@ -463,7 +463,7 @@ impl FileSearchView {
                     .payload(&receipt.row.path, None)
                     .is_some(),
             ),
-            ("Calculate hash", Choice::Hash, plain_file),
+            ("Calculate hash", Choice::Hash, inspection_file),
             (
                 "Copy matching line",
                 Choice::Copy(CopyField::MatchingLine),
@@ -683,6 +683,31 @@ impl FileSearchView {
             }
             Choice::Preview => self.open_preview(receipt.row, window, cx),
             Choice::Explorer => self.open_selected_in_explorer(receipt.row, window, cx),
+            Choice::FileUsers | Choice::Hash if receipt.row.content_key.is_some() => {
+                // The filename toolbar is disabled for Content. Keep the menu's
+                // exact match as the source and return focus for the child.
+                let source = cx.entity().downgrade();
+                let root = self.root.clone();
+                window.defer(cx, move |window, app| {
+                    let Some(view) = source.upgrade() else { return; };
+                    let current = view.update(app, |view, cx| {
+                        row_focus.is_focused(window)
+                            && view.row_focus(&receipt.row).as_ref() == Some(&row_focus)
+                            && view.row_menu_current(&receipt, cx.entity_id())
+                            && view.eligible_inspection_receipt(&receipt.row, cx.entity_id())
+                            && !window.has_active_prompt()
+                            && view.form_gesture_current(&receipt.mount, window, cx)
+                    });
+                    if !current { return; }
+                    let _ = root.update(app, |root, cx| {
+                        if matches!(choice, Choice::Hash) {
+                            root.open_hash_from_file_search(source, receipt.row, window, cx);
+                        } else {
+                            root.open_file_lock_from_file_search(source, receipt.row, window, cx);
+                        }
+                    });
+                });
+            }
             Choice::FileUsers => self.inspect_file_users(receipt.row, window, cx),
             Choice::FolderSize => self.analyze_selected(receipt.row, window, cx),
             #[cfg(windows)]

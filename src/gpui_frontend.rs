@@ -5437,10 +5437,19 @@ enum HashOpenIntent {
 
 #[derive(Clone)]
 enum HashReturnReceipt {
-    FileSearch(file_search::SelectionReceipt),
+    FileSearch { receipt: file_search::SelectionReceipt, mount: utility_mount::MountReceipt, host: WindowId },
     FileSearchPopup { receipt: file_search::SelectionReceipt, mount: utility_mount::MountReceipt, host: AnyWindowHandle, native: NativeWindow },
     #[cfg(windows)]
     Downloads(downloads_triage::InspectReceipt),
+}
+
+fn attached_hash_return_current(
+    issued_host: WindowId,
+    current_host: WindowId,
+    issued_mount: &utility_mount::MountReceipt,
+    current_mount: &utility_mount::MountReceipt,
+) -> bool {
+    issued_host == current_host && issued_mount.is_current() && issued_mount.matches(current_mount)
 }
 
 fn hash_popup_visibility_eligible(visible: bool, minimized: bool) -> bool { visible && !minimized }
@@ -6619,9 +6628,14 @@ async fn restore_root_search_focus_after_hash_close(
             });
             let restored = match receipt {
                 HashReturnReceipt::FileSearchPopup { .. } => false,
-                HashReturnReceipt::FileSearch(receipt) => {
+                HashReturnReceipt::FileSearch { receipt, mount, host } => {
                     if let Some(view) = root.file_search.clone().filter(|view| view.entity_id() == receipt.owner) {
-                        if may_leave_focus || view.read(cx).hash_action_is_focused(window) {
+                        let source = view.read(cx);
+                        if attached_hash_return_current(host, window.window_handle().window_id(), &mount, &source.mount_receipt())
+                            && !source.rehosting && source.is_mounted_in(host, false)
+                            && root.file_search_host_current(source, host)
+                            && (may_leave_focus || source.hash_action_is_focused(window))
+                        {
                             let restored = view.update(cx, |view, cx| view.restore_receipt_focus(&receipt, cx.entity_id(), window, cx));
                             if restored {
                                 root.raise_file_search_workspace(window, cx);
@@ -14396,7 +14410,7 @@ impl RootWindow {
             && !source.rehosting && (source_popup || (self.root_visibility.active.load(Ordering::Acquire)
                 && self.root_visibility.visible.load(Ordering::Acquire)))
             && window.is_window_active() && self.action_sheet.is_none() && self.context_favorite_popup.is_none()
-            && source.hash_action_is_focused(window) && source.receipt_is_current(&receipt, view.entity_id());
+            && source.hash_action_is_focused(window) && source.eligible_inspection_receipt(&receipt, view.entity_id());
         if !current { return; }
         let Some(source_native) = source.host_native() else { return; };
         if !native_window_is_valid(source_native) || current_foreground_identity() != Some(source_native.identity) { return; }
@@ -14473,7 +14487,9 @@ impl RootWindow {
         );
         match outcome {
             Ok(()) => {
-                self.hash_return = Some(HashReturnReceipt::FileSearch(receipt));
+                self.hash_return = Some(HashReturnReceipt::FileSearch {
+                    receipt, mount: source_mount, host: source_host.window_id(),
+                });
                 if self.hash_window.mode() == Some(HashPresentationMode::Docked) {
                     self.floating_workspace
                         .raise(floating_workspace::HASH_GENERATOR_WINDOW);
@@ -17535,7 +17551,7 @@ impl RootWindow {
             || current_foreground_identity() != Some(foreground) || self.action_sheet.is_some() || self.context_favorite_popup.is_some() { return false; }
         let current = self.file_search.as_ref().is_some_and(|view| {
             view.entity_id() == origin.receipt.owner && view.read(cx).is_mounted_in(origin.host.window_id(), true)
-                && view.read(cx).receipt_is_current(&origin.receipt, view.entity_id())
+                && view.read(cx).eligible_inspection_receipt(&origin.receipt, view.entity_id())
         });
         current && origin.host.update(cx, |_, window, app| {
             !window.has_active_dialog(app) && origin.focus.is_focused(window)
@@ -18365,7 +18381,7 @@ impl RootWindow {
         if !mount.is_current() || self.restart_admission.is_fenced() || !native_window_is_valid(*native)
             || !native_window_is_valid(child) || current_foreground_identity() != Some(child.identity) { return None; }
         let view = self.file_search.as_ref().filter(|view| view.entity_id() == receipt.owner)?;
-        if !view.read(cx).is_mounted_in(host.window_id(), true) || !view.read(cx).receipt_is_current(receipt, view.entity_id()) { return None; }
+        if !view.read(cx).is_mounted_in(host.window_id(), true) || !view.read(cx).eligible_inspection_receipt(receipt, view.entity_id()) { return None; }
         Some(HashInheritedOrigin { receipt: receipt.clone(), mount: mount.clone(), host: *host, native: *native,
             focus: view.read(cx).hash_action_focus(cx) })
     }
@@ -31386,6 +31402,22 @@ mod tests {
         assert_ne!(session.generation(), generation);
         assert_eq!(session.file_path(), Some(second.as_path()));
         assert!(!session.has_job());
+    }
+
+    #[test]
+    fn file_search_hash_return_rejects_replacement_host_and_redocked_mount() {
+        use gpui_kit::WindowId;
+        let owner = super::utility_mount::MountOwner::default();
+        let host = WindowId::from(1);
+        let attached = owner.attach();
+        assert!(super::attached_hash_return_current(host, host, &attached, &attached));
+        assert!(!super::attached_hash_return_current(host, WindowId::from(2), &attached, &attached));
+        let popup = owner.attach();
+        assert!(!super::attached_hash_return_current(host, host, &attached, &popup));
+        let redocked = owner.attach();
+        assert!(!super::attached_hash_return_current(host, host, &attached, &redocked));
+        assert!(!super::attached_hash_return_current(host, host, &attached, &attached));
+        assert!(super::attached_hash_return_current(host, host, &redocked, &redocked));
     }
 
     #[test]

@@ -142,6 +142,12 @@ fn eligible_single_file_candidate(kind: FileKind, has_content: bool, current: bo
     kind == FileKind::File && !has_content && current && row.is_some_and(|row| eligible_file_row(row, path))
 }
 
+fn exact_inspection_file(issued: &SelectionReceipt, selected: Option<&SelectionReceipt>) -> bool {
+    issued.kind == FileKind::File && selected.is_some_and(|live| {
+        issued == live && issued.path.as_os_str() == live.path.as_os_str()
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SelectionReceipt {
     pub owner: EntityId,
@@ -993,9 +999,21 @@ impl FileSearchView {
             })))
     }
 
-    pub(super) fn hash_action_focus(&self, _: &App) -> FocusHandle { self.calculate_focus.clone() }
+    // Content inspections originate at a match, not the filename-only toolbar.
+    fn inspection_focus(&self, toolbar: &FocusHandle) -> Option<FocusHandle> {
+        if self.kind == SearchKind::Content {
+            let row = self.content_rows.get(self.selected?)?;
+            self.content_focus.get(&row.key).cloned()
+        } else {
+            Some(toolbar.clone())
+        }
+    }
+
+    pub(super) fn hash_action_focus(&self, _: &App) -> FocusHandle {
+        self.inspection_focus(&self.calculate_focus).unwrap_or_else(|| self.calculate_focus.clone())
+    }
     pub(super) fn hash_action_is_focused(&self, window: &Window) -> bool {
-        self.calculate_focus.is_focused(window)
+        self.inspection_focus(&self.calculate_focus).is_some_and(|focus| focus.is_focused(window))
     }
 
     pub(super) fn retire_explorer(&self) {
@@ -2018,13 +2036,14 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if receipt.kind != FileKind::File || receipt.content_key.is_some() || !self.receipt_is_current(receipt, owner) {
+        if !self.eligible_inspection_receipt(receipt, owner) {
             return false;
         }
+        let Some(focus) = self.inspection_focus(&self.calculate_focus) else { return false; };
         if !self.popout {
             self.collapsed = false;
         }
-        self.calculate_focus.focus(window, cx);
+        focus.focus(window, cx);
         true
     }
 
@@ -2061,8 +2080,12 @@ impl FileSearchView {
         window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| root.open_folder_size_from_file_search(source, receipt, window, cx)); });
     }
 
-    pub(super) fn lock_action_focus(&self) -> FocusHandle { self.file_lock_focus.clone() }
-    pub(super) fn lock_action_is_focused(&self, window: &Window) -> bool { self.file_lock_focus.is_focused(window) }
+    pub(super) fn lock_action_focus(&self) -> FocusHandle {
+        self.inspection_focus(&self.file_lock_focus).unwrap_or_else(|| self.file_lock_focus.clone())
+    }
+    pub(super) fn lock_action_is_focused(&self, window: &Window) -> bool {
+        self.inspection_focus(&self.file_lock_focus).is_some_and(|focus| focus.is_focused(window))
+    }
     pub(super) fn report_file_lock_error(&mut self, error: &str, cx: &mut Context<Self>) {
         if let Some(receipt) = self.selected_receipt(cx.entity_id()) {
             self.file_lock_error = Some((receipt, format!("Could not open File Lock Inspector: {error}"))); cx.notify();
@@ -2074,7 +2097,16 @@ impl FileSearchView {
         }
     }
     pub(super) fn eligible_lock_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
-        self.eligible_single_file_receipt(receipt, owner)
+        self.eligible_inspection_receipt(receipt, owner)
+    }
+    pub(super) fn eligible_inspection_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
+        exact_inspection_file(receipt, self.selected_receipt(owner).as_ref())
+            && match &receipt.content_key {
+                Some(key @ FileSearchResultKey::Content { .. }) => self.kind == SearchKind::Content
+                    && self.content_focus.contains_key(key),
+                None => self.eligible_single_file_receipt(receipt, owner),
+                _ => false,
+            }
     }
     fn eligible_single_file_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
         eligible_single_file_candidate(receipt.kind, receipt.content_key.is_some(), self.receipt_is_current(receipt, owner),
@@ -4098,6 +4130,36 @@ mod typed_tests {
         use multi_launcher::file_search::model::SearchKind;
         assert_eq!(default_result_action(SearchKind::Filename), DefaultResultAction::Explorer);
         assert_eq!(default_result_action(SearchKind::Content), DefaultResultAction::Preview);
+    }
+
+    #[test]
+    fn content_inspection_requires_exact_live_occurrence_and_literal_path() {
+        use super::{SelectionReceipt, exact_inspection_file};
+        use gpui_kit::EntityId;
+        use multi_launcher::file_search::model::{FileKind, FileSearchResultKey, PathIdentity, SearchId};
+        let path = PathBuf::from("owned/Café Selected.txt");
+        let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path),
+            line_number: 2, byte_start: 0, byte_end: 6, occurrence: 0 };
+        let row = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+            selection_revision: 7, index: 1, path, kind: FileKind::File, content_key: Some(key) };
+        assert!(exact_inspection_file(&row, Some(&row)));
+        assert!(!exact_inspection_file(&row, None));
+        let mut duplicate = row.clone();
+        if let Some(FileSearchResultKey::Content { occurrence, .. }) = &mut duplicate.content_key {
+            *occurrence += 1;
+        }
+        for stale in [
+            duplicate,
+            SelectionReceipt { path: PathBuf::from("owned/./Café Selected.txt"), ..row.clone() },
+            SelectionReceipt { selection_revision: 8, ..row.clone() },
+            SelectionReceipt { generation: 7, ..row.clone() },
+            SelectionReceipt { index: 0, ..row.clone() },
+            SelectionReceipt { content_key: None, ..row.clone() },
+        ] {
+            assert!(!exact_inspection_file(&row, Some(&stale)));
+        }
+        let directory = SelectionReceipt { kind: FileKind::Directory, ..row };
+        assert!(!exact_inspection_file(&directory, Some(&directory)));
     }
 
     #[test]

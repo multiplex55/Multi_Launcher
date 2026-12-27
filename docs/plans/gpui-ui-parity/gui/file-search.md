@@ -104,4 +104,8 @@ Ripgrep recovery supports checked one-time Locate or Dismiss without interruptin
 
 ## Nested, Show All and context delivery
 
-Corrected GPUI native replay verified first right press and nested filename and content scopes. Show All retained the selected file only and exposed every match. The configured editor received the exact file and line and column, and Explorer opened the expected corpus. Both frontends passed the terminal directory argument to the owned fixture for file and folder rows. Working directory, Content Calculate hash and Inspect file users, and visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-nested-and-show-all-windows-baseline)
+Corrected GPUI native replay verified first right press and nested filename and content scopes. Show All retained the selected file only and exposed every match. The configured editor received the exact file and line and column, and Explorer opened the expected corpus. Both frontends passed the terminal directory argument to the owned fixture for file and folder rows. Terminal working directory and visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-nested-and-show-all-windows-baseline)
+
+## Content hash and file users
+
+Paired native replay verified File SHA-256 and File Lock Inspector on the exact Content match path, with execution starting only after Calculate or Inspect. GPUI attached replay also verified the actions and retained selection through Pop Out and Dock. Logical focus readback, the Directory root indicator and full visual acceptance remain open. [Verification](../VALIDATION_LOG.md#p104-file-search-content-hash-and-file-users)

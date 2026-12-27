@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `ba13121cf`. P1.04 File Search passed 66/66 focused tests. Windows verified first right press, exact nested scopes, Show All, editor and Explorer delivery, and paired terminal launch path readback. Next inspect the missing GPUI Content context actions Calculate hash and Inspect file users. [Evidence](VALIDATION_LOG.md#p104-file-search-nested-and-show-all-windows-baseline)
+Branch `feat/gpui-ui-parity` after `9b6c0ee2d`. P1.04 Content context actions passed 98/98. Windows verified explicit Calculate hash and Inspect file users on the exact row path in attached and native File Search. Rehosting retained the source rows and selection. Next check the Directory root valid/invalid indicator, then MkMacro. [Evidence](VALIDATION_LOG.md#p104-file-search-content-hash-and-file-users)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
