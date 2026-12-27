@@ -366,6 +366,12 @@ struct ColdOpen {
 }
 #[derive(Clone, Copy)]
 enum Mutation { Save(u64), Remove(u64) }
+impl Mutation {
+    fn saved_notice(self, result: Option<&snippets::CheckedSnapshotUpdate>, current: bool) -> bool {
+        current && matches!(self, Self::Save(_))
+            && matches!(result, Some(snippets::CheckedSnapshotUpdate::Saved(_) | snippets::CheckedSnapshotUpdate::Unchanged(_)))
+    }
+}
 fn new_snippet() -> SnippetEntry {
     SnippetEntry { alias: String::new(), text: String::new(), hide_contents: false,
         prompt_for_fields: false, fields: Vec::new(), tags: Vec::new() }
@@ -1767,13 +1773,19 @@ impl SnippetsView {
                     };
                 if !exact { cx.notify(); return; }
                 let owns_focus = view.focus.is_focused(window) || view.focus.contains_focused(window, cx);
+                if mutation.saved_notice(result.as_ref().ok(), owns_focus && window.is_window_active()
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && ack_host.current_for(view, window, cx))
+                {
+                    let _ = view.root.update(cx, |root, cx| root.snippet_saved_notification(window, cx));
+                }
                 view.pending = false;
                 match result {
                     Ok(snippets::CheckedSnapshotUpdate::Saved(rows) | snippets::CheckedSnapshotUpdate::Unchanged(rows)) => {
                         view.rows = Arc::new(rows); view.generation = view.generation.wrapping_add(1);
                         view.selected = None; view.edit = None; view.removal = None;
                         view.filter.update(cx, |input, cx| input.set_readonly(false, cx));
-                        view.feedback = Some(match mutation { Mutation::Save(_) => "Snippet saved.", Mutation::Remove(_) => "Snippet removed." }.into());
+                        view.feedback = matches!(mutation, Mutation::Remove(_)).then(|| "Snippet removed.".into());
                         if window.is_window_active() && current_foreground_identity() == Some(native.identity)
                             && view.focus.is_focused(window) { view.filter.focus_handle(cx).focus(window, cx); }
                     }
@@ -2126,8 +2138,9 @@ impl Render for SnippetsView {
                 .id("snippets-preview-parent")
                 .flex()
                 .flex_col()
-                .gap_2()
-                .child(Label::new("Close Snippet Preview before changing windows."))
+                .size_full()
+                .min_h_0()
+                .min_w_0()
                 .child(child.clone());
         }
         if self.preview_pending {
@@ -2927,6 +2940,21 @@ impl RootWindow {
 mod tests {
     use std::sync::Arc;
     use multi_launcher::plugins::snippets::SnippetEntry;
+    #[test]
+    fn saved_notice_requires_current_successful_snippet_save() {
+        use super::Mutation;
+        use multi_launcher::plugins::snippets::{CheckedSnapshotUpdate as Update, SnapshotRejection};
+        let save = Mutation::Save(3);
+        for update in [Update::Saved(vec![]), Update::Unchanged(vec![])] {
+            assert!(save.saved_notice(Some(&update), true));
+            assert!(!save.saved_notice(Some(&update), false));
+            assert!(!Mutation::Remove(3).saved_notice(Some(&update), true));
+        }
+        for update in [Update::Superseded, Update::DiskChanged, Update::Rejected(SnapshotRejection::DuplicateAlias)] {
+            assert!(!save.saved_notice(Some(&update), true));
+        }
+        assert!(!save.saved_notice(None, true));
+    }
     #[test]
     fn gesture_open_requires_exact_first_bare_snippets_row() {
         use super::{gesture_open_row_current, LauncherResultOrigin, LauncherSearchResults};

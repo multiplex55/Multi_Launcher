@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `ec7820122`. G12/P0.09 Note Editor Split task and Find passed 26/26 focused tests and paired Windows replay. Corrected GPUI shows Find and both tasks, keeps exact task bytes and restores the resized editor on cold reopen. Ordinary Notes has Stage 3 evidence. Next P0.08 Snippets Test and Preview without real clipboard interaction. [Evidence](VALIDATION_LOG.md#g12-p009-note-editor-split-task-and-find)
+Branch `feat/gpui-ui-parity` after `99eaab9c1`. G13/P0.08 Snippets preview passed 53/53 final focused tests. Windows verified read-only field preview, retained host transfer and identical explicit Save. Clipboard Snippets remains Stage 2 pending native clipboard Run and Copy. Next attached Help minimize and restore, then P0.14 Settings. [Evidence](VALIDATION_LOG.md#g13-p008-snippets-field-preview-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Note Editor replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Snippets replay windows closed and disposable logs were removed and rechecked. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

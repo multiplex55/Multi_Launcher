@@ -28,3 +28,7 @@ The editor supports ordered field labels, defaults, required state and input typ
 ## Visual reference
 
 [Paired Windows browse and edit captures](../evidence/visual/snippets/README.md) record the stock layout, the recovered GPUI route and the remaining structural gaps.
+
+## Paired field preview
+
+Paired Windows replay verified read-only substitution, Return preserving the draft across attached and native editors, and exact explicit Save. Corrected GPUI matches the default native size and shows all initial labels without scrolling Preview. Native clipboard delivery remains open. [Evidence](../VALIDATION_LOG.md#g13-p008-snippets-field-preview-baseline)

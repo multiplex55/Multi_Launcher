@@ -7474,6 +7474,18 @@ impl RootWindow {
         );
     }
 
+    pub(super) fn snippet_saved_notification(&self, window: &mut Window, cx: &mut Context<Self>) {
+        struct SnippetSaved;
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        if !self.external_launch_preferences.enable_toasts { return; }
+        let message = "Saved snippet";
+        multi_launcher::toast_log::append_toast_log(message);
+        self.present_notification::<SnippetSaved>(
+            NEXT_ID.fetch_add(1, Ordering::Relaxed), 0, message.to_owned(), false,
+            self.external_launch_preferences.toast_duration, window, cx,
+        );
+    }
+
     pub(super) fn multi_manager_workspace_notification(
         &self,
         message: &'static str,

@@ -18,3 +18,7 @@ Canonical Snippets Search admits exact unique actions for literal, automatic and
 Editor Test / Preview uses the same field controls and live result with one Return to Editor action. It holds the exact unsaved parent draft and permits no copy, History or persistence effect. Protected context capture checks authority at the native reader. [Editor Preview checkpoint](../CHECKPOINTS.md#g13-snippets-field-authoring-and-editor-preview)
 
 Actual desktop Copy and system value replay, paired editor Preview and the Paste Sequence companion remain open.
+
+## Editor Preview
+
+Editor Preview shares Fill fields and captions, with a bordered read-only result and copying-disabled guidance. The attached and detached Preview paths have Windows evidence for required input, repeated substitution, keyboard Return and preserved draft. Native clipboard Run and Copy were outside the replay. [Evidence](../VALIDATION_LOG.md#g13-p008-snippets-field-preview-baseline)

@@ -13,6 +13,15 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: multi_launcher::settings::utility_dialog_sizes::MAX_DIMENSION,
 };
 
+fn preview_title(alias: &str) -> String {
+    format!("Preview Snippet — {alias}")
+}
+
+fn required_issue<'a>(key: &str, mut fields: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let label = fields.find(|(name, _)| *name == key).map_or(key, |(_, label)| label);
+    format!("{label}: Enter a value for this required field.")
+}
+
 enum FieldInput {
     Single(Entity<InputState>),
     Multi(Entity<TextareaState>),
@@ -190,23 +199,30 @@ impl SnippetFill {
             let initial_display = match &input { FieldInput::Single(input) => input.read(cx).value().to_string(), FieldInput::Multi(input) => input.read(cx).value().to_string() };
             Field { key: definition.name.clone(), label: definition.display_label().into_owned(), required: definition.required, input, initial_value, initial_display }
         }).collect();
+        let alias = session.alias().to_owned();
+        let has_system_variables = session.has_system_variables();
         let mut view = Self { open: true, pending: false, session: Some(session), request: None,
             preview_parent: Some((parent, preview_receipt)), owner, mount, root, return_focus,
             focus: cx.focus_handle(), copy_focus: cx.focus_handle(), cancel_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), close_focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias: String::new(), has_system_variables: false, fields,
+            scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
             subscriptions, preview: String::new(), preview_issues: Vec::new(), feedback: None };
         view.refresh_preview(cx);
         view
     }
 
+    fn reveal_field(&self, index: usize) {
+        if index == 0 && self.preview_parent.is_some() {
+            // Preserve the padding and required caption above the first input.
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.scroll.scroll_to_item(index);
+        }
+    }
+
     pub(super) fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let initial = self.session.as_ref().and_then(|session| session.initial_focus());
         if let Some((index, field)) = self.fields.iter().enumerate().find(|(_, field)| Some(field.key.as_str()) == initial) {
-            if self.preview_parent.is_some() {
-                self.scroll.scroll_to_top_of_item(index);
-            } else {
-                self.scroll.scroll_to_item(index);
-            }
+            self.reveal_field(index);
             match &field.input {
                 FieldInput::Single(input) => input.focus_handle(cx).focus(window, cx),
                 FieldInput::Multi(input) => input.focus_handle(cx).focus(window, cx),
@@ -333,7 +349,7 @@ impl SnippetFill {
             self.cancel_focus.focus(window, cx);
             return;
         }
-        self.scroll.scroll_to_top_of_item(index);
+        self.reveal_field(index);
         match &self.fields[index].input {
             FieldInput::Single(input) => input.focus_handle(cx).focus(window, cx),
             FieldInput::Multi(input) => input.focus_handle(cx).focus(window, cx),
@@ -350,12 +366,8 @@ impl SnippetFill {
             Ok(preview) => {
                 self.preview = preview.text;
                 self.preview_issues = preview.issues.into_iter().map(|issue| match issue.kind {
-                    multi_launcher::snippet_prompt::PromptIssueKind::RequiredValueEmpty if self.preview_parent.is_none() => {
-                        let label = self.fields.iter().find(|field| field.key == issue.key)
-                            .map_or(issue.key.as_str(), |field| field.label.as_str());
-                        format!("{label}: Enter a value for this required field.")
-                    }
-                    multi_launcher::snippet_prompt::PromptIssueKind::RequiredValueEmpty => format!("{} is required.", issue.key),
+                    multi_launcher::snippet_prompt::PromptIssueKind::RequiredValueEmpty =>
+                        required_issue(&issue.key, self.fields.iter().map(|field| (field.key.as_str(), field.label.as_str()))),
                     multi_launcher::snippet_prompt::PromptIssueKind::MissingValue => format!("{} is missing.", issue.key),
                     _ => "The snippet cannot be rendered.".to_owned(),
                 }).collect();
@@ -524,6 +536,14 @@ mod tests {
     }
 
     #[test]
+    fn inline_preview_uses_draft_alias_and_display_label_for_required_feedback() {
+        assert_eq!(super::preview_title("parity-preview"), "Preview Snippet — parity-preview");
+        let fields = [("other", "Other"), ("name", "Name")];
+        assert_eq!(super::required_issue("name", fields.into_iter()), "Name: Enter a value for this required field.");
+        assert_eq!(super::required_issue("absent", fields.into_iter()), "absent: Enter a value for this required field.");
+    }
+
+    #[test]
     fn inline_preview_focus_cycles_fields_and_return_to_editor() {
         let (first, last, return_to_editor, count) = (0, 1, 2, 3);
         assert_eq!(super::next_focus(Some(last), count, false), return_to_editor);
@@ -662,8 +682,8 @@ impl Render for SnippetFill {
         let palette = appearance::current(cx).palette;
         let close_mount = mount.clone();
         let mut panel = div().id("snippet-fill").track_focus(&self.focus).w_full().flex().flex_col()
-            .when(standalone, |panel| panel.flex_1().min_h_0().key_context("SnippetFillWindow"))
-            .when(!standalone, |panel| panel.gap_2().p_3())
+            .flex_1().min_h_0()
+            .when(standalone, |panel| panel.key_context("SnippetFillWindow"))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !key_mount.is_current() || !key_mount.matches(&view.mount) || !view.open
                     || !window.is_window_active() || window.has_active_dialog(cx)
@@ -697,33 +717,32 @@ impl Render for SnippetFill {
                                 && window.is_window_active() && !window.has_active_dialog(cx)
                             { view.cancel(window, cx); }
                         })))))
-            .when(!standalone, |panel| panel.child(Label::new("Preview Snippet")));
+            .when(!standalone, |panel| panel
+                .child(Label::new(preview_title(&self.alias)).id("snippet-preview-title")
+                    .text_size(px(17.)).px_2().pt_2().truncate())
+                .child(Label::new("Preview mode: Copying is disabled.").id("snippet-preview-warning")
+                    .text_sm().px_2().text_color(appearance::to_hsla(palette.warning))));
         let mut fields_panel = div().id("snippet-fill-fields").flex().flex_col().gap_2()
-            .when(standalone, |fields| fields.flex_1().min_h_0().px(px(8.0)).pt(px(9.0)).pb(px(8.0)))
-            .when(!standalone, |fields| fields.max_h(px(360.0)))
+            .flex_1().min_h_0().px(px(8.0)).pt(px(9.0)).pb(px(8.0))
             .overflow_y_scroll().track_scroll(&self.scroll);
         let warning = appearance::to_hsla(palette.warning);
         let error = appearance::to_hsla(palette.error);
         for field in &self.fields {
             let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
             let row = div().id(SharedString::from(format!("snippet-fill-field-{}", field.key)))
-                .flex().flex_col().gap_1()
-                .when(standalone, |row| row.flex_shrink_0().gap(px(10.0))
-                    .child(div().flex().items_center().gap(px(5.0))
-                        .child(Label::new(field.label.clone()).id("snippet-fill-field-caption").text_sm())
-                        .when(field.required, |labels| labels
-                            .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
-                            .child(Label::new("Required").id("snippet-fill-required").text_sm().text_color(warning))))
-                )
-                .when(!standalone, |row| row.child(Label::new(label.clone())));
+                .flex().flex_col().flex_shrink_0().gap(px(10.0))
+                .child(div().flex().items_center().gap(px(5.0))
+                    .child(Label::new(field.label.clone()).id("snippet-fill-field-caption").text_sm())
+                    .when(field.required, |labels| labels
+                        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
+                        .child(Label::new("Required").id("snippet-fill-required").text_sm().text_color(warning))));
             fields_panel = fields_panel.child(match &field.input {
-                FieldInput::Single(input) if standalone => row.child(Input::new(input).small().h(px(24.0))
+                FieldInput::Single(input) => row.child(Input::new(input).small().h(px(24.0))
                     .bg(appearance::to_hsla(palette.window_surface)).aria_label(label).tab_index(0)),
-                FieldInput::Single(input) => row.child(Input::new(input).aria_label(label).tab_index(0)),
                 FieldInput::Multi(input) => row.child(Textarea::new(input).aria_label(label).tab_index(0)),
             });
         }
-        if standalone {
+        {
             let rule = appearance::to_hsla(palette.control_border);
             let preview = div().id("snippet-fill-preview").min_h(px(64.0)).max_h(px(150.0))
                 .overflow_y_scroll().track_scroll(&self.preview_scroll).px(px(4.0)).py(px(2.0))
@@ -744,18 +763,14 @@ impl Render for SnippetFill {
                     .id("snippet-fill-system-hint").text_sm().px(px(8.0)).pt(px(8.0)));
             }
             panel = panel.child(fields_panel.vertical_scrollbar(&self.scroll));
-        } else {
-            panel = panel.child(fields_panel).child(Label::new("Result"))
-                .child(div().id("snippet-fill-preview").max_h(px(180.0)).overflow_y_scroll().child(Label::new(self.preview.clone())));
-            for issue in &self.preview_issues { panel = panel.child(Label::new(issue.clone())); }
         }
         if let Some(feedback) = &self.feedback {
             panel = panel.child(Label::new(feedback.clone()).id("snippet-fill-feedback")
                 .when(standalone, |label| label.text_sm().px(px(8.0)).text_color(appearance::to_hsla(palette.error))));
         }
         let submit_mount = mount.clone();
-        panel.child(div().flex().gap_2()
-            .when(standalone, |footer| footer.flex_shrink_0().gap(px(6.0)).px(px(8.0)).py(px(8.0)))
+        panel.child(div().flex()
+            .flex_shrink_0().gap(px(6.0)).px(px(8.0)).py(px(8.0))
             .when(self.preview_parent.is_none(), |row| row.child(Button::new("snippet-fill-copy").small().h(px(28.0)).label("Copy").track_focus(&self.copy_focus).tab_index(0).tab_stop(true).disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if submit_mount.is_current() && submit_mount.matches(&view.mount) { view.submit(window, cx); }

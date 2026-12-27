@@ -42,3 +42,14 @@ On the same compact candidate, Edit opened at approximately 466 × 388 physical 
 With 18 synthetic rows on the same compact candidate, the list scrolled to `demo-18` inside the approximately 466 × 388 frame. Filter and the bottom browse actions were visible alongside the last rows. Filtering by `demo-18` excluded neighboring rows and Edit opened the exact alias and body. The fixture stayed byte-exact.
 
 - [GPUI compact long list after scrolling](gpui/saved-list-long-compact.jpg)
+
+## Field preview baseline
+
+The baseline compares stock attached and detached field preview with GPUI inline preview and the oversized detached host. [Replay](../../../VALIDATION_LOG.md#g13-p008-snippets-field-preview-baseline)
+
+- [Stock preview](egui/field-preview.jpg)
+- [Stock detached preview](egui/field-preview-detached.jpg)
+- [GPUI preview before correction](gpui/field-preview-before.jpg)
+- [GPUI host before correction](gpui/field-preview-host-before.jpg)
+- [Corrected GPUI preview, 1518 × 969 launcher](gpui/field-preview.jpg)
+- [Corrected GPUI detached preview, 602 × 532](gpui/field-preview-detached.jpg)

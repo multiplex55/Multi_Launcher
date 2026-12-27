@@ -3456,6 +3456,7 @@ pub(super) fn initial_native_popup_geometry<T: HostedUtility>(
                     | UtilityKind::FileLock
                     | UtilityKind::Json
                     | UtilityKind::QuickNotes
+                    | UtilityKind::Snippets
                     | UtilityKind::Timer
             )
         {
@@ -6896,13 +6897,20 @@ mod tests {
     }
 
     #[test]
+    fn snippets_popup_uses_stock_client_size_unless_bounds_are_saved() {
+        use super::super::snippets::SnippetsView;
+        assert!(!super::requires_checked_native_host(utility_mount::UtilityKind::Snippets));
+        assert_file_popup_geometry::<SnippetsView>((602., 532.), (652., 260.));
+    }
+
+    #[test]
     fn folder_size_placement_keeps_existing_native_host_policies() {
-        use super::super::{file_search::FileSearchView, snippets::SnippetsView};
+        use super::super::{clipboard_history::ClipboardHistory, file_search::FileSearchView};
         use super::{initial_native_popup_geometry, requires_checked_native_host};
 
         assert!(!requires_checked_native_host(utility_mount::UtilityKind::FolderSize));
         assert!(!requires_checked_native_host(utility_mount::UtilityKind::FileLock));
-        assert!(initial_native_popup_geometry::<SnippetsView>(None, || unreachable!()).is_none());
+        assert!(initial_native_popup_geometry::<ClipboardHistory>(None, || unreachable!()).is_none());
         let mut queried = false;
         let missing = initial_native_popup_geometry::<FileSearchView>(None, || {
             queried = true;
