@@ -20,3 +20,15 @@ November 30, 2026, Windows dark mode at a 1516 × 937 physical-pixel launcher an
 - [GPUI App Repair](gpui/repair-saved-app.jpg), source in this checkpoint, executable SHA-256 DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175.
 
 GPUI Cancel closed the Windows file picker and retained the repair form. A second picker selection filled the draft without writing the store. Explicit Confirm repair persisted the selected path and preserved the label, description and arguments. Stock typed confirmation produced byte-identical Actions. The fixture executable was never opened.
+
+## Missing applications Edit and Repair
+
+These seven captures show matched dark Windows profiles at 1052 × 812. Both launchers showed one centered diagnostic row with label and description and a centered Action Sheet. Stock offered Execute, Edit App, Repair target…, Pin Current Query Result, Add to Favorites and Recompute Pinned Results. GPUI originally offered Edit App (Edit). The corrected sheet shows Edit App and Repair target…. The other four rows remain open.
+
+The stock 340 × 420 Edit child appears on the right. GPUI uses a 620 × 460 child over the catalog, with the same field order and a wider path field. Both fronts saved the same fixture target and rescanned automatically. Repair using the exact replacement produced the same Actions bytes. [Replay receipt](../../../VALIDATION_LOG.md#g06-p002-missing-applications-edit-repair-and-rescan)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| Action Sheet | [Actions](egui/missing-actions.jpg) | [Before](gpui/missing-actions-before.jpg), [corrected](gpui/missing-actions.jpg) |
+| Edit App | [Editor](egui/missing-edit.jpg) | [Editor](gpui/missing-edit.jpg) |
+| Repair target | [Repair](egui/missing-repair.jpg) | [Repair](gpui/missing-repair.jpg) |

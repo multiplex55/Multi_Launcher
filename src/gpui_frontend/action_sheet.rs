@@ -310,9 +310,59 @@ fn saved_repair_matches(
     index: usize,
     action: &Action,
 ) -> bool {
-    result.origin == LauncherResultOrigin::Saved
+    (result.origin == LauncherResultOrigin::Saved
+        || matches!(result.origin, LauncherResultOrigin::Missing { index: Some(issued), .. } if issued == index))
         && &result.action == action
         && saved.is_some_and(|(_, expected, _)| *expected == index)
+}
+
+fn missing_choice_allowed(
+    result: &LauncherSearchResult,
+    saved: Option<&(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    operation: &UniversalActionOperation,
+) -> bool {
+    if !matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. }) {
+        return false;
+    }
+    match operation {
+        UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) }) =>
+            saved_repair_matches(result, saved, *index, action)
+                && saved.is_some_and(|(_, _, expected)| expected == target),
+        UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action }) =>
+            saved_repair_matches(result, saved, *index, action),
+        _ => false,
+    }
+}
+
+fn sheet_caption(origin: &LauncherResultOrigin, label: String, short: Option<String>) -> String {
+    match (origin, short) {
+        (LauncherResultOrigin::Missing { .. }, _) | (_, None) => label,
+        (_, Some(short)) => format!("{label} ({short})"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AppDelivery { Retired, RecheckMissing, Current }
+
+enum AppRead<T> {
+    TargetChanged,
+    Catalog(Result<T, String>),
+}
+
+fn read_sheet_app<T>(
+    inspection: Option<multi_launcher::target_repair::TargetInspection>,
+    load: impl FnOnce() -> Result<T, String>,
+) -> AppRead<T> {
+    match inspection {
+        None | Some(multi_launcher::target_repair::TargetInspection::Missing) => AppRead::Catalog(load()),
+        Some(_) => AppRead::TargetChanged,
+    }
+}
+
+fn app_delivery(current: bool, scan_current: impl FnOnce() -> bool) -> AppDelivery {
+    if !current { AppDelivery::Retired }
+    else if !scan_current() { AppDelivery::RecheckMissing }
+    else { AppDelivery::Current }
 }
 
 fn alias_origin_matches(origin: &LauncherResultOrigin, source: multi_launcher::plugins::omni_search::OmniSource) -> bool {
@@ -564,9 +614,7 @@ impl RootWindow {
         if let LauncherResultOrigin::Missing { index, epoch } = &action.origin {
             if index.is_none() { return; }
             if !self.missing_row_current(&query, &action.action, *index, *epoch) {
-                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
-                self.refresh_launcher_results_with_viewport(query, false, cx);
-                cx.notify();
+                self.recheck_expired_missing(&query, cx);
                 return;
             }
         }
@@ -649,8 +697,7 @@ impl RootWindow {
             _ if let Some(target) = &window_target => target.admits(choice)
                 || target.matches_pin_choice(choice, &query, pin.is_some()),
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
-                matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
-                    if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
+                missing_choice_allowed(&result, saved_row.as_ref(), operation),
             UniversalActionOperation::InvokePrimary(candidate) => {
                 primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders)
             }
@@ -814,10 +861,7 @@ impl RootWindow {
                         }
                         previous_group = Some(presentation.group);
                         let selected = sheet.choices.selected_position() == Some(position);
-                        let mut text = presentation.label;
-                        if let Some(short) = presentation.short_label {
-                            text.push_str(&format!(" ({short})"));
-                        }
+                        let mut text = sheet_caption(&sheet.result.origin, presentation.label, presentation.short_label);
                         if let Some(description) = presentation.description {
                             text.push_str(&format!(" — {description}"));
                         }
@@ -987,12 +1031,13 @@ impl RootWindow {
         if selected.is_some() && (!current || !self.sheet_missing_scan_current(sheet)) {
             if current && matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
                 let query = sheet.query.clone();
-                self.action_sheet = None;
-                self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
-                window.close_dialog(cx);
-                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
-                self.refresh_launcher_results_with_viewport(query, false, cx);
-                cx.notify();
+                let focus = sheet.return_focus.clone();
+                self.retire_action_sheet_now(window, cx, false);
+                if self.action_sheet.is_none() && focus == self.query.focus_handle(cx)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt() {
+                    focus.focus(window, cx);
+                    self.recheck_expired_missing(&query, cx);
+                }
             }
             return;
         }
@@ -1035,9 +1080,8 @@ impl RootWindow {
                     return;
                 }
                 if !root.sheet_missing_scan_current(&sheet) {
-                    root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
-                    root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
-                    cx.notify();
+                    root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
+                    root.recheck_expired_missing(&sheet.query, cx);
                     return;
                 }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
@@ -1055,8 +1099,7 @@ impl RootWindow {
                     }
                 }
                 if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
-                    && !matches!(&selected.operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
-                        if sheet.saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && target == saved && action == &sheet.result.action)) {
+                    && !missing_choice_allowed(&sheet.result, sheet.saved_row.as_ref(), &selected.operation) {
                     return;
                 }
                 match selected.operation {
@@ -1217,6 +1260,8 @@ impl RootWindow {
         };
         let canonical_revision = *canonical_revision;
         if canonical_revision != self.search_catalog.canonical_revision
+            || saved_row_receipt(&self.launcher_results, sheet.row, &self.search_catalog.canonical_saved,
+                canonical_revision).as_ref() != sheet.saved_row.as_ref()
             || !self.app_editor.accepts_external_drop()
             || self.app_editor.sheet_lease.is_some()
         {
@@ -1244,12 +1289,10 @@ impl RootWindow {
         let missing_target = matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }).then(|| action.action.clone());
         let app_data_root = self.app_data_root.path().to_path_buf();
         let task = cx.background_executor().spawn(async move {
-            if let Some(target) = &missing_target {
-                anyhow::ensure!(matches!(multi_launcher::target_repair::inspect_target(target), multi_launcher::target_repair::TargetInspection::Missing), "Missing target changed; check again");
-            }
-            add_action::load_canonical_app_catalog(&app_data_root)
-                .map(|(_, snapshot)| snapshot)
-                .map_err(anyhow::Error::msg)
+            let inspection = missing_target.as_deref().map(multi_launcher::target_repair::inspect_target);
+            read_sheet_app(inspection, || {
+                add_action::load_canonical_app_catalog(&app_data_root).map(|(_, snapshot)| snapshot)
+            })
         });
         let root = cx.entity().downgrade();
         let host = window.window_handle();
@@ -1283,10 +1326,6 @@ impl RootWindow {
                         && root.action_sheet.is_none()
                         && root.search_catalog.canonical_revision == canonical_revision
                         && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
-                        && match &sheet.result.origin {
-                            LauncherResultOrigin::Missing { index, epoch } => root.missing_row_current(&sheet.query, &sheet.result.action, *index, *epoch),
-                            _ => true,
-                        }
                         && root.root_visibility.active.load(Ordering::Acquire)
                         && root.root_visibility.visible.load(Ordering::Acquire)
                         && root.root_window.is_some_and(|host| {
@@ -1317,28 +1356,24 @@ impl RootWindow {
                                 .load(Ordering::Acquire),
                         )
                         && root.app_editor.accepts_external_drop();
-                    if !valid {
-                        if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
-                            && lease.load(Ordering::Acquire)
-                            && root.action_sheet_serial == serial && root.action_sheet.is_none()
-                            && root.search_catalog.canonical_revision == canonical_revision
-                            && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
-                            && !root.restart_admission.is_fenced() && window.is_window_active()
-                            && !window.has_active_dialog(cx) && sheet.return_focus.is_focused(window)
-                            && root.external_owner_is_current(Some(&sheet.return_focus), window, cx)
-                            && sheet_native_current(&root.root_visibility, sheet.revision, native)
-                            && root.query.read(cx).value().as_str() == sheet.query
-                            && snapshot_matches(&root.launcher_results, sheet.generation, sheet.row, &sheet.query,
-                                &sheet.result, sheet.revision, root.root_visibility.request_revision.load(Ordering::Acquire)) {
-                            root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
-                            root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
-                            root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                    match app_delivery(valid, || root.sheet_missing_scan_current(&sheet)) {
+                        AppDelivery::Retired => {
+                            cx.notify();
+                            return;
                         }
-                        cx.notify();
-                        return;
+                        AppDelivery::RecheckMissing => {
+                            root.recheck_expired_missing(&sheet.query, cx);
+                            cx.notify();
+                            return;
+                        }
+                        AppDelivery::Current => {}
                     }
                     match result {
-                        Ok(snapshot) if snapshot.rows.as_slice() == canonical.as_ref() => {
+                        AppRead::TargetChanged => {
+                            root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                            root.recheck_expired_missing(&sheet.query, cx);
+                        }
+                        AppRead::Catalog(Ok(snapshot)) if snapshot.rows.as_slice() == canonical.as_ref() => {
                             clear_sheet_edit_error(&mut root.launcher_search_error);
                             root.install_saved_app_action(
                                 snapshot,
@@ -1351,14 +1386,14 @@ impl RootWindow {
                                 cx,
                             )
                         }
-                        Ok(_) => {
+                        AppRead::Catalog(Ok(_)) => {
                             root.launcher_search_error = Some(APP_EDIT_CONFLICT.into());
                             if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
                                 root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
                                 root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
                             }
                         },
-                        Err(error) => {
+                        AppRead::Catalog(Err(error)) => {
                             root.launcher_search_error =
                                 Some(format!("{APP_EDIT_READ_ERROR}{error:#}"));
                             if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
@@ -1636,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_repair_sheet_requires_exact_saved_row_and_never_admits_missing_or_provider_rows() {
+    fn saved_repair_sheet_requires_exact_saved_or_missing_ordinal_and_rejects_provider_rows() {
         let a = Action { label: "A".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--first".into()) };
         let b = Action { label: "B".into(), desc: "App".into(), action: "C:\\App.exe".into(), args: Some("--second".into()) };
         let canonical = vec![a.clone(), b.clone()];
@@ -1649,9 +1684,85 @@ mod tests {
         assert!(!saved_repair_matches(result, Some(&saved), 1, &a));
         assert!(!saved_repair_matches(result, None, 1, &b));
         result.origin = LauncherResultOrigin::Missing { index: Some(1), epoch: 0 };
+        assert!(saved_repair_matches(result, Some(&saved), 1, &b));
+        let changed = Action { args: None, ..b.clone() };
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &changed));
+        assert!(!saved_repair_matches(result, None, 1, &b));
+        result.origin = LauncherResultOrigin::Missing { index: Some(0), epoch: 0 };
+        assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+        result.origin = LauncherResultOrigin::Missing { index: None, epoch: 0 };
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
         result.origin = LauncherResultOrigin::Provider("foreign".into());
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+    }
+
+    #[test]
+    fn missing_sheet_only_offers_edit_and_repair_with_stock_captions() {
+        use std::collections::HashMap;
+        use multi_launcher::universal_actions::{
+            ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext,
+            PinCapability, UniversalActionRegistry,
+        };
+        let action = Action { label: "Gone".into(), desc: "App".into(), action: r"C:\fixture\gone.exe".into(), args: None };
+        let mut results = LauncherSearchResults::default();
+        results.actions.push(LauncherSearchResult {
+            action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0), epoch: 1 },
+            display_label: None, hide_description: false,
+        });
+        let canonical = std::slice::from_ref(&action);
+        let saved = saved_row_receipt(&results, 0, canonical, 4).unwrap();
+        let result = &results.actions[0];
+        let empty = HashMap::new();
+        let resolver = ActionTargetResolverContext::new(&empty, &empty, canonical);
+        let mut target = ActionTargetResolver.resolve(&action, &resolver);
+        target.custom_action_index = Some(0);
+        let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, "check missing");
+        context.custom_action_row = Some(saved.2.clone());
+        context.can_add_favorite = true;
+        context.pin = PinCapability::Writable { is_pinned: false };
+        let choices = UniversalActionRegistry.resolve(&target, &context);
+        assert!(choices.len() > 2);
+        let mut captions = Vec::new();
+        for choice in choices {
+            assert!(!super::missing_choice_allowed(result, None, &choice.operation));
+            if super::missing_choice_allowed(result, Some(&saved), &choice.operation) {
+                let p = choice.effective_presentation(ActionSurface::ActionSheet);
+                let short = p.short_label.clone().unwrap();
+                captions.push((super::sheet_caption(&result.origin, p.label, p.short_label), short));
+            }
+        }
+        captions.sort();
+        assert_eq!(captions, vec![
+            ("Edit App".to_owned(), "Edit".to_owned()),
+            ("Repair target…".to_owned(), "Repair".to_owned()),
+        ]);
+        assert_eq!(super::sheet_caption(&LauncherResultOrigin::Saved, "Edit App".into(), Some("Edit".into())), "Edit App (Edit)");
+    }
+
+    #[test]
+    fn reappeared_missing_target_requests_rescan_without_a_catalog_error() {
+        use super::{AppRead, read_sheet_app};
+        use multi_launcher::target_repair::{FilesystemTargetKind, TargetInspection};
+        for inspection in [
+            TargetInspection::Available(FilesystemTargetKind::File),
+            TargetInspection::UnknownUnavailable,
+            TargetInspection::NotFilesystem,
+        ] {
+            let result = read_sheet_app::<()>(Some(inspection), || panic!("unexpected catalog read"));
+            assert!(matches!(result, AppRead::TargetChanged));
+        }
+        for inspection in [None, Some(TargetInspection::Missing)] {
+            let result = read_sheet_app::<()>(inspection, || Err("catalog unavailable".into()));
+            assert!(matches!(result, AppRead::Catalog(Err(message)) if message == "catalog unavailable"));
+        }
+    }
+
+    #[test]
+    fn missing_scan_expiry_before_delivery_requires_a_new_action_only_for_current_owner() {
+        use super::{AppDelivery, app_delivery};
+        assert_eq!(app_delivery(true, || false), AppDelivery::RecheckMissing);
+        assert_eq!(app_delivery(true, || true), AppDelivery::Current);
+        assert_eq!(app_delivery(false, || panic!("retired owner checked scan")), AppDelivery::Retired);
     }
 
     #[test]

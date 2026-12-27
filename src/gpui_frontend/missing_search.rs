@@ -4,6 +4,25 @@ use std::future::Future;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::missing::{MissingFrontend, MissingProjection, MissingRowSource, MissingStatus};
 
+const RECHECKING: &str = "Missing-target results expired or changed; checking again.";
+const ACTION_HINT: &str = "Open actions to edit or repair this missing application.";
+
+fn set_missing_status(error: &mut Option<String>, message: Option<&str>) {
+    if matches!(error.as_deref(), None | Some(RECHECKING | ACTION_HINT)) {
+        *error = message.map(str::to_owned);
+    }
+}
+
+pub(super) fn show_action_hint(error: &mut Option<String>) {
+    set_missing_status(error, Some(ACTION_HINT));
+}
+
+fn settle_recheck(error: &mut Option<String>, status: &MissingStatus) {
+    if *status != MissingStatus::Checking {
+        set_missing_status(error, None);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Owner {
     frontend: Option<MissingFrontend>,
@@ -106,6 +125,11 @@ impl Owner {
             && projection.status != MissingStatus::Uncertain
             || !self.frontend.as_ref()?.is_current(projection, actions) { return None; }
         unique_custom_index(projection, actions, action)
+    }
+    pub(super) fn settle_recheck(&self, error: &mut Option<String>) {
+        if let Some((_, _, projection)) = &self.projection {
+            settle_recheck(error, &projection.status);
+        }
     }
     pub(super) fn contains(&self, query: &str, revision: u64, action: &Action) -> bool {
         self.projection.as_ref().is_some_and(|(raw, issued, projection)| raw == query && *issued == revision
@@ -240,6 +264,17 @@ impl RadialProjection {
 }
 
 impl RootWindow {
+    /// Refresh only the still-present Search request. A new row requires a fresh user action.
+    pub(super) fn recheck_expired_missing(&mut self, query: &str, cx: &mut Context<Self>) {
+        if !self.missing_search_enabled() || self.restart_admission.is_fenced()
+            || !query_is_missing(query) || self.query.read(cx).value().as_str() != query {
+            return;
+        }
+        set_missing_status(&mut self.launcher_search_error, Some(RECHECKING));
+        self.refresh_launcher_results_with_viewport(query.to_owned(), false, cx);
+        cx.notify();
+    }
+
     pub(super) fn missing_search_enabled(&self) -> bool {
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
@@ -275,6 +310,38 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn missing_enter_hint_yields_to_recheck_and_disappears_with_the_row() {
+        let mut error = None;
+        show_action_hint(&mut error);
+        assert_eq!(error.as_deref(), Some(ACTION_HINT));
+        set_missing_status(&mut error, Some(RECHECKING));
+        assert_eq!(error.as_deref(), Some(RECHECKING));
+        settle_recheck(&mut error, &MissingStatus::NoIssues);
+        assert_eq!(error, None);
+        show_action_hint(&mut error);
+        settle_recheck(&mut error, &MissingStatus::NoIssues);
+        assert_eq!(error, None);
+        error = Some("Other Search error".into());
+        show_action_hint(&mut error);
+        set_missing_status(&mut error, Some(RECHECKING));
+        assert_eq!(error.as_deref(), Some("Other Search error"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_missing_scan_clears_only_its_own_recheck_message() {
+        for status in [MissingStatus::Ready, MissingStatus::NoIssues, MissingStatus::Uncertain, MissingStatus::Unavailable] {
+            let mut error = Some(RECHECKING.to_owned());
+            settle_recheck(&mut error, &MissingStatus::Checking);
+            assert_eq!(error.as_deref(), Some(RECHECKING));
+            settle_recheck(&mut error, &status);
+            assert_eq!(error, None);
+            let mut unrelated = Some("Other Search error".to_owned());
+            settle_recheck(&mut unrelated, &status);
+            assert_eq!(unrelated.as_deref(), Some("Other Search error"));
+        }
+    }
     use multi_launcher::plugins::missing::MissingRow;
 
     #[::core::prelude::v1::test]

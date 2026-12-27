@@ -33,3 +33,7 @@ Add and Edit include native Browse against the current launcher owner. A selecti
 The root watches the application data directory for changes to `actions.json`. The worker obtains a repair read permit before the Actions transaction and releases both before checking folders. Publication checks the notification sequence, canonical catalog revision and Actions version. A pending write, repair, picker or sheet defers adoption until completion. Identical rows leave the published revision alone.
 
 The [paired App Editor replay](../VALIDATION_LOG.md#p002-saved-actions-watch) retained an unsaved description and original arguments after an external edit. GPUI disabled Save for the stale capture. Stock rejected the stale save on click. A fresh edit in each frontend wrote the same bytes and immediately updated Search. Native timing of the competing read and local save remains unverified.
+
+## Missing applications Edit and Repair
+
+Paired `check missing` replay verified Edit App, Browse Cancel and automatic rescan after Save. Checked Repair Cancel preserved the store, and Confirm produced identical Actions bytes. Stock and GPUI differ in editor geometry and secondary Action Sheet membership. Corrected GPUI replay refused Repair once the target returned and automatically rescanned without a false catalog error or a change to Actions. [Windows replay](../VALIDATION_LOG.md#g06-p002-missing-applications-edit-repair-and-rescan) · [Visual evidence](../evidence/visual/app-editor/README.md#missing-applications-edit-and-repair)

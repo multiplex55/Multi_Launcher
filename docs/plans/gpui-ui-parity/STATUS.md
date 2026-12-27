@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `7e29829f6`. G21/P0.18 paired Windows verified gesture row enablement, sorting, exact rename and delete, and retained selection across hosts. Final focused verification passed 46/46. Physical gestures, wider bindings, Jump and full visual acceptance remain open. Next P0.02 paired `check missing` Edit App rescan. [Evidence](VALIDATION_LOG.md#g21-p018-gesture-catalog-row-enablement)
+Branch `feat/gpui-ui-parity` after `16d1f926f`. G06/P0.02 Missing applications Edit and Repair passed 51/51 focused tests. Paired Windows verified exact saved bytes and automatic rescan, with scoped visual evidence. GPUI correctly refused repair when the missing target returned and rescanned without a false error. Next Missing Action Sheet Pin/Unpin, Favorites and Recompute. [Evidence](VALIDATION_LOG.md#g06-p002-missing-applications-edit-repair-and-rescan)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-The Regex replay windows closed with no fixture logs remaining. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Missing applications replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

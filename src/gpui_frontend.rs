@@ -13411,6 +13411,8 @@ impl RootWindow {
             raw_provider_actions.extend(self.missing_search.request(&self.app_data_root, &query,
                 self.search_catalog.canonical_revision, &self.search_catalog.canonical_saved,
                 effective.as_deref(), self.enabled_capabilities.as_ref()));
+            // Also settle synchronous cache hits that do not send another worker wake.
+            self.missing_search.settle_recheck(&mut self.launcher_search_error);
         }
         if omni_search::is_omni_query(&query) {
             let stamp = self.search_catalog.providers.omni.projection(&query).and_then(|projection| projection.calendar_stamp());
@@ -15763,10 +15765,9 @@ impl RootWindow {
         if let LauncherResultOrigin::Missing { index, epoch } = &result.origin {
             if index.is_none() { return; }
             if !self.missing_row_current(&query, &result.action, *index, *epoch) {
-                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
-                self.refresh_launcher_results_with_viewport(query, false, cx);
+                self.recheck_expired_missing(&query, cx);
             } else {
-                self.launcher_search_error = Some("Open actions to edit this missing application.".into());
+                missing_search::show_action_hint(&mut self.launcher_search_error);
             }
             cx.notify();
             return;
