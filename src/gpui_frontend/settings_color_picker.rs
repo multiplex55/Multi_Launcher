@@ -97,7 +97,7 @@ impl ColorPickerSettings {
             draft: None,
             channels,
             picker,
-            colors: Default::default(),
+            colors: popup::projection::PopupColors::for_app(cx),
             popup_channels: None,
             channel_subscriptions,
             pending_channels: None,

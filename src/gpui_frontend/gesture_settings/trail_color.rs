@@ -70,7 +70,7 @@ impl ColorPopupHost for GestureSettingsEditor {
                     .as_ref()
                     .map(|session| session.shown().trail_color)
             })
-            .map(|color| self.trail_colors.project(color).to_srgba_unmultiplied())
+            .map(|color| self.trail_colors.swatch_color(color))
     }
 
     fn picker_enabled(&self, cx: &App) -> bool {
@@ -119,6 +119,9 @@ impl ColorPopupHost for GestureSettingsEditor {
     }
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bytes) = self.fields.trail_color(cx) {
+            self.sync_trail_picker(bytes);
+        }
         self.open_channels(numeric_space(cx), window, cx);
     }
 

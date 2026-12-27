@@ -176,8 +176,7 @@ impl ColorPopupHost for ColorPickerSettings {
         &mut self.picker
     }
     fn picker_color(&self, _: &App) -> Option<[u8; 4]> {
-        self.draft
-            .map(|bytes| self.colors.project(bytes).to_srgba_unmultiplied())
+        self.draft.map(|bytes| self.colors.swatch_color(bytes))
     }
     fn picker_enabled(&self, _: &App) -> bool {
         self.input_enabled()
@@ -190,6 +189,9 @@ impl ColorPopupHost for ColorPickerSettings {
     }
 
     fn popup_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bytes) = self.draft {
+            self.picker.hsv = self.colors.project(bytes).into();
+        }
         self.open_channels(numeric_space(cx), window, cx);
     }
 

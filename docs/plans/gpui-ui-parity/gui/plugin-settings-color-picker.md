@@ -33,3 +33,7 @@ The [focused receipt](../VALIDATION_LOG.md#p014-color-picker-normal-popup-alpha)
 Screen and Trail share the checked Normal and Additive controls. Only a negative popup alpha selects Additive. Switching modes replaces the channel inputs and retires existing drag captures. Additive hides the popup Alpha field and opacity slider and copies three values. The outer Screen fields retain all four raw bytes.
 
 A saved zero alpha carries no blending flag. A fresh editor reconstructs transparent black. An existing editor can retain signed alpha if the reconstructed color matches a cached selection. The [Windows receipt](../VALIDATION_LOG.md#p014-color-picker-additive-blending) and [captures](../evidence/visual/screen-color/README.md#p014-color-picker-additive-blending) show both frontends preserving `#ff4800` live, reloading `[255, 72, 0, 0]` as `#000000` and retaining Additive when selected on opaque black.
+
+## Shared Screen and Gesture Trail hue
+
+Paired Windows replay verified hue transfer while both colors stayed gray and exact RGB after saturation increased. GPUI retained hue through Dock and Pop Out. Cancel and Discard preserved the saved color arrays. [Evidence](../VALIDATION_LOG.md#g18-p115-screen-and-gesture-trail-shared-hue)

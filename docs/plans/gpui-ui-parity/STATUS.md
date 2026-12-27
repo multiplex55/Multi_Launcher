@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `b25c248e1`. G14/P1.12 Test Cases Jump passed 69/69 focused tests. Windows verified case editing, outcomes, duplicate and remove, and retention through Dock and Pop Out. Oversized Clear is automated and static only. Next G18/P1.15 Screen and Trail popup hue retention, then P1.14 synthetic crop source. [Evidence](VALIDATION_LOG.md#g14-p112-regex-test-cases-jump)
+Branch `feat/gpui-ui-parity` after `51675010b`. G18/P1.15 shared Screen and Trail hue passed 34/34 corrected focused tests. Paired Windows verified gray hue transfer and identical RGB after increasing saturation. Cancel and Discard preserved the saved gray arrays. Next G18/P1.14 Crop synthetic source native check. [Evidence](VALIDATION_LOG.md#g18-p115-screen-and-gesture-trail-shared-hue)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

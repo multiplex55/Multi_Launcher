@@ -175,7 +175,7 @@ impl GestureSettingsEditor {
             message: None,
             error: None,
             trail_picker: TrailPicker::new(window, cx),
-            trail_colors: trail_color::TrailColors::default(),
+            trail_colors: trail_color::TrailColors::for_app(cx),
             trail_channels: None,
             picker: None,
             picker_epoch: 0,
