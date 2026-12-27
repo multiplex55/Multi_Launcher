@@ -352,6 +352,19 @@ impl PadRecoveryWriter {
         })
     }
 
+    /// Withdraw only the coalescible tail before a recovery preference write.
+    /// Already-entered work and commands ordered before a barrier are untouched.
+    pub fn cancel_pending_snapshot(&mut self) -> bool {
+        let (state, changed) = &*self.queue;
+        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(state.commands.back(), Some(RecoveryCommand::Save { due: Some(_), reply: None, .. })) {
+            return false;
+        }
+        state.commands.pop_back();
+        changed.notify_one();
+        true
+    }
+
     pub fn save_now(&mut self, snapshot: PadRecoverySnapshot) -> anyhow::Result<()> {
         let (sender, receiver) = mpsc::channel();
         self.enqueue_mutation(RecoveryCommand::Save {
@@ -1816,6 +1829,32 @@ mod tests {
 
         assert_eq!(std::fs::read(path).unwrap(), original_bytes);
         assert_eq!(named.open(saved.id).unwrap().stored.source, source);
+    }
+
+    #[test]
+    fn pad_remember_source_cancellation_preserves_fenced_and_synchronous_commands() {
+        use super::RecoveryCommand;
+        let (_directory, _root, store) = recovery_fixture();
+        let mut writer = PadRecoveryWriter::new(store);
+        let debounce = || RecoveryCommand::Save {
+            snapshot: recovery_snapshot("debounced", 3), due: Some(Instant::now()), reply: None,
+        };
+        // Construct a stable queue without starting a worker or depending on timing.
+        {
+            let mut queue = writer.queue.0.lock().unwrap();
+            queue.commands.push_back(debounce());
+            queue.commands.push_back(RecoveryCommand::Flush(std::sync::mpsc::channel().0));
+            queue.commands.push_back(debounce());
+        }
+        assert!(writer.cancel_pending_snapshot());
+        assert!(!writer.cancel_pending_snapshot());
+        assert_eq!(writer.queue.0.lock().unwrap().commands.len(), 2);
+        writer.queue.0.lock().unwrap().commands.push_back(RecoveryCommand::Save {
+            snapshot: recovery_snapshot("immediate", 4), due: None,
+            reply: Some(std::sync::mpsc::channel().0),
+        });
+        assert!(!writer.cancel_pending_snapshot());
+        assert_eq!(writer.queue.0.lock().unwrap().commands.len(), 3);
     }
 
     #[test]

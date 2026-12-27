@@ -209,3 +209,26 @@ Stock Windows captures show default results, scaled Query, detached Settings, Li
 - [Grid Jump](gpui/scale-grid-jump.jpg)
 - [Reverse scales](gpui/scale-reverse.jpg)
 - [Invalid scale](gpui/scale-invalid.jpg)
+
+## Calculation Pad draft recovery preference baseline
+
+Stock captures show focused preference, staged draft, retained detached value, recovered source, saved Off and the resulting blank Pad. [Replay](../../../VALIDATION_LOG.md#g06-calculation-pad-draft-recovery-preference-baseline)
+
+- [Focus](egui/pad-focus.jpg)
+- [Draft](egui/pad-draft.jpg)
+- [Detached](egui/pad-detached.jpg)
+- [Restored](egui/pad-restored.jpg)
+- [Off](egui/pad-off.jpg)
+- [Blank](egui/pad-blank.jpg)
+
+### GPUI recovery preference replay
+
+- [Focus](gpui/pad-focus.jpg)
+- [Draft](gpui/pad-draft.jpg)
+- [Detached](gpui/pad-detached.jpg)
+- [Restored](gpui/pad-restored.jpg)
+- [Off](gpui/pad-off.jpg)
+- [Blank](gpui/pad-blank.jpg)
+- [Pad Config](gpui/pad-config.jpg)
+- [Compact GPUI focus](gpui/pad-compact.jpg)
+- [Compact GPUI saved](gpui/pad-compact-saved.jpg)

@@ -311,6 +311,10 @@ impl Default for SettingsDisclosure {
 }
 
 impl SettingsDisclosure {
+    fn actions_save_visible(&self, available: bool) -> bool {
+        available && self.expanded[MainSection::ActionsFeedback.index()]
+    }
+
     fn change(&mut self, next: [bool; MainSection::ORDER.len()]) -> bool {
         if next == self.expanded { return false; }
         self.expanded = next;
@@ -1244,7 +1248,7 @@ fn playback_scroll_offset(viewport: Bounds<Pixels>, item: Bounds<Pixels>, max_of
 }
 
 impl RenderOnce for SettingsEditorPanel {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let reload_root = self.root.clone();
         let dashboard_root = self.root.clone();
         let settings_focus = self.settings_owner_focus_handle.clone();
@@ -1287,8 +1291,13 @@ impl RenderOnce for SettingsEditorPanel {
         let playback_save = self.disclosure.expanded[MainSection::PasteSequences.index()]
             .then(|| self.actions.clone()).flatten()
             .map(|owner| settings_actions::PastePlaybackSave { owner });
+        let show_actions_save = self.disclosure.actions_save_visible(self.actions.is_some());
+        let compact = px(self.width).min(window.viewport_size().width) < px(600.0);
+        let actions_owner = self.actions.as_ref().filter(|_| show_actions_save);
+        let actions_save = actions_owner.map(|owner| settings_actions::ActionsSave { owner: owner.clone(), compact });
+        let actions_save_status = actions_owner.map(|owner| settings_actions::ActionsSaveStatus { owner: owner.clone() });
         let search_save = self.search.as_ref().map(|owner| {
-            settings_search::SharedSettingsSave { owner: owner.clone() }
+            settings_search::SharedSettingsSave { owner: owner.clone(), explicit_label: show_actions_save, compact }
         });
         let search_save_status = self.search.as_ref().map(|owner| {
             settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
@@ -1577,6 +1586,8 @@ impl RenderOnce for SettingsEditorPanel {
             });
         let footer = div()
             .id("settings-editor-footer")
+            .min_w(px(0.0))
+            .max_w_full()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -1587,9 +1598,11 @@ impl RenderOnce for SettingsEditorPanel {
             .pr(px(footer_padding + resize_clearance))
             .py_1()
             .when_some(search_save_status, |footer, status| footer.child(status))
+            .when_some(actions_save_status, |footer, status| footer.child(status))
             .child(
-                div().flex().items_center().gap_2()
+                div().w_full().min_w(px(0.0)).flex().flex_wrap().items_center().gap_2()
                 .when_some(search_save, |row, save| row.child(save))
+                .when_some(actions_save, |row, save| row.child(save))
                 .when_some(playback_save, |row, save| row.child(save))
                 .child(
                     Button::new("settings-restart-in-egui")
@@ -2055,6 +2068,21 @@ mod tests {
     use super::{MainSection, SettingsEditorState, SettingsPresentation, default_size};
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
     use gpui_kit::{EntityId, WindowId};
+
+    #[::core::prelude::v1::test]
+    fn actions_footer_requires_an_owner_and_its_own_expanded_section() {
+        let mut disclosure = super::SettingsDisclosure::default();
+        disclosure.set(MainSection::ActionsFeedback, false);
+        disclosure.set(MainSection::PasteSequences, true);
+        assert!(!disclosure.actions_save_visible(true));
+        disclosure.set(MainSection::ActionsFeedback, true);
+        assert!(!disclosure.actions_save_visible(false));
+        assert!(disclosure.actions_save_visible(true));
+        disclosure.set(MainSection::PasteSequences, false);
+        assert!(disclosure.actions_save_visible(true));
+        disclosure.set(MainSection::ActionsFeedback, false);
+        assert!(!disclosure.actions_save_visible(true));
+    }
 
     #[::core::prelude::v1::test]
     fn utility_size_controls_respect_pending_failure_and_unsupported_data() {

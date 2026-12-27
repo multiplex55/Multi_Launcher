@@ -29,7 +29,7 @@ mod layout;
 #[path = "calculation_pad_rename.rs"]
 mod rename;
 #[path = "calculation_pad_recovery.rs"]
-mod recovery;
+pub(super) mod recovery;
 #[path = "calculation_pad_reference.rs"]
 pub(super) mod reference;
 #[path = "calculation_pad_programmer.rs"]
@@ -6892,6 +6892,7 @@ impl RootWindow {
     #[cfg(windows)]
     pub(super) fn open_gesture_calculation_pad(&mut self, receipt: gesture_query::GestureCalculationPadReceipt,
         window: &mut Window, cx: &mut Context<Self>) {
+        if self.calculation_pad_settings_pending { return; }
         let Some(native) = self.native_window else { return; };
         let Some(focus) = window.focused(cx) else { return; };
         let host = window.window_handle();
@@ -7028,6 +7029,11 @@ impl RootWindow {
     }
 
     pub(super) fn open_calculation_pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.calculation_pad_settings_pending {
+            self.restart_status = Some(WAIT.to_owned());
+            cx.notify();
+            return;
+        }
         let created = self.calculation_pad_view.is_none();
         let view = if let Some(view) = &self.calculation_pad_view {
             view.clone()

@@ -3457,6 +3457,7 @@ struct RootWindow {
     multi_manager_paths: Option<Entity<multi_manager_paths::PathsView>>,
     multi_manager_paths_uncertain: bool,
     calculation_pad_view: Option<Entity<calculation_pad::CalculationPadView>>,
+    calculation_pad_settings_pending: bool,
     dependency_explorer: Option<Entity<calculation_pad::dependencies::Explorer>>,
     sensitivity_explorer: Option<Entity<calculation_pad::sensitivity::SensitivityView>>,
     charts: Option<Entity<calculation_pad::charts::ChartsView>>,
@@ -10761,7 +10762,7 @@ impl RootWindow {
         }
         if self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(multi_manager_paths::WAIT.into()); }
         if self.multi_manager_paths_uncertain { return Err("Cancel MultiManager paths, close and manually relaunch to reconcile.".into()); }
-        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(calculation_pad::WAIT.into()); }
+        if self.calculation_pad_settings_pending || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(calculation_pad::WAIT.into()); }
         if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).format_requires_relaunch()) { return Err("Close Multi Launcher and manually relaunch to reconcile Calculation Pad format.".into()); }
         if self.calculator_search.active {
             return Err(calculator_search::SEARCH_PENDING_STATUS.to_owned());
@@ -19789,7 +19790,8 @@ impl RootWindow {
         if self.note_editors.blocks_close(cx) { return Some(RootCloseBlocker::NoteEditor); }
         if !self.note_retiring_windows.is_empty() { return Some(RootCloseBlocker::NoteEditorRetiring); }
         if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
-        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+        if self.calculation_pad_settings_pending
+            || self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
             || !self.calculation_pad_retiring_windows.is_empty()
         {
             return Some(RootCloseBlocker::CalculationPad);
@@ -24955,6 +24957,7 @@ pub(crate) fn run_foundation_window(
                 multi_manager_paths: None,
                 multi_manager_paths_uncertain: false,
                 calculation_pad_view: None,
+                calculation_pad_settings_pending: false,
                 dependency_explorer: None,
                 sensitivity_explorer: None,
                 charts: None,

@@ -163,6 +163,7 @@ pub struct ScreenshotPreferencesAcknowledgement {
 pub enum ScopedSetting {
     PreserveCommand,
     RequireConfirmDestructive,
+    CalculationPadRememberSource,
     ClearQueryAfterRun,
     HideAfterRun,
     EnableToasts,
@@ -387,6 +388,7 @@ impl ScopedSetting {
         match self {
             Self::PreserveCommand => ("preserve_command", None),
             Self::RequireConfirmDestructive => ("require_confirm_destructive", None),
+            Self::CalculationPadRememberSource => ("calculation_pad_remember_source", None),
             Self::ClearQueryAfterRun => ("clear_query_after_run", None),
             Self::HideAfterRun => ("hide_after_run", None),
             Self::EnableToasts => ("enable_toasts", None),
@@ -467,6 +469,7 @@ impl ScopedSetting {
         match self {
             Self::PreserveCommand => Bool(settings.preserve_command),
             Self::RequireConfirmDestructive => Bool(settings.require_confirm_destructive),
+            Self::CalculationPadRememberSource => Bool(settings.calculation_pad_remember_source),
             Self::ClearQueryAfterRun => Bool(settings.clear_query_after_run),
             Self::HideAfterRun => Bool(settings.hide_after_run),
             Self::EnableToasts => Bool(settings.enable_toasts),
@@ -585,6 +588,7 @@ impl ScopedSetting {
             (
                 Self::PreserveCommand
                 | Self::RequireConfirmDestructive
+                | Self::CalculationPadRememberSource
                 | Self::ClearQueryAfterRun
                 | Self::HideAfterRun
                 | Self::EnableToasts
@@ -1548,6 +1552,7 @@ impl Settings {
             .into_iter().find(|field| seen.contains(field));
         let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
@@ -1575,6 +1580,8 @@ impl Settings {
             field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
             ScopedSetting::PreserveCommand
+        } else if seen.contains(&ScopedSetting::CalculationPadRememberSource) {
+            ScopedSetting::CalculationPadRememberSource
         } else {
             ScopedSetting::RequireConfirmDestructive
         };
@@ -1613,6 +1620,7 @@ impl Settings {
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
         if (launcher_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
@@ -2517,6 +2525,52 @@ mod tests {
         let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
         assert!(ack.persisted); assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(false))]);
         assert!(!Settings::read_current(&path).unwrap().preserve_command);
+    }
+
+    #[test]
+    fn calculation_pad_remember_source_shares_the_config_menu_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let field = Field::CalculationPadRememberSource;
+        let preference = SettingsBooleanPreference::CalculationPadRememberSource;
+        std::fs::write(&path, br#"{"opaque":{"wide":123456789012345678901}}"#).unwrap();
+        assert_eq!(field.value(&Settings::read_current(&path).unwrap()), Value::Bool(false));
+        let enable = change(field, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(field, Value::Bool(true))]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r#""opaque":{"wide":123456789012345678901}"#));
+        assert!(Settings::read_current(&path).unwrap().calculation_pad_remember_source);
+        let stale = SettingsBooleanSaveRequest::new(preference, false, false);
+        assert!(matches!(Settings::save_boolean_preference_checked(&path, stale),
+            Err(SettingsBooleanSaveError::Conflict { expected: false, actual: true, .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+        let disable = SettingsBooleanSaveRequest::new(preference, true, false);
+        Settings::save_boolean_preference_checked(&path, disable).unwrap();
+        let menu_saved = std::fs::read(&path).unwrap();
+        let same = change(field, Value::Bool(true), Value::Bool(false));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[same]).unwrap();
+        assert!(!ack.persisted);
+        assert_eq!(ack.values, vec![(field, Value::Bool(false))]);
+        assert_eq!(std::fs::read(&path).unwrap(), menu_saved);
+    }
+
+    #[test]
+    fn calculation_pad_remember_source_rejects_invalid_types_and_ambiguous_sources() {
+        let field = Field::CalculationPadRememberSource;
+        assert!(!field.valid(&Value::Float(1.0)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let changes = [change(field, Value::Bool(false), Value::Bool(true))];
+        for source in [r#"{"calculation_pad_remember_source":"false"}"#,
+            r#"{"calculation_pad_remember_source":false,"calculation_pad_remember_source":true}"#,
+            r#"{"opaque":1,"opaque":2}"#] {
+            std::fs::write(&path, source).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, &changes).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]

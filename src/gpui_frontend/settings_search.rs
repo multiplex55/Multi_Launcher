@@ -1066,7 +1066,7 @@ impl SearchSettings {
         let changes = baseline.changes(&desired);
         if changes.is_empty() {
             self.settle_texts(&baseline, window, cx);
-            self.status = Some("No changes to save.".into());
+            self.status = Some("No Search and Launcher changes to save.".into());
             cx.notify();
             return;
         }
@@ -1838,7 +1838,7 @@ impl SearchSettings {
         cx.notify();
     }
 
-    fn render_shared_save(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_shared_save(&self, explicit_label: bool, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let mut bar = div().id("settings-search-launcher-save-bar").flex().items_center()
             .when(self.draft.is_none(), |bar| bar.track_focus(&self.focus));
         if self.draft.is_some() {
@@ -1846,6 +1846,10 @@ impl SearchSettings {
                 Button::new("settings-search-save")
                     .label(if self.pending.is_some() {
                         "Saving…"
+                    } else if explicit_label && compact {
+                        "Save Search"
+                    } else if explicit_label {
+                        "Save Search and Launcher"
                     } else {
                         "Save"
                     })
@@ -1900,13 +1904,15 @@ impl RenderOnce for SettingsProjection {
 #[derive(IntoElement)]
 pub(super) struct SharedSettingsSave {
     pub owner: Entity<SearchSettings>,
+    pub explicit_label: bool,
+    pub compact: bool,
 }
 
 impl RenderOnce for SharedSettingsSave {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |owner, cx| {
             owner.sync_pending_controls(window, cx);
-            owner.render_shared_save(cx).into_any_element()
+            owner.render_shared_save(self.explicit_label, self.compact, cx).into_any_element()
         })
     }
 }

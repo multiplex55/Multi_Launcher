@@ -99,6 +99,14 @@ impl Writer {
         self.lock()?.clear_now()
     }
 
+    fn store_preference(&self, enabled: bool, snapshot: Option<PadRecoverySnapshot>) -> anyhow::Result<()> {
+        if enabled {
+            snapshot.map_or(Ok(()), |snapshot| self.save(snapshot))
+        } else {
+            self.clear()
+        }
+    }
+
     fn session_error(
         &self,
         operation: &'static str,
@@ -388,15 +396,42 @@ impl Owner {
         self.operation(session) == operation
     }
 
+    fn reserve_preference(&mut self, desired: bool) -> Result<u64, &'static str> {
+        let busy = "Wait for Calculation Pad recovery to finish, then try again.";
+        if self.busy() {
+            return Err(busy);
+        }
+        if self.writer.handle.try_lock().map_err(|_| busy)?.cancel_pending_snapshot() {
+            // A refused save must schedule the latest accepted source again.
+            self.last_scheduled = None;
+        }
+        self.preference_pending = Some(desired);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(self.generation)
+    }
+
+    fn pending(&self, generation: u64, desired: bool) -> bool {
+        self.generation == generation && self.preference_pending == Some(desired)
+    }
+
+    fn invalidate_preference(&mut self) {
+        self.baseline = None;
+        self.last_scheduled = None;
+        self.auto_retried = None;
+        self.restore_attempted = false;
+        self.flushed = None;
+    }
+
     fn begin_preference_storage(
         &mut self,
         generation: u64,
         desired: bool,
         session: Option<&CalculationPadSession>,
     ) -> Option<(Operation, Option<PadRecoverySnapshot>)> {
-        if self.generation != generation || self.preference_pending != Some(desired) {
+        if !self.pending(generation, desired) {
             return None;
         }
+        self.status = None;
         self.accept_preference(desired);
         let operation = self.operation(session);
         let snapshot = if desired {
@@ -408,6 +443,18 @@ impl Owner {
             None
         };
         Some((operation, snapshot))
+    }
+
+    fn finish_preference_storage(&mut self, operation: Operation, desired: bool, result: &anyhow::Result<()>) {
+        if !self.pending(operation.generation, desired) {
+            return;
+        }
+        self.preference_pending = None;
+        match result {
+            Ok(()) if desired => self.last_scheduled = operation.document,
+            Ok(()) => {}
+            Err(error) => self.set_error(error),
+        }
     }
 
     fn accept_preference(&mut self, enabled: bool) {
@@ -498,6 +545,111 @@ mod tests {
         AppDataRoot, CalculationPadSession, DocumentCommand, LoanPolicy, Owner, PadRecoveryStore,
         PendingTransition, TransitionDecision, loan_policy,
     };
+
+    #[test]
+    fn pad_remember_source_unverified_disable_fences_scheduling_and_final_flush_without_clearing() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut owner = Owner::new(&data);
+        let mut session = CalculationPadSession::new(&data);
+        owner.accept_preference(true);
+        session.replace_source("kept = 9").unwrap();
+        owner.drain(Some(&session)).finish(false).unwrap();
+        let generation = owner.reserve_preference(false).unwrap();
+        session.replace_source("live = 12").unwrap();
+        assert!(!owner.schedule(&session));
+        owner.invalidate_preference();
+        assert!(owner.pending(generation, false));
+        assert_eq!(owner.preference(), None);
+        owner.preference_pending = None;
+        assert!(!owner.schedule(&session));
+        owner.drain(Some(&session)).finish(false).unwrap();
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "kept = 9");
+        assert_eq!(session.source(), Some("live = 12"));
+        owner.accept_preference(true);
+        assert!(owner.schedule(&session));
+        owner.drain(None).finish(false).unwrap();
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "live = 12");
+    }
+
+    #[test]
+    fn pad_remember_source_refused_disable_resumes_latest_accepted_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut owner = Owner::new(&data);
+        let mut session = CalculationPadSession::new(&data);
+        owner.accept_preference(true);
+        session.replace_source("old = 2").unwrap();
+        assert!(owner.schedule(&session));
+        owner.reserve_preference(false).unwrap();
+        session.replace_source("latest = 5").unwrap();
+        assert!(!owner.schedule(&session));
+        owner.preference_pending = None;
+        assert!(owner.enabled());
+        assert!(owner.schedule(&session));
+        owner.drain(None).finish(false).unwrap();
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "latest = 5");
+    }
+
+    #[test]
+    fn pad_remember_source_unopened_disable_clears_only_recovery_and_reports_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&data);
+        session.replace_source("named = 7").unwrap();
+        session.save_as("Named").unwrap();
+        let id = session.current_id().unwrap();
+        session.replace_source("scratch = 11").unwrap();
+        let mut owner = Owner::new(&data);
+        owner.accept_preference(true);
+        owner.drain(Some(&session)).finish(true).unwrap();
+        drop(owner);
+        let store = PadRecoveryStore::new(&data);
+        assert!(store.path().is_file());
+        super::clear_unopened_pad(&data).unwrap();
+        assert!(!store.path().exists());
+        assert_eq!(session.source(), Some("scratch = 11"));
+        let mut reopened = CalculationPadSession::new(&data);
+        reopened.request_open(id).unwrap();
+        assert_eq!(reopened.source(), Some("named = 7"));
+        std::fs::create_dir(store.path()).unwrap();
+        assert!(super::clear_unopened_pad(&data).is_err());
+        assert!(store.path().is_dir());
+    }
+
+    #[test]
+    fn pad_remember_source_reservation_excludes_config_and_rejects_stale_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut owner = Owner::new(&data);
+        owner.accept_preference(true);
+        let mut session = CalculationPadSession::new(&data);
+        session.replace_source("pending = 2").unwrap();
+        assert!(owner.schedule(&session));
+        let generation = owner.reserve_preference(false).unwrap();
+        assert!(owner.busy());
+        assert!(owner.reserve_preference(true).is_err());
+        assert!(owner.begin_preference_storage(generation, true, Some(&session)).is_none());
+        assert!(owner.enabled());
+        let (operation, snapshot) = owner.begin_preference_storage(generation, false, None).unwrap();
+        assert!(snapshot.is_none());
+        assert!(!owner.enabled());
+        let result = owner.writer().store_preference(false, snapshot);
+        owner.finish_preference_storage(operation, false, &result);
+        assert!(result.is_ok() && !owner.busy());
+        owner.drain(None).finish(false).unwrap();
+        assert!(owner.writer().load().unwrap().is_none());
+        assert!(session.is_dirty());
+        let next = owner.reserve_preference(true).unwrap();
+        owner.finish_preference_storage(operation, false, &Err(anyhow::anyhow!("stale")));
+        assert!(owner.pending(next, true));
+        assert!(owner.status().is_none());
+        let (operation, _) = owner.begin_preference_storage(next, true, Some(&session)).unwrap();
+        owner.finish_preference_storage(operation, true, &Err(anyhow::anyhow!("save failed")));
+        assert!(owner.enabled() && !owner.busy());
+        assert!(owner.status().unwrap().contains("save failed"));
+        assert_eq!(session.source(), Some("pending = 2"));
+    }
 
     #[test]
     fn pad_remember_source_keeps_named_and_metadata_dirty_close_in_normal_flow() {
@@ -673,6 +825,143 @@ mod tests {
 
 const PREFERENCE: multi_launcher::settings::SettingsBooleanPreference =
     multi_launcher::settings::SettingsBooleanPreference::CalculationPadRememberSource;
+
+/// A checked Settings write outlives its shell. Keep the same Pad and writer
+/// reserved from admission through the ordered snapshot or clear.
+pub(in crate::gpui_frontend) struct SettingsPreference {
+    root: Entity<RootWindow>,
+    pad: Option<(Entity<CalculationPadView>, u64)>,
+    desired: bool,
+}
+
+impl SettingsPreference {
+    pub(in crate::gpui_frontend) fn reserve(
+        root: &Entity<RootWindow>,
+        desired: bool,
+        cx: &mut App,
+    ) -> Result<Self, &'static str> {
+        let state = root.read(cx);
+        let busy = "Wait for Calculation Pad to finish its current operation, then save again.";
+        if state.calculation_pad_settings_pending || state.restart_admission.is_fenced() {
+            return Err(busy);
+        }
+        let pad = if let Some(pad) = state.calculation_pad_view.clone() {
+            let view = pad.read(cx);
+            if view.has_issued_host_work() || view.transition_pending || view.gesture_open.is_some()
+                || view.document_lease.is_some()
+                || view.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+                || (view.open && view.editor.read(cx).has_active_composition())
+            {
+                return Err(busy);
+            }
+            let generation = pad.update(cx, |view, cx| {
+                let generation = view.recovery.reserve_preference(desired)?;
+                cx.notify();
+                Ok::<_, &'static str>(generation)
+            })?;
+            Some((pad, generation))
+        } else {
+            None
+        };
+        root.update(cx, |state, _| state.calculation_pad_settings_pending = true);
+        Ok(Self { root: root.clone(), pad, desired })
+    }
+
+    fn release(self, cx: &mut App) {
+        self.root.update(cx, |root, cx| {
+            root.calculation_pad_settings_pending = false;
+            if root.restart_status.as_deref() == Some(WAIT) {
+                root.restart_status = None;
+            }
+            cx.notify();
+        });
+    }
+
+    pub(in crate::gpui_frontend) fn cancel(self, cx: &mut App) {
+        if let Some((pad, generation)) = &self.pad {
+            pad.update(cx, |view, cx| {
+                if view.recovery.pending(*generation, self.desired) {
+                    view.recovery.preference_pending = None;
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                }
+            });
+        }
+        self.release(cx);
+    }
+
+    /// A replacement may already be on disk. Until a checked reread resolves
+    /// authority, neither an old enabled baseline nor a requested clear is safe.
+    pub(in crate::gpui_frontend) async fn unverified(self, cx: &mut AsyncApp) {
+        if let Some((pad, generation)) = &self.pad {
+            let current = pad.update(cx, |view, cx| {
+                if !view.recovery.pending(*generation, self.desired) {
+                    return false;
+                }
+                view.recovery.invalidate_preference();
+                cx.notify();
+                true
+            });
+            if current {
+                let read = cx.update(|app| {
+                    let root = self.root.read(app);
+                    root.settings_save_workers.begin_boolean_preference_read(root.settings_path.clone(), PREFERENCE)
+                });
+                let checked = cx.background_executor().spawn(async move {
+                    read.and_then(|receiver| receiver.recv().map_err(|error| error.to_string())?)
+                }).await;
+                pad.update(cx, |view, cx| {
+                    if !view.recovery.pending(*generation, self.desired) { return; }
+                    view.recovery.preference_pending = None;
+                    match checked {
+                        Ok(enabled) => view.recovery.accept_preference(enabled),
+                        Err(error) => view.recovery.set_error(format!("{error}. Reopen the Pad to check the saved preference.")),
+                    }
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                });
+            }
+        }
+        cx.update(|cx| self.release(cx));
+    }
+
+    pub(in crate::gpui_frontend) async fn committed(self, cx: &mut AsyncApp) -> Result<(), String> {
+        let desired = self.desired;
+        let result = if let Some((pad, generation)) = &self.pad {
+            let storage = pad.update(cx, |view, cx| {
+                let session = view.open.then_some(view.session.as_ref()).flatten();
+                let (operation, snapshot) = view.recovery.begin_preference_storage(*generation, desired, session)?;
+                cx.notify();
+                Some((view.recovery.writer(), operation, snapshot))
+            });
+            if let Some((writer, operation, snapshot)) = storage {
+                let result = cx.background_executor()
+                    .spawn(async move { writer.store_preference(desired, snapshot) }).await;
+                pad.update(cx, |view, cx| {
+                    view.recovery.finish_preference_storage(operation, desired, &result);
+                    view.settle_format_wait(cx);
+                    cx.notify();
+                });
+                result
+            } else {
+                Err(anyhow::anyhow!("Calculation Pad changed before recovery could be updated"))
+            }
+        } else if !desired {
+            // No Pad has been constructed, so there is no retained writer.
+            // New opens stay fenced until this clear has completed.
+            let data = cx.update(|cx| self.root.read(cx).app_data_root.clone());
+            cx.background_executor().spawn(async move { clear_unopened_pad(&data) }).await
+        } else {
+            Ok(())
+        };
+        cx.update(|cx| self.release(cx));
+        result.map_err(|error| format!("Settings saved. Calculation Pad recovery failed: {error}"))
+    }
+}
+
+fn clear_unopened_pad(data: &AppDataRoot) -> anyhow::Result<()> {
+    PadRecoveryWriter::new(PadRecoveryStore::new(data)).clear_now()
+}
 
 impl Owner {
     pub(super) fn preference(&self) -> Option<bool> {
@@ -910,20 +1199,27 @@ impl CalculationPadView {
         };
         let root = root.read(cx);
         let workers = root.settings_save_workers.clone();
+        let generation = match self.recovery.reserve_preference(desired) {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.recovery.set_error(error);
+                cx.notify();
+                return;
+            }
+        };
         let request = SettingsBooleanSaveRequest::new(PREFERENCE, baseline, desired);
         let (receiver, token) =
             match workers.begin_boolean_preference_save(root.settings_path.clone(), request) {
                 Ok(pending) => pending,
                 Err(error) => {
+                    self.recovery.preference_pending = None;
                     self.recovery.set_error(error);
                     cx.notify();
                     return;
                 }
             };
-        self.recovery.preference_pending = Some(desired);
-        self.recovery.generation = self.recovery.generation.wrapping_add(1);
         self.recovery.status = None;
-        let generation = self.recovery.generation;
+        let root_owner = self.root.clone();
         let admitted_writer = self.recovery.writer();
         let watch_token = token.clone();
         let activation = cx.observe_window_activation(window, move |_, window, _| {
@@ -961,7 +1257,7 @@ impl CalculationPadView {
                             return Some((view.recovery.writer(), operation, snapshot));
                         }
                         Ok(_) => {
-                            view.recovery.baseline = None;
+                            view.recovery.invalidate_preference();
                             view.recovery
                                 .set_error("the saved preference acknowledgement did not match");
                         }
@@ -972,7 +1268,7 @@ impl CalculationPadView {
                         }
                         Err(SettingsBooleanSaveError::Cancelled) => {}
                         Err(error) => {
-                            view.recovery.baseline = None;
+                            view.recovery.invalidate_preference();
                             view.recovery
                                 .set_error(format!("{error}; reopen to read the saved preference"));
                         }
@@ -997,28 +1293,17 @@ impl CalculationPadView {
                 }
                 _ => return,
             };
+            let _ = root_owner.update(cx, |root, cx| {
+                if let Some(actions) = &root.settings_actions {
+                    actions.update(cx, |view, cx| view.adopt_pad_preference(desired, cx));
+                }
+            });
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if desired {
-                        snapshot.map_or(Ok(()), |snapshot| writer.save(snapshot))
-                    } else {
-                        writer.clear()
-                    }
-                })
+                .spawn(async move { writer.store_preference(desired, snapshot) })
                 .await;
             let _ = weak.update(cx, |view, cx| {
-                if view.recovery.preference_pending != Some(desired)
-                    || view.recovery.generation != operation.generation
-                {
-                    return;
-                }
-                view.recovery.preference_pending = None;
-                match result {
-                    Ok(()) if desired => view.recovery.last_scheduled = operation.document,
-                    Ok(()) => {}
-                    Err(error) => view.recovery.set_error(error),
-                }
+                view.recovery.finish_preference_storage(operation, desired, &result);
                 view.settle_format_wait(cx);
                 cx.notify();
             });

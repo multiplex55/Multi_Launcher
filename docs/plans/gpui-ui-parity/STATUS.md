@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `0a616b0d5`. GPUI shutdown replay verified drain completion, Calculation Pad recovery and one-child restart without timeout or retired active callbacks. A distinct transient invalid-handle message remains unclassified. Forced exit has automated evidence only. Next G06 Calculation Pad recovery checkbox. [Evidence](VALIDATION_LOG.md#gpui-shutdown-drainage-and-calculation-pad-recovery-baseline)
+Branch `feat/gpui-ui-parity` after `03ff90935`. G06/P0.14 Pad recovery passed 211/211 expanded focused tests. Paired Windows verified draft-only Cancel, saved recovery, explicit cold reopen and saved Off preserving named documents. Final GPUI also revealed the checkbox at compact size. Next Timer list refresh controls. [Evidence](VALIDATION_LOG.md#g06-calculation-pad-draft-recovery-preference-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned replay windows closed and disposable logs were removed. The final launcher and Windows checks passed 58/58 and 5/5 respectively. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned replay windows closed and disposable logs were removed. Settings checkbox focus reporting and the prior transient shutdown handle diagnostic remain open. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

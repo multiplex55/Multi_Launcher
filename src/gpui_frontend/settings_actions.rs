@@ -26,7 +26,17 @@ pub(super) const WAIT: &str = "Wait for Actions and Feedback settings to finish.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveSection { Actions, Playback, Notes }
 
+fn actions_footer_status(section: SaveSection, status: Option<&str>) -> Option<&str> {
+    status.filter(|_| section == SaveSection::Actions)
+}
+
 const CLIPBOARD_LAYOUT_FIELDS: [Field; 4] = [Field::ClipboardModifyWidth, Field::ClipboardModifyHeight, Field::ClipboardModifyNavigationWidth, Field::ClipboardModifySplitRatio];
+
+fn clipboard_layout_ids(index: usize) -> [ElementId; 2] {
+    // These are siblings in the scroll panel. Label's default call-site ID
+    // would collide on the second iteration when accessibility is active.
+    [("clipboard-layout-label", index).into(), ("clipboard-layout-input", index).into()]
+}
 
 fn clipboard_layout_number(index: usize, text: &str) -> Result<f32, &'static str> {
     let value = text.trim().parse::<f32>().ok().filter(|value| match index {
@@ -65,6 +75,7 @@ struct Values {
     clear: bool,
     hide: bool,
     require_confirm_destructive: bool,
+    remember_pad_source: bool,
     clipboard_hide: bool,
     clipboard_layout: [String; 4],
     paste_keep_visible: bool,
@@ -195,6 +206,7 @@ impl Values {
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
             require_confirm_destructive: settings.require_confirm_destructive,
+            remember_pad_source: settings.calculation_pad_remember_source,
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
             clipboard_layout: CLIPBOARD_LAYOUT_FIELDS.map(|field| match field.value(settings) {
                 Value::Float(value) => value.to_string(),
@@ -234,6 +246,11 @@ impl Values {
                 Field::RequireConfirmDestructive,
                 Value::Bool(self.require_confirm_destructive),
                 Value::Bool(desired.require_confirm_destructive),
+            ),
+            (
+                Field::CalculationPadRememberSource,
+                Value::Bool(self.remember_pad_source),
+                Value::Bool(desired.remember_pad_source),
             ),
             (
                 Field::ClearQueryAfterRun,
@@ -488,12 +505,14 @@ pub(super) struct ActionsSettings {
     attempt: u64,
     aux_attempt: u64,
     pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
+    pad_preference_during_read: Option<bool>,
     checkbox_focus: HashMap<Field, FocusHandle>,
     note_view_mode_control: Option<NoteViewModeControl>,
     note_external_open_control: Option<NoteExternalOpenControl>,
     outline_depth_control: Option<OutlineDepthControl>,
     note_number_controls: std::collections::HashMap<usize, NoteNumberControl>,
-    note_rows: Rc<RefCell<Vec<(WindowId, FocusHandle, Bounds<Pixels>)>>>,
+    note_rows: MeasuredRows,
+    action_rows: MeasuredRows,
     scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
@@ -506,6 +525,7 @@ pub(super) struct ActionsSettings {
     playback_chord_controls: Option<(WindowId, [Entity<InputState>; 2], Vec<Subscription>)>,
     playback_enable_focus: [FocusHandle; 2],
     status: Option<String>,
+    status_section: SaveSection,
     clipboard_status: Option<String>,
     clipboard_reset: Option<Arc<ClipboardResetReview>>,
     clipboard_focus: FocusHandle,
@@ -553,6 +573,7 @@ impl ActionsSettings {
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
             Field::RequireConfirmDestructive,
+            Field::CalculationPadRememberSource,
             Field::ClipboardModifyHideAfterApply,
             Field::EnableToasts,
             Field::PasteSequencesKeepDialogVisible,
@@ -571,12 +592,14 @@ impl ActionsSettings {
             attempt: 0,
             aux_attempt: 0,
             pending_duration_sync: None,
+            pad_preference_during_read: None,
             checkbox_focus,
             note_view_mode_control: None,
             note_external_open_control: None,
             outline_depth_control: None,
             note_number_controls: Default::default(),
             note_rows: Default::default(),
+            action_rows: Default::default(),
             scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
@@ -589,6 +612,7 @@ impl ActionsSettings {
             playback_chord_controls: None,
             playback_enable_focus: [cx.focus_handle(), cx.focus_handle()],
             status: None,
+            status_section: SaveSection::Actions,
             clipboard_status: None,
             clipboard_reset: None,
             clipboard_focus: cx.focus_handle(),
@@ -855,7 +879,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | CalculationPadRememberSource | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
             NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite | NoteShowDetails
             | NoteMoreLimit | NotePanelWidth | NotePanelHeight => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
@@ -885,7 +909,10 @@ impl ActionsSettings {
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
     }
     fn measure_note_row(&self, focus: FocusHandle, row: Div) -> Div {
-        let rows = self.note_rows.clone();
+        Self::measure_row(self.note_rows.clone(), focus, row)
+    }
+
+    fn measure_row(rows: MeasuredRows, focus: FocusHandle, row: Div) -> Div {
         row.on_children_prepainted(move |bounds, window, _| {
             let mut rows = rows.borrow_mut();
             rows.retain(|(_, previous, _)| previous != &focus);
@@ -899,6 +926,17 @@ impl ActionsSettings {
         self.note_rows.borrow().iter().find_map(|(host, focus, bounds)| {
             (*host == window.window_handle().window_id() && focus.is_focused(window)).then_some(*bounds)
         })
+    }
+
+    pub(super) fn focused_action_row(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        let row = self.action_rows.borrow().iter().find_map(|(host, focus, bounds)| {
+            (*host == window.window_handle().window_id() && focus.is_focused(window)).then_some(*bounds)
+        })?;
+        let mut offset = self.scroll.offset();
+        let (next, projected) = reveal_action_row(self.scroll.bounds(), row, offset.y, self.scroll.max_offset().y);
+        offset.y = next;
+        self.scroll.set_offset(offset);
+        Some(projected)
     }
 
     pub(super) fn focus_control(
@@ -920,13 +958,14 @@ impl ActionsSettings {
             ),
             HideWindow => (2, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
             RequireConfirmDestructive => (3, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
-            ClipboardHideAfterApply => (4, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
-            Toasts => (5, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
+            CalculationPadRememberSource => (4, self.checkbox_focus.get(&Field::CalculationPadRememberSource).cloned()),
+            ClipboardHideAfterApply => (5, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
+            Toasts => (6, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
             Inline => (
-                6,
+                7,
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
-            ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
+            ErrorToasts => (8, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
             NoteSaveOnClose => (0, self.checkbox_focus.get(&Field::NoteSaveOnClose).cloned()),
             NoteShowDetails => (0, self.checkbox_focus.get(&Field::NoteShowDetails).cloned()),
@@ -943,7 +982,7 @@ impl ActionsSettings {
                     ClipboardNavigationWidth => 5,
                     _ => 6,
                 };
-                (4, self.note_number_controls.get(&index)
+                (5, self.note_number_controls.get(&index)
                     .filter(|control| control.window == window.window_handle().window_id())
                     .map(|control| control.input.focus_handle(cx)))
             }
@@ -968,13 +1007,17 @@ impl ActionsSettings {
             NoteExternalOpen => (0, self.note_external_open_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
-            Duration => (9, Some(self.duration.focus_handle(cx))),
+            Duration => (10, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
             return false;
         };
-        if target != PasteSequences && target.main_section() != Some(settings_editor::MainSection::Notes) {
+        if target != PasteSequences && target.main_section() != Some(settings_editor::MainSection::Notes)
+            && !self.action_rows.borrow().iter().any(|(host, handle, _)| {
+                *host == window.window_handle().window_id() && *handle == focus
+            })
+        {
             self.scroll.scroll_to_top_of_item(index);
         }
         focus.focus(window, cx);
@@ -1037,6 +1080,14 @@ impl ActionsSettings {
         self.clipboard_reset = None;
         self.owner.retire();
     }
+    pub(super) fn adopt_pad_preference(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.reading {
+            self.pad_preference_during_read = Some(enabled);
+        } else if let (Some(baseline), Some(draft)) = (&mut self.baseline, &mut self.draft) {
+            reconcile_pad_preference(baseline, draft, enabled);
+        }
+        cx.notify();
+    }
     fn clear_wait(&self, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |root, cx| {
             if root.restart_status.as_deref() == Some(WAIT) {
@@ -1069,6 +1120,8 @@ impl ActionsSettings {
         };
         self.attempt = attempt;
         self.reading = true;
+        self.pad_preference_during_read = None;
+        self.status_section = SaveSection::Actions;
         self.status = None;
         let receiver = match workers.begin_actions_preferences_read(path) {
             Ok(receiver) => receiver,
@@ -1121,6 +1174,9 @@ impl ActionsSettings {
                 match result {
                     Ok((settings, chords, external_open)) => {
                         let mut values = Values::from_settings(&settings);
+                        if let Some(enabled) = view.pad_preference_during_read.take() {
+                            values.remember_pad_source = enabled;
+                        }
                         values.note_external_open = external_open;
                         view.pending_duration_sync = Some((
                             receipt.clone(),
@@ -1450,12 +1506,18 @@ impl ActionsSettings {
         if self.busy() || !self.mount.is_current() {
             return;
         }
+        if section == SaveSection::Actions && !self.root.upgrade().is_some_and(|root| {
+            root.read(cx).settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
+        }) {
+            return;
+        }
         // Playback can save before the Actions section renders its loaded duration.
         self.sync_pending_control(window, cx);
         let (Some(baseline), Some(mut desired)) = (self.baseline.clone(), self.draft.clone())
         else {
             return;
         };
+        self.status_section = section;
         let paste_only = section == SaveSection::Playback;
         if paste_only {
             let chords = normalize_playback_chords(desired.playback_chords());
@@ -1524,7 +1586,11 @@ impl ActionsSettings {
                     input.set_value(baseline.duration.to_string(), window, cx)
                 });
             }
-            self.status = Some("No changes to save.".into());
+            self.status = Some(match section {
+                SaveSection::Actions => "No Actions and Feedback changes to save.",
+                SaveSection::Playback => "No Playback changes to save.",
+                SaveSection::Notes => "No Notes changes to save.",
+            }.into());
             cx.notify();
             return;
         }
@@ -1592,9 +1658,22 @@ impl ActionsSettings {
         let state = root.read(cx);
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
+        let pad = if let Some(desired) = pad_preference_change(&changes) {
+            match calculation_pad::recovery::SettingsPreference::reserve(&root, desired, cx) {
+                Ok(reservation) => Some(reservation),
+                Err(error) => {
+                    self.status = Some(error.into());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
             Ok(pending) => pending,
             Err(error) => {
+                if let Some(pad) = pad { pad.cancel(cx); }
                 self.status = Some(error);
                 cx.notify();
                 return;
@@ -1616,9 +1695,12 @@ impl ActionsSettings {
                 match receiver.try_recv() {
                     Ok(result) => break result,
                     Err(TryRecvError::Disconnected) => {
-                        break Err(ScopedSettingsError::Store(
-                            "Settings writer ended without an acknowledgement.".into(),
-                        ));
+                        let error = "Settings writer ended without an acknowledgement.".to_owned();
+                        break Err(if pad.is_some() {
+                            ScopedSettingsError::CommittedUnverified(error)
+                        } else {
+                            ScopedSettingsError::Store(error)
+                        });
                     }
                     Err(TryRecvError::Empty) => {
                         cx.background_executor()
@@ -1628,6 +1710,21 @@ impl ActionsSettings {
                 }
             };
             workers.acknowledge_boolean_preference_save(token.id());
+            // The Settings host may have retired after the checked write. Its
+            // presentation receipt only gates UI feedback, never committed I/O.
+            let mut recovery_error = None;
+            if let Some(pad) = pad {
+                if result.as_ref().is_ok_and(|ack| ack_matches(&changes, ack)) {
+                    if let Err(error) = pad.committed(cx).await {
+                        tracing::warn!(%error, "Could not settle Calculation Pad recovery");
+                        recovery_error = Some(error);
+                    }
+                } else if matches!(&result, Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_))) {
+                    pad.unverified(cx).await;
+                } else {
+                    cx.update(|app| pad.cancel(app));
+                }
+            }
             let Some(entity) = weak.upgrade() else {
                 return;
             };
@@ -1668,6 +1765,13 @@ impl ActionsSettings {
                             if let Some(draft) = &mut view.draft { draft.copy_notes_from(&desired); }
                             view.status = Some("Notes Settings saved.".into());
                         } else {
+                            // Config Menu may have settled an independent Pad
+                            // write while another Actions preference was saving.
+                            if pad_preference_change(&changes).is_none()
+                                && let Some(current) = &view.baseline
+                            {
+                                desired.remember_pad_source = current.remember_pad_source;
+                            }
                             desired.paste_keep_visible = baseline.paste_keep_visible;
                             desired.paste_escape = baseline.paste_escape;
                             desired.copy_notes_from(&baseline);
@@ -1677,7 +1781,7 @@ impl ActionsSettings {
                                 draft.duration = desired.duration;
                             }
                             view.pending_duration_sync = Some((receipt.clone(), desired.duration.to_string()));
-                            view.status = Some("Actions and Feedback settings saved.".into());
+                            view.status = Some(recovery_error.unwrap_or_else(|| "Actions and Feedback settings saved.".into()));
                         }
                         acknowledged = Some(ack.clone());
                     }
@@ -1888,6 +1992,20 @@ impl ActionsSettings {
     }
 }
 
+fn reconcile_pad_preference(baseline: &mut Values, draft: &mut Values, enabled: bool) {
+    if baseline.remember_pad_source == draft.remember_pad_source {
+        draft.remember_pad_source = enabled;
+    }
+    baseline.remember_pad_source = enabled;
+}
+
+fn pad_preference_change(changes: &[Change]) -> Option<bool> {
+    changes.iter().find_map(|change| match (&change.field, &change.desired) {
+        (Field::CalculationPadRememberSource, Value::Bool(enabled)) => Some(*enabled),
+        _ => None,
+    })
+}
+
 pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> bool {
     ack.values.len() == changes.len()
         && changes.iter().all(|change| {
@@ -2029,9 +2147,20 @@ fn apply_acknowledged(settings: &mut external_launch::Settings, changes: &[Chang
     }
 }
 
+type MeasuredRows = Rc<RefCell<Vec<(WindowId, FocusHandle, Bounds<Pixels>)>>>;
+
+// Both scroll containers move in the same frame. Pass the translated row to
+// the outer Settings viewport so it does not compensate for the inner move twice.
+fn reveal_action_row(viewport: Bounds<Pixels>, mut row: Bounds<Pixels>, offset: Pixels, max: Pixels) -> (Pixels, Bounds<Pixels>) {
+    let next = settings_navigation::reveal_control_offset(viewport, row, offset, max);
+    row.origin.y += next - offset;
+    (next, row)
+}
+
 impl Render for ActionsSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_control(window, cx);
+        self.action_rows = Default::default();
         let busy = self.busy();
         let scroll = self.scroll.clone();
         let line_height = px(appearance::current(cx).metrics.line_height);
@@ -2068,6 +2197,11 @@ impl Render for ActionsSettings {
                     draft.require_confirm_destructive,
                 ),
                 (
+                    Field::CalculationPadRememberSource,
+                    "Remember last Calculation Pad source",
+                    draft.remember_pad_source,
+                ),
+                (
                     Field::ClipboardModifyHideAfterApply,
                     "Hide Launcher after applying template or pipeline",
                     draft.clipboard_hide,
@@ -2087,8 +2221,7 @@ impl Render for ActionsSettings {
                 };
                 let palette = appearance::current(cx).palette;
                 let focused = focus.is_focused(window);
-                panel = panel.child(
-                    Checkbox::new(SharedString::from(format!("actions-setting-{field:?}")))
+                let checkbox = Checkbox::new(SharedString::from(format!("actions-setting-{field:?}")))
                         .checked(checked)
                         .track_focus(&focus)
                         .disabled(busy)
@@ -2106,6 +2239,7 @@ impl Render for ActionsSettings {
                                         Field::ClearQueryAfterRun => draft.clear = value,
                                         Field::HideAfterRun => draft.hide = value,
                                         Field::RequireConfirmDestructive => draft.require_confirm_destructive = value,
+                                        Field::CalculationPadRememberSource => draft.remember_pad_source = value,
                                         Field::ClipboardModifyHideAfterApply => draft.clipboard_hide = value,
                                         Field::EnableToasts => draft.toasts = value,
                                         Field::ShowInlineErrors => draft.inline = value,
@@ -2118,19 +2252,25 @@ impl Render for ActionsSettings {
                             });
                         })
                         .child(
-                            div()
+                            Self::measure_row(self.action_rows.clone(), focus, div())
                                 .flex()
                                 .gap_2()
                                 .child(CheckboxIndicator::new().checked(checked)
-                                    .when(matches!(field, Field::PreserveCommand | Field::RequireConfirmDestructive | Field::ClipboardModifyHideAfterApply), |indicator| {
-                                        indicator.size(px(18.0)).rounded(px(3.0)).border_1()
-                                            .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
-                                            .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
-                                            .items_center().justify_center().child(if checked { "✓" } else { "" })
-                                    }))
-                                .child(Label::new(label)),
-                        ),
-                );
+                                    .size(px(18.0)).rounded(px(3.0)).border_1()
+                                    .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
+                                    .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
+                                    .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                                .child(Label::new(label).id(format!("actions-setting-label-{field:?}"))),
+                        );
+                panel = if field == Field::CalculationPadRememberSource {
+                    panel.child(div().id("settings-pad-recovery").flex().flex_col().flex_shrink_0().gap_1()
+                        .child(Label::new("Draft recovery").id("pad-recovery-heading").font_weight(FontWeight::SEMIBOLD))
+                        .child(checkbox)
+                        .child(Label::new("Restored source remains an unsaved draft. Saved Calculation Pad documents are kept separately.")
+                            .id("pad-recovery-description").text_sm().whitespace_normal()))
+                } else {
+                    panel.child(checkbox)
+                };
             }
             let clipboard_layout = draft.clipboard_layout.clone();
             if draft.toasts {
@@ -2146,18 +2286,10 @@ impl Render for ActionsSettings {
                 "Source/preview split (0.1–0.9)",
             ].into_iter().enumerate() {
                 let input = self.note_number_input(index + 3, clipboard_layout[index].clone(), window, cx);
-                panel = panel.child(Label::new(label)).child(Input::new(&input).aria_label(label));
+                let [label_id, input_id] = clipboard_layout_ids(index);
+                panel = panel.child(Label::new(label).id(label_id))
+                    .child(Input::new(&input).id(input_id).aria_label(label));
             }
-            panel = panel.child(
-                Button::new("settings-actions-save")
-                    .label(if self.pending.is_some() {
-                        "Saving…"
-                    } else {
-                        "Save Actions and Feedback"
-                    })
-                    .disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx))),
-            );
             if let Some(root) = self.root.upgrade() {
                 let root = root.read(cx);
                 let startup = &root.clipboard_modify_startup;
@@ -2217,10 +2349,49 @@ impl Render for ActionsSettings {
         } else if self.reading {
             panel = panel.child(Label::new("Reading Actions and Feedback…"));
         }
-        if let Some(status) = &self.status {
-            panel = panel.child(Label::new(status.clone()).id("settings-actions-status"));
-        }
         panel
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct ActionsSave {
+    pub owner: Entity<ActionsSettings>,
+    pub compact: bool,
+}
+
+impl RenderOnce for ActionsSave {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |view, cx| {
+            Button::new("settings-actions-save")
+                .label(if view.status_section == SaveSection::Actions && view.pending.is_some() {
+                    "Saving…"
+                } else if self.compact {
+                    "Save Actions"
+                } else {
+                    "Save Actions and Feedback"
+                })
+                .accessibility_label("Save Actions and Feedback")
+                .small()
+                .disabled(view.busy() || view.draft.is_none())
+                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx)))
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct ActionsSaveStatus {
+    pub owner: Entity<ActionsSettings>,
+}
+
+impl RenderOnce for ActionsSaveStatus {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        let view = self.owner.read(app);
+        let Some(message) = actions_footer_status(view.status_section, view.status.as_deref()) else {
+            return Empty.into_any_element();
+        };
+        div().id("settings-actions-save-acknowledgement").max_h(px(66.0)).overflow_y_scroll()
+            .child(Label::new(message.to_owned()).id("settings-actions-status").whitespace_normal())
+            .into_any_element()
     }
 }
 #[derive(IntoElement)]
@@ -2643,6 +2814,100 @@ mod tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement, Settings,
     };
+
+    #[test]
+    fn actions_compact_reveal_accounts_for_both_scroll_offsets() {
+        use super::{Bounds, point, px, reveal_action_row, settings_navigation::reveal_control_offset, size};
+        let rect = |top, height| Bounds::new(point(px(0.), px(top)), size(px(360.), px(height)));
+        let outer = rect(90., 74.);
+        let inner = rect(122., 350.);
+        for (top, old, expected) in [
+            (260., 0., 0.),     // Visible inside Actions, clipped by the footer.
+            (540., 0., -253.),  // Below both viewports.
+            (10., -300., -23.), // Above both viewports after manual scrolling.
+        ] {
+            let (next, row) = reveal_action_row(inner, rect(top, 20.), px(old), px(400.));
+            assert_eq!(next, px(expected));
+            assert!(row.top() >= inner.top() && row.bottom() <= inner.bottom());
+            let offset = reveal_control_offset(outer, row, px(-100.), px(900.));
+            let delta = offset + px(100.);
+            assert!(row.top() + delta >= outer.top() && row.bottom() + delta <= outer.bottom());
+        }
+    }
+
+    #[test]
+    fn actions_footer_shows_only_its_own_feedback() {
+        use super::{SaveSection, actions_footer_status};
+        assert_eq!(actions_footer_status(SaveSection::Actions, Some("Settings saved.")), Some("Settings saved."));
+        assert_eq!(actions_footer_status(SaveSection::Actions, None), None);
+        for section in [SaveSection::Playback, SaveSection::Notes] {
+            assert_eq!(actions_footer_status(section, Some("No changes to save.")), None);
+        }
+    }
+
+    #[test]
+    fn actions_clipboard_layout_has_distinct_accessible_labels_and_editors() {
+        let mut ids = std::collections::HashSet::new();
+        for index in 0..super::CLIPBOARD_LAYOUT_FIELDS.len() {
+            for id in super::clipboard_layout_ids(index) {
+                assert!(ids.insert(id));
+            }
+        }
+    }
+
+    #[test]
+    fn pad_remember_source_only_changes_the_checked_actions_leaf() {
+        use super::{RestartDraft, pad_preference_change};
+        let before = Values::from_settings(&Settings::default());
+        assert!(!before.remember_pad_source);
+        let mut after = before.clone();
+        after.remember_pad_source = true;
+        let changes = before.changes(&after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(pad_preference_change(&changes), Some(true));
+        assert_eq!(pad_preference_change(&after.changes(&before)), Some(false));
+        assert!(!super::is_note_field(changes[0].field));
+        assert!(!super::is_playback_field(changes[0].field));
+        let mut draft = RestartDraft {
+            baseline: Some(before.clone()), draft: Some(after.clone()),
+            duration_text: before.duration.to_string(), busy: false,
+        };
+        assert!(draft.dirty());
+        draft.draft = draft.baseline.clone();
+        assert!(!draft.dirty());
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(Field::CalculationPadRememberSource, Value::Bool(true))], persisted: true,
+        };
+        assert!(ack_matches(&changes, &ack));
+        ack.values[0].1 = Value::Bool(false);
+        assert!(!ack_matches(&changes, &ack));
+        after.preserve = !before.preserve;
+        assert!(!ack_matches(&before.changes(&after), &ack));
+        after.remember_pad_source = false;
+        assert_eq!(pad_preference_change(&before.changes(&after)), None);
+    }
+
+    #[test]
+    fn pad_remember_source_config_adoption_does_not_replace_edited_settings() {
+        let mut baseline = Values::from_settings(&Settings::default());
+        let mut draft = baseline.clone();
+        draft.hide = !baseline.hide;
+        super::reconcile_pad_preference(&mut baseline, &mut draft, true);
+        assert!(baseline.remember_pad_source && draft.remember_pad_source);
+        assert_eq!(baseline.changes(&draft).len(), 1);
+        draft.remember_pad_source = false;
+        super::reconcile_pad_preference(&mut baseline, &mut draft, true);
+        assert!(baseline.remember_pad_source && !draft.remember_pad_source);
+        super::reconcile_pad_preference(&mut baseline, &mut draft, false);
+        assert!(!baseline.remember_pad_source && !draft.remember_pad_source);
+        assert_eq!(super::pad_preference_change(&baseline.changes(&draft)), None);
+        draft.remember_pad_source = true;
+        let changes = baseline.changes(&draft);
+        assert_eq!(super::pad_preference_change(&changes), Some(true));
+        assert!(changes.iter().any(|change| change.field == Field::CalculationPadRememberSource
+            && change.baseline == Value::Bool(false) && change.desired == Value::Bool(true)));
+        assert_ne!(baseline.hide, draft.hide);
+    }
 
     #[test]
     fn clipboard_open_requires_the_issuing_settings_and_section_mounts() {

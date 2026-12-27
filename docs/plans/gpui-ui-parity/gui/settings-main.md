@@ -207,3 +207,7 @@ The preference applies on Save. GPUI keeps the active overlapping native Setting
 ## Query and List text scales
 
 The Query and List controls update the draft and apply on Save. Settings search can focus the numeric input in either host. Windows verified matching measured field and row extremes, retained query and navigation, and refusal of an out-of-range value. UI Automation focus readback differs from the actual edit target. [Evidence](../VALIDATION_LOG.md#g06-p014-query-and-list-scale-baseline)
+
+## Remember last Calculation Pad source
+
+Settings search reveals the recovery checkbox even in a short window. The edit stays in the draft until Save Actions. Saved On preserves unsaved source for explicit reopen. Saved Off removes only recovery and preserves live dirty source and named documents. Paired Windows verified Cancel and rehosting. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-calculation-pad-draft-recovery-preference-baseline)

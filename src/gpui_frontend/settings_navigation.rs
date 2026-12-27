@@ -34,6 +34,7 @@ pub(super) enum Target {
     Respect,
     PreserveCommand,
     RequireConfirmDestructive,
+    CalculationPadRememberSource,
     ClearQuery,
     HideWindow,
     ClipboardHideAfterApply,
@@ -153,6 +154,7 @@ impl Target {
             ids::SEARCH_RESPECT_PLUGIN_CAPABILITY => Self::Respect,
             ids::ACTIONS_PRESERVE_COMMAND => Self::PreserveCommand,
             ids::ACTIONS_CONFIRM_DESTRUCTIVE => Self::RequireConfirmDestructive,
+            ids::CALCULATION_PAD_REMEMBER_SOURCE => Self::CalculationPadRememberSource,
             ids::ACTIONS_CLEAR_QUERY => Self::ClearQuery,
             ids::ACTIONS_HIDE_AFTER_RUN => Self::HideWindow,
             "plugin.clipboard_modify.hide_after_apply" => Self::ClipboardHideAfterApply,
@@ -1094,7 +1096,7 @@ struct NavigationDelivery {
     revision: u64,
 }
 
-fn reveal_control_offset(viewport: Bounds<Pixels>, row: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Pixels {
+pub(super) fn reveal_control_offset(viewport: Bounds<Pixels>, row: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Pixels {
     if row.top() >= viewport.top() && row.bottom() <= viewport.bottom() {
         return offset;
     }
@@ -1194,11 +1196,13 @@ impl NavigationDelivery {
             };
             if focused {
                 let scroll = &root.settings_panel_scroll;
-                // The Notes section can exceed the entire viewport. Reveal the
-                // actual focused control, including any prerequisite fallback.
-                if section == MainSection::Notes
-                    && let Some(row) = root.settings_actions.as_ref().and_then(|view| view.read(cx).focused_note_row(window))
-                {
+                // On short hosts even an entire inner scroll viewport may not fit.
+                let measured = root.settings_actions.as_ref().and_then(|view| match section {
+                    MainSection::Notes => view.read(cx).focused_note_row(window),
+                    MainSection::ActionsFeedback => view.read(cx).focused_action_row(window),
+                    _ => None,
+                });
+                if let Some(row) = measured {
                     let mut offset = scroll.offset();
                     offset.y = reveal_control_offset(scroll.bounds(), row, offset.y, scroll.max_offset().y);
                     scroll.set_offset(offset);
@@ -1688,6 +1692,18 @@ mod tests {
     }
 
     #[test]
+    fn calculation_pad_recovery_routes_to_actions_and_feedback() {
+        let catalog = super::SettingsCatalog::default();
+        for query in ["Remember last Calculation Pad source", "calculator recovery"] {
+            let results = catalog.search(query);
+            let entry = results.iter().find(|entry| entry.id.as_str() == super::ids::CALCULATION_PAD_REMEMBER_SOURCE)
+                .expect("Calculation Pad source recovery is searchable");
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculationPadRememberSource));
+        }
+        assert_eq!(Target::CalculationPadRememberSource.main_section(), Some(MainSection::ActionsFeedback));
+    }
+
+    #[test]
     fn clipboard_modify_catalog_maps_to_visibility_control() {
         assert_eq!(Target::from_id("plugin.clipboard_modify.hide_after_apply"), Some(Target::ClipboardHideAfterApply));
         assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("clipboard modify").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::ClipboardHideAfterApply)));
@@ -1972,6 +1988,7 @@ mod tests {
         assert_eq!(target_scroll_item(Target::Autocomplete), Some(5));
         assert_eq!(target_scroll_item(Target::StaticY), Some(4));
         assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
+        assert_eq!(target_scroll_item(Target::CalculationPadRememberSource), Some(6));
         assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
         assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
         assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(10));
