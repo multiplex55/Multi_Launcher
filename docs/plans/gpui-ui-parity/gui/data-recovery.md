@@ -19,3 +19,7 @@ Paired Windows replay verified Diagnostics Open data folder against the exact di
 ## Storage Health per-store Open
 
 Paired Windows replay verified missing Folders opens its exact parent and healthy Bookmarks opens the exact file. GPUI also opened the empty Note templates directory after scrolling the row into view. Copy diagnostics and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g06-storage-health-per-store-open)
+
+## Copy diagnostics
+
+Focused tests verified one mock clipboard write, stale report rejection and redaction. Windows showed the mounted Copy diagnostics control and generic error text. GPUI omits raw parser and operation errors and free-form warnings. Native clipboard delivery remains unverified. [Evidence](../VALIDATION_LOG.md#g06-copy-diagnostics)

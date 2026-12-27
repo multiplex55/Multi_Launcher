@@ -1,6 +1,7 @@
 //! Attached Data & Recovery. One service owns catalog construction, health,
 //! snapshot listing and acknowledged next-launch staging.
 use super::*;
+mod diagnostics_copy;
 mod recovery;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
@@ -306,6 +307,7 @@ impl Host {
 
     pub(super) fn retire(&mut self) {
         if let Some(view) = self.view.as_mut() {
+            view.report.copy.invalidate();
             view.report.pending_open = None;
         }
         self.owner.retire();
@@ -346,6 +348,7 @@ enum ReportAction {
     Refresh,
     CreateBackup,
     OpenFolder,
+    CopyDiagnostics(u64),
     OpenStore(DataRequestId, PersistentStoreId, StoreOpenTarget),
     RefreshSnapshots,
     SelectSnapshot(DataRequestId, String),
@@ -398,6 +401,8 @@ struct Report {
     snapshots: Snapshots,
     backup: Scan,
     backup_summary: Option<String>,
+    diagnostic_backup: Option<String>,
+    copy: diagnostics_copy::CopyState,
     pending_open: Option<DialogOpen>,
     open_failed: bool,
 }
@@ -423,11 +428,13 @@ impl Report {
         }
         self.select_section(Section::Backups);
         self.backup_summary = Some("Creating backup…".into());
+        self.diagnostic_backup = Some("Creating backup…".into());
         true
     }
 
     fn select_section(&mut self, section: Section) {
         if section != self.section {
+            self.copy.invalidate();
             self.pending_open = None;
             self.open_failed = false;
         }
@@ -529,7 +536,8 @@ impl Report {
         if self.active().is_some() {
             return;
         }
-        let (request, slot, error) = if self.backup.queued {
+        let creating_backup = self.backup.queued;
+        let (request, slot, error) = if creating_backup {
             (
                 DataServiceRequest::CreateSnapshot,
                 &mut self.backup,
@@ -553,7 +561,13 @@ impl Report {
         slot.queued = false;
         match submit(request) {
             Ok(id) => slot.active = Some(id),
-            Err(message) => *error = Some(message),
+            Err(message) => {
+                self.copy.invalidate();
+                if creating_backup {
+                    self.diagnostic_backup = Some("Backup failed.".into());
+                }
+                *error = Some(message);
+            }
         }
     }
 
@@ -561,8 +575,13 @@ impl Report {
         let id = completion.request_id;
         match completion.request {
             DataServiceRequest::CreateSnapshot if self.backup.settle(mount, id) => {
+                self.copy.invalidate();
+                self.diagnostic_backup = Some("Backup failed.".into());
                 match completion.result {
                     Ok(DataServiceResult::Snapshot(snapshot)) => {
+                        self.diagnostic_backup = Some(format!(
+                            "Backup finished with status {:?}", snapshot.manifest.status
+                        ));
                         let mut summary = format!(
                             "Backup {} finished with status {:?}",
                             snapshot.manifest.snapshot_id, snapshot.manifest.status
@@ -585,6 +604,7 @@ impl Report {
                 }
             }
             DataServiceRequest::ScanHealth if self.scan.settle(mount, id) => {
+                self.copy.invalidate();
                 self.retire_store_open();
                 match completion.result {
                     Ok(DataServiceResult::Health(rows)) => {
@@ -600,6 +620,7 @@ impl Report {
                 }
             }
             DataServiceRequest::ListSnapshots if self.snapshots.list.settle(mount, id) => {
+                self.copy.invalidate();
                 match completion.result {
                     Ok(DataServiceResult::Snapshots(rows)) => self.snapshots.install(id, rows),
                     Err(_) => {
@@ -643,6 +664,7 @@ fn drain_service(mut service: DataService) -> CleanupJob {
 impl RootWindow {
     pub(super) fn revoke_data_folder(&mut self) {
         if let Some(view) = self.data_health.view.as_mut() {
+            view.report.copy.invalidate();
             view.report.pending_open = None;
         }
         if let Some(guard) = self.data_health.folder_guard.take() {
@@ -1084,6 +1106,9 @@ impl RootWindow {
             return;
         }
         match action {
+            ReportAction::CopyDiagnostics(revision) => {
+                self.copy_diagnostics(receipt, revision, window, cx);
+            }
             ReportAction::OpenFolder => {
                 let Some(gate) = view.report.begin_folder() else { return; };
                 let target = StoreOpenTarget::Folder(self.app_data_root.path().to_owned());
@@ -1394,6 +1419,8 @@ pub(super) fn render_current_frame(
     }
     let published = state.report.health_published;
     let store_receipt = state.mount.clone();
+    let copy_receipt = state.mount.clone();
+    let copy_revision = state.report.copy.revision;
     let store_owner = cx.weak_entity();
     let content = match state.report.section {
         Section::Health => data_health_view::render_storage_health(
@@ -1475,6 +1502,13 @@ pub(super) fn render_current_frame(
             state.report.open_failed,
             cx.listener(move |root, _, window, cx| {
                 root.apply_data_report_action(&refresh_receipt, ReportAction::OpenFolder, window, cx);
+            }),
+            state.report.copy.pending(),
+            state.report.copy.feedback,
+            cx.listener(move |root, _, window, cx| {
+                root.apply_data_report_action(
+                    &copy_receipt, ReportAction::CopyDiagnostics(copy_revision), window, cx,
+                );
             }),
         ),
     };
@@ -1732,14 +1766,18 @@ mod tests {
             request_id: DataRequestId(id), request: DataServiceRequest::CreateSnapshot, result,
         };
         assert!(!report.accept(&mount, completion(3, Err(DataServiceFailure::Panicked))));
-        let snapshot = engine.create_snapshot().unwrap();
+        let mut snapshot = engine.create_snapshot().unwrap();
+        snapshot.retention_warning = Some("private retention warning".into());
+        let expected_status = format!("Backup finished with status {:?}", snapshot.manifest.status);
         assert!(report.accept(&mount, completion(2, Ok(DataServiceResult::Snapshot(snapshot)))));
         assert!(report.backup_summary.as_deref().unwrap().contains("finished"));
+        assert_eq!(report.diagnostic_backup.as_deref(), Some(expected_status.as_str()));
         assert!(report.scan.queued && report.snapshots.list.queued);
         assert!(report.request_backup());
         report.submit_next(|_| Ok(DataRequestId(4)));
         assert!(report.accept(&mount, completion(4, Err(DataServiceFailure::Operation("fixture failure".into())))));
         assert!(report.backup_summary.as_deref().unwrap().contains("fixture failure"));
+        assert_eq!(report.diagnostic_backup.as_deref(), Some("Backup failed."));
         assert!(report.request_backup());
         report.submit_next(|_| Ok(DataRequestId(5)));
         owner.retire();

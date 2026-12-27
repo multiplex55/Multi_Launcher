@@ -2,13 +2,13 @@
 //!
 //! The host owns report acquisition, refresh admission, request generations,
 //! and the attached window lifecycle. This module only presents the accepted
-//! report rows and forwards explicit refresh and folder actions.
+//! report rows and forwards explicit refresh, open and copy actions.
 
 use super::*;
 use multi_launcher::gui::theme::SemanticPalette;
 use multi_launcher::persistence::{
-    PersistentStoreId, SafeStartupDiagnostic, StoreHealth, StoreHealthReport, StoreOwnership,
-    StoreOpenTarget, diagnostics_header, store_open_targets,
+    PersistentStoreId, SafeStartupDiagnostic, SnapshotRecord, StoreHealth, StoreHealthReport,
+    StoreOpenTarget, StoreOwnership, diagnostics_header, store_open_targets,
 };
 
 use multi_launcher::platform::app_data::AppDataRoot;
@@ -23,7 +23,7 @@ const HEADER_ID: &str = "data-health-table-header";
 const STORE_WIDTH: f32 = 136.0;
 const STATUS_WIDTH: f32 = 180.0;
 const OWNERSHIP_WIDTH: f32 = 150.0;
-const BACKUP_WIDTH: f32 = 110.0;
+const BACKUP_WIDTH: f32 = 148.0;
 const ACTIONS_WIDTH: f32 = 128.0;
 const MIN_PATH_WIDTH: f32 = 440.0;
 
@@ -262,6 +262,49 @@ fn diagnostic_health(health: &StoreHealth) -> String {
     }
 }
 
+/// Use the same safe health descriptions as the visible report. Only accepted
+/// snapshot metadata and the host's sanitized operation summaries belong here.
+pub(super) fn diagnostics_text(
+    root: &AppDataRoot,
+    startup: &[SafeStartupDiagnostic],
+    rows: &[StoreHealthReport],
+    snapshots: &[SnapshotRecord],
+    backup: Option<&str>,
+    recovery: Option<&str>,
+) -> String {
+    let mut lines = Vec::from(diagnostics_header(root));
+    for notice in startup {
+        lines.push(format!("Startup: {}", notice.label));
+        if let Some(path) = &notice.path {
+            lines.push(format!("Path: {}", path.display()));
+        }
+        lines.push(format!("Summary: {}", notice.summary));
+    }
+    for report in rows {
+        lines.push(format!(
+            "Store: {} | Path: {} | Health: {} | Ownership: {:?} | Backup: {:?}",
+            report.label,
+            report.path.display(),
+            diagnostic_health(&report.health),
+            report.ownership,
+            report.backup_policy,
+        ));
+    }
+    for snapshot in snapshots {
+        lines.push(format!(
+            "Snapshot: {} | Status: {:?}",
+            snapshot.manifest.snapshot_id, snapshot.manifest.status
+        ));
+    }
+    if let Some(summary) = backup {
+        lines.push(format!("Backup status: {summary}"));
+    }
+    if let Some(summary) = recovery {
+        lines.push(format!("Recovery status: {summary}"));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn render_diagnostics(
     root: &AppDataRoot,
     startup: &[SafeStartupDiagnostic],
@@ -271,6 +314,9 @@ pub(super) fn render_diagnostics(
     cx: &App,
     folder_failed: bool,
     on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    copy_pending: bool,
+    copy_feedback: Option<&str>,
+    on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let palette = appearance::current(cx).palette;
     let [version, path] = diagnostics_header(root);
@@ -282,12 +328,30 @@ pub(super) fn render_diagnostics(
         .gap_1()
         .p_2()
         .child(
-            Button::new("data-diagnostics-open-folder")
-                .label("Open data folder")
-                .small()
-                .compact()
-                .on_click(on_open),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("data-diagnostics-open-folder")
+                        .label("Open data folder")
+                        .small()
+                        .compact()
+                        .on_click(on_open),
+                )
+                .child(
+                    Button::new("data-diagnostics-copy")
+                        .label("Copy diagnostics")
+                        .small()
+                        .compact()
+                        .disabled(copy_pending)
+                        .on_click(on_copy),
+                ),
         )
+        .when_some(copy_feedback, |lines, feedback| {
+            lines.child(Label::new(feedback.to_owned()).id("data-diagnostics-copy-feedback"))
+        })
         .when(folder_failed, |lines| {
             lines.child(
                 Label::new("Could not open the application data folder.")
@@ -435,9 +499,91 @@ fn health_status(id: CellId, report: &StoreHealthReport, palette: SemanticPalett
 
 #[cfg(test)]
 mod tests {
-    use super::{PersistentStoreId, StoreHealth, cell_ids, diagnostic_health};
+    use super::{
+        AppDataRoot, PersistentStoreId, StoreHealth, cell_ids, diagnostic_health, diagnostics_text,
+    };
     use gpui_kit::ElementId;
     use std::collections::HashSet;
+
+    #[test]
+    fn data_health_copy_diagnostics_projects_only_safe_report_metadata() {
+        use multi_launcher::persistence::{
+            BackupPolicy, SafeStartupDiagnostic, SnapshotManifest, SnapshotRecord, SnapshotStatus,
+            StoreCriticality, StoreHealthReport, StoreKind, StoreOwnership, StorePrivacy,
+        };
+
+        let marker = "private-content-sentinel";
+        let root = AppDataRoot::from_settings_path("fixture/settings.json").unwrap();
+        let path = root.path().join("settings.json");
+        let notice = SafeStartupDiagnostic {
+            label: "Settings startup".into(),
+            path: Some(path.clone()),
+            summary: "Invalid JSON at line 3".into(),
+        };
+        let row = StoreHealthReport {
+            id: PersistentStoreId::Settings,
+            label: "Settings",
+            path: path.clone(),
+            kind: StoreKind::File,
+            parent_exists: true,
+            restore_eligible: false,
+            reset_eligible: false,
+            criticality: StoreCriticality::Critical,
+            ownership: StoreOwnership::ApplicationOwned,
+            backup_policy: BackupPolicy::Include,
+            privacy: StorePrivacy::UserContent,
+            externally_configured: false,
+            health: StoreHealth::Malformed {
+                message: marker.into(),
+            },
+        };
+        let snapshot = SnapshotRecord {
+            path: marker.into(),
+            manifest: SnapshotManifest {
+                product: "Multi Launcher".into(),
+                format_version: 1,
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                snapshot_id: "123-456".into(),
+                created_unix_millis: 123,
+                source_root: marker.into(),
+                consistency: marker.into(),
+                status: SnapshotStatus::Partial,
+                included: vec![],
+                missing: vec![],
+                skipped: vec![],
+                failed: vec![],
+                external: vec![],
+            },
+        };
+        let text = diagnostics_text(
+            &root,
+            &[notice],
+            &[row],
+            &[snapshot],
+            Some("Partial"),
+            Some("Staged"),
+        );
+        assert!(!text.contains(marker));
+        let expected = [
+            format!("Multi Launcher {}", env!("CARGO_PKG_VERSION")),
+            format!("Data root: {}", root.path().display()),
+            "Startup: Settings startup".into(),
+            format!("Path: {}", path.display()),
+            "Summary: Invalid JSON at line 3".into(),
+            format!(
+                "Store: Settings | Path: {} | Health: Malformed: stored data does not match the expected format | Ownership: ApplicationOwned | Backup: Include",
+                path.display()
+            ),
+            "Snapshot: 123-456 | Status: Partial".into(),
+            "Backup status: Partial".into(),
+            "Recovery status: Staged".into(),
+        ];
+        assert_eq!(text, expected.join("\n"));
+        assert_eq!(
+            diagnostics_text(&root, &[], &[], &[], None, None).lines().count(),
+            2
+        );
+    }
 
     #[test]
     fn data_health_diagnostics_never_display_free_form_health_errors() {

@@ -118,6 +118,13 @@ enum Notice {
 }
 
 impl ReviewState {
+    pub(super) fn diagnostic_status(&self) -> Option<&'static str> {
+        match self.notice.as_ref()? {
+            Notice::Staged(_) => Some("Recovery staged for the next launch."),
+            Notice::Failed(_) => Some("Recovery staging failed."),
+        }
+    }
+
     // Only a checked Confirm callback can consume an interactive review. The
     // same receipt can never be submitted twice, even after submission fails.
     fn confirm(

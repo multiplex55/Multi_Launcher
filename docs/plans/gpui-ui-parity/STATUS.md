@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `e08469823`. G06 Storage Health passed 25/25 focused tests, including the final G14 highlights rerun. Paired Windows verified exact per-store file and folder paths. Next verify Copy diagnostics. [Evidence](VALIDATION_LOG.md#g06-storage-health-per-store-open)
+Branch `feat/gpui-ui-parity` after `4c0186980`. G06 Copy diagnostics passed 24/24 focused tests, including one mock clipboard write, stale reply fencing and report redaction. Windows verified the mounted enabled control and redacted diagnostics. Real clipboard delivery remains pending. Next P1.06 Window Search Activate Window from Action Sheet. [Evidence](VALIDATION_LOG.md#g06-copy-diagnostics)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Storage Health replay tabs and windows closed, with no logs or pending recovery. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+The owned diagnostics replay launcher closed with no development logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 
