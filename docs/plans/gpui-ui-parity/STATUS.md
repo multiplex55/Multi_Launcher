@@ -1,5 +1,9 @@
 # GPUI parity continuation status
 
+## Screen Recorder Setup and attached authoring forms
+
+On `feat/gpui-ui-parity` after verified GitLab parent `7c231793f`, Screen Recorder Setup has hosted Pop Out and Dock. Six attached authoring forms share size persistence and reset. Focused verification passed 224/224. The corrected GPUI candidate passed native close and reopen, duration click and wheel input, chooser Cancel, Dock, independent native sizing and live Settings reset with the draft retained. Settings search did not find the visible Utility Window Sizes control. Corrected positive acquisition and formal acceptance remain open. [Checkpoint receipt](VALIDATION_LOG.md#g06g19-screen-recorder-setup-and-attached-forms)
+
 ## System utility sizing and compact resize
 
 On `feat/gpui-ui-parity` after verified GitLab parent `3a6e70744`, Brightness, Volume, CPU Usage List, Data and Recovery and QR Generator use shared attached sizing. QR Generator and Note Graph keep their saved size through compact viewport fitting and resize within the visible cap. Focused verification passed 95/95 after the QR grip correction. Grouped Windows replay covered Hot Folder Manager, Notification Inbox and compact QR resizing. [Verification](VALIDATION_LOG.md#g06-system-utility-sizing-and-compact-resize)

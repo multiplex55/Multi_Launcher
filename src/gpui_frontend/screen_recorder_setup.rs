@@ -1,4 +1,4 @@
-//! Attached first-pass Screen Recorder setup for the G19-C Window → GIF flow.
+//! Retained Screen Recorder setup shared by attached and native presentations.
 //!
 //! RootWindow owns catalog enumeration, setup lifetime, the native chooser,
 //! recording admission, and the recorder controller. This presenter owns only
@@ -15,6 +15,8 @@ use multi_launcher::recording::{
 use multi_launcher::mkmacro::ScreenRect;
 use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
 use std::sync::Arc;
+
+mod hosted;
 
 const BODY_ID: &str = "screen-recorder-setup-body";
 const WINDOW_ID: &str = "screen-recorder-setup-window";
@@ -181,6 +183,15 @@ impl SelectItem for ScaleChoice {
 
 pub(super) struct ScreenRecorderSetup {
     root: WeakEntity<RootWindow>,
+    owner: utility_mount::MountOwner,
+    admission: Arc<RestartAdmission>,
+    pub(super) host_handle: AnyWindowHandle,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
+    host_error: Option<String>,
+    geometry_error: Option<String>,
     mount: utility_mount::MountReceipt,
     host: WindowId,
     pub(super) focus: FocusHandle,
@@ -217,11 +228,13 @@ impl EventEmitter<ScreenRecorderSetupEvent> for ScreenRecorderSetup {}
 impl ScreenRecorderSetup {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
-        mount: utility_mount::MountReceipt,
+        owner: utility_mount::MountOwner,
+        admission: Arc<RestartAdmission>,
         draft: SetupDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mount = owner.attach();
         let host = window.window_handle().window_id();
         let choices = Vec::new();
         let window_select = cx.new(|cx| SelectState::new(choices, None, window, cx));
@@ -238,8 +251,15 @@ impl ScreenRecorderSetup {
             .position(|choice| choice.0 == draft.scale)
             .map(IndexPath::new);
         let scale_select = cx.new(|cx| SelectState::new(scales, selected_scale, window, cx));
-        let duration_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(draft.duration_seconds.clone()));
+        let duration_input = cx.new(|cx| {
+            // Keep incomplete edits intact and route arrow keys to the recorder's 25-second step.
+            let mut input = InputState::new(window, cx)
+                .mask_pattern(gpui_kit::base::input::MaskPattern::None)
+                .character_limit(16)
+                .default_value(draft.duration_seconds.clone());
+            input.set_step(None, window, cx);
+            input
+        });
         let fps_input =
             cx.new(|cx| InputState::new(window, cx).default_value(draft.frames_per_second.clone()));
 
@@ -372,6 +392,15 @@ impl ScreenRecorderSetup {
 
         Self {
             root,
+            owner,
+            admission,
+            host_handle: window.window_handle(),
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
+            host_error: None,
+            geometry_error: None,
             mount,
             host,
             focus: cx.focus_handle(),
@@ -471,7 +500,7 @@ impl ScreenRecorderSetup {
     }
 
     pub(super) fn blocks_escape(&self, cx: &App) -> bool {
-        self.is_busy() || self.has_active_composition(cx)
+        setup_host_busy(self.rehosting, self.refresh_pending, self.picker_ticket.is_some(), self.has_active_composition(cx))
     }
 
     /// RootWindow calls this only for the current mount and accepted catalog
@@ -685,31 +714,20 @@ impl ScreenRecorderSetup {
     }
 
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(mount) = self.mount() else {
-            return false;
-        };
-        self.mount.is_current()
+        !self.rehosting
+            && !self.admission.is_fenced()
             && self.host == window.window_handle().window_id()
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.root_window
-                    .is_some_and(|host| host.window_id() == self.host)
-                    && root
-                        .screen_recorder
-                        .view
-                        .as_ref()
-                        .is_some_and(|view| view.entity_id() == cx.entity_id())
-                    && root
-                        .floating_workspace
-                        .is_mounted(super::screen_recorder::KEY, mount)
-                    && root.floating_workspace.focused_window() == Some(super::screen_recorder::KEY)
-                    && root.floating_workspace_host_is_current()
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                root.screen_recorder.view.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
+                    && self.presentation_current(root, window, cx)
             })
     }
+
+    pub(super) fn refresh_pending(&self) -> bool { self.refresh_pending }
 
     fn is_busy(&self) -> bool {
         self.refresh_pending || self.picker_ticket.is_some()
@@ -757,46 +775,38 @@ impl ScreenRecorderSetup {
             return;
         }
         let NumberInputEvent::Step(action) = event;
-        let current = match field {
-            NumericField::Duration => match parse_duration(&self.draft.duration_seconds) {
-                Ok(value) => i64::from(value),
-                Err(_) => return,
-            },
-            NumericField::FramesPerSecond => self
-                .draft
-                .frames_per_second
-                .parse::<i64>()
-                .ok()
-                .unwrap_or(i64::from(self.draft.format.default_frame_rate())),
+        let value = match field {
+            NumericField::Duration => {
+                let Some(value) = stepped_duration(&self.draft.duration_seconds, *action) else {
+                    return;
+                };
+                value.to_string()
+            }
+            NumericField::FramesPerSecond => {
+                let current = self.draft.frames_per_second.parse::<i64>()
+                    .unwrap_or(i64::from(self.draft.format.default_frame_rate()));
+                match action {
+                    StepAction::Increment => current.saturating_add(1),
+                    StepAction::Decrement => current.saturating_sub(1),
+                }.clamp(1, 60).to_string()
+            }
         };
-        let step = if matches!(field, NumericField::Duration) {
-            25
-        } else {
-            1
-        };
-        let value = match *action {
-            StepAction::Increment => current.saturating_add(step),
-            StepAction::Decrement => current.saturating_sub(step),
-        }
-        .clamp(
-            if matches!(field, NumericField::Duration) {
-                0
-            } else {
-                1
-            },
-            if matches!(field, NumericField::Duration) {
-                1000
-            } else {
-                60
-            },
-        )
-        .to_string();
         if self.numeric_value(field) != value {
             *self.numeric_value_mut(field) = value.clone();
             editor.update(cx, |input, cx| input.set_value(value, window, cx));
             self.selection_changed();
             cx.notify();
         }
+    }
+
+    fn step_duration(&mut self, action: StepAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_numeric(
+            NumericField::Duration,
+            &self.duration_input.clone(),
+            &NumberInputEvent::Step(action),
+            window,
+            cx,
+        );
     }
 
     fn numeric_value(&self, field: NumericField) -> &str {
@@ -943,7 +953,7 @@ impl Render for ScreenRecorderSetup {
         if !self.mount.is_current() {
             return Empty.into_any_element();
         }
-        let busy = self.is_busy();
+        let busy = self.rehosting || self.is_busy();
         let ticket = self.ticket();
         let validation = self.validation_error();
         let can_choose = !busy && !self.run_active && validation.is_none();
@@ -958,11 +968,46 @@ impl Render for ScreenRecorderSetup {
                 view.request_refresh(&refresh_ticket, window, cx);
             }));
 
+        let duration_disabled = busy || parse_duration(&self.draft.duration_seconds).is_err();
+        let duration_button = |id: &'static str, label: &'static str, action: StepAction| {
+            Button::new(id)
+                .label(label)
+                .accessibility_label(match action {
+                    StepAction::Decrement => "Decrement duration",
+                    StepAction::Increment => "Increment duration",
+                })
+                .small()
+                .compact()
+                .disabled(duration_disabled)
+                .on_click(cx.listener(move |view, _, window, cx| view.step_duration(action, window, cx)))
+        };
+        let duration_editor = div()
+            .w(px(56.0))
+            .child(
+                NumberInput::new(&self.duration_input)
+                    .stepper(false)
+                    .small()
+                    .accessibility_label("Duration in seconds; zero is unlimited")
+                    .disabled(busy),
+            )
+            .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
+                if let Some(action) = duration_wheel_step(delta)
+                    && !view.is_busy()
+                    && view.current(window, cx)
+                {
+                    // The hovered editor owns vertical wheel input even while the draft is invalid.
+                    cx.stop_propagation();
+                    view.step_duration(action, window, cx);
+                }
+            }));
+
         let mut body = div()
             .id(BODY_ID)
             .role(Role::Group)
             .aria_label("Screen Recorder setup")
             .key_context("ScreenRecorderSetupPane")
+            .when(self.popout, |body| body.track_focus(&self.focus))
             .flex()
             .flex_col()
             .items_start()
@@ -972,7 +1017,16 @@ impl Render for ScreenRecorderSetup {
             .min_w(px(0.0))
             .p_2()
             .overflow_y_scroll()
-            .child(Label::new("Screen Recorder").text_size(px(16.0)))
+            .child(
+                Button::new("screen-recorder-setup-presentation")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .small()
+                    .compact()
+                    .disabled(self.blocks_escape(cx))
+                    .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
+            )
+            .children(self.host_error.clone().map(|text| Label::new(text).id("recorder-host-error")))
+            .children(self.geometry_error.clone().map(|text| Label::new(text).id("recorder-geometry-error")))
             .child(
                 div()
                     .id("screen-recorder-setup-target-row")
@@ -1054,14 +1108,9 @@ impl Render for ScreenRecorderSetup {
                             .w(px(186.0))
                             .child(Label::new("Duration (seconds; 0 = Unlimited)")),
                     )
-                    .child(
-                        div().w(px(116.0)).child(
-                            NumberInput::new(&self.duration_input)
-                                .small()
-                                .accessibility_label("Duration in seconds; zero is unlimited")
-                                .disabled(busy),
-                        ),
-                    ),
+                    .child(duration_button("duration-minus", "−", StepAction::Decrement))
+                    .child(duration_editor)
+                    .child(duration_button("duration-plus", "+", StepAction::Increment)),
             );
 
         if self.draft.source == SourceKind::Display {
@@ -1181,6 +1230,10 @@ impl Render for ScreenRecorderSetup {
     }
 }
 
+fn setup_host_busy(rehosting: bool, refreshing: bool, picking: bool, composing: bool) -> bool {
+    rehosting || refreshing || picking || composing
+}
+
 fn scale_choices() -> Vec<ScaleChoice> {
     vec![
         ScaleChoice(OutputScale::Fit),
@@ -1229,6 +1282,24 @@ fn unique_region_display(displays: &[RecordingDisplayTarget], region: ScreenRect
     matches.next().is_none().then_some(target)
 }
 
+fn duration_wheel_step(delta: f32) -> Option<StepAction> {
+    if delta > 0.0 {
+        Some(StepAction::Increment)
+    } else if delta < 0.0 {
+        Some(StepAction::Decrement)
+    } else {
+        None
+    }
+}
+
+fn stepped_duration(text: &str, action: StepAction) -> Option<u32> {
+    let value = parse_duration(text).ok()?;
+    Some(match action {
+        StepAction::Increment => (value + 25).min(1000),
+        StepAction::Decrement => value.saturating_sub(25),
+    })
+}
+
 fn parse_duration(text: &str) -> Result<u32, &'static str> {
     let value = text.parse::<u32>().map_err(|_| DURATION_ERROR)?;
     (value <= 1000).then_some(value).ok_or(DURATION_ERROR)
@@ -1245,6 +1316,65 @@ mod tests {
     };
     use multi_launcher::mkmacro::ScreenRect;
     use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
+
+    #[test]
+    fn setup_transfer_and_close_wait_for_every_in_flight_owner() {
+        use super::setup_host_busy;
+        assert!(!setup_host_busy(false, false, false, false));
+        assert!(setup_host_busy(true, false, false, false));
+        assert!(setup_host_busy(false, true, false, false));
+        assert!(setup_host_busy(false, false, true, false));
+        assert!(setup_host_busy(false, false, false, true));
+    }
+
+    #[test]
+    fn setup_tickets_cannot_cross_popout_dock_or_rollback_to_the_same_window() {
+        use super::{SetupTicket, WindowId, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let attach = |host| SetupTicket {
+            mount: owner.attach(), host, selection_revision: 17, catalog_generation: 4,
+        };
+        let launcher = WindowId::from(11);
+        let popup = WindowId::from(12);
+        let attached = attach(launcher);
+        let native = attach(popup);
+        assert!(!attached.matches(&native));
+        assert!(!attached.matches(&attached));
+        let wrong_host = SetupTicket { host: launcher, ..native.clone() };
+        assert!(!native.matches(&wrong_host));
+        let staged = attach(launcher);
+        let rollback = attach(popup);
+        assert!(!native.matches(&rollback));
+        assert!(!staged.matches(&rollback));
+        assert!(rollback.matches(&rollback));
+        let docked = attach(launcher);
+        assert!(!rollback.matches(&docked));
+        assert!(!attached.matches(&docked));
+        owner.retire();
+        assert!(!docked.matches(&docked));
+    }
+
+    #[test]
+    fn duration_steps_by_25_seconds_and_preserves_invalid_edits() {
+        use super::{StepAction::*, stepped_duration};
+        assert_eq!(stepped_duration("30", Increment), Some(55));
+        assert_eq!(stepped_duration("55", Decrement), Some(30));
+        assert_eq!(stepped_duration("0", Increment), Some(25));
+        assert_eq!(stepped_duration("24", Decrement), Some(0));
+        assert_eq!(stepped_duration("999", Increment), Some(1000));
+        for invalid in ["", "-1", "1.5", "1001", "1s"] {
+            assert_eq!(stepped_duration(invalid, Increment), None);
+            assert_eq!(stepped_duration(invalid, Decrement), None);
+        }
+    }
+
+    #[test]
+    fn duration_wheel_steps_once_per_vertical_event() {
+        use super::{StepAction::*, duration_wheel_step};
+        assert_eq!(duration_wheel_step(0.0), None);
+        assert_eq!(duration_wheel_step(0.001), Some(Increment));
+        assert_eq!(duration_wheel_step(-240.0), Some(Decrement));
+    }
 
     #[test]
     fn duration_accepts_unlimited_and_whole_second_bounds_only() {

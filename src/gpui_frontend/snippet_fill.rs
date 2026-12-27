@@ -6,7 +6,12 @@ use multi_launcher::snippet_prompt::{PromptError, PromptSession};
 pub(super) const KEY: floating_workspace::FloatingWindowKey = floating_workspace::FloatingWindowKey::SnippetFill;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize { width: 620.0, height: 700.0 };
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize { width: 280.0, height: 180.0 };
-pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize { width: 1600.0, height: 1200.0 };
+// The stock maximum follows the viewport. Only the settings limit applies to
+// the retained request, since fitting to a smaller client is temporary.
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: multi_launcher::settings::utility_dialog_sizes::MAX_DIMENSION,
+    height: multi_launcher::settings::utility_dialog_sizes::MAX_DIMENSION,
+};
 
 enum FieldInput {
     Single(Entity<InputState>),
@@ -470,6 +475,30 @@ impl SnippetFill {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn remembered_prompt_centers_at_its_own_size_and_survives_client_clipping() {
+        use super::{AppliedWindowSize, DEFAULT_SIZE, KEY, PreferredWindowSize, fit_prompt_frame};
+        use super::floating_workspace::{FloatingWorkspace, MountIdentity};
+
+        let mut workspace = FloatingWorkspace::default();
+        let mount = MountIdentity { generation: 1, session_epoch: 2 };
+        workspace.mount(KEY, mount);
+        let saved = PreferredWindowSize { width: 820., height: 480. };
+        workspace.seed_preferred_size(KEY, saved);
+        let full = AppliedWindowSize { width: 1200., height: 800. };
+        workspace.set_client_viewport(full);
+        let frame = fit_prompt_frame(&mut workspace).unwrap();
+        assert_eq!((frame.fitted.x, frame.fitted.y), (190., 160.));
+        workspace.set_client_viewport(AppliedWindowSize { width: 250., height: 150. });
+        let small = fit_prompt_frame(&mut workspace).unwrap();
+        assert_eq!((small.fitted.x, small.fitted.y), (0., 0.));
+        assert_eq!((small.fitted.width, small.fitted.height), (250., 150.));
+        assert_eq!(small.requested, frame.requested);
+        assert_eq!(workspace.preferred_size(KEY, DEFAULT_SIZE), saved);
+        workspace.set_client_viewport(full);
+        assert_eq!(fit_prompt_frame(&mut workspace), Some(frame));
+    }
+
+    #[test]
     fn single_line_projection_preserves_unchanged_default() {
         assert_eq!(super::restored_value("one\r\ntwo", "one two", "one two"), "one\r\ntwo");
         assert_eq!(super::restored_value("one\r\ntwo", "one two", "edited"), "edited");
@@ -523,10 +552,18 @@ pub(super) fn sync_floating_mount(root: &mut RootWindow, cx: &Context<RootWindow
         if !root.floating_workspace.is_mounted(KEY, mount) {
             root.floating_workspace.retire(KEY);
             root.floating_workspace.mount(KEY, mount);
+            root.seed_attached_utility_size(KEY, cx);
         }
     } else {
         root.floating_workspace.retire(KEY);
     }
+}
+
+fn fit_prompt_frame(
+    workspace: &mut floating_workspace::FloatingWorkspace,
+) -> Option<floating_workspace::FittedFloatingRect> {
+    let preferred = workspace.preferred_size(KEY, DEFAULT_SIZE);
+    workspace.fit_client_window(KEY, preferred, None)
 }
 
 pub(super) fn render_current_frame(
@@ -540,7 +577,7 @@ pub(super) fn render_current_frame(
     let mount = prompt.floating_mount()?;
     let pending = prompt.pending;
     let resize_focus = prompt.resize_focus.clone();
-    let fitted = root.floating_workspace.fit_client_window(KEY, DEFAULT_SIZE, None)?;
+    let fitted = fit_prompt_frame(&mut root.floating_workspace)?;
     let capture = root.floating_workspace.reserve_capture(KEY, mount, floating_workspace::PointerKind::Resize)?;
     let grip = FloatingWorkspacePointerPayload { capture, resize: None, geometry: fitted };
     let press = grip.clone();

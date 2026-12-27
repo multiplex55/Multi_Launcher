@@ -190,6 +190,8 @@ Diagram Studio Enabled retains the dirty Settings draft. Native, visual and form
 
 ## Utility Window Sizes
 
+See the [source coverage for all 111 utility size keys](../gui/settings-main.md#g06-utility-size-coverage).
+
 The shared catalog preserves stock choices and keys. Accepted resets apply immediately and Settings retains stock Retry. Live matched docks and the generic opt-in native path use the catalog. Custom native owners remain pending. Active-drag completion is a no-op after reset. Position-only native reset preserves size, and newer native resize supersedes older work. The initial scoped run passed 244/245. The corrected Notes scroll index passed its exact 1/1 rerun. Specialized native owners and native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#utility-window-sizes-settings)
 
 ## Clipboard Modify and Calendar native reset routing

@@ -3434,7 +3434,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3815,6 +3815,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::MkMacroRecordingReview => &mut root.mkmacro_recording_review.retiring,
         utility_mount::UtilityKind::BatchRename => &mut root.batch_rename_retiring,
+        utility_mount::UtilityKind::ScreenRecorderSetup => &mut root.screen_recorder.retiring,
         utility_mount::UtilityKind::ImageCompare => &mut root.image_compare.retiring,
         utility_mount::UtilityKind::Diff => &mut root.diff_host.retiring,
         utility_mount::UtilityKind::Calendar => &mut root.calendar_host.retiring,
@@ -3998,6 +3999,7 @@ impl RootWindow {
             super::duplicate_finder::DuplicateFinderView, super::quick_notes::QuickNotesView,
             super::timer_view::TimerView, super::calendar_view::CalendarView,
             super::diff_view::DiffView, super::date_time_studio::BetweenPresenter,
+            super::screen_recorder_setup::ScreenRecorderSetup,
             super::image_compare::CompareView, super::mouse_settings::Panel,
             super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
             super::gesture_editor::GestureEditor, dashboard_editor::Editor,
@@ -4491,24 +4493,19 @@ impl RootWindow {
         self.drain_host_geometry::<super::regex_tester::RegexWorkspace>(cx, detach);
     }
     pub(super) fn drain_host_geometry<T: HostedUtility>(&mut self, cx: &mut Context<Self>, detach: bool) {
-        let tool_key = T::workspace(self).map(|view| view.read(cx).tool_key()).unwrap_or(T::KEY);
         let Some(popup) = T::popup_mut(self).as_mut() else {
             return;
         };
-        let receipt = popup
-            .geometry
-            .as_ref()
-            .map(|geometry| geometry.receipt.clone());
-        let sample = popup.geometry.as_ref().and_then(ShellGeometry::take);
-        let pending_reset = if detach { None } else {
-            popup.geometry.as_mut().and_then(ShellGeometry::take_ready_reset)
-        };
+        // Native close holds the presenter's update lease. The binding owns
+        // the exact key for this mount, including dynamic child dialogs.
+        let Some(geometry) = popup.geometry.as_mut() else { return; };
+        let key = geometry.key;
+        let receipt = geometry.receipt.clone();
+        let sample = geometry.take();
+        let pending_reset = if detach { None } else { geometry.take_ready_reset() };
         if detach {
             drop(popup.geometry.take());
         }
-        let Ok(key) = UtilityToolKey::parse(tool_key) else {
-            return;
-        };
         if let Some((sample, factory)) = sample {
             let mut store = self
                 .utility_size_store
@@ -4529,7 +4526,7 @@ impl RootWindow {
                 Err(error) => {
                     let message = format!("Could not save {} window geometry: {error}", T::TITLE);
                     tracing::warn!(%message);
-                    if let (Some(view), Some(receipt)) = (T::workspace(self), receipt) {
+                    if let Some(view) = T::workspace(self) {
                         let view = view.downgrade();
                         cx.spawn(async move |_, cx| {
                             let _ = view.update(cx, |view, cx| {
@@ -6846,6 +6843,19 @@ mod tests {
             initial_native_popup_geometry::<T>(Some(saved), || unreachable!()),
             Some(saved)
         );
+    }
+
+    #[test]
+    fn screen_recorder_setup_uses_checked_host_and_its_own_reset_geometry() {
+        use super::super::screen_recorder_setup::ScreenRecorderSetup;
+        use super::{HostedUtility, UtilityToolKey, requires_checked_native_host};
+
+        assert_eq!(ScreenRecorderSetup::KEY, "screen-recording");
+        assert!(UtilityToolKey::parse(ScreenRecorderSetup::KEY).is_ok());
+        assert!(requires_checked_native_host(ScreenRecorderSetup::KIND));
+        assert_eq!(ScreenRecorderSetup::INITIAL, (480., 470.));
+        assert_eq!(ScreenRecorderSetup::MINIMUM, (400., 340.));
+        assert_file_popup_geometry::<ScreenRecorderSetup>((482., 502.), (712., 275.));
     }
 
     #[test]

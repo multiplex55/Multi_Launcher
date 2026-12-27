@@ -306,6 +306,7 @@ impl RootWindow {
     pub(super) fn open_folder_alias_form(&mut self, receipt: folder_authoring::Receipt, entry: FolderEntry, window: &mut Window, cx: &mut Context<Self>) {
         let ticket = self.folder_bookmark_forms.open_folder(receipt, entry, window, cx);
         self.floating_workspace.mount(ticket.key, ticket.mount);
+        self.seed_attached_utility_size(ticket.key, cx);
         self.folder_bookmark_forms.focus_default(ticket, window, cx);
         cx.notify();
     }
@@ -313,6 +314,7 @@ impl RootWindow {
     pub(super) fn open_bookmark_form(&mut self, receipt: bookmark_authoring::Receipt, entry: BookmarkEntry, alias: Option<String>, review: bookmark_authoring::Review, window: &mut Window, cx: &mut Context<Self>) {
         let ticket = self.folder_bookmark_forms.open_bookmark(receipt, entry, alias, review, window, cx);
         self.floating_workspace.mount(ticket.key, ticket.mount);
+        self.seed_attached_utility_size(ticket.key, cx);
         self.folder_bookmark_forms.focus_default(ticket, window, cx);
         cx.notify();
     }
@@ -673,6 +675,31 @@ fn ticket_visibility_revision(root: &RootWindow, ticket: FormTicket) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{retained_folder_alias, submission_ticket_is_current};
+
+    #[test]
+    fn authoring_sizes_survive_review_remounts_without_crossing_form_kinds() {
+        use super::{FLOATING_DEFAULT_SIZE, PreferredWindowSize, docked_utility_sizes::utility_key};
+        use super::floating_workspace::{FloatingWindowKey::FolderBookmarkForm, FloatingWorkspace,
+            FolderBookmarkFormKind::{FolderAlias, BookmarkAdd, BookmarkAlias}, MountIdentity};
+        let mut workspace = FloatingWorkspace::default();
+        let cases = [(FolderAlias, "folder-alias", 440.), (BookmarkAdd, "add-bookmark", 510.),
+            (BookmarkAlias, "bookmark-alias", 580.)];
+        for (kind, tool, width) in cases {
+            let key = FolderBookmarkForm(kind);
+            assert_eq!(utility_key(key).unwrap().as_str(), tool);
+            workspace.mount(key, MountIdentity { generation: 1, session_epoch: 3 });
+            workspace.seed_preferred_size(key, PreferredWindowSize { width, height: 290. });
+            workspace.unmount(key);
+        }
+        for (kind, _, width) in cases {
+            let key = FolderBookmarkForm(kind);
+            workspace.mount(key, MountIdentity { generation: 2, session_epoch: 3 });
+            workspace.seed_preferred_size(key, FLOATING_DEFAULT_SIZE);
+            assert_eq!(workspace.preferred_size(key, FLOATING_DEFAULT_SIZE).width, width);
+            assert_eq!(workspace.focused_window(), Some(key));
+            workspace.unmount(key);
+        }
+    }
 
     #[test]
     fn stale_mount_or_operation_cannot_submit_or_retire_a_replacement_form() {

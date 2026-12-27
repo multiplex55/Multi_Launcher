@@ -586,7 +586,7 @@ pub(super) fn render_current_frame(
         floating_workspace::floating_frame(
             "cpu-list-frame".into(),
             title_text,
-            fitted,
+            fitted.relative_to(root.root_scroll.bounds().origin),
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(palette.control_border),
             metrics.corner_radius,

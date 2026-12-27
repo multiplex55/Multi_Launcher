@@ -224,8 +224,16 @@ impl ActivePointerCapture {
     }
 }
 
+fn fills_client_on_oversize(key: FloatingWindowKey) -> bool {
+    use FloatingWindowKey::*;
+    matches!(key, TableUtility | ConvertPanel | DateTimeStudio | PasswordGenerator
+        | ScreenRecorderSetup | ImageCompare | Brightness | Volume | CpuList | DataHealth | SnippetFill)
+}
+
 pub(super) fn has_client_size_cap(key: FloatingWindowKey) -> bool {
-    matches!(key, FloatingWindowKey::QrGenerator | FloatingWindowKey::NoteGraph)
+    use FloatingWindowKey::*;
+    fills_client_on_oversize(key)
+        || matches!(key, QrGenerator | NoteGraph | AppEditor | AppEditorForm(_) | FolderBookmarkForm(_))
 }
 
 /// Keep the full request for a click, an outward drag against the cap or a
@@ -288,6 +296,8 @@ impl FloatingWorkspace {
         let cap = match key {
             FloatingWindowKey::QrGenerator => super::qr_generator::frame_maximum(client),
             FloatingWindowKey::NoteGraph => super::note_graph::frame_maximum(client, viewport),
+            // The caller supplies the same client or body viewport used for painting.
+            _ if has_client_size_cap(key) => viewport,
             _ => return maximum,
         };
         PreferredWindowSize { width: cap.width.min(maximum.width), height: cap.height.min(maximum.height) }
@@ -311,19 +321,9 @@ impl FloatingWorkspace {
     }
 
     fn uses_client_coordinates(key: FloatingWindowKey) -> bool {
-        matches!(
+        fills_client_on_oversize(key) || matches!(
             key,
             FloatingWindowKey::QrGenerator
-                | FloatingWindowKey::TableUtility
-                | FloatingWindowKey::ConvertPanel
-                | FloatingWindowKey::DateTimeStudio
-                | FloatingWindowKey::PasswordGenerator
-                | FloatingWindowKey::ScreenRecorderSetup
-                | FloatingWindowKey::ImageCompare
-                | FloatingWindowKey::Brightness
-                | FloatingWindowKey::Volume
-                | FloatingWindowKey::CpuList
-                | FloatingWindowKey::DataHealth
                 | FloatingWindowKey::NoteEditor(_)
                 | FloatingWindowKey::QuickNotes(_)
                 | FloatingWindowKey::MultiManager
@@ -347,7 +347,6 @@ impl FloatingWorkspace {
                 | FloatingWindowKey::DashboardEditor
                 | FloatingWindowKey::Timer
                 | FloatingWindowKey::TimerFinished
-                | FloatingWindowKey::SnippetFill
         )
     }
 
@@ -1280,6 +1279,87 @@ mod tests {
         MountIdentity {
             generation,
             session_epoch: 12,
+        }
+    }
+
+    #[test]
+    fn client_utility_frames_keep_the_resize_grip_in_view_below_launcher_chrome() {
+        use FloatingWindowKey::{
+            Brightness, ConvertPanel, CpuList, DataHealth, DateTimeStudio, ImageCompare,
+            PasswordGenerator, TableUtility, Volume,
+        };
+        let client = AppliedWindowSize { width: 960., height: 720. };
+        let saved = PreferredWindowSize { width: 1100., height: 820. };
+        let origin = gpui_kit::point(super::px(9.), super::px(137.));
+        for key in [
+            Brightness, Volume, DataHealth, CpuList, PasswordGenerator, ImageCompare,
+            TableUtility, DateTimeStudio, ConvertPanel,
+        ] {
+            let mut workspace = FloatingWorkspace::default();
+            workspace.set_client_viewport(client);
+            workspace.mount(key, mount(1));
+            workspace.seed_preferred_size(key, saved);
+            let viewport = workspace.client_viewport_for(key).unwrap();
+            let frame = workspace.fitted_rect(key, saved, viewport).unwrap();
+            let paint = frame.relative_to(origin);
+            let right = paint.fitted.x + f32::from(origin.x) + paint.fitted.width;
+            let bottom = paint.fitted.y + f32::from(origin.y) + paint.fitted.height;
+            assert_eq!((right, bottom), (client.width, client.height));
+            assert_eq!(paint.requested, frame.requested);
+            let grip = workspace.reserve_capture(key, mount(1), PointerKind::Resize).unwrap();
+            assert!(workspace.begin_capture(grip, right - 8., bottom - 8., frame));
+            assert_eq!(workspace.active_capture().unwrap().starting_size(), saved);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn attached_resize_uses_the_painted_client_or_body_and_preserves_other_windows() {
+        use super::{AppEditorFormWindowId, FolderBookmarkFormKind};
+        use FloatingWindowKey::*;
+        let client = AppliedWindowSize { width: 960., height: 720. };
+        let body = AppliedWindowSize { width: 942., height: 590. };
+        let saved = PreferredWindowSize { width: 1100., height: 820. };
+        let minimum = PreferredWindowSize { width: 320., height: 180. };
+        let maximum = PreferredWindowSize { width: 1920., height: 1080. };
+        let client_keys = [
+            TableUtility, ConvertPanel, DateTimeStudio, PasswordGenerator, ScreenRecorderSetup,
+            ImageCompare, Brightness, Volume, CpuList, DataHealth, SnippetFill,
+        ];
+        let body_keys = [
+            AppEditor, AppEditorForm(AppEditorFormWindowId(2, 3)),
+            FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAdd),
+            FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAlias),
+            FolderBookmarkForm(FolderBookmarkFormKind::FolderAlias),
+        ];
+        for (key, expected) in client_keys.into_iter().map(|key| (key, client))
+            .chain(body_keys.into_iter().map(|key| (key, body)))
+        {
+            let mut workspace = FloatingWorkspace::default();
+            workspace.set_client_viewport(client);
+            workspace.mount(JsonUtility, mount(1));
+            workspace.seed_preferred_size(JsonUtility, saved);
+            workspace.mount(key, mount(2));
+            workspace.seed_preferred_size(key, saved);
+            let viewport = workspace.client_viewport_for(key).unwrap_or(body);
+            let cap = workspace.resize_maximum(key, maximum, viewport);
+            assert_eq!((cap.width, cap.height), (expected.width, expected.height));
+            let frame = workspace.fitted_rect(key, minimum, viewport).unwrap();
+            assert_eq!((frame.fitted.width, frame.fitted.height), (cap.width, cap.height));
+            assert_eq!(workspace.preferred_size(key, minimum), saved);
+            let step = |dx| FloatingWorkspace::keyboard_resize_size(key, saved, (dx, 0.), minimum, cap);
+            assert_eq!(step(16.), saved);
+            assert_eq!(step(-16.), PreferredWindowSize { width: cap.width - 16., height: cap.height });
+            let grip = workspace.reserve_capture(key, mount(2), PointerKind::Resize).unwrap();
+            assert!(workspace.begin_capture(grip, 100., 100., frame));
+            assert!(!workspace.update_resize(grip, 120., 100., minimum, cap));
+            assert_eq!(workspace.preferred_size(key, minimum), saved);
+            assert!(workspace.update_resize(grip, 84., 100., minimum, cap));
+            assert_eq!(workspace.preferred_size(key, minimum), step(-16.));
+            assert!(workspace.update_resize(grip, 100., 100., minimum, cap));
+            assert!(workspace.finish_capture(grip));
+            assert_eq!(workspace.preferred_size(key, minimum), saved);
+            assert_eq!(workspace.preferred_size(JsonUtility, minimum), saved);
+            assert_eq!(workspace.resize_maximum(JsonUtility, maximum, body), maximum);
         }
     }
 

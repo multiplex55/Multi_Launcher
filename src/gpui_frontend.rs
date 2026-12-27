@@ -4861,6 +4861,13 @@ fn intercept_root_pane_escape(
     }) {
         return root.update(cx, |root, cx| root.handle_calendar_escape(window, cx, receipt.held));
     }
+    if screen_recorder && state.screen_recorder.popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        return root.update(cx, |root, cx| root.handle_screen_recorder_escape(window, cx, receipt.held));
+    }
     if diff && state.diff_host.popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
             && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
@@ -5308,6 +5315,7 @@ enum RootCloseBlocker {
     SettingsFileSearchDraft,
     ScreenshotCapture,
     ImageCropOperation,
+    ScreenRecorderSetup,
     ImageCompare,
     TableUtility,
     DateTimeStudio,
@@ -10840,6 +10848,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, false);
         self.drain_mkmacro_recording_review_geometry(cx, false);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
+        self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, false);
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
         self.drain_host_geometry::<diff_view::DiffView>(cx, false);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
@@ -11110,6 +11119,7 @@ impl RootWindow {
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("Table Utility has no checked native handle.".into()); }
         }
+        self.screen_recorder.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.diff_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.calendar_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
@@ -11130,6 +11140,12 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("Diff has no checked native handle.".into()); }
+        }
+        if self.screen_recorder.blocks_close(cx) { return Err("Screen Recorder setup is busy or changing presentation.".into()); }
+        if let Some(popup) = &self.screen_recorder.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Screen Recorder setup has no checked native handle.".into()); }
         }
         if self.image_compare.blocks_close(cx) { return Err("Image Comparison is busy or changing presentation.".into()); }
         if let Some(popup) = &self.image_compare.popup {
@@ -11835,6 +11851,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
+        self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
@@ -19088,6 +19105,7 @@ impl RootWindow {
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::DateTimeStudio) => { self.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); }
             Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
+            Some(RootCloseBlocker::ScreenRecorderSetup) => { self.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); }
             Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::Diff) => { self.restart_status = Some(DIFF_CLOSE_WAIT.into()); }
             Some(RootCloseBlocker::Calendar) => { self.restart_status = Some("Close the Calendar editor or details and wait for pending work.".into()); }
@@ -19227,7 +19245,8 @@ impl RootWindow {
             }
         }
         if self.recording.active()
-            || self.screen_recorder.picker_pending()
+            || self.screen_recorder.blocks_close(cx)
+            || self.screen_recorder.popup.is_some()
             || self.image_compare.blocks_close(cx)
             || self.diff_host.popup.is_some()
             || self.calendar_host.popup.is_some()
@@ -19400,6 +19419,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_mkmacro_recording_review_geometry(cx, true);
         self.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
+        self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
@@ -19510,6 +19530,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.search_replace_retiring));
         if let Some(popup) = self.search_replace_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.batch_rename_retiring));
+        retiring_search.extend(std::mem::take(&mut self.screen_recorder.retiring));
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
         retiring_search.extend(std::mem::take(&mut self.diff_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.calendar_host.retiring));
@@ -19630,6 +19651,7 @@ impl RootWindow {
         if self.calendar_blocks_root_close(cx) { return Some(RootCloseBlocker::Calendar); }
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
+        if self.screen_recorder.blocks_close(cx) { return Some(RootCloseBlocker::ScreenRecorderSetup); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
         if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Some(RootCloseBlocker::DateTimeStudio); }
         if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
@@ -23011,6 +23033,10 @@ impl RootWindow {
             utility_mount::UtilityKind::TableUtility => self.table_utility_view.as_ref().is_some_and(|view| {
                 view.read(cx).is_mounted_in(window, false) && receipt.matches(&view.read(cx).receipt()) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::ScreenRecorderSetup => self.screen_recorder.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&view.ticket().mount) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::ImageCompare => self.image_compare.view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
@@ -24285,7 +24311,9 @@ pub(crate) fn run_foundation_window(
                     root.search_catalog.providers.virtual_desktop.retire();
                     pad_recovery = root.calculation_pad_view.as_ref().map(|view| view.read(cx).recovery_shutdown_drain());
                     screen_draw_shutdown = root.screen_draw_host.shutdown_capture();
+                    root.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
                     root.screen_recorder.retire();
+                    table_windows.append(&mut root.screen_recorder.retiring);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                     root.date_time_studio.retire();
                     table_windows.append(&mut root.date_time_studio.retiring);
@@ -25516,6 +25544,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DateTimeStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TableUtility) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ScreenRecorderSetup) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCompare) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenDraw) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_screen_draw_for_close(cx)); false }
                     Some(RootCloseBlocker::PinboardCapture) => { let _ = root_for_window_close.update(app, |root, cx| root.cancel_pin_for_close(cx)); false }
@@ -25727,6 +25756,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_child_geometry(cx, false);
                         root.drain_mkmacro_recording_review_geometry(cx, false);
                         root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, false);
+                        root.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, false);
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
                         root.drain_host_geometry::<diff_view::DiffView>(cx, false);
                         root.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
@@ -26674,6 +26704,7 @@ pub(crate) fn run_foundation_window(
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
                                 let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
+                                let screen_recorder_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ScreenRecorderSetup).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let diff_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Diff).map(|(receipt, _)| receipt.clone());
                                 let calendar_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Calendar).map(|(receipt, _)| receipt.clone());
@@ -27025,6 +27056,18 @@ pub(crate) fn run_foundation_window(
                                         root.focus_diff(false, window, cx);
                                         utility_focus_delivered = root.diff_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
                                             && receipt.is_current() && root.floating_workspace.is_mounted(diff_view::KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = screen_recorder_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::ScreenRecorderSetup, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_screen_recorder_mount(cx)
+                                        && root.floating_workspace.raise(screen_recorder::KEY)
+                                    {
+                                        root.focus_screen_recorder(false, window, cx);
+                                        utility_focus_delivered = root.screen_recorder.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+                                            && receipt.is_current() && root.floating_workspace.is_mounted(screen_recorder::KEY, mount);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = image_compare_receipt {

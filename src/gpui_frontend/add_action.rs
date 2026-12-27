@@ -71,10 +71,12 @@ fn app_editor_mount_matches(
 fn app_editor_frame_rect(
     mut rect: floating_workspace::FittedFloatingRect,
     collapsed: bool,
+    available: AppliedWindowSize,
 ) -> floating_workspace::FittedFloatingRect {
     if collapsed {
-        rect.fitted.height = FLOATING_TITLE_HEIGHT;
+        return rect.fit_title_only(FLOATING_TITLE_HEIGHT, available);
     }
+    rect.fitted = floating_workspace::fit_rect(rect.requested, available);
     rect
 }
 
@@ -1053,6 +1055,7 @@ impl RootWindow {
             self.app_editor.open = true;
             let mount = self.app_editor.attach_mount();
             self.floating_workspace.mount(FLOATING_KEY, mount);
+            self.seed_attached_utility_size(FLOATING_KEY, cx);
             if self.app_editor.filter.is_none() {
                 let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter apps"));
                 let subscription = cx.subscribe(&filter, |root, source, event: &InputEvent, cx| {
@@ -1421,6 +1424,7 @@ impl RootWindow {
         });
         let (form_key, form_mount) = self.app_editor.attach_form_mount();
         self.floating_workspace.mount(form_key, form_mount);
+        self.seed_attached_utility_size(form_key, cx);
         if focus {
             self.app_editor.focus_form_default(window, cx);
         }
@@ -2306,6 +2310,7 @@ impl RootWindow {
             Some(self.app_editor.body_scroll.clone()),
             "App Editor",
             fitted,
+            available,
             title_capture,
             resize_capture,
             palette,
@@ -2380,6 +2385,7 @@ impl RootWindow {
             None,
             title,
             fitted,
+            available,
             title_capture,
             resize_capture,
             palette,
@@ -3282,6 +3288,7 @@ fn floating_frame(
     body_scroll: Option<ScrollHandle>,
     title: &'static str,
     rect: floating_workspace::FittedFloatingRect,
+    available: AppliedWindowSize,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     palette: multi_launcher::gui::theme::SemanticPalette,
@@ -3289,7 +3296,7 @@ fn floating_frame(
     window: &Window,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
-    let rect = app_editor_frame_rect(rect, collapsed);
+    let rect = app_editor_frame_rect(rect, collapsed, available);
     let root = cx.entity().downgrade();
     let id_suffix = match key {
         FLOATING_KEY => "catalog".to_owned(),
@@ -3310,7 +3317,7 @@ fn floating_frame(
     let title_payload = super::FloatingWorkspacePointerPayload {
         capture: title_capture,
         resize: None,
-        geometry: rect,
+        geometry: rect.drag_visible_size(),
     };
     let title_mouse_down = title_payload.clone();
     let title_drag = title_payload;
@@ -3871,6 +3878,16 @@ mod tests {
             ),
             super::FORM_FLOATING_DEFAULT_SIZE
         );
+        // A new draft has a new window identity, but shares the committed
+        // Add Action preference independently of the catalog.
+        let tool = super::docked_utility_sizes::utility_key;
+        assert_eq!(tool(first_form_key), tool(replacement_key));
+        assert_eq!(tool(replacement_key).unwrap().as_str(), "add-action");
+        assert_eq!(tool(super::FLOATING_KEY).unwrap().as_str(), "custom-apps");
+        let saved = super::PreferredWindowSize { width: 735., height: 518. };
+        workspace.seed_preferred_size(replacement_key, saved);
+        assert_eq!(workspace.preferred_size(replacement_key, super::FORM_FLOATING_DEFAULT_SIZE), saved);
+        assert_eq!(workspace.preferred_size(super::FLOATING_KEY, super::FLOATING_DEFAULT_SIZE), catalog_size);
         assert_eq!(
             workspace.mounted_order(),
             [super::FLOATING_KEY, replacement_key]
@@ -3893,10 +3910,16 @@ mod tests {
                 height: 600.0,
             },
         };
-        let collapsed = app_editor_frame_rect(rect, true);
+        let available = super::AppliedWindowSize { width: 1200., height: 800. };
+        let collapsed = app_editor_frame_rect(rect, true, available);
         assert_eq!(collapsed.fitted.height, super::FLOATING_TITLE_HEIGHT);
         assert_eq!(collapsed.requested.height, rect.requested.height);
-        let expanded = app_editor_frame_rect(collapsed, false);
+        let expanded = app_editor_frame_rect(collapsed, false, available);
         assert_eq!(expanded.fitted.height, rect.fitted.height);
+        let compact = super::AppliedWindowSize { width: 500., height: 310. };
+        let clipped = app_editor_frame_rect(collapsed, false, compact);
+        assert_eq!(clipped.fitted.height, compact.height);
+        assert_eq!(clipped.requested, rect.requested);
+        assert_eq!(app_editor_frame_rect(clipped, false, available).fitted, rect.fitted);
     }
 }

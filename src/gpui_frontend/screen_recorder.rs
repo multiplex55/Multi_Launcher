@@ -1,4 +1,4 @@
-//! Attached Window/GIF setup and one-shot handoff to the independent Recording controller.
+//! Screen Recorder setup hosts and one-shot handoff to the independent Recording controller.
 use super::*;
 use floating_workspace::{FloatingWindowKey, PointerKind};
 use multi_launcher::{
@@ -70,14 +70,18 @@ pub(super) struct Host {
     owner: MountOwner,
     draft: SetupDraft,
     pub(super) view: Option<Entity<ScreenRecorderSetup>>,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
     subscription: Option<Subscription>,
     picker: Option<Arc<AtomicBool>>,
     refreshing: bool,
 }
 
 impl Host {
-    pub(super) fn picker_pending(&self) -> bool {
-        self.picker.is_some()
+    pub(super) fn blocks_close(&self, cx: &App) -> bool {
+        self.picker.is_some() || self.refreshing
+            || self.view.as_ref().is_some_and(|view| view.read(cx).blocks_escape(cx))
+            || self.retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
     }
 
     pub(super) fn retire(&mut self) {
@@ -86,6 +90,9 @@ impl Host {
         }
         self.refreshing = false;
         self.owner.retire();
+        if let Some(popup) = self.popup.take() {
+            self.retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         self.subscription = None;
         self.view = None;
     }
@@ -120,6 +127,27 @@ struct OutputChoice {
 }
 
 impl RootWindow {
+    pub(super) fn sync_screen_recorder_mount(
+        &mut self, cx: &mut Context<Self>,
+    ) -> Option<floating_workspace::MountIdentity> {
+        let view = self.screen_recorder.view.as_ref()?.read(cx);
+        if view.popout { return None; }
+        let mount = view.mount()?;
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount_at_initial_position(KEY, mount, Some((16., 16.)));
+            self.seed_attached_utility_size(KEY, cx);
+        }
+        Some(mount)
+    }
+
+    pub(super) fn retire_screen_recorder_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.screen_recorder.view {
+            self.screen_recorder.draft = view.read(cx).draft();
+        }
+        self.screen_recorder.retire();
+        self.floating_workspace.unmount(KEY);
+    }
+
     pub(super) fn activate_screen_recorder(
         &mut self,
         command: RecordingCommand,
@@ -148,29 +176,42 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        if self.screen_recorder.popup.is_some() {
+            self.reveal_hosted_popup::<ScreenRecorderSetup>(window, cx);
+            return;
+        }
+        if self.screen_recorder.blocks_close(cx) { return; }
+        let fresh = self.screen_recorder.view.is_none();
         let view = if let Some(view) = &self.screen_recorder.view {
             view.clone()
         } else {
-            let receipt = self.screen_recorder.owner.attach();
+            let owner = self.screen_recorder.owner.clone();
             let root = cx.weak_entity();
+            let admission = self.restart_admission.clone();
             let draft = self.screen_recorder.draft.clone();
-            let view = cx.new(|cx| ScreenRecorderSetup::new(root, receipt, draft, window, cx));
-            self.screen_recorder.subscription = Some(cx.subscribe_in(
+            let view = cx.new(|cx| ScreenRecorderSetup::new(root, owner, admission, draft, window, cx));
+            // The presenter survives a transfer. Resolve the event's window
+            // at delivery and check its receipt again before any side effect.
+            self.screen_recorder.subscription = Some(cx.subscribe(
                 &view,
-                window,
-                |root, view, event: &ScreenRecorderSetupEvent, window, cx| {
-                    root.handle_recorder_setup_event(view, event, window, cx);
+                |_, view, event: &ScreenRecorderSetupEvent, cx| {
+                    let root = cx.weak_entity();
+                    let host = view.read(cx).host_handle;
+                    let view = view.clone();
+                    let event = event.clone();
+                    cx.defer(move |app| {
+                        let _ = host.update(app, |_, window, app| {
+                            let _ = root.update(app, |root, cx| {
+                                root.handle_recorder_setup_event(&view, &event, window, cx);
+                            });
+                        });
+                    });
                 },
             ));
             self.screen_recorder.view = Some(view.clone());
             view
         };
-        let Some(mount) = view.read(cx).mount() else {
-            return;
-        };
-        self.floating_workspace
-            .mount_at_initial_position(KEY, mount, Some((16., 16.)));
-        self.seed_attached_utility_size(KEY, cx);
+        if self.sync_screen_recorder_mount(cx).is_none() { return; }
         self.floating_workspace.raise(KEY);
         self.shared_window_catalog()
             .window_catalog()
@@ -183,6 +224,14 @@ impl RootWindow {
             view.set_run_status(active, message, cx);
             view.focus_start(window, cx);
         });
+        if fresh && UtilityToolKey::parse("screen-recording").ok().is_some_and(|key|
+            self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout))
+        {
+            let view = view.downgrade();
+            window.defer(cx, move |window, app| {
+                let _ = view.update(app, |view, cx| view.request_rehost(window, cx));
+            });
+        }
         cx.notify();
     }
 
@@ -215,28 +264,25 @@ impl RootWindow {
         let Some(view) = self.screen_recorder.view.as_ref() else {
             return false;
         };
-        let (ticket, mount, blocks_close, draft) = {
-            let presenter = view.read(cx);
-            (presenter.ticket(), presenter.mount(), presenter.blocks_escape(cx), presenter.draft())
-        };
+        if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx) {
+            return false;
+        }
+        let presenter = view.read(cx);
         if !receipt.is_current()
-            || !ticket.mount.matches(receipt)
-            || ticket.host != window.window_handle().window_id()
+            || !presenter.ticket().mount.matches(receipt)
             || self.screen_recorder.picker.is_some()
-            || !mount.is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
-            || blocks_close
-            || !self.floating_workspace_host_is_current()
-            || !window.is_window_active()
-            || window.has_active_prompt()
-            || window.has_active_dialog(cx)
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || presenter.blocks_escape(cx)
+            || !presenter.presentation_current(self, window, cx)
         {
             return false;
         }
-        self.screen_recorder.draft = draft;
-        self.screen_recorder.retire();
-        self.floating_workspace.unmount(KEY);
-        self.focus_focused_floating_window(window, cx);
+        if presenter.popout {
+            self.drain_host_geometry::<ScreenRecorderSetup>(cx, false);
+            window.remove_window();
+        } else {
+            self.retire_screen_recorder_setup(cx);
+            self.focus_focused_floating_window(window, cx);
+        }
         cx.notify();
         true
     }
@@ -275,6 +321,7 @@ pub(super) fn render_current_frame(
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
+    root.sync_screen_recorder_mount(cx)?;
     let key = KEY;
     let view = root.screen_recorder.view.as_ref()?;
     let state = view.read(cx);
@@ -384,7 +431,7 @@ pub(super) fn render_current_frame(
         floating_workspace::floating_frame(
             "screen-recorder-setup-frame".into(),
             title_text,
-            fitted,
+            fitted.relative_to(root.root_scroll.bounds().origin),
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(palette.control_border),
             metrics.corner_radius,
@@ -418,29 +465,59 @@ pub(super) fn render_current_frame(
 }
 
 impl RootWindow {
+    fn recorder_host(&self, ticket: &SetupTicket, popout: bool) -> Option<NativeWindow> {
+        if !ticket.mount.is_current() { return None; }
+        if popout {
+            self.screen_recorder.popup.as_ref()
+                .filter(|popup| popup.window.window_id() == ticket.host)?.native
+        } else {
+            self.root_window.filter(|host| host.window_id() == ticket.host)?;
+            self.native_window
+        }
+    }
+
     pub(super) fn publish_recorder_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.screen_recorder.view.clone() else {
             return;
         };
         let state = view.read(cx);
+        let ticket = state.ticket();
         if self.screen_recorder.picker.is_some()
-            || self.screen_recorder.refreshing
-            || self.restart_admission.is_fenced()
-            || state.ticket().host != window.window_handle().window_id()
-            || !state
-                .mount()
-                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+            || self.screen_recorder.refreshing || state.rehosting
+            || self.restart_admission.is_fenced() || !ticket.mount.is_current()
         {
             return;
         }
-        let prior_generation = state.ticket().catalog_generation;
+        if state.popout && ticket.host != window.window_handle().window_id() {
+            if !self.root_window.is_some_and(|root| root.window_id() == window.window_handle().window_id()) {
+                return;
+            }
+            let host = state.host_handle;
+            let root = cx.weak_entity();
+            cx.defer(move |app| {
+                if !ticket.mount.is_current() { return; }
+                let _ = host.update(app, |_, window, app| {
+                    let _ = root.update(app, |root, cx| root.publish_recorder_windows(window, cx));
+                });
+            });
+            return;
+        }
+        if ticket.host != window.window_handle().window_id()
+            || self.recorder_host(&ticket, state.popout) != state.native
+            || checked_native_window(window).ok().flatten() != state.native
+            || (!state.popout && !state.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount)))
+        {
+            return;
+        }
+        let prior_generation = ticket.catalog_generation;
+        let refresh_pending = state.refresh_pending();
         // The existing Windows Search callback drives every publication. If a
         // newer generation arrives mid-read its own callback will deliver it.
         let catalog = self.shared_window_catalog();
         let catalog = catalog.window_catalog();
         let generation = catalog.generation();
         let rows = catalog.snapshot();
-        if generation != prior_generation && generation == catalog.generation() {
+        if (generation != prior_generation || refresh_pending) && generation == catalog.generation() {
             view.update(cx, |view, cx| {
                 view.apply_catalog(generation, rows, window, cx)
             });
@@ -459,21 +536,13 @@ impl RootWindow {
             view.entity_id() == id
                 && state.accepts(ticket)
                 && state.owns_focus(window, cx)
-                && state
-                    .mount()
-                    .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
-        }) && self.floating_workspace.focused_window() == Some(KEY)
-            && self
-                .root_window
-                .is_some_and(|owner| owner.window_id() == ticket.host)
-            && ticket.host == window.window_handle().window_id()
-            && self.native_window.is_some()
-            && checked_native_window(window).ok().flatten() == self.native_window
-            && self.floating_workspace_host_is_current()
+                && state.native.is_some()
+                && state.presentation_current(self, window, cx)
+        }) && ticket.host == window.window_handle().window_id()
+            && !self.restart_admission.is_fenced()
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
-            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             && self
                 .enabled_plugins
                 .as_ref()
@@ -527,10 +596,11 @@ impl RootWindow {
                 }
             });
         };
-        let (Some(permit), Some(native), Some(root_window)) = (
+        let popout = view.read(cx).popout;
+        let host_window = view.read(cx).host_handle;
+        let (Some(permit), Some(native)) = (
             self.restart_admission.admit(),
-            self.native_window,
-            self.root_window,
+            self.recorder_host(ticket, popout),
         ) else {
             reject(cx);
             return;
@@ -565,10 +635,12 @@ impl RootWindow {
                         let owned = root.screen_recorder.view.as_ref().is_some_and(|view|
                             view.entity_id() == view_id && view.read(cx).accepts(&ticket));
                         let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
-                        let host_current = region_admission_current(visibility_revision, revision, &native, root.native_window.as_ref())
-                            && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
+                        let current_native = root.recorder_host(&ticket, popout);
+                        let host_current = region_admission_current(visibility_revision, revision, &native, current_native.as_ref())
                             && native_window_is_valid(native)
-                            && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false)
+                            // The selector itself owns foreground while the overlay is active.
+                            && (if popout { checked_hash_popup_visible(native) }
+                                else { json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false) })
                             && !root.restart_admission.is_fenced();
                         (owned, host_current)
                     }).unwrap_or((false, false));
@@ -576,12 +648,12 @@ impl RootWindow {
                     if revoked { operation.cancel(); }
                     if let Some(result) = operation.poll() {
                         let delivered = if !revoked {
-                            root_window.update(cx, |_, window, app| {
+                            host_window.update(cx, |_, window, app| {
                                 let _ = root.update(app, |root, cx| {
                                     let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
-                                    let valid = region_admission_current(visibility_revision, revision, &native, root.native_window.as_ref())
-                                        && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
-                                        && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false)
+                                    let current_native = root.recorder_host(&ticket, popout);
+                                    let valid = region_admission_current(visibility_revision, revision, &native, current_native.as_ref())
+                                        && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), popout)
                                         && root.recorder_setup_current(view_id, &ticket, window, cx);
                                     if let Some(view) = root.screen_recorder.view.as_ref().filter(|v| v.entity_id() == view_id) {
                                         view.update(cx, |view, cx| {
@@ -632,10 +704,18 @@ impl RootWindow {
             cx.spawn_in(window, async move |root, cx| {
                 let result = task.await;
                 let _ = root.update_in(cx, |root, window, cx| {
-                    if !ticket.mount.is_current() || !root.screen_recorder.refreshing {
+                    if !ticket.mount.is_current() || !root.screen_recorder.refreshing { return; }
+                    root.screen_recorder.refreshing = false;
+                    if root.recorder_host(&ticket, popout) != Some(native)
+                        || checked_native_window(window).ok().flatten() != Some(native)
+                    {
+                        if let Some(view) = &root.screen_recorder.view {
+                            view.update(cx, |view, cx| {
+                                view.set_catalog_error(&ticket, Some("Recorder window changed. Refresh again.".into()), cx);
+                            });
+                        }
                         return;
                     }
-                    root.screen_recorder.refreshing = false;
                     if let Err(error) = result
                         && let Some(view) = &root.screen_recorder.view
                     {
@@ -710,7 +790,7 @@ impl RootWindow {
                     &visibility,
                     visibility_revision,
                     Some(native),
-                    false,
+                    popout,
                 ))
             .then(|| picker.save_file())
             .flatten()
@@ -719,7 +799,7 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             let selected = task.await;
             if let Some(root) = root.upgrade() {
-                let _ = root_window.update(cx, |_, window, app| {
+                let _ = host_window.update(cx, |_, window, app| {
                     root.update(app, |root, cx| {
                         root.finish_recorder_output(receipt, selected, permit, window, cx)
                     });
@@ -748,7 +828,7 @@ impl RootWindow {
         else {
             return;
         };
-        let current = self.native_window == Some(receipt.native)
+        let current = self.recorder_host(&receipt.ticket, view.read(cx).popout) == Some(receipt.native)
             && self
                 .root_visibility
                 .request_revision

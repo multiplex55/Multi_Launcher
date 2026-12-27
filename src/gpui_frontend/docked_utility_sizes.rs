@@ -1,7 +1,7 @@
 //! The dock owners whose completed resizes use the utility-size store.
 
 use super::*;
-use floating_workspace::FloatingWindowKey;
+use floating_workspace::{FloatingWindowKey, FolderBookmarkFormKind};
 use multi_launcher::settings::{UtilitySizePreference, UtilitySizeRevision};
 use multi_launcher::utility_size::{UtilitySizeAcceptedAcknowledgement, UtilitySizeStatus};
 
@@ -34,6 +34,13 @@ pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
         cpu_list::KEY => "cpu-usage",
         data_health_host::KEY => "data-recovery",
         qr_generator::FLOATING_KEY => "qr-generator",
+        snippet_fill::KEY => "snippet-prompt",
+        add_action::FLOATING_KEY => "custom-apps",
+        // Add, Edit and Repair share the stock Add Action dialog.
+        FloatingWindowKey::AppEditorForm(_) => "add-action",
+        FloatingWindowKey::FolderBookmarkForm(FolderBookmarkFormKind::FolderAlias) => "folder-alias",
+        FloatingWindowKey::FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAdd) => "add-bookmark",
+        FloatingWindowKey::FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAlias) => "bookmark-alias",
         note_graph::KEY => "note-graph",
         pinboard_list::KEY => "screenshot-pin-list",
         ocr_results::KEY => "ocr-result",
@@ -338,6 +345,25 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn catalog_drafts_and_folder_bookmark_forms_reset_independently() {
+        use floating_workspace::AppEditorFormWindowId;
+        use FloatingWindowKey::{AppEditorForm, FolderBookmarkForm};
+        let catalog = add_action::FLOATING_KEY;
+        let draft = AppEditorForm(AppEditorFormWindowId(4, 1));
+        let next = AppEditorForm(AppEditorFormWindowId(4, 2));
+        assert_eq!(utility_key(draft), utility_key(next));
+        check_attached_reset(catalog, draft, "custom-apps", add_action::FLOATING_DEFAULT_SIZE);
+        check_attached_reset(next, catalog, "add-action", add_action::FORM_FLOATING_DEFAULT_SIZE);
+        let folder = FolderBookmarkForm(FolderBookmarkFormKind::FolderAlias);
+        let add = FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAdd);
+        let alias = FolderBookmarkForm(FolderBookmarkFormKind::BookmarkAlias);
+        let default = folder_bookmark_forms::FLOATING_DEFAULT_SIZE;
+        check_attached_reset(folder, alias, "folder-alias", default);
+        check_attached_reset(add, folder, "add-bookmark", default);
+        check_attached_reset(alias, add, "bookmark-alias", default);
+    }
+
+    #[::core::prelude::v1::test]
     fn attached_manager_sizes_match_stock_recipes() {
         assert_eq!(data_health_host::DEFAULT_SIZE, PreferredWindowSize { width: 760., height: 560. });
         assert_eq!(cpu_list::factory_size(0), PreferredWindowSize { width: 340., height: 127. });
@@ -362,6 +388,7 @@ mod tests {
             (cpu_list::KEY, "cpu-usage", cpu_list::factory_size(4), cpu_list::MIN_SIZE, cpu_list::MAX_SIZE),
             (data_health_host::KEY, "data-recovery", data_health_host::DEFAULT_SIZE, data_health_host::MIN_SIZE, data_health_host::MAX_SIZE),
             (qr_generator::FLOATING_KEY, "qr-generator", qr_generator::DEFAULT_SIZE, qr_generator::MIN_SIZE, qr_generator::MAX_SIZE),
+            (snippet_fill::KEY, "snippet-prompt", snippet_fill::DEFAULT_SIZE, snippet_fill::MIN_SIZE, snippet_fill::MAX_SIZE),
             (note_graph::KEY, "note-graph", note_graph::DEFAULT_SIZE, note_graph::MIN_SIZE, note_graph::MAX_SIZE),
             (pinboard_list::KEY, "screenshot-pin-list", pinboard_list::DEFAULT_SIZE, pinboard_list::MIN_SIZE, pinboard_list::MAX_SIZE),
             (ocr_results::KEY, "ocr-result", ocr_results::DEFAULT_SIZE, ocr_results::MIN_SIZE, ocr_results::MAX_SIZE),
