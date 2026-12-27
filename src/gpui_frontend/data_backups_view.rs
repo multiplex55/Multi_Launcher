@@ -1,8 +1,8 @@
-//! Read-only Backups presentation for the retained Data & Recovery host.
+//! Backups presentation for the retained Data & Recovery host.
 //!
 //! The host owns snapshot listing, refresh admission, selection persistence,
 //! and the attached window lifecycle. This module only presents the current
-//! list and forwards explicit refresh and selection actions.
+//! list and forwards explicit creation, refresh and selection actions.
 
 use super::*;
 use gpui_kit::base::RadioGroup;
@@ -32,6 +32,7 @@ pub(super) fn render_backups<FRefresh, FSelect>(
     busy: bool,
     error: Option<&str>,
     cx: &App,
+    on_create: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_refresh: FRefresh,
     on_select: FSelect,
 ) -> AnyElement
@@ -42,6 +43,12 @@ where
     let palette = appearance::current(cx).palette;
     let select = Rc::new(on_select);
 
+    let create = Button::new("data-backups-create")
+        .label("Create backup")
+        .small()
+        .compact()
+        .disabled(busy)
+        .on_click(on_create);
     let refresh = Button::new(REFRESH_ID)
         .label("Refresh list")
         .small()
@@ -52,9 +59,11 @@ where
     let mut toolbar = div()
         .id("data-backups-toolbar")
         .flex()
+        .flex_wrap()
         .flex_shrink_0()
         .items_center()
         .gap_2()
+        .child(create)
         .child(refresh);
     if busy {
         toolbar = toolbar.child(Label::new("Backup worker is active…").id(PENDING_ID));

@@ -2,7 +2,7 @@
 //!
 //! The host owns report acquisition, refresh admission, request generations,
 //! and the attached window lifecycle. This module only presents the accepted
-//! report rows and emits the explicit Refresh action.
+//! report rows and forwards explicit refresh and folder actions.
 
 use super::*;
 use multi_launcher::gui::theme::SemanticPalette;
@@ -240,6 +240,8 @@ pub(super) fn render_diagnostics(
     busy: bool,
     failed: bool,
     cx: &App,
+    folder_failed: bool,
+    on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let palette = appearance::current(cx).palette;
     let [version, path] = diagnostics_header(root);
@@ -250,6 +252,20 @@ pub(super) fn render_diagnostics(
         .items_start()
         .gap_1()
         .p_2()
+        .child(
+            Button::new("data-diagnostics-open-folder")
+                .label("Open data folder")
+                .small()
+                .compact()
+                .on_click(on_open),
+        )
+        .when(folder_failed, |lines| {
+            lines.child(
+                Label::new("Could not open the application data folder.")
+                    .id("data-diagnostics-folder-error")
+                    .text_color(appearance::to_hsla(palette.error)),
+            )
+        })
         .child(
             Label::new(version)
                 .id("data-diagnostics-version")

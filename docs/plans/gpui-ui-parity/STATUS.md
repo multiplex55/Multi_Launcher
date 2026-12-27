@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `901c90a05`. G19 MkMacro step table alignment passed 32/32 tests. Windows showed full Delay details at the default native size and aligned controls at compact attached size, with full accessible values and expected ellipses. Reorder and discard preserved the saved file. Next P0.14/G06 Data and Recovery Create backup and Diagnostics Open data folder. [Evidence](VALIDATION_LOG.md#g19-mkmacro-step-table-layout)
+Branch `feat/gpui-ui-parity` after `9ce4b1256`. G06/P0.14 Data and Recovery passed 19/19 focused tests. Paired Windows verified mounted Create backup and Diagnostics Open data folder with exact disposable roots. Copy diagnostics, per-store actions and formal acceptance remain open. Next G14/P1.12 Regex Tester Test Text highlights and navigation. [Evidence](VALIDATION_LOG.md#g06-p014-data-and-recovery-backup-and-folder-actions)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned MkMacro replay windows closed and no development logs remained. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Data and Recovery replay windows closed and disposable logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

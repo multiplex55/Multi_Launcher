@@ -290,6 +290,9 @@ impl Host {
     }
 
     pub(super) fn retire(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.report.folder = None;
+        }
         self.owner.retire();
         self.cancel_stage();
         if let Some(id) = self.view.take().and_then(|view| view.report.active())
@@ -326,8 +329,23 @@ enum Section {
 enum ReportAction {
     Select(Section),
     Refresh,
+    CreateBackup,
+    OpenFolder,
     RefreshSnapshots,
     SelectSnapshot(DataRequestId, String),
+}
+
+// The attached dialog owns its effect independently of Search generations.
+// Leaving Diagnostics or retiring the mount drops this authority immediately.
+#[derive(Default)]
+struct DialogFolder {
+    gate: Arc<external_launch::EffectGate>,
+}
+
+impl Drop for DialogFolder {
+    fn drop(&mut self) {
+        self.gate.revoke_pending();
+    }
 }
 
 #[derive(Default)]
@@ -364,6 +382,8 @@ struct Report {
     snapshots: Snapshots,
     backup: Scan,
     backup_summary: Option<String>,
+    folder: Option<DialogFolder>,
+    folder_failed: bool,
 }
 
 impl Report {
@@ -385,9 +405,25 @@ impl Report {
         if !self.backup.queue() {
             return false;
         }
-        self.section = Section::Backups;
+        self.select_section(Section::Backups);
         self.backup_summary = Some("Creating backup…".into());
         true
+    }
+
+    fn select_section(&mut self, section: Section) {
+        if section != Section::Diagnostics {
+            self.folder = None;
+            self.folder_failed = false;
+        }
+        self.section = section;
+    }
+
+    fn begin_folder(&mut self) -> Option<Arc<external_launch::EffectGate>> {
+        if self.section != Section::Diagnostics {
+            return None;
+        }
+        self.folder_failed = false;
+        Some(self.folder.insert(DialogFolder::default()).gate.clone())
     }
 
     // Health and Diagnostics share a report. Backups and Recovery request a
@@ -395,7 +431,7 @@ impl Report {
     fn apply(&mut self, action: ReportAction) -> bool {
         match action {
             ReportAction::Select(section) => {
-                self.section = section;
+                self.select_section(section);
                 if matches!(section, Section::Backups | Section::Recovery)
                     && self.snapshots.list.queue()
                 {
@@ -410,6 +446,9 @@ impl Report {
             ReportAction::RefreshSnapshots if self.section == Section::Backups && !self.busy() => {
                 self.snapshots.error = None;
                 return self.snapshots.list.queue();
+            }
+            ReportAction::CreateBackup if self.section == Section::Backups && !self.busy() => {
+                return self.request_backup();
             }
             ReportAction::SelectSnapshot(request, id)
                 if self.section == Section::Backups
@@ -547,6 +586,9 @@ fn drain_service(mut service: DataService) -> CleanupJob {
 }
 impl RootWindow {
     pub(super) fn revoke_data_folder(&mut self) {
+        if let Some(view) = self.data_health.view.as_mut() {
+            view.report.folder = None;
+        }
         if let Some(guard) = self.data_health.folder_guard.take() {
             guard.lease.store(false, Ordering::Release);
             guard.effect_gate.revoke_pending();
@@ -951,7 +993,7 @@ impl RootWindow {
             .mount_at_initial_position(KEY, mount, Some((16., 16.)));
         self.floating_workspace.raise(KEY);
         view.focus.focus(window, cx);
-        view.report.section = Section::Health;
+        view.report.select_section(Section::Health);
         if opening {
             view.report.open();
             self.seed_attached_utility_size(KEY, cx);
@@ -985,11 +1027,94 @@ impl RootWindow {
         {
             return;
         }
-        if view.report.apply(action) {
+        if matches!(action, ReportAction::OpenFolder) {
+            self.open_diagnostics_folder(receipt, window, cx);
+        } else if view.report.apply(action) {
             self.ensure_data_health_driver(cx);
         }
         cx.notify();
     }
+    fn open_diagnostics_folder(
+        &mut self,
+        receipt: &MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(native) = self.native_window else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some(view) = self.data_health.view.as_mut() else { return; };
+        let Some(gate) = view.report.begin_folder() else { return; };
+        let guard = external_launch::OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: gate.clone(),
+            visibility: self.root_visibility.clone(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            native,
+            admission: self.restart_admission.clone(),
+        };
+        if !guard.current() || folder_visibility_pending(&guard.visibility) {
+            view.report.folder = None;
+            return;
+        }
+        let blur_guard = guard.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| {
+            blur_guard.lease.store(false, Ordering::Release);
+            blur_guard.effect_gate.revoke_pending();
+        });
+        let activation_guard = guard.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                activation_guard.lease.store(false, Ordering::Release);
+                activation_guard.effect_gate.revoke_pending();
+            }
+        });
+        let path = self.app_data_root.path().to_owned();
+        let worker = guard.clone();
+        let worker_mount = receipt.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || worker_mount.is_current()
+                && worker.current()
+                && !folder_visibility_pending(&worker.visibility);
+            open_data_folder_with(
+                &path,
+                &current,
+                || worker.effect_gate.claim(&current),
+                |path, claim| multi_launcher::actions::exec::launch_association_if_current(path, claim),
+            )
+        });
+        let receipt = receipt.clone();
+        let host = window.window_handle();
+        cx.spawn(async move |root, cx| {
+            let _guards = (blur, activation, permit);
+            let result = task.await;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let show_error = result.is_err()
+                        && receipt.is_current()
+                        && guard.current()
+                        && root.native_window.is_some_and(|live| live.identity == guard.native.identity)
+                        && !folder_visibility_pending(&guard.visibility)
+                        && root.data_health_allowed()
+                        && root.data_health_host_current(window, cx)
+                        && root.floating_workspace.focused_window() == Some(KEY)
+                        && focus.is_focused(window);
+                    let Some(view) = root.data_health.view.as_mut() else { return; };
+                    if view.mount.matches(&receipt)
+                        && view.report.folder.as_ref().is_some_and(|live| Arc::ptr_eq(&live.gate, &gate))
+                    {
+                        view.report.folder = None;
+                        if show_error {
+                            view.report.folder_failed = true;
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        }).detach();
+    }
+
     pub(super) fn focus_data_health(
         &self,
         resize: bool,
@@ -1212,6 +1337,7 @@ pub(super) fn render_current_frame(
         ),
         Section::Backups => {
             let current = state.report.snapshots.published;
+            let create_receipt = state.mount.clone();
             let target = state.mount.clone();
             let owner = cx.weak_entity();
             let list = data_backups_view::render_backups(
@@ -1220,6 +1346,9 @@ pub(super) fn render_current_frame(
                 state.report.busy(),
                 state.report.snapshots.error.as_deref(),
                 cx,
+                cx.listener(move |root, _, window, cx| {
+                    root.apply_data_report_action(&create_receipt, ReportAction::CreateBackup, window, cx);
+                }),
                 cx.listener(move |root, _, window, cx| {
                     root.apply_data_report_action(
                         &refresh_receipt,
@@ -1259,6 +1388,10 @@ pub(super) fn render_current_frame(
             state.report.scan.busy(),
             state.report.error.is_some(),
             cx,
+            state.report.folder_failed,
+            cx.listener(move |root, _, window, cx| {
+                root.apply_data_report_action(&refresh_receipt, ReportAction::OpenFolder, window, cx);
+            }),
         ),
     };
     let body = div()
@@ -1338,6 +1471,53 @@ mod tests {
         assert!(!folder_focus_current(false, false, false, true, true));
         assert!(!folder_focus_current(false, false, true, false, true));
         assert!(!folder_focus_current(false, false, true, true, false));
+    }
+
+    #[test]
+    fn data_health_dialog_backup_requires_idle_backups_and_queues_once() {
+        let mut report = Report::default();
+        assert!(!report.apply(ReportAction::CreateBackup));
+        assert!(report.apply(ReportAction::Select(Section::Backups)));
+        assert!(!report.apply(ReportAction::CreateBackup));
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::ListSnapshots);
+            Ok(DataRequestId(10))
+        });
+        assert!(!report.apply(ReportAction::CreateBackup));
+        let owner = MountOwner::default();
+        assert!(report.accept(&owner.attach(), DataServiceCompletion {
+            request_id: DataRequestId(10),
+            request: DataServiceRequest::ListSnapshots,
+            result: Ok(DataServiceResult::Snapshots(Vec::new())),
+        }));
+        assert!(report.apply(ReportAction::CreateBackup));
+        assert!(!report.apply(ReportAction::CreateBackup));
+        report.submit_next(|request| {
+            assert_eq!(request, DataServiceRequest::CreateSnapshot);
+            Ok(DataRequestId(11))
+        });
+        assert!(!report.apply(ReportAction::CreateBackup));
+        report.submit_next(|_| panic!("duplicate dialog backup"));
+    }
+
+    #[test]
+    fn data_health_dialog_folder_is_one_shot_and_revoked_on_replacement_tab_or_close() {
+        let mut report = Report::default();
+        report.open();
+        assert!(report.begin_folder().is_none());
+        report.apply(ReportAction::Select(Section::Diagnostics));
+        let replaced = report.begin_folder().unwrap();
+        let current = report.begin_folder().unwrap();
+        assert!(!replaced.claim(|| true));
+        assert!(current.claim(|| true));
+        assert!(!current.claim(|| true));
+        let departed = report.begin_folder().unwrap();
+        report.apply(ReportAction::Select(Section::Health));
+        report.apply(ReportAction::Select(Section::Diagnostics));
+        assert!(!departed.claim(|| true));
+        let closed = report.begin_folder().unwrap();
+        drop(report);
+        assert!(!closed.claim(|| true));
     }
 
     #[test]
