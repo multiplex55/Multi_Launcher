@@ -2829,7 +2829,11 @@ fn execute_request(
                 let claim = || input_epoch_signal.load(Ordering::Acquire) == *input_epoch
                     && super::timer_search::current_occurrence(session, occurrence).is_some()
                     && guard.effect_current() && input_epoch_signal.load(Ordering::Acquire) == *input_epoch;
-                return CommandBus.dispatch_external(&command, &request.action, request.source, None,
+                // Keep the original action for authority. Toast and history use
+                // the countdown the user saw when activating the row.
+                let mut displayed = request.action.clone();
+                if let Some(label) = &request.history_label { displayed.label.clone_from(label); }
+                return CommandBus.dispatch_external(&command, &displayed, request.source, None,
                     &mut TimerShowHost { host, occurrence, claim: &claim });
             }
             let Some(exact) = entry.mutation_occurrence() else {
@@ -3817,6 +3821,10 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        let history_label = if entry.is_show() {
+            let Some(label) = entry.show_label(&self.launcher_results, generation, index, &query) else { return; };
+            Some(label)
+        } else { None };
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         let Some(session) = self.timer_session.clone() else { return; };
         let Some(lane) = super::timer_view::TypedTimerLane::acquire(self.timer_busy.clone(), self.timer_wake.clone()) else { return; };
@@ -3832,7 +3840,7 @@ impl RootWindow {
         self.start_run(entry.action.clone(), RunCommand::TimerSearchMutation {
             session, entry, generation, index, input_epoch,
             input_epoch_signal: self.search_command_epoch_signal.clone(), guard, _lane: lane, gesture: None,
-        }, query, source, None, window, cx);
+        }, query, source, history_label, window, cx);
     }
 
     #[cfg(windows)]

@@ -124,6 +124,14 @@ impl SearchRow {
         (self.action.action == command.target).then_some((exact, command))
     }
 
+    pub(super) fn show_label(&self, results: &LauncherSearchResults, generation: u64,
+        index: usize, query: &str) -> Option<String> {
+        self.show_command()?;
+        let selected = results.resolve_result(generation, index, query)?;
+        (selected.action == self.action && selected.origin == LauncherResultOrigin::TimerMutation(self.clone()))
+            .then(|| selected.label().to_owned())
+    }
+
     pub(super) fn mutation_occurrence(&self) -> Option<Occurrence> {
         if !self.is_cancel() { return self.gesture_occurrence(); }
         let occurrence = self.occurrence?;
@@ -713,6 +721,29 @@ mod tests {
                 assert!(!selection_is_current(entry, &selected, &entries));
             }
         }
+    }
+
+    #[test]
+    fn timer_show_captures_the_displayed_countdown_from_the_exact_publication() {
+        let timer = row(12, 7, TimerKind::Countdown, false);
+        let entry = project("timer list", std::slice::from_ref(&timer)).remove(0);
+        let mut results = super::LauncherSearchResults::default();
+        results.query = "timer list".into();
+        results.generation = 3;
+        results.actions.push(LauncherSearchResult {
+            action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry.clone()),
+            display_label: Some("same label (00:16 left)".into()), hide_description: false,
+        });
+        let captured = entry.show_label(&results, 3, 0, "timer list");
+        results.actions[0].display_label = Some("same label (00:15 left)".into());
+        assert_eq!(captured.as_deref(), Some("same label (00:16 left)"));
+        assert_eq!(entry.action.action, "timer:show:12");
+        assert_eq!(entry.action, results.actions[0].action);
+        assert!(entry.show_label(&results, 2, 0, "timer list").is_none());
+        assert!(entry.show_label(&results, 3, 1, "timer list").is_none());
+        assert!(entry.show_label(&results, 3, 0, "alarm list").is_none());
+        let replaced = project("timer list", &[TimerRow { generation: 8, ..timer }]).remove(0);
+        assert!(replaced.show_label(&results, 3, 0, "timer list").is_none());
     }
 
     #[test]

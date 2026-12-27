@@ -277,8 +277,14 @@ impl multi_launcher::plugin::Plugin for TimerBare {
             )).collect()
     }
     fn commands(&self) -> Vec<Action> {
+        // Suggestions fill Search only. Live timer actions still require a
+        // projection from the launcher's current TimerSession.
         multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::timer::TimerPlugin)
-            .into_iter().filter(|action| matches!(action.action.as_str(), "query:timer" | "query:alarm" | "query:timer add ")).collect()
+            .into_iter().filter(|action| action.args.is_none() && matches!(
+                action.action.as_str(),
+                "query:timer" | "query:alarm" | "query:timer add " | "query:timer list"
+                    | "query:timer pause" | "query:timer resume" | "query:timer cancel" | "query:timer rm"
+            )).collect()
     }
 }
 
@@ -1929,7 +1935,8 @@ impl InstalledLauncherProviders {
             .into_iter()
             .filter(|provider| {
                 enabled_plugins.is_none_or(|enabled| enabled.contains(provider.name()))
-                    && (provider.name() != "notes" || multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes"))
+                    && (!matches!(provider.name(), "notes" | "timer")
+                        || multi_launcher::settings::provider_search_capability_enabled(capabilities, provider.name()))
             })
             .flat_map(admitted_commands)
             .collect();
@@ -2794,6 +2801,33 @@ mod tests {
         plugin::{Plugin, search_filtered_plugins_with_origin},
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn timer_command_fallback_preserves_stock_rows_and_only_fills_search() {
+        use super::super::{ActivationSource, InstalledSearchRoute, parse_installed_search_invocation, query_set_outcome_text};
+        let timer = HashSet::from(["timer".to_owned()]);
+        let mut catalog = super::super::tests::completion_catalog(Vec::new(), true, Some(&timer));
+        let mut stock = multi_launcher::plugins::timer::TimerPlugin.commands();
+        assert_eq!(super::TimerBare.commands(), stock);
+        stock.sort_by_cached_key(|action| action.label.to_lowercase());
+        assert_eq!(catalog.commands, stock);
+        for row in stock {
+            let invocation = parse_installed_search_invocation(row.clone(), ActivationSource::Enter).unwrap();
+            let InstalledSearchRoute::QuerySet(outcome) = invocation.route else { panic!("expected Query Set") };
+            assert_eq!(query_set_outcome_text(&outcome), row.action.strip_prefix("query:"));
+        }
+        catalog.match_exact = false;
+        let rows = catalog.compose_actions("timer rm", Vec::new());
+        assert_eq!(rows.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(),
+            ["query:timer rm", "query:timer resume"]);
+        assert!(catalog.compose("timer rm", Vec::new(), false).is_empty());
+        let caps = HashMap::from([("timer".to_owned(), vec!["completion_dialog".to_owned()])]);
+        catalog.refresh_commands(Some(&timer), Some(&caps));
+        assert!(catalog.commands.is_empty());
+        assert!(catalog.compose_actions("timer rm", Vec::new()).is_empty());
+        catalog.refresh_commands(Some(&HashSet::new()), None);
+        assert!(catalog.commands.is_empty());
+    }
 
     #[test]
     fn missing_completion_uses_stock_command_and_membership() {

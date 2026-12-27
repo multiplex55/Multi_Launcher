@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `32ba5815d`. G23 Active Timers Jump and timer search passed 140/140 initial and 95/95 corrected focused tests. Windows verified the root Jump prompt, fresh Return for Pause and Cancel, paused-timer cancellation and ticking list rows. Next fix the stale list launch label, inspect empty timer command suggestions, then continue P1.04. [Evidence](VALIDATION_LOG.md#g23-p017p019-active-timers-jump-baseline)
+Branch `feat/gpui-ui-parity` after `3159613c5`. G23 empty timer suggestions and activation labels passed 132/132 focused tests. Paired Windows matched empty timer query suggestions and verified the GPUI launch label and history use the countdown at activation. Next replay P1.04 File Search nested and Show All using `target/mux-file-search-{nested,all-matches}-20261216`. [Evidence](VALIDATION_LOG.md#g23-timer-query-suggestions-and-activation-label)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

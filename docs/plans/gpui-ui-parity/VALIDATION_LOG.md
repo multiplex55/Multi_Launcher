@@ -7502,3 +7502,15 @@ Run `6b03e6a3-4f5a-406d-9926-3fddd9ee8fc2` passed 95/95 with 2791 skipped and ex
 The Alpha and Beta Dashboard replay showed the same hints, with the normal prompt and invalid Z feedback followed by Backspace recovery in both Dashboard and `timer pause` Search. Badges sat beside the controls as in stock. One timer stamp edge was partly obscured and a toast temporarily covered the Search hint. A then Return paused Beta. Shift+Space, E and Return canceled Alpha. The resulting `timer cancel` query immediately listed only paused Beta. Return canceled it. Each action produced one launch toast.
 
 A 20-minute ClockGamma ticked from 19:57 to 19:53 in `timer list`. Return showed the same Windows no-handler prompt as stock. It was dismissed without opening the Store. The toast used the original 19:57 label. `alarm list` ticked from 19:41 to 19:39. `timer rm` then Return removed Gamma and left no running timers. The owned launcher exited and logs were removed. The stale launch label, empty-command suggestions and visual acceptance remain open. After removal, stock displayed `timer rm` and `timer resume` suggestions while GPUI was empty.
+
+## G23 timer query suggestions and activation label
+
+Based on `3159613c5`. The timer query catalog provides checked query-fill suggestions when no live rows match. Timer list activation reads the current row label for the toast and history. Independent review cleared the changes.
+
+`cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(gpui_frontend::timer_search) | test(gpui_frontend::external_launch) | test(gpui_frontend::search_providers) | test(typed_timer_search) | test(completion_catalog)'`
+
+Run `88d21354-7ecd-4673-8992-783eb8c9fade` passed 132/132 with 2756 skipped and exit 0. Build 2m 33s with 21 warnings, tests 9.474s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 2m 11s with 29 warnings. Stable SHA-256 `F42EB8E9EC5CB1B33A7643D457E34F8847C18C55A33DDE7B900CAE63F30D49E1`.
+
+Matched disposable profiles under `target/gpui-clock-label-3159613c5/{egui,gpui}` reused the previous settings and layout. Stock PID 51652 used the preceding `E1414800` candidate and GPUI PID 43904 used the new build. In both, empty `timer rm` offered `timer rm` followed by `timer resume`. Clicking Resume filled `timer resume` without running it. Empty `timer list` and `timer cancel` each showed the same single query-fill suggestion.
+
+GPUI active ClockAlpha first displayed 19:57 in `timer list`. Return at 19:54 produced “ClockAlpha (19:54 left)” in the toast and history for `timer:show:1`. The Windows no-handler prompt was dismissed without opening the Store. `timer rm` removed the timer and returned to the two suggestions. Both launchers exited and the disposable log was removed. Full visual and formal acceptance remain open.
