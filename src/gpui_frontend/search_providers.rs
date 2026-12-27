@@ -1944,6 +1944,7 @@ impl InstalledLauncherProviders {
         commands
     }
 
+    /// Admitted commands shared with Dashboard Plugin Home and gesture choices.
     pub(super) fn command_help_providers(&self) -> Arc<[CommandHelpProvider]> {
         let mut providers = self
             .plugins()
@@ -1961,6 +1962,25 @@ impl InstalledLauncherProviders {
             .collect::<Vec<_>>();
         providers.sort_by(|left, right| left.name.cmp(&right.name));
         providers.into()
+    }
+
+    /// Display metadata only. MultiManager and Gestures use dedicated dispatch, so these
+    /// commands cannot be added to the generic actionable catalog.
+    pub(super) fn read_only_command_help(&self, admitted: &[CommandHelpProvider]) -> Arc<[CommandHelpProvider]> {
+        use multi_launcher::plugin::Plugin;
+        let mut display = admitted.to_vec();
+        if let Some(provider) = display.iter_mut().find(|provider| provider.name == self.multi_manager.name()) {
+            provider.commands = self.multi_manager.commands().into_iter()
+                .filter(|action| super::multi_manager::current_provider(&action.label, action, None, None))
+                .collect();
+        }
+        if let Some(provider) = display.iter_mut().find(|provider| provider.name == self.mouse_gestures.name()) {
+            // Stock Help also documents the bare query and gesture inspection verbs.
+            let stock = multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default();
+            provider.description = stock.description().to_owned();
+            provider.commands = stock.commands();
+        }
+        display.into()
     }
 }
 

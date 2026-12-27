@@ -450,6 +450,7 @@ struct LauncherSearchCatalog {
     multi_manager_settings: multi_launcher::settings::MultiManagerSettings,
     multi_manager_settings_path: PathBuf,
     command_help_providers: Arc<[CommandHelpProvider]>,
+    read_only_command_help: std::sync::OnceLock<Arc<[CommandHelpProvider]>>,
     quick_help_providers: Arc<[QuickHelpProvider]>,
     actions: Arc<Vec<Action>>,
     canonical_saved: Arc<[Action]>,
@@ -616,6 +617,12 @@ fn note_owner_settings(
 }
 
 impl LauncherSearchCatalog {
+    fn command_help_display(&self) -> Arc<[CommandHelpProvider]> {
+        Arc::clone(self.read_only_command_help.get_or_init(|| {
+            self.providers.read_only_command_help(&self.command_help_providers)
+        }))
+    }
+
     fn refresh_commands(
         &mut self,
         enabled: Option<&HashSet<String>>,
@@ -689,6 +696,7 @@ impl LauncherSearchCatalog {
             multi_manager_settings: startup.multi_manager_settings,
             multi_manager_settings_path: startup.multi_manager_settings_path,
             command_help_providers,
+            read_only_command_help: std::sync::OnceLock::new(),
             quick_help_providers,
             actions: Arc::new(actions),
             canonical_saved,
@@ -20612,7 +20620,7 @@ impl Render for RootWindow {
         });
         let command_help_panel = self.command_help.open.then(|| CommandHelpPanel {
             root: cx.entity().downgrade(),
-            providers: Arc::clone(&self.search_catalog.command_help_providers),
+            providers: self.search_catalog.command_help_display(),
             filter_state: self.command_help_filter.clone(),
             filter: self.command_help_filter.read(cx).value().to_string(),
             show_examples: self.command_help.show_examples,
@@ -30376,6 +30384,43 @@ mod tests {
         let query = "fs here content owned-fixture-unscoped-term";
         let chooser = stock.search(query).into_iter().next().unwrap();
         assert!(!super::file_search::typed_action_matches(query, &chooser));
+    }
+
+    #[test]
+    fn multi_manager_and_gesture_command_help_is_read_only_even_with_search_disabled() {
+        use multi_launcher::launcher::command_help::{command_prefixes, matches_filter};
+        let disabled = HashSet::new();
+        let catalog = completion_catalog(Vec::new(), true, Some(&disabled));
+        let display = catalog.command_help_display();
+        assert!(std::sync::Arc::ptr_eq(&display, &catalog.command_help_display()));
+        let mm = display.iter().find(|provider| provider.name == "MultiManager").unwrap();
+        assert_eq!(mm.commands.len(), 9);
+        assert_eq!(mm.commands, multi_launcher::multi_manager::commands::all_mm_commands());
+        assert_eq!(command_prefixes(&mm.commands), ["mm"]);
+        assert!(matches_filter("mm recapture all", &mm.name, &mm.description, &mm.capabilities, &mm.commands));
+        let gestures = display.iter().find(|provider| provider.name == "mouse_gestures").unwrap();
+        let stock = multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default();
+        assert_eq!(gestures.description, multi_launcher::plugin::Plugin::description(&stock));
+        assert_eq!(gestures.commands.len(), 8);
+        assert_eq!(gestures.commands, multi_launcher::plugin::Plugin::commands(&stock));
+        assert_eq!(command_prefixes(&gestures.commands), ["mg"]);
+        assert!(matches_filter("mg add", &gestures.name, &gestures.description, &gestures.capabilities, &gestures.commands));
+        let dialogs = gestures.commands.iter().filter(|action| action.action.starts_with("mg:dialog")).collect::<Vec<_>>();
+        assert_eq!(dialogs.iter().map(|action| (action.label.as_str(), action.action.as_str())).collect::<Vec<_>>(),
+            [("mg settings", "mg:dialog:settings"), ("mg edit", "mg:dialog"), ("mg add", "mg:dialog:binding")]);
+        assert!(dialogs.iter().all(|action| action.args.is_none() && !super::is_supported_launcher_search_action(action)));
+        for admitted in catalog.command_help_providers.iter() {
+            if matches!(admitted.name.as_str(), "MultiManager" | "mouse_gestures") {
+                assert!(admitted.commands.is_empty());
+            } else {
+                assert!(display.contains(admitted));
+            }
+        }
+        assert!(super::search_providers::search_routed(catalog.providers.plugins(), "mm", Some(&disabled), None).is_empty());
+        for enabled in [&disabled, &HashSet::from(["MultiManager".to_owned(), "mouse_gestures".to_owned()])] {
+            assert!(!catalog.providers.cached_commands(Some(enabled)).iter().any(|action|
+                action.action.starts_with("mm:") || gestures.commands.contains(action)));
+        }
     }
 
     #[test]

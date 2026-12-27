@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `7a47c3c2b`. G05/P0.01 direct executable History passed 12/12 focused tests. Paired Windows verified exact Args and working directory. GPUI intentionally refused stale History while stock replayed. History provider has Stage 3 evidence. Next G05 Help paired navigation. [Evidence](VALIDATION_LOG.md#g05-p001-direct-history-executable-replay)
+Branch `feat/gpui-ui-parity` after `0922d0aa2`. G05/P0.01 Help passed 22/22 focused tests and paired ordinary navigation. Corrected Help showed the nine MultiManager and eight Gesture rows independently of Search. Help provider has Stage 3 evidence. Next G12 Markdown Studio dirty Save As and pending Open. [Evidence](VALIDATION_LOG.md#g05-p001-command-help-and-quick-help-navigation)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned History replay windows closed and disposable toast logs were removed. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Help replay windows closed without fixture logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

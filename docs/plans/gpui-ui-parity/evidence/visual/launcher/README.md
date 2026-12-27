@@ -21,3 +21,13 @@ Paired dark Windows controls showed the same exact saved executable row. The own
 | History result | [Result](egui/history-direct.jpg) | [Result](gpui/history-direct.jpg) |
 | Args and working directory witness | [Witness](egui/history-cwd.jpg) | [Witness](gpui/history-cwd.jpg) |
 | Stale History refusal | | [Refusal](gpui/history-changed.jpg) |
+
+## Command Help and Quick Help
+
+Paired captures show the MultiManager catalog, usage examples and shared Help filtering. Stock uses movable overlays and GPUI stacks inline panels. In the shared-filter capture, Show examples is on in GPUI and off in stock. [Replay](../../../VALIDATION_LOG.md#g05-p001-command-help-and-quick-help-navigation)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| MultiManager | [Catalog](egui/help-mm.jpg) | [Catalog](gpui/help-mm.jpg) |
+| Examples | [Examples](egui/help-mm-examples.jpg) | [Examples](gpui/help-mm-examples.jpg) |
+| Shared filtering | [Help](egui/help-shared.jpg) | [Help](gpui/help-shared.jpg) |
