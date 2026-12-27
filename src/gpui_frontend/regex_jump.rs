@@ -36,6 +36,7 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    history: Option<regex_history::JumpScope>,
     inspector: Option<u64>,
     syntax: Option<regex_syntax::JumpScope>,
     copying: bool,
@@ -50,6 +51,7 @@ impl Scope {
             details: if view.showing(Section::SelectedMatch) {
                 details(&view.session, view.information_generation, view.selected_capture)
             } else { None },
+            history: view.showing(Section::History).then(|| regex_history::JumpScope::new(view)),
             inspector: matches!(view.active_section(), Some(Section::Reference | Section::Examples))
                 .then_some(view.inspectors.revision),
             copying: (view.showing(Section::SelectedMatch) || view.showing(Section::Reference))
@@ -66,6 +68,9 @@ impl Scope {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
+    HistoryReload,
+    HistoryRetry,
+    HistoryLoad(u64, usize),
     Append(&'static str, usize),
     CopySyntax(&'static str, usize),
     Load(&'static str, usize),
@@ -80,6 +85,9 @@ pub(super) enum Control {
 impl Control {
     fn name(self) -> String {
         match self {
+            Self::HistoryReload => "history-reload",
+            Self::HistoryRetry => "history-retry",
+            Self::HistoryLoad(generation, index) => return format!("history-load-{generation}-{index}"),
             Self::Append(id, _) => return format!("append-{id}"),
             Self::CopySyntax(id, _) => return format!("copy-syntax-{id}"),
             Self::Load(id, _) => return format!("load-{id}"),
@@ -93,7 +101,7 @@ impl Control {
         }.into()
     }
     fn is_inspector(self) -> bool {
-        matches!(self, Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
+        matches!(self, Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
     }
     fn is_detail(self) -> bool {
         matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
@@ -137,6 +145,9 @@ impl Role {
             Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 5),
             Self::Text => ("Test Text", TargetKind::TextEntry, 7),
+            Self::Control(Control::HistoryReload) => ("Reload history", TargetKind::Button, 10),
+            Self::Control(Control::HistoryRetry) => ("Retry history record", TargetKind::Button, 11),
+            Self::Control(Control::HistoryLoad(_, index)) => ("Load history entry", TargetKind::Button, 12 + index as u64),
             Self::ReferenceSearch => ("Search reference", TargetKind::TextEntry, 10),
             Self::ExamplesSearch => ("Search examples", TargetKind::TextEntry, 10),
             Self::Category => ("Reference category", TargetKind::ComboBox, 11),
@@ -161,6 +172,10 @@ impl Role {
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
                 Self::Control(Control::Flag(_) | Control::Toggle | Control::Visualize) => true,
+                Self::Control(Control::HistoryReload) => scope.history.is_some_and(|history| history.reload),
+                Self::Control(Control::HistoryRetry) => scope.history.is_some_and(|history| history.retry),
+                Self::Control(Control::HistoryLoad(generation, index)) => scope.history
+                    .is_some_and(|history| history.generation == generation && index < history.count),
                 Self::ReferenceSearch | Self::Category | Self::Control(Control::Append(..)) =>
                     scope.section == Some(Section::Reference),
                 Self::Control(Control::CopySyntax(..)) => scope.section == Some(Section::Reference) && !scope.copying,
@@ -237,6 +252,15 @@ impl RegexJump {
             *self.core.frame.borrow_mut() = None;
         }
     }
+    pub fn retiring_history_focus(&self, scope: Scope, window: &Window) -> bool {
+        !scope.blocked && scope.history.is_some_and(|history| {
+            self.scope.and_then(|prior| prior.history)
+                .is_some_and(|prior| prior.generation != history.generation)
+                && self.controls.borrow().values().any(|(control, focus)| {
+                    history.retires(*control) && focus.is_focused(window)
+                })
+        })
+    }
     pub fn begin(
         &mut self,
         scope: Scope,
@@ -259,6 +283,9 @@ impl RegexJump {
             }
             if self.scope.is_none_or(|prior| prior.inspector != scope.inspector || prior.section != scope.section) {
                 self.controls.borrow_mut().retain(|_, (control, _)| !control.is_inspector());
+            }
+            if let Some(history) = scope.history {
+                self.controls.borrow_mut().retain(|_, (control, _)| !history.retires(*control));
             }
             self.scope = Some(scope);
             self.core.controller.retire();
@@ -308,7 +335,7 @@ impl RegexJump {
         app: &App,
     ) -> AnyElement {
         let (label, kind, mut order) = role.metadata();
-        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples)))
+        if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History)))
             && matches!(role, Role::Previous | Role::Next)
         {
             order = if matches!(role, Role::Previous) { u64::MAX - 1 } else { u64::MAX };
@@ -578,9 +605,37 @@ mod tests {
     }
 
     #[test]
+    fn history_jump_requires_current_generation_and_visible_published_rows() {
+        use super::*;
+        use multi_launcher::launcher::jump_mode::TargetMetadata;
+        let history = regex_history::JumpScope { generation: 5, count: 2, reload: true, retry: false };
+        let scope = Scope {
+            section: Some(Section::History), history: Some(history), inspector: None, revision: None,
+            count: 0, syntax: None, details: None, copying: false, text: true, blocked: false,
+        };
+        let load = |generation, index| Role::Control(Control::HistoryLoad(generation, index));
+        assert!(Role::Control(Control::HistoryReload).allowed(scope));
+        assert!(!Role::Control(Control::HistoryRetry).allowed(scope));
+        assert!(load(5, 0).allowed(scope));
+        assert!(!load(4, 0).allowed(scope));
+        assert!(!load(5, 2).allowed(scope));
+        assert_ne!(load(4, 0).name(), load(5, 0).name());
+        assert!(Role::Control(Control::HistoryRetry).metadata().2 < load(5, 0).metadata().2);
+        assert!(load(5, 0).metadata().2 < load(5, 1).metadata().2);
+        let bounds = |y| Bounds::from_corners(point(px(0.), px(y)), point(px(180.), px(y + 32.)));
+        for index in 0..2 {
+            let role = load(5, index);
+            let (label, kind, order) = role.metadata();
+            let id = scoped_jump::target_id("regex-tester", 1, role.name());
+            let metadata = TargetMetadata::new(id, label, kind, order);
+            assert_eq!(jump_mode::clipped_jump_geometry(metadata, bounds(index as f32 * 40.), bounds(0.)).is_some(), index == 0);
+        }
+    }
+
+    #[test]
     fn inspector_controls_follow_filtered_order_and_pending_copy_without_an_evaluation() {
         let reference = Scope {
-            section: Some(Section::Reference), inspector: Some(4), revision: None, count: 0,
+            section: Some(Section::Reference), history: None, inspector: Some(4), revision: None, count: 0,
             syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let append = Role::Control(Control::Append("digit", 0));
@@ -644,6 +699,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
+            history: None,
             inspector: None,
             syntax: None,
             copying: false,
@@ -705,6 +761,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
+            history: None,
             inspector: None,
             syntax: None,
             copying: false,

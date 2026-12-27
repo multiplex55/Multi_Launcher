@@ -1931,6 +1931,15 @@ impl RegexWorkspace {
         }
         let scope = super::regex_jump::Scope::new(self, cx);
         let popup = self.selector_popup_open(cx);
+        // A reload can complete while a published row owns keyboard focus.
+        // Transfer it before begin drops that generation's handles.
+        if popup.is_none() && self.mount.jump.retiring_history_focus(scope, window)
+            && self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            && self.selector_host_active(window)
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+        {
+            self.focus_anchor(window, cx);
+        }
         self.mount.jump.set_popup(popup);
         let jump_draft = self.mount.jump.begin(scope, window);
         let jump_publisher = jump_draft.clone().map(|draft| {

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `b1892e9b3`. G14/P1.12 Reference and Examples Jump passed 45/45 focused tests. Paired Windows verified filter, category, Append, Undo and Load. The corrected category popup matched six visible stock hints and retained selection through Dock and Pop Out. Next History Jump, then Presets. [Evidence](VALIDATION_LOG.md#g14-p112-regex-reference-and-examples-jump)
+Branch `feat/gpui-ui-parity` after `804e4f693`. G14/P1.12 Regex History Jump passed 55/55 final focused tests. Corrected GPUI Windows replay verified pointer and Jump entry under accessibility, exact History Load, Retry, Reload and rehosting. Inactive refresh remains unverified. Next Presets Jump including confirmation. [Evidence](VALIDATION_LOG.md#g14-p112-regex-history-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -319,7 +319,7 @@ impl RegexWorkspace {
                 }
                 regex_inspectors::render(self, jump_draft, cx)
             }
-            Section::History => regex_history::render(self, cx),
+            Section::History => regex_history::render(self, jump_draft, cx),
             Section::Presets => regex_presets::render(self, cx),
             Section::Substitution => regex_substitution::render(self, cx),
             Section::Clipboard => regex_clipboard::render(self, cx),

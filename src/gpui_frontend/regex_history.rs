@@ -1,6 +1,8 @@
 //! Serialized accepted Regex history writes, owned independently of a mount.
 use super::*;
-use super::regex_tester::Section;
+use super::regex_tester::{RegexWorkspace, Section};
+use super::regex_jump::Control;
+use std::{cell::RefCell, rc::Rc};
 use multi_launcher::regex_tester::{AcceptedHistory, EvaluationResult, HistoryEntry, HistoryStore, RegexSession};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -212,31 +214,82 @@ impl super::regex_tester::RegexWorkspace {
     }
 }
 
-pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Context<super::regex_tester::RegexWorkspace>) -> AnyElement {
-    let enabled = view.open && !view.rehosting && !view.admission.is_fenced();
-    let busy = view.history.busy();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JumpScope {
+    pub generation: u64,
+    pub count: usize,
+    pub reload: bool,
+    pub retry: bool,
+}
+impl JumpScope {
+    pub fn retires(self, control: Control) -> bool {
+        matches!(control, Control::HistoryLoad(generation, _) if generation != self.generation)
+    }
+    pub fn new(view: &RegexWorkspace) -> Self {
+        Self::from_snapshot(&view.history.snapshot, view.history.path.is_some(),
+            view.history.busy(), retryable(&view.session))
+    }
+    fn from_snapshot(snapshot: &Snapshot, path: bool, busy: bool, accepted: bool) -> Self {
+        Self {
+            generation: snapshot.generation,
+            count: if snapshot.initialized { snapshot.entries.len() } else { 0 },
+            reload: path && !busy,
+            retry: path && !busy && snapshot.initialized && snapshot.writable && accepted,
+        }
+    }
+}
+
+fn current_host(view: &RegexWorkspace, receipt: &utility_mount::MountReceipt,
+    window: &mut Window, cx: &mut App) -> bool {
+    receipt.is_current() && receipt.matches(&view.mount.receipt)
+        && view.showing(Section::History) && view.open && !view.rehosting
+        && !view.admission.is_fenced() && !view.presets.has_confirmation()
+        && view.mount.window.window_id() == window.window_handle().window_id()
+        && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+}
+
+fn row_id(generation: u64, index: usize, part: &str) -> SharedString {
+    format!("regex-history-{part}-{generation}-{index}").into()
+}
+
+fn preview(pattern: &str) -> &str {
+    let mut end = pattern.len().min(160);
+    while !pattern.is_char_boundary(end) { end -= 1; }
+    &pattern[..end]
+}
+
+#[inline(never)]
+pub(super) fn render(view: &mut RegexWorkspace, draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    cx: &mut Context<RegexWorkspace>) -> AnyElement {
+    let enabled = view.open && !view.rehosting && !view.admission.is_fenced()
+        && !view.presets.has_confirmation() && view.mount.receipt.is_current();
+    let scope = JumpScope::new(view);
     let receipt = view.mount.receipt.clone();
     let reload = receipt.clone();
     let retry = receipt.clone();
-    let can_retry = enabled && !busy && view.history.snapshot.initialized
-        && view.history.snapshot.writable && retryable(&view.session);
-    let mut panel = div().id("regex-history").flex().flex_col().gap_2();
-    panel = panel.child(div().flex().flex_wrap().gap_2()
-        .child(Button::new("regex-history-reload").label("Reload history")
-            .disabled(!enabled || busy || view.history.path.is_none())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if reload.is_current() && view.showing(Section::History) && view.open && !view.rehosting && !view.admission.is_fenced() && !view.history.busy() {
-                    view.inspect_history(true, cx);
-                }
-            })))
-        .child(Button::new("regex-history-retry").label("Retry record")
-            .disabled(!can_retry)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if retry.is_current() && view.showing(Section::History) && view.open && !view.rehosting && !view.admission.is_fenced() {
-                    view.retry_history(cx);
-                }
-            }))));
-    if busy {
+    let jump = &view.mount.jump;
+    let padded = |button: Button, app: &App| button.when(jump.core.controller.enabled(), |button| {
+        button.pr(px(super::jump_mode::jump_badge_width(2, appearance::current(app).metrics) + 4.))
+    });
+    let reload_button = padded(Button::new("regex-history-reload"), cx)
+        .label("Reload history").disabled(!enabled || !scope.reload)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if current_host(view, &reload, window, cx) && JumpScope::new(view).reload {
+                view.inspect_history(true, cx);
+            }
+        }));
+    let retry_button = padded(Button::new("regex-history-retry"), cx)
+        .label("Retry record").disabled(!enabled || !scope.retry)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if current_host(view, &retry, window, cx) && JumpScope::new(view).retry {
+                view.retry_history(cx);
+            }
+        }));
+    let mut panel = div().id("regex-history").flex().flex_col().gap_2()
+        .child(div().flex().flex_wrap().gap_2()
+            .child(jump.button(reload_button, Control::HistoryReload, draft.clone(), cx))
+            .child(jump.button(retry_button, Control::HistoryRetry, draft.clone(), cx)));
+    if view.history.busy() {
         panel = panel.child(Label::new("Loading or saving history…").id("regex-history-pending"));
     }
     if view.history.snapshot.initialized && !view.history.snapshot.writable {
@@ -248,17 +301,25 @@ pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Co
     let generation = view.history.snapshot.generation;
     let mut rows = div().id("regex-history-rows").flex().flex_col().gap_2();
     for (index, entry) in view.history.snapshot.entries.iter().enumerate() {
-        let mut end = entry.pattern.len().min(160);
-        while !entry.pattern.is_char_boundary(end) { end -= 1; }
-        let label = format!("Recent #{} · flags {} · {}", index + 1, entry.flags.suffix(), &entry.pattern[..end]);
+        let text = preview(&entry.pattern);
+        let id = |part| row_id(generation, index, part);
+        let mut row = div().id(id("row")).flex().flex_col().items_start().gap_1().min_w(px(0.))
+            .border_b_1().pb_1().border_color(appearance::to_hsla(appearance::current(cx).palette.control_border))
+            .child(Label::new(format!("Recent #{} · flags {}", index + 1, entry.flags.suffix()))
+                .id(id("header")).font_weight(gpui_kit::FontWeight::BOLD))
+            .child(div().font_family("Consolas").max_w_full()
+                .child(Label::new(text.to_string()).id(id("pattern"))));
+        if text.len() < entry.pattern.len() {
+            row = row.child(Label::new("Pattern preview; Load restores the complete expression.")
+                .id(id("truncated")));
+        }
         let entry = entry.clone();
-        let expected = entry.clone();
         let current = receipt.clone();
-        rows = rows.child(Button::new(SharedString::from(format!("regex-history-load-{generation}-{index}")))
-            .label(label).disabled(!enabled)
+        let load = padded(Button::new(id("load")), cx)
+            .label("Load expression").disabled(!enabled)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if !current.is_current() || !view.showing(Section::History) || !view.open || view.rehosting || view.admission.is_fenced()
-                    || !row_current(&view.history.snapshot, generation, index, &expected) { return; }
+                if !current_host(view, &current, window, cx)
+                    || !row_current(&view.history.snapshot, generation, index, &entry) { return; }
                 let pattern_changed = view.session.draft.pattern != entry.pattern;
                 if pattern_changed { view.clipboard_epochs.pattern.fetch_add(1, Ordering::AcqRel); }
                 view.clipboard_epochs.main_changed(true);
@@ -270,7 +331,8 @@ pub(super) fn render(view: &mut super::regex_tester::RegexWorkspace, cx: &mut Co
                 view.finish_prepared_change(cx);
                 let displayed = super::regex_tester::editable_pattern(&entry.pattern, view.session.policy().pattern_bytes);
                 view.mount.pattern.update(cx, |input, cx| input.set_value(displayed, window, cx));
-            })));
+            }));
+        rows = rows.child(row.child(jump.button(load, Control::HistoryLoad(generation, index), draft.clone(), cx)));
     }
     panel.child(rows).into_any_element()
 }
@@ -369,6 +431,50 @@ mod tests {
         assert!(writable && error.is_none());
         assert!(refreshed);
     }
+    #[test]
+    fn history_repeated_flags_and_identical_truncated_previews_have_distinct_node_ids() {
+        let prefix = "a".repeat(159);
+        let mut ids = std::collections::HashSet::new();
+        for generation in [3, 4] {
+            for (index, suffix) in ["éx", "éy", "éx"].into_iter().enumerate() {
+                let entry = HistoryEntry { pattern: format!("{prefix}{suffix}"), flags: Default::default() };
+                assert_eq!(super::preview(&entry.pattern), prefix.as_str());
+                for part in ["row", "header", "pattern", "truncated", "load"] {
+                    assert!(ids.insert(super::row_id(generation, index, part).to_string()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_actions_distinguish_readable_rows_from_write_and_reload_authority() {
+        let mut snapshot = Snapshot::default();
+        let entry = HistoryEntry { pattern: "é".into(), flags: Default::default() };
+        snapshot.publish(vec![entry.clone()], true, false);
+        let scope = |snapshot: &Snapshot, path, busy, accepted|
+            super::JumpScope::from_snapshot(snapshot, path, busy, accepted);
+        let ready = scope(&snapshot, true, false, true);
+        assert!(ready.reload && ready.retry);
+        for disabled in [scope(&snapshot, false, false, true), scope(&snapshot, true, true, true)] {
+            assert!(!disabled.reload && !disabled.retry);
+            assert_eq!(disabled.count, 1);
+        }
+        assert!(!scope(&snapshot, true, false, false).retry);
+        snapshot.publish(vec![entry.clone()], false, false);
+        let failed = scope(&snapshot, true, false, true);
+        assert!(failed.reload && !failed.retry);
+        assert_eq!(failed.generation, ready.generation);
+        snapshot.publish(vec![entry], true, true);
+        let reloaded = scope(&snapshot, true, false, true);
+        assert_ne!(reloaded.generation, ready.generation);
+        let focused = super::Control::HistoryLoad(ready.generation, 0);
+        assert!(!failed.retires(focused));
+        assert!(reloaded.retires(focused));
+        assert!(!reloaded.retires(super::Control::HistoryLoad(reloaded.generation, 0)));
+        assert!(!reloaded.retires(super::Control::HistoryReload));
+        assert!(!reloaded.retires(super::Control::HistoryRetry));
+    }
+
     #[test]
     fn history_rows_require_exact_published_generation_and_value() {
         let entry = HistoryEntry { pattern: "first".into(), flags: Default::default() };

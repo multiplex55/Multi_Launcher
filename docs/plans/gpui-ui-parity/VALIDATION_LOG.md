@@ -7742,3 +7742,19 @@ The configured Jump leader now has tested no-frame handling. A changed target po
 At 210 px, the corrected popup matched stock hint capacity. The same focused filter passed 45/45 with 2891 skipped in run `ea6b1249-7ec1-4c60-ba54-d8bd00ac1bc4`, build 1m 06s and tests 2.869s. The stable rebuild took 1m 05s, SHA-256 `EF66CF7B318BC8513B0661CA68587620C995BCE1050B3E785AB4107D38A203DF`. GPUI PID 35284 used `target/gpui-regex-category-b1892e9b3/gpui`.
 
 The popup showed only A–F, All through Alternation. After scrolling, fresh Jump showed A–F, Quantifiers through Common Patterns, and excluded clipped Anchors. F then Return selected Common Patterns. Dock retained it. Attached B then Return committed Groups. Pop Out retained Groups and A then Return restored All. All owned windows closed without development logs. History Jump and Presets remain open.
+
+## G14 P1.12 Regex History Jump
+
+Based on `804e4f693`. The preceding isolated Regex filter added `test(regex_history)`. Run `8c53bcb0-01eb-4df0-aaf0-2503e1ce04aa` passed 54/54 with 2884 skipped, build 4m 23s and tests 3.408s. Review found a stale generation focus issue. The correction binds the active mount anchor. The inactive refresh race remains unverified. Rerun `5c29e00c-d17b-439b-a515-44c3006c3643` passed 54/54 with 2884 skipped, build 2m 21s and tests 3.342s. Stable build 3m 48s, SHA-256 `64F25A53A7DF5C24F14990BA2570586C1EF0E6BB92B67753048FDE7646CBA580`.
+
+Paired sanitized profiles under `target/gpui-regex-history-804e4f693/{egui,gpui}` used 962 × 712 and two identical disposable History entries, `[ \t]+` then `\d`. Initial History SHA-256 `015C91C0BB232167709465EF73687998CCA9737EC87DC6AA2FEE02A6A4800E31`. Stock PID 59048 on the preceding `EF66CF7B` build began with blank Pattern and Test Text `item 42`. K targeted Reload and L/M targeted Load. No Retry hint appeared. M focused the item and Return loaded `\d`, showed two matches and moved it first. A later Jump showed L Retry and K Reload. Stock History then had SHA-256 `FBEB6ADC421D57571932B336154E4BB3783AC976A489840DF381FF5FBF53019E`.
+
+GPUI PID 43844 entered History through Jump and PID 50192 entered through a pointer selection. Both crashed with a duplicate accessibility node during Label prepaint at GPUI `window/a11y.rs:415`. The GPUI history file remained unchanged and the diagnostic log was removed. The correction assigns explicit accessibility IDs.
+
+### Corrected History Jump and accessibility replay
+
+The same filter passed 55/55 with 2884 skipped in run `b07a77b9-29e4-4957-a720-d05d82ad4277`, build 2m 44s and tests 3.483s. The stable build took 2m 34s, SHA-256 `0D22512C470CBDB50B23FAC081BB5EFB6F4382C441BEB4E02C36C1873A26F5F9`.
+
+GPUI PID 59052 under `target/gpui-regex-hrows-804e4f693/gpui` used the same two-entry seed as stock. In the scrolled Information popup, History had B rather than stock C. Blank Pattern showed the same K/L/M hints and footer. M focused Load without committing. Return loaded `\d`, moved it to the first History position and retained `item 42` with two matches. L Retry and K Reload left the same exact History SHA-256 as stock, `FBEB6ADC421D57571932B336154E4BB3783AC976A489840DF381FF5FBF53019E`. After Dock, N then Return loaded `[ \t]+` without changing Test Text. After Pop Out, N then Return restored `\d`. The final History hash still matched stock.
+
+GPUI PID 50896 under `target/gpui-regex-hrepeat-804e4f693/gpui` opened History by pointer. The two rows shared the same truncated 159-character a prefix but ended in é1 and é2 respectively. When clipped, the second Load had no hint. Scrolling exposed it. L then Return restored the full é2 pattern, confirmed through UI Automation and the exact first entry in the History file. All owned windows closed without logs. The inactive refresh race was not exercised.

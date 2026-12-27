@@ -91,3 +91,7 @@ Paired Windows replay verified focus-only constructor hints, explicit activation
 ## Reference and Examples Jump
 
 Paired Windows replay verified filter and category targeting. Hints focused Append and Load, and a fresh Return committed them. Filtering out all matching examples removed Load. GPUI Copy was focused without writing to the clipboard. Corrected popup height matched the six visible stock hints and excluded clipped rows after scrolling. Dock and Pop Out retained the category. Full acceptance remains open. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-reference-and-examples-jump)
+
+## History Jump
+
+Stock Windows replay verified focus-only Load hints, fresh Return loading the exact history item, and Retry appearing once the pattern matched. GPUI History entry exposed a duplicate accessibility node crash through both Jump and pointer. The corrected candidate opened History through both routes, matched stock History bytes after Load, Retry and Reload, and retained Test Text across rehosting. A clipped duplicate-looking row gained a hint only when scrolled into view, and the exact full pattern loaded. Inactive refresh remains unverified. [Evidence](../VALIDATION_LOG.md#g14-p112-regex-history-jump)
