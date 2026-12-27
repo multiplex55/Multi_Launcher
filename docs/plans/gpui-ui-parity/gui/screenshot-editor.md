@@ -25,3 +25,7 @@ GPUI explicit Save now uses the configured path or cancellable PNG picker and pu
 GPUI explicit Copy now hands the exact accepted RGBA pixels to the image clipboard writer. The optional PNG starts after successful Copy and uses the same snapshot. Fake-sink evidence covers output bytes and effect ordering. Native clipboard and optional picker verification remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-explicit-copy)
 
 All stock Window, Desktop, and Region destinations consult the current Screenshot Settings at delivery. With the editor enabled, both destination labels open the retained editor and wait for its explicit output actions. With it disabled, both frontends use the same raw delivery path. Clipboard copies first, then saves a PNG when the extra-file option is enabled. The regular route saves and opens its PNG regardless of the clipboard extra-file option. Both use the effective Screenshot directory and stock timestamped filename.
+
+## Active-window Screenshot replay
+
+Stock opened Editor from the disposable active-window capture and verified Pen, Undo, Redo and explicit PNG Save. GPUI refused the covered window without writing output or history. Positive GPUI replay requires an unobstructed display. [Evidence](../VALIDATION_LOG.md#g18-p113-active-window-screenshot-obstruction)
