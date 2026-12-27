@@ -326,6 +326,7 @@ pub(super) struct Manager {
     step_selection_epoch: Arc<()>,
     step_reveal: Option<step_fields::RowReveal>,
     step_table_epoch: Arc<()>,
+    step_drag: Option<step_fields::reorder::Session>,
     step_table_focus: FocusHandle,
     marker_menu: step_fields::marker_menu::State,
     subscriptions: Vec<Subscription>,
@@ -449,6 +450,7 @@ impl Manager {
             step_selection_epoch: Arc::new(()),
             step_reveal: None,
             step_table_epoch: Arc::new(()),
+            step_drag: None,
             step_table_focus: cx.focus_handle(),
             marker_menu: Default::default(),
             subscriptions: Vec::new(),
@@ -1904,6 +1906,7 @@ impl Manager {
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.cancel_step_drag(window, cx) { return true; }
         if self.cancel_recorder_shortcut(window, cx) {
             return true;
         }
@@ -2429,6 +2432,7 @@ impl Manager {
                 .flex_shrink_0(),
             );
         let mut rows = div().flex().flex_col().flex_shrink_0().w_full().gap(px(1.));
+        let mut boundaries = Vec::new();
         for projection in self.step_folds.project(item.id, &item.steps, flat) {
             use multi_launcher::mkmacro::runtime::StepState;
             let step = &item.steps[projection.source_index];
@@ -2540,6 +2544,9 @@ impl Manager {
                 format!("{} — ", step.metadata.label)
             };
             let text = format!("{annotations}{label}{text}");
+            let after = projection.block.as_ref().filter(|block| block.collapsed)
+                .map_or(step.id, |block| block.block.closer_id);
+            boundaries.push((step.id, after));
             let row = self.step_row(
                 item.id,
                 step,
@@ -2580,6 +2587,16 @@ impl Manager {
                     ),
             );
         }
+        let body = div()
+            .id("mkmacro-step-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(33.))
+            .min_w(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.step_body_scroll);
+        let body = self.step_drop_body(body, rows, boundaries, cx);
         area
             .child(
                 div()
@@ -2595,17 +2612,7 @@ impl Manager {
             .children(inline_diagnostics.macro_notices(cx))
             .child(
                 table.child(
-                    div()
-                        .id("mkmacro-step-body")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(33.))
-                        .min_w(px(0.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.step_body_scroll)
-                        .child(rows)
-                        .vertical_scrollbar(&self.step_body_scroll),
+                    body.vertical_scrollbar(&self.step_body_scroll),
                 ),
             )
             .into_any_element()
@@ -3046,7 +3053,7 @@ impl Manager {
             .min_h(px(0.))
             .gap_3()
             .child(list)
-            .child(div().flex().flex_col().flex_1().min_w(px(409.)).min_h(px(0.)).child(properties))
+            .child(div().flex().flex_col().flex_1().min_w(px(424.)).min_h(px(0.)).child(properties))
             .children((!self.draft.macros.is_empty()).then(|| self.outline_rail(cx)))
             .into_any_element()
     }

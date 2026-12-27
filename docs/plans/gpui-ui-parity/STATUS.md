@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `126c9a4fd`. P1.04 Directory root validation passed 71/71 focused tests. Windows verified valid and invalid indicators, Search availability, external path revalidation and Dock retention. Next G19/P1.08 MkMacro step table pointer reorder using the shared stock move operation and an inert Delay fixture. [Evidence](VALIDATION_LOG.md#p104-file-search-directory-root-validation)
+Branch `feat/gpui-ui-parity` after `4da5429a9`. G19/P1.08 MkMacro pointer reorder passed 31/31 focused tests. GPUI Windows verified individual, folded-block and selected-block moves, outside cancellation, rehost retention and explicit Save. Saved bytes matched stock keyboard reorder. Stock pointer commit and full visual acceptance remain open. Next improve compact step table alignment and readable details. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-step-reorder-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned File Search replay windows closed and no development logs remained. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned MkMacro replay windows closed and no development logs remained. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

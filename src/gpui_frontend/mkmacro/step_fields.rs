@@ -10,6 +10,7 @@ use multi_launcher::mkmacro::{MkBlockKind, MkInvocationSubset, StructuralBlock, 
 use std::collections::BTreeSet;
 
 pub(super) mod marker_menu;
+pub(super) mod reorder;
 
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
 pub(super) const STEP_EDIT_GAP: f32 = 8.;
@@ -49,12 +50,12 @@ impl StepColumn {
 
     pub(super) fn size_cell<T: Styled>(self, cell: T) -> T {
         match self {
-            // The eight column minima, their gaps and Edit use 409px.
+            // The number column includes the drag grip.
             Self::Breakpoint => cell.w(px(26.)).flex_shrink_0(),
             Self::Action => cell.w(px(94.)).min_w(px(40.)),
             Self::Detail => cell.flex_1().min_w(px(32.)).max_w(px(190.)),
             Self::Status => cell.w(px(74.)).min_w(px(41.)),
-            Self::Number => cell.w(px(24.)).flex_shrink_0(),
+            Self::Number => cell.w(px(39.)).flex_shrink_0(),
             Self::Enabled => cell.w(px(55.)).flex_shrink_0(),
             Self::Repeat => cell.w(px(50.)).flex_shrink_0(),
             Self::Delay => cell.w(px(57.)).flex_shrink_0(),
@@ -1275,14 +1276,8 @@ pub(super) fn finish_step_clipboard_edit(
         } else {
             CellSelection::Disabled
         };
-        let number = Self::step_cell(
-            "step-index",
-            StepColumn::Number,
-            (projection.source_index + 1).to_string(),
-            &receipt,
-            selection,
-            cx,
-        );
+        let number = self.step_drag_handle(&receipt, projection.source_index + 1, selection,
+            !locked && !self.preserves_numeric_text(cx), cx);
         let striped = projection.visible_index % 2 == 0;
         let action = if flat && diagnostic.is_none() {
             Self::step_cell(
@@ -1378,6 +1373,7 @@ pub(super) fn finish_step_clipboard_edit(
             }
         }
         let mut row = row.child(status);
+        row = self.step_drop_indicator(row, step.id, cx);
         if let Some(reveal) = &self.step_reveal
             && reveal.row.key == key
             && reveal

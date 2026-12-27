@@ -7566,3 +7566,23 @@ The same isolated filter passed 71/71 with 2823 skipped and exit 0 in run `61e04
 GPUI PID 58500 repeated the native Pop Out nested search, narrowing from three results to two. A valid root showed green text and enabled Search. End then x showed red invalid text and disabled Search. Backspace restored validity. The relative regular-file path was invalid.
 
 After external creation of `Search Corpus\LiveCheck`, Enter revalidated the entered root and completed with zero results. After an external rename to RetiredLiveCheck, clicking Search revalidated it as invalid, disabled Search and showed the valid-root guidance. The relative Child path was valid. Enter and Dock retained its two hits, with “Search directory valid” in UI Automation. Remove left an editable blank invalid root with Search disabled. Stock leaves no blank row. GPUI clears stale hits on edits. Stock retains them with changed-filter feedback until the root is restored. Stock uses a colored dot, while GPUI uses colored status text. All owned windows closed and no development logs remained. Full visual and formal acceptance remain open.
+
+## G19 P1.08 MkMacro step reorder stock baseline
+
+After `4da5429a9`, stable launcher SHA-256 `5D5BF48DC8753542C6D74F6229A2CB47BC3122D1172DC9FB5412607066570659`. Disposable profiles under `target/gpui-macro-drag-126c9a4fd/{egui,gpui}` enabled only MkMacro, used empty actions and unset Paste Sequence Next and Cancel. No macro ran or recorded.
+
+Stock PID 20776 opened `mkmacro` → Reorder Delays → Pop Out. The four inert Delay steps were 111, 222, 333 and 444 ms with IDs 2, 3, 4 and 5. Clicking the first grip selected that step. An outside drag and attempted drags to the end left the order unchanged in native and attached views. Modifier-click was unavailable. Stock pointer commit remains unverified.
+
+In the native view, Down three times moved the selected first step to last. The stored file retained SHA-256 `F1C79737727C0804C2BF1A4C4A11B755F0DB731561D9685A180B962DE82BAC86` until Save. Saving produced IDs 3, 4, 5, 2 and SHA-256 `8DE54C07B4CA4A7A766258FF0AE0957DEF603795A3461AD7EBF6F00DA4883AE6`.
+
+In matched profiles under `target/gpui-macro-block-4da5429a9/{egui,gpui}`, stock PID 53924 opened Reorder Block natively. Clicking the grip selected Repeat Start. Attempted drag left the order unchanged. Down moved the whole Repeat Start, Delay 222 and Repeat End block past Delay 444 and selected all three block rows. The store retained SHA-256 `125D3A733B771470234FE18CF95778C9F1E173C4EFC3A6A4E09A4364CF610373` until Save. Saving produced IDs 5, 2, 3, 4 and SHA-256 `6CC02C7E4F564A6124F83FD891C3866F172E8EE91C2E36ABC51238D36EDABBEF`. Owned windows closed. Log sweep remains pending.
+
+### GPUI pointer reorder candidate
+
+Review corrections put blank-space drops after the last projected closer, provide feedback for invalid drags and clear abandoned gesture state. With isolated TEMP and TMP, `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(mkmacro::step_fields) | test(mkmacro::step_folding) | test(mkmacro::step_clipboard)'` passed 31/31, including four drag tests, with 2867 skipped in run `ee076a7e-5322-43d6-94a1-8e4bd17d513e`. Build 4m 21s, tests 2.019s. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 4m 03s with 29 warnings. Stable SHA-256 `9A2F9E708E79D71B48A99ECFE86FBC1088891FCB28898E278E71AF87D9308812`.
+
+GPUI PID 42092 dropped outside the step table in the native popup and showed Drop cancelled with unchanged order. Dragging the first grip after the fourth row moved the selected first step to last. The store remained unchanged. Dock retained the unsaved order and selection. Save wrote IDs 3, 4, 5, 2 and byte-identical content to the stock keyboard reorder. An inverse attached drag followed by close and Discard kept those saved bytes.
+
+GPUI PID 57060 moved the Repeat body alone out and back. Dropping the opener on its own body was rejected with feedback identifying the selected fragment. Dragging a folded opener to blank space below the last row moved the whole block and retained its fold. Expanding showed all three block rows selected. Dragging the middle selected row to first and then after the fourth row moved the three together. The store remained unchanged before Save. Save wrote IDs 5, 2, 3, 4 and byte-identical content to stock. UI Automation identified the grips by name. Both owned windows closed and no development logs remained.
+
+Stock pointer commits, modifier-click, live invalid hover and drag Escape remain unverified. At 922 × 652, GPUI clipped the Delay detail that stock showed in full. Full visual and formal acceptance remain open.

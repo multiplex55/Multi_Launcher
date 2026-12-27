@@ -16,3 +16,7 @@ GPUI named Search uses the Manager's canonical watched store. Paired Windows ver
 ## Membership lifecycle
 
 Checked membership reserves the macro-only poller and retains the runtime pair. Ordinary macro routes wait during pending membership changes. No real native hotkey or recording was exercised. Native, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#mkmacro-membership-and-gesture-omni-note-and-calendar)
+
+## Step table pointer reorder
+
+GPUI Windows replay verified individual, folded-block and selected-block moves with selection and fold retention. Outside drop canceled, dropping into the selected fragment was rejected, and Dock kept the unsaved order. Save produced byte-identical disposable files to stock keyboard reorder. Stock pointer commit, modifier-click, live invalid hover, drag Escape and compact detail readability remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-step-reorder-stock-baseline)
