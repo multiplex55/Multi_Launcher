@@ -10,7 +10,7 @@ type Inputs = [Entity<InputState>; INPUT_COUNT];
 pub(super) enum ToolFocus {
     Panel,
     Input(usize),
-    RowEnabled,
+    RowEnabled(CatalogRow),
     Title,
     Collapse,
     Close,
@@ -224,8 +224,10 @@ impl GestureEditor {
                 return Some(ToolFocus::Input(index));
             }
         }
+        if let Some(row) = self.focused_row(window) {
+            return Some(ToolFocus::RowEnabled(row));
+        }
         [
-            (&self.row_enabled_focus, ToolFocus::RowEnabled),
             (&self.title_focus, ToolFocus::Title),
             (&self.collapse_focus, ToolFocus::Collapse),
             (&self.close_focus, ToolFocus::Close),
@@ -274,8 +276,10 @@ impl GestureEditor {
             ToolFocus::Input(index) if expanded && self.input_is_shown(index) => {
                 self.inputs()[index].focus_handle(cx)
             }
-            ToolFocus::RowEnabled if expanded && self.input_is_shown(1) => {
-                self.row_enabled_focus.clone()
+            ToolFocus::RowEnabled(row) if expanded && self.row_focus_revision == Some(row.revision)
+                && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.revision == row.revision
+                    && self.owner.editor_snapshot_is_current(snapshot)) => {
+                self.row_enabled_focus.get(row.index).cloned().unwrap_or_else(|| self.focus.clone())
             }
             ToolFocus::Title if !self.host_popout => self.title_focus.clone(),
             ToolFocus::Collapse if !self.host_popout => self.collapse_focus.clone(),
@@ -770,7 +774,8 @@ impl GestureEditor {
         self.close_focus = cx.focus_handle();
         self.collapse_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
-        self.row_enabled_focus = cx.focus_handle();
+        self.row_enabled_focus.clear();
+        self.sync_row_focus(cx);
     }
 
     pub(in crate::gpui_frontend) fn is_mounted_in(&self, window: WindowId, popout: bool) -> bool {
@@ -908,10 +913,9 @@ impl GestureEditor {
             child.update(cx, |child, cx| child.discard_host(cx));
         }
         if self.renaming {
-            self.rename_draft = self
-                .selected
-                .zip(self.selected_basis.clone())
-                .map(|(index, basis)| (index, basis, self.name.read(cx).value().to_string()));
+            if let Some((_, _, label)) = &mut self.rename_draft {
+                *label = self.name.read(cx).value().to_string();
+            }
             self.renaming = false;
         }
         self.lost_host = Some(self.receipt_for(native, 0));

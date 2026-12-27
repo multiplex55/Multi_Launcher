@@ -7,7 +7,7 @@ mod recorder;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::RadioGroup;
-use multi_launcher::mouse_gestures::db::BindingKind;
+use multi_launcher::mouse_gestures::db::{BindingKind, GestureEntry};
 use multi_launcher::mouse_gestures::engine::DirMode;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
@@ -248,6 +248,69 @@ pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&Ha
             .iter().any(|(name, row)| name == "mouse_gestures" && row == action)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CatalogRow {
+    revision: u64,
+    index: usize,
+}
+
+impl CatalogRow {
+    fn matches(self, revision: u64, rows: &[GestureEntry], expected: &GestureEntry) -> bool {
+        self.revision == revision && rows.get(self.index) == Some(expected)
+    }
+
+    fn toggle(self, revision: u64, rows: &[GestureEntry], expected: &GestureEntry,
+        focused: Option<Self>, enabled: bool) -> Option<GestureEdit> {
+        if !self.matches(revision, rows, expected) || focused != Some(self) || expected.enabled == enabled
+        {
+            return None;
+        }
+        Some(GestureEdit::Enabled { index: self.index, expected: expected.clone(), enabled })
+    }
+}
+
+fn catalog_order(rows: &[GestureEntry]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&index| rows[index].label.to_lowercase());
+    order
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadSelection {
+    Retain(usize),
+    Project(usize),
+    Clear,
+}
+
+fn reload_selection(selected: Option<usize>, basis: Option<&GestureEntry>, rows: &[GestureEntry]) -> ReloadSelection {
+    if let Some((index, expected)) = selected.zip(basis) {
+        if rows.get(index) == Some(expected) {
+            return ReloadSelection::Retain(index);
+        }
+        if let Some(moved) = rows.iter().position(|row| row == expected) {
+            return ReloadSelection::Retain(moved);
+        }
+    }
+    catalog_order(rows).first().copied().map_or(ReloadSelection::Clear, ReloadSelection::Project)
+}
+
+fn selection_after_delete(selected: Option<usize>, removed: usize, survivors: &[GestureEntry]) -> Option<usize> {
+    match selected {
+        Some(index) if index < removed => Some(index),
+        Some(index) if index > removed => Some(index - 1),
+        _ => catalog_order(survivors).first().copied(),
+    }
+}
+
+fn selection_to_refresh(selected: Option<usize>, edited_index: Option<usize>) -> Option<usize> {
+    selected.filter(|index| edited_index.is_none_or(|target| target == *index))
+}
+
+fn rename_allowed(dirty: bool, retained: Option<&(CatalogRow, GestureEntry, String)>,
+    key: CatalogRow, expected: &GestureEntry) -> bool {
+    !dirty || retained.is_some_and(|(row, entry, _)| *row == key && entry == expected)
+}
+
 pub(super) struct GestureEditor {
     pub open: bool,
     pub(super) root: WeakEntity<RootWindow>,
@@ -276,7 +339,8 @@ pub(super) struct GestureEditor {
     initial_size: PreferredWindowSize,
     initial_size_applied: bool,
     return_focus: Option<FocusReturn>,
-    row_enabled_focus: FocusHandle,
+    row_enabled_focus: Vec<FocusHandle>,
+    row_focus_revision: Option<u64>,
     name: Entity<InputState>,
     tokens: Entity<InputState>,
     binding: Entity<InputState>,
@@ -298,7 +362,8 @@ pub(super) struct GestureEditor {
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
     renaming: bool,
-    rename_draft: Option<(usize, multi_launcher::mouse_gestures::db::GestureEntry, String)>,
+    rename_draft: Option<(CatalogRow, GestureEntry, String)>,
+    catalog_dialog: u64,
     settings_baseline_valid: bool,
     pub(super) busy: bool,
     enabled: bool,
@@ -473,7 +538,7 @@ impl GestureEditor {
             title_focus: cx.focus_handle(), collapse_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(), collapsed: false, initial_size,
-            initial_size_applied: false, return_focus: None, row_enabled_focus: cx.focus_handle(),
+            initial_size_applied: false, return_focus: None, row_enabled_focus: Vec::new(), row_focus_revision: None, catalog_dialog: 0,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Gesture name")),
             tokens: cx.new(|cx| InputState::new(window, cx).placeholder(direction_tokens_hint(DirMode::Four))),
             binding: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
@@ -578,6 +643,7 @@ impl GestureEditor {
         }
         if escape && self.renaming {
             self.renaming = false;
+            self.rename_draft = None;
             cx.notify();
             return Some(CloseAttempt::Refused);
         }
@@ -634,13 +700,29 @@ impl GestureEditor {
             })
     }
 
-    fn row_enable_authority(&self, root: &RootWindow, focus: Option<&FocusHandle>, window: &Window, cx: &App) -> bool {
-        if self.host_popout {
-            focus.is_some_and(|focus| focus == &self.row_enabled_focus)
-                && self.current(window, cx)
-        } else {
-            root.external_owner_is_current(focus, window, cx)
+    fn sync_row_focus(&mut self, cx: &App) {
+        let revision = self.snapshot.as_ref().map(|snapshot| snapshot.revision);
+        if self.row_focus_revision != revision {
+            self.row_enabled_focus.clear();
+            self.row_focus_revision = revision;
         }
+        let count = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.database.gestures.len());
+        self.row_enabled_focus.resize_with(count, || cx.focus_handle());
+    }
+
+    fn focused_row(&self, window: &Window) -> Option<CatalogRow> {
+        let revision = self.row_focus_revision?;
+        let index = self.row_enabled_focus.iter().position(|handle| handle.is_focused(window))?;
+        Some(CatalogRow { revision, index })
+    }
+
+    fn row_enable_authority(&self, index: usize, root: &RootWindow, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+        self.row_enabled_focus.get(index) == Some(focus)
+            && self.snapshot.as_ref().is_some_and(|snapshot| self.row_focus_revision == Some(snapshot.revision)
+                && self.owner.editor_snapshot_is_current(snapshot))
+            && (self.host_popout || !self.collapsed)
+            && self.current(window, cx)
+            && (self.host_popout || root.external_owner_is_current(Some(focus), window, cx))
     }
 
     fn begin_operation(&mut self, native: NativeWindow, visibility_revision: u64) -> GestureOperationReceipt {
@@ -664,8 +746,14 @@ impl GestureEditor {
     }
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.revoke_dashboard_focus();
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned() else { return; };
+        self.revoke_dashboard_focus();
+        self.install_selection(index, row);
+        self.project_pending_row(window, cx);
+        cx.notify();
+    }
+
+    fn install_selection(&mut self, index: usize, row: GestureEntry) {
         self.revoke_token_copy();
         self.recording_preview = None;
         self.selected = Some(index);
@@ -674,8 +762,26 @@ impl GestureEditor {
         self.selected_basis = Some(row);
         self.renaming = false;
         self.pending_projection = Some(RowProjection::Selection);
-        self.project_pending_row(window, cx);
-        cx.notify();
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_basis = None;
+        self.selected_query = None;
+        self.selected_execute = None;
+        self.recording_preview = None;
+        self.pending_projection = None;
+    }
+
+    fn reconcile_reload(&mut self, rows: &[GestureEntry]) {
+        match reload_selection(self.selected, self.selected_basis.as_ref(), rows) {
+            ReloadSelection::Retain(index) => {
+                // An exact surviving entry still owns its selected binding slots.
+                self.selected = Some(index);
+            }
+            ReloadSelection::Project(index) => self.install_selection(index, rows[index].clone()),
+            ReloadSelection::Clear => self.clear_selection(),
+        }
     }
 
     fn project_pending_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,7 +840,7 @@ impl GestureEditor {
         }
     }
 
-    fn dirty(&self, cx: &App) -> bool {
+    fn fields_dirty(&self, cx: &App) -> bool {
         let preferences = self.snapshot.as_ref().is_some_and(|snapshot| self.enabled != snapshot.enabled || self.practice != snapshot.practice_mode);
         let row = self.selected_basis.as_ref().is_some_and(|row| {
             let binding = self.selected_query.and_then(|index| row.bindings.get(index));
@@ -751,7 +857,11 @@ impl GestureEditor {
                         || self.execute_target.read(cx).value().as_str() != executable.map_or("", |item| item.action.as_str())
                         || self.execute_args.read(cx).value().as_str() != executable.and_then(|item| item.args.as_deref()).unwrap_or(""))))
         });
-        preferences || row || self.renaming || self.rename_draft.is_some()
+        preferences || row
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        self.fields_dirty(cx) || self.renaming || self.rename_draft.is_some()
     }
 
     pub(super) fn blocks_root_close(&self, cx: &App) -> bool {
@@ -766,16 +876,24 @@ impl GestureEditor {
         if let Some(lease) = &self.enable_lease { lease.store(false, Ordering::Release); }
     }
 
-    fn present_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
-        let Some((index, expected)) = self.selected.zip(self.selected_basis.clone()) else { return; };
-        let retained_draft = self.rename_draft.as_ref()
-            .filter(|(saved_index, saved_row, _)| *saved_index == index && saved_row == &expected)
-            .map(|(_, _, name)| name);
-        let initial = retained_draft.unwrap_or(&expected.label);
-        if retained_draft.is_none() || self.name.read(cx).value().as_str() != initial {
-            self.name.update(cx, |input, cx| input.set_value(initial, window, cx));
-        }
+    fn catalog_current(&self, key: CatalogRow, expected: &GestureEntry, window: &Window, cx: &App) -> bool {
+        !self.busy && self.binding_child.is_none() && self.pending_projection.is_none()
+            && (self.host_popout || !self.collapsed) && self.current(window, cx)
+            && !window.has_active_prompt()
+            && self.snapshot.as_ref().is_some_and(|snapshot| self.owner.editor_snapshot_is_current(snapshot)
+                && key.matches(snapshot.revision, &snapshot.database.gestures, expected))
+    }
+
+    fn present_rename(&mut self, key: CatalogRow, expected: GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.catalog_current(key, &expected, window, cx) || self.renaming || self.fields_dirty(cx)
+            || !rename_allowed(self.dirty(cx), self.rename_draft.as_ref(), key, &expected)
+            || !self.token_ui_unblocked(window, cx) { return; }
+        let index = key.index;
+        let initial = self.rename_draft.as_ref().map_or(&expected.label, |(_, _, name)| name).clone();
+        self.name.update(cx, |input, cx| input.set_value(&initial, window, cx));
+        self.rename_draft = Some((key, expected.clone(), initial));
+        self.catalog_dialog = self.catalog_dialog.wrapping_add(1);
+        let dialog = self.catalog_dialog;
         self.renaming = true;
         let owner = cx.entity().downgrade();
         let mount = self.mount.clone();
@@ -788,26 +906,31 @@ impl GestureEditor {
                 .description(Input::new(&input).aria_label("Gesture name"))
                 .close_button(true).keyboard(true).confirm()
                 .on_cancel(move |_, _, app| cancel.update(app, |view, cx| {
-                    if !cancel_mount.is_current() || !cancel_mount.matches(&view.mount) || !view.renaming { return false; }
+                    if !cancel_mount.is_current() || !cancel_mount.matches(&view.mount) || !view.renaming || view.catalog_dialog != dialog { return false; }
                     view.renaming = false; view.rename_draft = None; cx.notify(); true
                 }).unwrap_or(false))
                 .on_close(move |_, _, app| { let _ = close.update(app, |view, cx| {
-                    if close_mount.is_current() && close_mount.matches(&view.mount) && view.renaming { view.renaming = false; view.rename_draft = None; cx.notify(); }
+                    if close_mount.is_current() && close_mount.matches(&view.mount) && view.renaming && view.catalog_dialog == dialog { view.renaming = false; view.rename_draft = None; cx.notify(); }
                 }); })
                 .on_ok(move |_, window, app| {
                     let expected = expected.clone();
                     let admitted = save.update(app, |view, cx| {
-                        if !save_mount.is_current() || !save_mount.matches(&view.mount) || !view.renaming || view.busy || !view.current(window, cx) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&expected) { return None; }
+                        if !save_mount.is_current() || !save_mount.matches(&view.mount) || !view.renaming
+                            || view.catalog_dialog != dialog || !window.has_active_dialog(cx)
+                            || view.fields_dirty(cx) || !view.catalog_current(key, &expected, window, cx) { return None; }
                         let label = view.name.read(cx).value().to_string();
                         if label.trim().is_empty() { view.status = Some("Gesture name cannot be empty.".into()); cx.notify(); return None; }
                         view.renaming = false;
-                        view.rename_draft = Some((index, expected.clone(), label.clone()));
+                        view.rename_draft = Some((key, expected.clone(), label.clone()));
                         Some(label)
                     }).ok().flatten();
                     let Some(label) = admitted else { return false; };
                     let owner = save.clone(); let mount = save_mount.clone();
                     window.defer(app, move |window, app| { let _ = owner.update(app, |view, cx| {
-                        if mount.is_current() && mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected) {
+                        if mount.is_current() && mount.matches(&view.mount) && view.catalog_dialog == dialog
+                            && view.catalog_current(key, &expected, window, cx) && !view.fields_dirty(cx)
+                            && !window.has_active_dialog(cx) && !view.renaming
+                            && view.rename_draft.as_ref().is_some_and(|(row, entry, value)| *row == key && *entry == expected && *value == label) {
                             view.run(Some(GestureEdit::Rename { index, expected, label }), window, cx);
                         }
                     }); });
@@ -1054,8 +1177,18 @@ impl GestureEditor {
         self.open_binding(index, row, None, window, cx);
     }
 
-    fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, binding: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+    fn confirm_delete(&mut self, key: CatalogRow, expected: GestureEntry, binding: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let index = key.index;
+        let selected_bindings = (self.selected_query, self.selected_execute);
+        let valid = move |view: &Self, row: &GestureEntry, window: &Window, cx: &App| {
+            !view.dirty(cx) && view.catalog_current(key, row, window, cx)
+                && binding.is_none_or(|slot| row.bindings.get(slot).is_some()
+                    && view.selected == Some(index) && view.selected_basis.as_ref() == Some(row)
+                    && (view.selected_query, view.selected_execute) == selected_bindings)
+        };
+        if !valid(self, &expected, window, cx) || !self.token_ui_unblocked(window, cx) { return; }
+        self.catalog_dialog = self.catalog_dialog.wrapping_add(1);
+        let dialog = self.catalog_dialog;
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1070,14 +1203,17 @@ impl GestureEditor {
                 .description(Label::new(description))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
+                    if !owner.update(app, |view, cx| {
+                        mount.is_current() && mount.matches(&view.mount) && view.catalog_dialog == dialog
+                            && window.has_active_dialog(cx) && valid(view, &expected, window, cx)
+                    }).unwrap_or(false) { return false; }
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let expected = expected.clone();
                     window.defer(app, move |window, app| {
                         let _ = owner.update(app, |view, cx| {
-                            if mount.is_current() && mount.matches(&view.mount)
-                                && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
-                                && !view.dirty(cx)
+                            if mount.is_current() && mount.matches(&view.mount) && view.catalog_dialog == dialog
+                                && !window.has_active_dialog(cx) && valid(view, &expected, window, cx)
                             {
                                 let edit = match binding {
                                     Some(binding) => GestureEdit::DeleteBinding { index, expected, binding },
@@ -1094,6 +1230,11 @@ impl GestureEditor {
 
     fn run(&mut self, edit: Option<GestureEdit>, window: &mut Window, cx: &mut Context<Self>) {
         if self.binding_child.is_some() { return; }
+        if edit.is_none() && self.dirty(cx) {
+            self.status = Some("Save or discard the current draft before reloading gestures.".into());
+            cx.notify();
+            return;
+        }
         self.run_checked(edit, None, window, cx);
     }
 
@@ -1133,7 +1274,10 @@ impl GestureEditor {
         let snapshot = self.snapshot.clone();
         let added = matches!(edit, Some(GestureEdit::Add | GestureEdit::AddNamed { .. }));
         let named_add = matches!(edit, Some(GestureEdit::AddNamed { .. }));
-        let deleted = matches!(edit, Some(GestureEdit::Delete { .. }));
+        let deleted = match &edit {
+            Some(GestureEdit::Delete { index, .. }) => Some(*index),
+            _ => None,
+        };
         let removed_binding = match &edit {
             Some(GestureEdit::DeleteBinding { binding, .. }) => Some(*binding),
             _ => None,
@@ -1142,7 +1286,10 @@ impl GestureEditor {
             Some(GestureEdit::MoveBinding { binding, destination, .. }) => Some((*binding, *destination)),
             _ => None,
         };
-        let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
+        let renamed = match &edit {
+            Some(GestureEdit::Rename { index, .. }) => Some(*index),
+            _ => None,
+        };
         let mode_changed = matches!(edit, Some(GestureEdit::DirectionMode { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
@@ -1156,13 +1303,17 @@ impl GestureEditor {
             target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. } | QueryBindingTarget::CreateAndExecute { .. },
             ..
         }));
-        let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
+        let enabled_index = match &edit {
+            Some(GestureEdit::Enabled { index, .. }) => Some(*index),
+            _ => None,
+        };
+        let row_enabled = enabled_index.is_some();
         let edited = edit.is_some();
         if added && self.dirty(cx) { self.status = Some("Save or discard the current draft before adding a gesture.".into()); cx.notify(); return; }
-        let enabled_lease = if row_enabled {
-            if self.dirty(cx) || !window.is_window_active() { return; }
+        let enabled_lease = if let Some(index) = enabled_index {
+            if self.dirty(cx) || !window.is_window_active() || window.has_active_prompt() { return; }
             let Some(focus) = window.focused(cx) else { return; };
-            if !self.row_enable_authority(root, Some(&focus), window, cx) { return; }
+            if !self.row_enable_authority(index, root, &focus, window, cx) { return; }
             let lease = Arc::new(AtomicBool::new(true));
             let blur = lease.clone();
             self.enable_blur = Some(cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release)));
@@ -1206,6 +1357,9 @@ impl GestureEditor {
                     let mut binding_saved = false;
                     if row_enabled { view.enable_lease = None; view.enable_blur = None; view.enable_active = None; }
                     match outcome {
+                        Ok((Ok(_), _)) if !edited && view.dirty(cx) => {
+                            view.status = Some("The draft changed while reloading. Save or discard it before retrying.".into());
+                        }
                         Ok((Ok(mut snapshot), durable)) if view.owner.editor_snapshot_is_current(&snapshot) => {
                             binding_saved = binding_save.as_ref().is_some_and(|save| {
                                 view.binding_child.as_ref().is_some_and(|child| {
@@ -1221,16 +1375,31 @@ impl GestureEditor {
                                 snapshot.enabled = old.enabled;
                                 snapshot.practice_mode = old.practice_mode;
                             }
-                            if deleted {
-                                view.selected = None;
-                                view.selected_basis = None;
-                                view.selected_query = None;
-                                view.selected_execute = None;
+                            if let Some(removed) = deleted {
+                                let survivors = &snapshot.database.gestures;
+                                let next = selection_after_delete(view.selected, removed, survivors);
+                                if view.selected.is_none() || view.selected == Some(removed) {
+                                    if let Some(index) = next {
+                                        view.install_selection(index, survivors[index].clone());
+                                    } else {
+                                        view.clear_selection();
+                                    }
+                                } else {
+                                    // The surviving row keeps its draft and binding slots.
+                                    view.selected = next;
+                                }
                                 view.status = Some("Gesture deleted.".into());
+                            } else if !edited {
+                                view.reconcile_reload(&snapshot.database.gestures);
                             }
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
+                            if row_enabled {
+                                // A checked enablement changes no row positions. Retain its focus
+                                // across the new revision without replacing another row's draft.
+                                view.row_focus_revision = Some(snapshot.revision);
+                            }
                             view.snapshot = Some(snapshot);
-                            if edited && let Some(index) = selection {
+                            if edited && deleted.is_none() && let Some(index) = selection_to_refresh(selection, enabled_index.or(renamed)) {
                                 let next_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned();
                                 let label_changed = next_basis.as_ref().zip(view.selected_basis.as_ref())
                                     .is_some_and(|(next, previous)| next.label != previous.label);
@@ -1287,7 +1456,7 @@ impl GestureEditor {
                             }
                             if row_enabled { view.status = Some("Gesture enabled setting saved.".into()); }
                             if mode_changed { view.status = Some("Direction mode saved.".into()); }
-                            if renamed { view.renaming = false; view.rename_draft = None; }
+                            if renamed.is_some() { view.renaming = false; view.rename_draft = None; }
                         }
                         Ok((Ok(_), _)) => {
                             view.pending_bind_open = false;
@@ -1323,7 +1492,9 @@ impl GestureEditor {
                     if add_rename && view.root.upgrade().is_some_and(|root| {
                         receipt.host.native_is_foreground(&root.read(cx).root_visibility)
                     }) {
-                        view.present_rename(window, cx);
+                        if let (Some(snapshot), Some(index), Some(expected)) = (&view.snapshot, view.selected, view.selected_basis.clone()) {
+                            view.present_rename(CatalogRow { revision: snapshot.revision, index }, expected, window, cx);
+                        }
                     }
                 });
             }
@@ -1370,7 +1541,17 @@ impl GestureEditor {
                 if saved && let Some(snapshot) = view.snapshot.as_mut() { snapshot.enabled = enabled; snapshot.practice_mode = practice; }
                 if saved { view.pending_apply = Some((apply_enabled, apply_practice)); }
                 view.status = Some(match result {
-                    Ok((message, snapshot)) => { view.pending_apply = None; if let Some(mut snapshot) = snapshot.filter(|snapshot| view.owner.editor_snapshot_is_current(snapshot)) { snapshot.enabled = enabled; snapshot.practice_mode = practice; view.snapshot = Some(snapshot); } message }
+                    Ok((message, snapshot)) => {
+                        view.pending_apply = None;
+                        // Saving preferences cannot install a different catalog over an active draft.
+                        if let Some(mut snapshot) = snapshot.filter(|snapshot| view.owner.editor_snapshot_is_current(snapshot)
+                            && view.snapshot.as_ref().is_some_and(|old| old.database == snapshot.database)) {
+                            snapshot.enabled = enabled;
+                            snapshot.practice_mode = practice;
+                            view.snapshot = Some(snapshot);
+                        }
+                        message
+                    }
                     Err(error) if saved => format!("Settings saved; capture could not be applied: {error}. Retry capture."),
                     Err(error) => format!("Could not save preferences: {error}"),
                 });
@@ -1404,6 +1585,7 @@ impl Render for GestureEditor {
             return panel;
         }
         panel = panel.child(self.recorder_pointer_capture(cx));
+        self.sync_row_focus(cx);
         self.observe_focus(window, cx);
         if !self.busy && self.snapshot.is_some() && window.is_window_active()
             && self.pending_focus_open.as_ref().is_some_and(|request| request.target_popup == self.host_popout)
@@ -1465,14 +1647,14 @@ impl Render for GestureEditor {
             cx,
         );
         let selected = self.selected.zip(self.selected_basis.clone());
-        let mut catalog = self.render_catalog_controls(
+        let catalog = self.render_catalog_controls(
             div().id("gesture-catalog").flex().flex_col().gap_1().max_h(px(240.)).overflow_y_scroll(),
             busy,
+            window,
             cx,
         );
         let mut detail = div().id("gesture-details").flex().flex_col().gap_2();
         if let Some((index, row)) = selected {
-            catalog = self.render_selected_catalog_controls(catalog, index, &row, busy, window, cx);
             detail = self.render_selected_controls(detail, index, row, busy, cx);
         }
         let split = div().flex().flex_wrap().gap_3()
@@ -1590,7 +1772,7 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         panel = panel.child(Button::new("gesture-add").label("Add gesture").disabled(busy || self.snapshot.is_none()).on_click(cx.listener(|view, _, window, cx| view.run(Some(GestureEdit::Add), window, cx))));
-        panel = panel.child(Button::new("gesture-reload").label("Reload gestures").disabled(busy).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))));
+        panel = panel.child(Button::new("gesture-reload").label("Reload gestures").disabled(busy || self.dirty(cx)).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))));
         panel
     }
 
@@ -1599,21 +1781,42 @@ impl GestureEditor {
         &self,
         mut panel: Stateful<Div>,
         busy: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         if let Some(snapshot) = &self.snapshot {
-            for (index, row) in snapshot.database.gestures.iter().enumerate() {
+            let dirty = self.dirty(cx);
+            let current = self.owner.editor_snapshot_is_current(snapshot);
+            let revision = snapshot.revision;
+            for index in catalog_order(&snapshot.database.gestures) {
+                let row = &snapshot.database.gestures[index];
                 let label = multi_launcher::mouse_gestures::db::format_gesture_label(row);
                 let mount = self.mount.clone();
                 let expected = row.clone();
-                panel = panel.child(Button::new(SharedString::from(format!("gesture-row-{index}"))).label(label).selected(self.selected == Some(index)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-                    if !view.busy && mount.is_current() && view.current(window, cx) && view.snapshot.as_ref().is_some_and(|snapshot| view.owner.editor_snapshot_is_current(snapshot) && snapshot.database.gestures.get(index) == Some(&expected)) {
+                let select = Button::new(SharedString::from(format!("gesture-row-{index}")))
+                    .small().flex_1().min_w(px(0.)).accessibility_label(label.clone())
+                    .label(label).selected(self.selected == Some(index))
+                    .disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.busy && view.binding_child.is_none() && view.pending_projection.is_none()
+                        && mount.is_current() && mount.matches(&view.mount) && view.current(window, cx)
+                        && view.snapshot.as_ref().is_some_and(|snapshot| snapshot.revision == revision
+                            && view.owner.editor_snapshot_is_current(snapshot) && snapshot.database.gestures.get(index) == Some(&expected)) {
                         if view.selected == Some(index) { return; }
                         if view.dirty(cx) { view.status = Some("Save or discard the current draft before selecting another gesture.".into()); cx.notify(); }
                         else { view.select(index, window, cx); }
                     }
-                })));
+                }));
+                let key = CatalogRow { revision, index };
+                let checkbox = self.render_enablement(key, row, busy || dirty || !current, window, cx);
+                let actions = self.render_catalog_actions(key, row, busy || !current, cx);
+                // Wrap the actions before truncating the direction tokens that distinguish duplicate labels.
+                panel = panel.child(div().flex().flex_wrap().items_center().gap_1().flex_shrink_0()
+                    .child(div().flex().items_center().gap_1().flex_basis(px(230.)).flex_grow(1.).min_w(px(0.))
+                        .child(checkbox).child(select))
+                    .child(actions));
             }
+            if dirty { panel = panel.child(Label::new("Save or discard the current draft before changing gesture enablement.")); }
+            if !current { panel = panel.child(Label::new("Gesture list changed; reload it.")); }
         }
         panel
     }
@@ -1677,87 +1880,80 @@ impl GestureEditor {
     }
 
     #[inline(never)]
-    fn render_selected_catalog_controls(
+    fn render_catalog_actions(
         &self,
-        panel: Stateful<Div>,
-        index: usize,
-        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        key: CatalogRow,
+        row: &GestureEntry,
         busy: bool,
-        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let mut controls = div().id("gesture-selected-actions").flex().flex_wrap().items_center().gap_2();
+    ) -> AnyElement {
+        let index = key.index;
+        let dirty = self.dirty(cx);
+        let mut controls = div().flex().items_center().gap_1();
         let rename_row = row.clone();
         let rename_mount = self.mount.clone();
-        controls = controls.child(Button::new("gesture-rename").label("Rename").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if rename_mount.is_current() && rename_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&rename_row) { view.present_rename(window, cx); }
+        controls = controls.child(Button::new(("gesture-rename", index)).small().label("Rename")
+            .accessibility_label(format!("Rename gesture: {} ({})", row.label, index + 1))
+            .disabled(busy || !rename_allowed(dirty, self.rename_draft.as_ref(), key, row)).on_click(cx.listener(move |view, _, window, cx| {
+            if rename_mount.is_current() && rename_mount.matches(&view.mount) {
+                view.present_rename(key, rename_row.clone(), window, cx);
+            }
         })));
         let expected = row.clone();
         let mount = self.mount.clone();
-        controls = controls.child(Button::new("gesture-delete").label("Delete").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
-            if mount.is_current() && mount.matches(&view.mount)
-                && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
-            {
-                view.confirm_delete(index, expected.clone(), None, window, cx);
+        controls = controls.child(Button::new(("gesture-delete", index)).small().label("Delete")
+            .accessibility_label(format!("Delete gesture: {} ({})", row.label, index + 1))
+            .disabled(busy || dirty).on_click(cx.listener(move |view, _, window, cx| {
+            if mount.is_current() && mount.matches(&view.mount) {
+                view.confirm_delete(key, expected.clone(), None, window, cx);
             }
         })));
-        panel.child(self.render_enablement(controls, index, row, busy, window, cx))
+        controls.into_any_element()
     }
 
     #[inline(never)]
     fn render_enablement(
         &self,
-        mut panel: Stateful<Div>,
-        index: usize,
-        row: &multi_launcher::mouse_gestures::db::GestureEntry,
-        busy: bool,
+        key: CatalogRow,
+        row: &GestureEntry,
+        disabled: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let dirty = self.dirty(cx);
+    ) -> AnyElement {
         let expected = row.clone();
         let mount = self.mount.clone();
-        let revision = self.snapshot.as_ref().map(|snapshot| snapshot.revision);
-        let snapshot_current = self.snapshot.as_ref().is_some_and(|snapshot| self.owner.editor_snapshot_is_current(snapshot));
         let weak = cx.entity().downgrade();
         let palette = appearance::current(cx).palette;
-        let focused = self.row_enabled_focus.is_focused(window);
-        panel = panel.child(Checkbox::new("gesture-row-enabled")
+        let Some(focus) = self.row_enabled_focus.get(key.index) else {
+            return div().into_any_element();
+        };
+        let focused = focus.is_focused(window);
+        Checkbox::new(("gesture-row-enabled", key.index))
             .checked(row.enabled)
-            .disabled(!(busy && self.enable_lease.is_some()) && (busy || dirty || revision.is_none() || !snapshot_current))
-            .accessibility_label("Gesture enabled")
-            .track_focus(&self.row_enabled_focus)
+            .disabled(disabled && !(focused && self.enable_lease.is_some()))
+            .accessibility_label(format!("Gesture enabled: {} ({})", row.label, key.index + 1))
+            .track_focus(focus)
+            .flex_shrink_0()
             .on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| {
                     let enabled = state == CheckboxState::Checked;
-                    if view.busy || !mount.is_current() || !mount.matches(&view.mount)
-                        || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&expected) { return; }
-                    if view.snapshot.as_ref().is_none_or(|snapshot| !view.owner.editor_snapshot_is_current(snapshot)) {
+                    if view.busy || view.dirty(cx) || view.pending_projection.is_some() || view.binding_child.is_some()
+                        || !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
+                        || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
+                    let Some(snapshot) = &view.snapshot else { return; };
+                    if !view.owner.editor_snapshot_is_current(snapshot) {
                         view.status = Some("Gesture list changed; reload it.".into()); cx.notify(); return;
                     }
-                    if view.busy || view.dirty(cx) || enabled == expected.enabled
-                        || !mount.is_current() || !mount.matches(&view.mount)
-                        || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&expected)
-                        || !view.snapshot.as_ref().is_some_and(|snapshot| Some(snapshot.revision) == revision
-                            && view.owner.editor_snapshot_is_current(snapshot)
-                            && snapshot.database.gestures.get(index) == Some(&expected))
-                        || !view.current(window, cx) || !window.is_window_active() || window.has_active_dialog(cx) {
-                        return;
-                    }
-                    let focus = window.focused(cx);
-                    if !view.root.upgrade().is_some_and(|root| view.row_enable_authority(root.read(cx), focus.as_ref(), window, cx)) { return; }
-                    view.run(Some(GestureEdit::Enabled { index, expected: expected.clone(), enabled }), window, cx);
+                    let Some(edit) = key.toggle(snapshot.revision, &snapshot.database.gestures,
+                        &expected, view.focused_row(window), enabled) else { return; };
+                    view.run(Some(edit), window, cx);
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(row.enabled).size(px(18.0)).rounded(px(3.0)).border_1()
+            .child(CheckboxIndicator::new().checked(row.enabled).size(px(18.0)).rounded(px(3.0)).border_1()
                     .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
                     .when(row.enabled, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
-                    .items_center().justify_center().child(if row.enabled { "✓" } else { "" }))
-                .child(Label::new("Gesture enabled"))));
-        if dirty { panel = panel.child(Label::new("Save or discard the current draft before changing gesture enablement.")); }
-        if !snapshot_current { panel = panel.child(Label::new("Gesture list changed; reload it.")); }
-        panel
+                    .flex().items_center().justify_center().child(if row.enabled { "✓" } else { "" }))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1967,6 +2163,7 @@ impl GestureEditor {
     ) -> Button {
         let mount = self.mount.clone();
         let expected = row.clone();
+        let revision = self.snapshot.as_ref().map(|snapshot| snapshot.revision);
         Button::new(("gesture-binding-remove", binding))
             .label("Remove binding")
             .accessibility_label(format!("Remove binding: {}", row.bindings[binding].label))
@@ -1976,7 +2173,9 @@ impl GestureEditor {
                     && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
                     && (!require_editor_selection || view.selected_query == Some(binding) || view.selected_execute == Some(binding))
                 {
-                    view.confirm_delete(index, expected.clone(), Some(binding), window, cx);
+                    if let Some(revision) = revision {
+                        view.confirm_delete(CatalogRow { revision, index }, expected.clone(), Some(binding), window, cx);
+                    }
                 }
             }))
     }
@@ -2833,6 +3032,116 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    fn catalog_entry(label: &str, tokens: &str) -> super::GestureEntry {
+        super::GestureEntry { label: label.into(), tokens: tokens.into(), dir_mode: super::DirMode::Four,
+            stroke: Vec::new(), enabled: true, bindings: Vec::new() }
+    }
+
+    #[test]
+    fn catalog_order_preserves_database_indices_and_equal_label_order() {
+        let rows = [catalog_entry("zeta", "L"), catalog_entry("Alpha", "U"),
+            catalog_entry("alpha", "R"), catalog_entry("Alpha", "D")];
+        assert_eq!(super::catalog_order(&rows), [1, 2, 3, 0]);
+        let key = super::CatalogRow { revision: 6, index: 3 };
+        assert!(key.matches(6, &rows, &rows[3]));
+        assert!(!key.matches(6, &rows, &rows[1]));
+        assert!(!key.matches(7, &rows, &rows[3]));
+        assert!(!key.matches(6, &rows[..3], &rows[3]));
+        assert_eq!(rows[0].label, "zeta");
+    }
+
+    #[test]
+    fn catalog_reload_rebases_the_exact_row_before_toggling_after_an_earlier_removal() {
+        use super::{CatalogRow, GestureEdit, ReloadSelection, reload_selection};
+        let selected = catalog_entry("Repeat", "R");
+        let duplicate = catalog_entry("Repeat", "D");
+        let rows = [selected.clone(), duplicate.clone()];
+        let old = CatalogRow { revision: 5, index: 1 };
+        assert_eq!(reload_selection(Some(1), Some(&selected), &rows), ReloadSelection::Retain(0));
+        assert!(old.toggle(6, &rows, &selected, Some(old), false).is_none());
+        let current = CatalogRow { revision: 6, index: 0 };
+        assert!(current.toggle(6, &rows, &selected, Some(old), false).is_none());
+        assert!(matches!(current.toggle(6, &rows, &selected, Some(current), false),
+            Some(GestureEdit::Enabled { index: 0, expected, enabled: false }) if expected == selected));
+        assert_eq!(rows[1], duplicate);
+    }
+
+    #[test]
+    fn catalog_reload_projects_a_sorted_fallback_when_the_selected_entry_changed_or_disappeared() {
+        use super::{ReloadSelection, reload_selection};
+        let old = catalog_entry("Zulu", "U");
+        let rows = [catalog_entry("Zulu", "D"), catalog_entry("alpha", "R")];
+        assert_eq!(reload_selection(Some(0), Some(&old), &rows), ReloadSelection::Project(1));
+        assert_eq!(reload_selection(Some(2), Some(&old), &rows), ReloadSelection::Project(1));
+        assert_eq!(reload_selection(None, None, &rows), ReloadSelection::Project(1));
+        assert_eq!(reload_selection(Some(0), Some(&rows[0]), &rows), ReloadSelection::Retain(0));
+        assert_eq!(reload_selection(Some(0), Some(&old), &[]), ReloadSelection::Clear);
+    }
+
+    #[test]
+    fn catalog_rename_recovers_only_the_exact_draft_and_rejects_dirty_or_stale_rows() {
+        use super::{CatalogRow, rename_allowed};
+        let first = catalog_entry("Repeat", "U");
+        let second = catalog_entry("Repeat", "R");
+        let key = CatalogRow { revision: 7, index: 1 };
+        let draft = (key, second.clone(), "Retry".into());
+        assert!(rename_allowed(false, None, key, &second));
+        assert!(!rename_allowed(true, None, key, &second));
+        assert!(rename_allowed(true, Some(&draft), key, &second));
+        assert!(!rename_allowed(true, Some(&draft), key, &first));
+        assert!(!rename_allowed(true, Some(&draft), CatalogRow { index: 0, ..key }, &second));
+        assert!(!rename_allowed(true, Some(&draft), CatalogRow { revision: 8, ..key }, &second));
+        assert_eq!(draft.2, "Retry");
+    }
+
+    #[test]
+    fn catalog_delete_rebases_a_surviving_selection_or_projects_the_first_sorted_row() {
+        use super::selection_after_delete;
+        let survivors = [catalog_entry("Zulu", "L"), catalog_entry("alpha", "R")];
+        assert_eq!(selection_after_delete(Some(1), 0, &survivors), Some(0));
+        assert_eq!(selection_after_delete(Some(0), 2, &survivors), Some(0));
+        assert_eq!(selection_after_delete(Some(0), 0, &survivors), Some(1));
+        assert_eq!(selection_after_delete(None, 0, &survivors), Some(1));
+        assert_eq!(selection_after_delete(Some(0), 0, &[]), None);
+    }
+
+    #[test]
+    fn catalog_toggle_targets_the_focused_duplicate_label_without_projecting_another_draft() {
+        use super::{CatalogRow, DirMode, GestureEdit, GestureEntry, selection_to_refresh};
+        let first = GestureEntry { label: "Repeat".into(), tokens: "UR".into(), dir_mode: DirMode::Four,
+            stroke: Vec::new(), enabled: true, bindings: Vec::new() };
+        let second = GestureEntry { tokens: "DL".into(), ..first.clone() };
+        let rows = [first.clone(), second.clone()];
+        let target = CatalogRow { revision: 4, index: 1 };
+        let edit = target.toggle(4, &rows, &second, Some(target), false);
+        assert!(matches!(edit, Some(GestureEdit::Enabled { index: 1, ref expected, enabled: false })
+            if expected == &second));
+        assert_eq!(selection_to_refresh(Some(0), Some(1)), None);
+        assert_eq!(selection_to_refresh(None, Some(1)), None);
+        assert_eq!(selection_to_refresh(Some(1), Some(1)), Some(1));
+        assert_eq!(selection_to_refresh(Some(0), None), Some(0));
+        assert_eq!(rows, [first, second]);
+    }
+
+    #[test]
+    fn catalog_toggle_rejects_stale_revision_index_focus_and_repeated_state() {
+        use super::{CatalogRow, DirMode, GestureEntry};
+        let row = GestureEntry { label: "Repeat".into(), tokens: "UR".into(), dir_mode: DirMode::Four,
+            stroke: Vec::new(), enabled: true, bindings: Vec::new() };
+        let target = CatalogRow { revision: 4, index: 0 };
+        let rows = std::slice::from_ref(&row);
+        assert!(target.toggle(5, rows, &row, Some(target), false).is_none());
+        assert!(target.toggle(4, &[], &row, Some(target), false).is_none());
+        assert!(target.toggle(4, rows, &row, None, false).is_none());
+        for stale in [CatalogRow { index: 1, ..target }, CatalogRow { revision: 3, ..target }] {
+            assert!(target.toggle(4, rows, &row, Some(stale), false).is_none());
+        }
+        assert!(target.toggle(4, rows, &row, Some(target), true).is_none());
+        let changed = GestureEntry { tokens: "DL".into(), ..row.clone() };
+        assert!(target.toggle(4, rows, &changed, Some(target), false).is_none());
+        assert!(row.enabled);
+    }
+
     #[test]
     fn dashboard_focus_claim_rejects_replacement_revocation_and_reuse() {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};

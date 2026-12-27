@@ -238,3 +238,7 @@ Exact bare Timer/Alarm Guided Open uses a strict receipt to open the existing di
 ## Gesture Tmp Open
 
 Exact bare Tmp Gesture Open retains the distinct form and draft without a file write. Native, visual and formal acceptance remain pending. Focused verification passed. [Verification](../VALIDATION_LOG.md#bare-tmp-gesture-open)
+
+## Catalog row enablement and edit order
+
+Paired Windows replay verified row enablement, byte-identical rename and delete, and sorted presentation with stable selection across attached and native views. A dirty GPUI direction draft disabled catalog mutations and Reload until restored. Physical gesture recognition, wider bindings, Jump and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g21-p018-gesture-catalog-row-enablement)

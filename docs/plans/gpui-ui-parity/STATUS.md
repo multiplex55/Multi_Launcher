@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `5e9fb861d`. G18/P1.13 stock active-window replay verified Editor markup, Undo and Redo and explicit Save. GPUI refused capture with no output or history because a foreign window fully covered the target. Sanitized diagnostics passed 5/5. Positive GPUI active-window replay requires an unobstructed display. Next P0.18 gesture catalog row enablement. [Evidence](VALIDATION_LOG.md#g18-p113-active-window-screenshot-obstruction)
+Branch `feat/gpui-ui-parity` after `7e29829f6`. G21/P0.18 paired Windows verified gesture row enablement, sorting, exact rename and delete, and retained selection across hosts. Final focused verification passed 46/46. Physical gestures, wider bindings, Jump and full visual acceptance remain open. Next P0.02 paired `check missing` Edit App rescan. [Evidence](VALIDATION_LOG.md#g21-p018-gesture-catalog-row-enablement)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
