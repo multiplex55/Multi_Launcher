@@ -23,7 +23,7 @@ GPUI Cancel closed the Windows file picker and retained the repair form. A secon
 
 ## Missing applications Edit and Repair
 
-These seven captures show matched dark Windows profiles at 1052 × 812. Both launchers showed one centered diagnostic row with label and description and a centered Action Sheet. Stock offered Execute, Edit App, Repair target…, Pin Current Query Result, Add to Favorites and Recompute Pinned Results. GPUI originally offered Edit App (Edit). The corrected sheet shows Edit App and Repair target…. The other four rows remain open.
+These seven captures show matched dark Windows profiles at 1052 × 812. Both launchers showed one centered diagnostic row with label and description and a centered Action Sheet. Stock offered Execute, Edit App, Repair target…, Pin Current Query Result, Add to Favorites and Recompute Pinned Results. GPUI originally offered Edit App (Edit). The corrected sheet shows Edit App and Repair target…. The later organization replay below covers Pin, Favorites and Recompute. Execute remains open.
 
 The stock 340 × 420 Edit child appears on the right. GPUI uses a 620 × 460 child over the catalog, with the same field order and a wider path field. Both fronts saved the same fixture target and rescanned automatically. Repair using the exact replacement produced the same Actions bytes. [Replay receipt](../../../VALIDATION_LOG.md#g06-p002-missing-applications-edit-repair-and-rescan)
 
@@ -32,3 +32,12 @@ The stock 340 × 420 Edit child appears on the right. GPUI uses a 620 × 460 chi
 | Action Sheet | [Actions](egui/missing-actions.jpg) | [Before](gpui/missing-actions-before.jpg), [corrected](gpui/missing-actions.jpg) |
 | Edit App | [Editor](egui/missing-edit.jpg) | [Editor](gpui/missing-edit.jpg) |
 | Repair target | [Repair](egui/missing-repair.jpg) | [Repair](gpui/missing-repair.jpg) |
+
+## Missing applications pin and Favorites
+
+The paired dark 1052 × 812 captures show the centered pinned Action Sheet and attached 340 × 420 Favorites form with Label, Command, Args and plugin picker. GPUI places Favorites at the left and wraps the path. Stock places it at the right. [Windows receipt](../../../VALIDATION_LOG.md#g06-p002-missing-applications-pin-and-favorites)
+
+| View | Stock egui | GPUI |
+| --- | --- | --- |
+| Pinned Action Sheet | [Pinned](egui/missing-pinned.jpg) | [Pinned](gpui/missing-pinned.jpg) |
+| Favorites | [Favorite](egui/missing-favorite.jpg) | [Favorite](gpui/missing-favorite.jpg) |

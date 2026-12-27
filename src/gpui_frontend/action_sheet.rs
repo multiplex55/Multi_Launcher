@@ -181,7 +181,8 @@ fn resolve_pin_metadata(pin: &HistoryPin, resolve: impl FnOnce() -> Option<Actio
     if history_search::is_window_operation_id(&pin.action_id) {
         return None;
     }
-    resolve()
+    // Dashboard fallbacks can resolve by ID alone. Never rewrite a sibling pin's arguments.
+    resolve().filter(|action| pin.matches_action(action))
 }
 
 fn missing_pin_message(updated: usize, missing: usize) -> String {
@@ -316,21 +317,47 @@ fn saved_repair_matches(
         && saved.is_some_and(|(_, expected, _)| *expected == index)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CheckedAppAction {
+    Edit,
+    Repair,
+    Pin,
+    Unpin,
+    Favorite,
+    Recompute,
+}
+
+impl CheckedAppAction {
+    fn needs_editor(self) -> bool {
+        matches!(self, Self::Edit | Self::Repair)
+    }
+}
+
 fn missing_choice_allowed(
     result: &LauncherSearchResult,
     saved: Option<&(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    query: &str,
+    pinned: bool,
     operation: &UniversalActionOperation,
-) -> bool {
-    if !matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. }) {
-        return false;
+) -> Option<CheckedAppAction> {
+    let (_, expected, row) = saved?;
+    if !matches!(result.origin, LauncherResultOrigin::Missing { index: Some(issued), .. } if issued == *expected) {
+        return None;
     }
-    match operation {
-        UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) }) =>
-            saved_repair_matches(result, saved, *index, action)
-                && saved.is_some_and(|(_, _, expected)| expected == target),
-        UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action }) =>
-            saved_repair_matches(result, saved, *index, action),
-        _ => false,
+    let UniversalActionOperation::UiIntent(intent) = operation else { return None; };
+    match intent {
+        UniversalUiIntent::EditCustomAction { index, action, row: Some(target) }
+            if saved_repair_matches(result, saved, *index, action) && row == target => Some(CheckedAppAction::Edit),
+        UniversalUiIntent::RepairCustomAction { index, action }
+            if saved_repair_matches(result, saved, *index, action) => Some(CheckedAppAction::Repair),
+        UniversalUiIntent::PinResult { .. } if !pinned && pin_operation(operation, &result.action, query) == Some(false) =>
+            Some(CheckedAppAction::Pin),
+        UniversalUiIntent::ReplacePin { .. } if pinned && pin_operation(operation, &result.action, query) == Some(false) =>
+            Some(CheckedAppAction::Pin),
+        UniversalUiIntent::UnpinResult { action } if pinned && action == &result.action => Some(CheckedAppAction::Unpin),
+        UniversalUiIntent::AddFavorite { action } if action == &result.action => Some(CheckedAppAction::Favorite),
+        UniversalUiIntent::RecomputePins => Some(CheckedAppAction::Recompute),
+        _ => None,
     }
 }
 
@@ -675,7 +702,9 @@ impl RootWindow {
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
         context.can_add_favorite = !window_provider && target.target.persistent_ref().is_some();
-        let pin = if window_provider {
+        let missing_saved = matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. })
+            && saved_row.is_some() && context.can_add_favorite;
+        let pin = if window_provider || missing_saved {
             resolve_result_pin(&mut context, action, history::HISTORY_PINS_FILE)
         } else {
             resolve_pin_capability(&mut context, &result)
@@ -697,7 +726,8 @@ impl RootWindow {
             _ if let Some(target) = &window_target => target.admits(choice)
                 || target.matches_pin_choice(choice, &query, pin.is_some()),
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
-                missing_choice_allowed(&result, saved_row.as_ref(), operation),
+                missing_choice_allowed(&result, saved_row.as_ref(), &query, pin.is_some(), operation)
+                    .is_some_and(|choice| choice.needs_editor() || missing_saved),
             UniversalActionOperation::InvokePrimary(candidate) => {
                 primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders)
             }
@@ -1098,8 +1128,12 @@ impl RootWindow {
                         return;
                     }
                 }
-                if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
-                    && !missing_choice_allowed(&sheet.result, sheet.saved_row.as_ref(), &selected.operation) {
+                if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                    if let Some(choice) = missing_choice_allowed(
+                        &sheet.result, sheet.saved_row.as_ref(), &sheet.query, sheet.pin.is_some(), &selected.operation,
+                    ) {
+                        root.start_sheet_app_action(sheet, choice, window, cx);
+                    }
                     return;
                 }
                 match selected.operation {
@@ -1128,12 +1162,11 @@ impl RootWindow {
                     }
                     UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
                         if sheet.saved_row.as_ref().is_some_and(|(_, expected, expected_target)| *expected == index && *expected_target == target) && action == sheet.result.action => {
-                        root.start_sheet_app_action(sheet, index, action, target, false, window, cx);
+                        root.start_sheet_app_action(sheet, CheckedAppAction::Edit, window, cx);
                     }
                     UniversalActionOperation::UiIntent(UniversalUiIntent::RepairCustomAction { index, action })
                         if saved_repair_matches(&sheet.result, sheet.saved_row.as_ref(), index, &action) => {
-                        let Some((_, _, target)) = sheet.saved_row.clone() else { return; };
-                        root.start_sheet_app_action(sheet, index, action, target, true, window, cx);
+                        root.start_sheet_app_action(sheet, CheckedAppAction::Repair, window, cx);
                     }
                     UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) => {
                         root.open_tempfile_alias(sheet.generation, sheet.row, sheet.query.clone(), sheet.result.action.clone(), path, window, cx);
@@ -1248,21 +1281,18 @@ impl RootWindow {
     fn start_sheet_app_action(
         &mut self,
         sheet: Sheet,
-        index: usize,
-        action: Action,
-        target: multi_launcher::actions::CustomActionRowTarget,
-        repair: bool,
+        choice: CheckedAppAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((canonical_revision, _, _)) = sheet.saved_row.as_ref() else {
+        let Some((canonical_revision, index, target)) = sheet.saved_row.clone() else {
             return;
         };
-        let canonical_revision = *canonical_revision;
+        let action = sheet.result.action.clone();
         if canonical_revision != self.search_catalog.canonical_revision
             || saved_row_receipt(&self.launcher_results, sheet.row, &self.search_catalog.canonical_saved,
                 canonical_revision).as_ref() != sheet.saved_row.as_ref()
-            || !self.app_editor.accepts_external_drop()
+            || (choice.needs_editor() && !self.app_editor.accepts_external_drop())
             || self.app_editor.sheet_lease.is_some()
         {
             return;
@@ -1355,7 +1385,7 @@ impl RootWindow {
                                 .request_revision
                                 .load(Ordering::Acquire),
                         )
-                        && root.app_editor.accepts_external_drop();
+                        && (!choice.needs_editor() || root.app_editor.accepts_external_drop());
                     match app_delivery(valid, || root.sheet_missing_scan_current(&sheet)) {
                         AppDelivery::Retired => {
                             cx.notify();
@@ -1373,18 +1403,21 @@ impl RootWindow {
                             root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
                             root.recheck_expired_missing(&sheet.query, cx);
                         }
-                        AppRead::Catalog(Ok(snapshot)) if snapshot.rows.as_slice() == canonical.as_ref() => {
+                        AppRead::Catalog(Ok(snapshot)) if snapshot.rows.as_slice() == canonical.as_ref()
+                            && (choice.needs_editor() || snapshot.actions_version == multi_launcher::actions::actions_version()) => {
                             clear_sheet_edit_error(&mut root.launcher_search_error);
-                            root.install_saved_app_action(
-                                snapshot,
-                                index,
-                                action,
-                                target,
-                                repair,
-                                sheet.return_focus,
-                                window,
-                                cx,
-                            )
+                            match choice {
+                                CheckedAppAction::Edit | CheckedAppAction::Repair => root.install_saved_app_action(
+                                    snapshot, index, action, target, choice == CheckedAppAction::Repair,
+                                    sheet.return_focus, window, cx,
+                                ),
+                                CheckedAppAction::Pin | CheckedAppAction::Unpin => root.write_result_pin(
+                                    action, sheet.query, sheet.pin, choice == CheckedAppAction::Unpin, window, cx,
+                                ),
+                                CheckedAppAction::Favorite =>
+                                    root.open_result_favorites(action, Some(sheet.return_focus), window, cx),
+                                CheckedAppAction::Recompute => root.recompute_result_pins(window, cx),
+                            }
                         }
                         AppRead::Catalog(Ok(_)) => {
                             root.launcher_search_error = Some(APP_EDIT_CONFLICT.into());
@@ -1460,6 +1493,33 @@ mod tests {
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
         }
+    }
+
+    #[test]
+    fn recompute_rejects_id_only_fallback_for_argument_sibling_and_updates_exact_pin() {
+        use multi_launcher::history;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pins.json");
+        let path = path.to_str().unwrap();
+        let plain = Action { label: "Original".into(), desc: "Old".into(), action: "todo:42".into(), args: None };
+        let sibling = Action { label: "Sibling".into(), args: Some("--other".into()), ..plain.clone() };
+        for action in [&plain, &sibling] {
+            let pin = super::result_pin(action, action.label.clone());
+            super::commit_pin(path, action, None, Some(pin)).unwrap();
+        }
+        let fallback = Action { label: "Updated".into(), desc: "New".into(), ..plain.clone() };
+        let report = history::recompute_pins(path, |pin| {
+            super::resolve_pin_metadata(pin, || Some(fallback.clone()))
+        }).unwrap();
+        assert_eq!((report.updated, report.missing), (1, 1));
+        assert_eq!(history::load_pins(path).unwrap().len(), 2);
+        let updated = super::capture_pin(path, &plain).unwrap().unwrap();
+        assert_eq!((updated.label, updated.desc, updated.query), (fallback.label, fallback.desc, plain.label));
+        let untouched = super::capture_pin(path, &sibling).unwrap().unwrap();
+        assert_eq!(untouched.args, sibling.args);
+        assert_eq!(untouched.label, sibling.label);
+        assert_eq!(untouched.desc, sibling.desc);
+        assert_eq!(untouched.query, sibling.label);
     }
 
     #[test]
@@ -1697,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_sheet_only_offers_edit_and_repair_with_stock_captions() {
+    fn missing_sheet_offers_checked_edit_repair_and_organization_in_stock_order() {
         use std::collections::HashMap;
         use multi_launcher::universal_actions::{
             ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext,
@@ -1718,24 +1778,52 @@ mod tests {
         target.custom_action_index = Some(0);
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, "check missing");
         context.custom_action_row = Some(saved.2.clone());
-        context.can_add_favorite = true;
-        context.pin = PinCapability::Writable { is_pinned: false };
-        let choices = UniversalActionRegistry.resolve(&target, &context);
-        assert!(choices.len() > 2);
-        let mut captions = Vec::new();
-        for choice in choices {
-            assert!(!super::missing_choice_allowed(result, None, &choice.operation));
-            if super::missing_choice_allowed(result, Some(&saved), &choice.operation) {
+        context.can_add_favorite = target.target.persistent_ref().is_some();
+        assert!(context.can_add_favorite);
+        assert!(super::resolve_pin_capability(&mut context, result).is_none());
+        assert_eq!(context.pin, PinCapability::Unsupported);
+        let mut stale = result.clone();
+        stale.origin = LauncherResultOrigin::Missing { index: Some(1), epoch: 1 };
+        let mut changed = result.clone();
+        changed.action.args = Some("--changed".into());
+        let duplicate = saved_row_receipt(&results, 0, &[action.clone(), action.clone()], 4);
+        assert!(duplicate.is_none());
+        for (pinned, read_only) in [(false, false), (true, false), (false, true)] {
+            context.pin = if read_only {
+                PinCapability::ReadOnly { is_pinned: false, reason: "pin conflict".into() }
+            } else {
+                PinCapability::Writable { is_pinned: pinned }
+            };
+            let mut captions = Vec::new();
+            let mut expected = vec![("Edit App", "Edit"), ("Repair target…", "Repair")];
+            expected.push(if pinned { ("Unpin Result", "Unpin") } else { ("Pin Current Query Result", "Pin") });
+            expected.push(("Add to Favorites", "Favorite"));
+            if pinned { expected.push(("Replace Pin with Current Result", "Replace Pin")); }
+            expected.push(("Recompute Pinned Results", "Recompute"));
+            for choice in UniversalActionRegistry.resolve(&target, &context) {
+                let allowed = |row, receipt, query: &str| {
+                    super::missing_choice_allowed(row, receipt, query, pinned, &choice.operation)
+                };
+                assert!(allowed(result, duplicate.as_ref(), "check missing").is_none());
+                assert!(allowed(&stale, Some(&saved), "check missing").is_none());
+                let Some(kind) = allowed(result, Some(&saved), "check missing") else {
+                    assert!(matches!(choice.operation, super::UniversalActionOperation::InvokePrimary(_)));
+                    continue;
+                };
+                if kind != super::CheckedAppAction::Recompute {
+                    assert!(allowed(&changed, Some(&saved), "check missing").is_none());
+                }
+                if kind == super::CheckedAppAction::Pin {
+                    assert!(allowed(result, Some(&saved), "check missing changed").is_none());
+                }
+                let disabled = read_only && matches!(kind, super::CheckedAppAction::Pin | super::CheckedAppAction::Recompute);
+                assert_eq!(choice.availability.disabled_reason(), disabled.then_some("pin conflict"));
                 let p = choice.effective_presentation(ActionSurface::ActionSheet);
                 let short = p.short_label.clone().unwrap();
                 captions.push((super::sheet_caption(&result.origin, p.label, p.short_label), short));
             }
+            assert_eq!(captions, expected.into_iter().map(|(label, short)| (label.to_owned(), short.to_owned())).collect::<Vec<_>>());
         }
-        captions.sort();
-        assert_eq!(captions, vec![
-            ("Edit App".to_owned(), "Edit".to_owned()),
-            ("Repair target…".to_owned(), "Repair".to_owned()),
-        ]);
         assert_eq!(super::sheet_caption(&LauncherResultOrigin::Saved, "Edit App".into(), Some("Edit".into())), "Edit App (Edit)");
     }
 

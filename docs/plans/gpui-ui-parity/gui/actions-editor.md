@@ -37,3 +37,7 @@ The [paired App Editor replay](../VALIDATION_LOG.md#p002-saved-actions-watch) re
 ## Missing applications Edit and Repair
 
 Paired `check missing` replay verified Edit App, Browse Cancel and automatic rescan after Save. Checked Repair Cancel preserved the store, and Confirm produced identical Actions bytes. Stock and GPUI differ in editor geometry and secondary Action Sheet membership. Corrected GPUI replay refused Repair once the target returned and automatically rescanned without a false catalog error or a change to Actions. [Windows replay](../VALIDATION_LOG.md#g06-p002-missing-applications-edit-repair-and-rescan) · [Visual evidence](../evidence/visual/app-editor/README.md#missing-applications-edit-and-repair)
+
+## Missing applications pin and Favorites
+
+Paired Windows verified pin, replace, unpin, Recompute and explicit Favorites Save. For pins with different arguments on the same path, GPUI refreshes only the exact row and preserves its sibling, while stock overwrote both. Execute remains open. [Evidence](../VALIDATION_LOG.md#g06-p002-missing-applications-pin-and-favorites)
