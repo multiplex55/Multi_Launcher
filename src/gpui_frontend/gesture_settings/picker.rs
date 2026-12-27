@@ -361,7 +361,7 @@ impl GestureSettingsEditor {
             // Kit draws the new shell before open_window returns. Open outside
             // the retained editor update so that draw can read the editor.
             let opened = cx.update(|app| {
-                gpui_kit::open_window(options, app, move |window, app| {
+                crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
                     let native = checked_native_window(window).ok().flatten();
                     let close = shell_editor.clone();
                     window.on_window_should_close(app, move |window, app| {

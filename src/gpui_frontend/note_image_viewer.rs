@@ -557,7 +557,7 @@ impl RootWindow {
         let title = image_title(path).to_owned();
         let root = cx.weak_entity();
         let close_path = path.to_owned();
-        let (host, _) = gpui_kit::open_window(
+        let (host, _) = crate::gpui_frontend::open_ordinary_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
                     size(px(preferred.width), px(preferred.height)),

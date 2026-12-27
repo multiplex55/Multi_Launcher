@@ -179,6 +179,7 @@ pub enum ScopedSetting {
     GridColumns,
     GridRespectCapability,
     GridPluginOptOut,
+    AlwaysOnTop,
     LauncherIcon,
     LauncherTitle,
     FollowMouse,
@@ -402,6 +403,7 @@ impl ScopedSetting {
                 ("query_results_layout", Some("respect_plugin_capability"))
             }
             Self::GridPluginOptOut => ("query_results_layout", Some("plugin_opt_out")),
+            Self::AlwaysOnTop => ("always_on_top", None),
             Self::LauncherIcon => ("show_launcher_icon", None),
             Self::LauncherTitle => ("show_launcher_title", None),
             Self::FollowMouse => ("follow_mouse", None),
@@ -479,6 +481,7 @@ impl ScopedSetting {
                 Bool(settings.query_results_layout.respect_plugin_capability)
             }
             Self::GridPluginOptOut => Strings(settings.query_results_layout.plugin_opt_out.clone()),
+            Self::AlwaysOnTop => Bool(settings.always_on_top),
             Self::LauncherIcon => Bool(settings.show_launcher_icon),
             Self::LauncherTitle => Bool(settings.show_launcher_title),
             Self::FollowMouse => Bool(settings.follow_mouse),
@@ -584,6 +587,7 @@ impl ScopedSetting {
                 | Self::MatchExact
                 | Self::GridEnabled
                 | Self::GridRespectCapability
+                | Self::AlwaysOnTop
                 | Self::LauncherIcon
                 | Self::LauncherTitle
                 | Self::PasteSequencesEscapeCancelEnabled
@@ -1504,7 +1508,7 @@ impl Settings {
         }
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
-        let branding_field = [ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
+        let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon, ScopedSetting::LauncherTitle]
             .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
@@ -1534,7 +1538,7 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || branding_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1555,7 +1559,7 @@ impl Settings {
             ScopedSetting::BrowserTabsRecalculate
         } else if file_search_group {
             ScopedSetting::FileSearchConfiguration
-        } else if let Some(field) = branding_field {
+        } else if let Some(field) = launcher_field {
             field
         } else if let Some(field) = note_field {
             field
@@ -1595,7 +1599,7 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (branding_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+        if (launcher_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
@@ -2177,6 +2181,64 @@ mod tests {
             let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(raw, serde_json::from_str::<serde_json::Value>(&source("dir//item")).unwrap());
         }
+    }
+
+    #[test]
+    fn always_on_top_is_independent_and_only_acknowledges_the_requested_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"follow_mouse":false,"opaque":{"x":42}}"#).unwrap();
+        assert!(Settings::read_current(&path).unwrap().always_on_top);
+        let changes = [change(Field::AlwaysOnTop, Value::Bool(true), Value::Bool(false))];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::AlwaysOnTop, Value::Bool(false))]);
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&raw).unwrap(),
+            serde_json::json!({"always_on_top":false,"follow_mouse":false,"opaque":{"x":42}}));
+        let repeated = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(repeated.values, ack.values);
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn always_on_top_rejects_invalid_sources_and_does_not_partially_commit_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let top = change(Field::AlwaysOnTop, Value::Bool(true), Value::Bool(false));
+        for original in [r#"{"always_on_top":"true"}"#, r#"{"always_on_top":true,"always_on_top":false}"#,
+            r#"{"opaque":1,"opaque":2}"#] {
+            std::fs::write(&path, original).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&top)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let original = br#"{"always_on_top":true,"toast_duration":2.0}"#;
+        std::fs::write(&path, original).unwrap();
+        let changes = [top, change(Field::ToastDuration, Value::Float(1.0), Value::Float(3.0))];
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &changes),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration)));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn always_on_top_preserves_other_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.always_on_top = false;
+        let original = super::super::legacy_positional_settings(&settings);
+        std::fs::write(&path, &original).unwrap();
+        let changes = [change(Field::AlwaysOnTop, Value::Bool(false), Value::Bool(true))];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert_eq!(ack.values, vec![(Field::AlwaysOnTop, Value::Bool(true))]);
+        assert!(Settings::read_current(&path).unwrap().always_on_top);
+        let before: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&original).unwrap();
+        let after: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a.get() != b.get())
+            .map(|(a, b)| (a.get(), b.get())).collect();
+        assert_eq!(changed, [("false", "true")]);
     }
 
     #[test]

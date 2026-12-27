@@ -642,7 +642,7 @@ impl Companion {
                 }),
                 ..Default::default()
             };
-            match gpui_kit::open_window(options, app, move |window, app| {
+            match crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
                 window.on_window_should_close(app, move |window, app| {
                     let _ = weak.update(app, |view, cx| {
                         if view.native && view.host == window.window_handle() {

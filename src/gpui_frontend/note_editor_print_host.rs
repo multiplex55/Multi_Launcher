@@ -77,7 +77,7 @@ pub(in crate::gpui_frontend) trait PreviewParent:
             *self.print_slot() = Some(host);
             self.mount_print_preview(key, mount, cx);
         } else {
-            match gpui_kit::open_window(window_options(cx), cx, move |window, app| {
+            match crate::gpui_frontend::open_ordinary_window(window_options(cx), cx, move |window, app| {
                 watch_close(owner.clone(), window, app);
                 app.new(|cx| {
                     let mut view = PrintPreview::new(owner, draft, window, cx);
@@ -166,7 +166,7 @@ pub(in crate::gpui_frontend) trait PreviewParent:
         let options = window_options(cx);
         let owner = Self::weak_print_parent(cx.weak_entity());
         let candidate = view.clone();
-        match gpui_kit::open_window(options, cx, move |destination, app| {
+        match crate::gpui_frontend::open_ordinary_window(options, cx, move |destination, app| {
             watch_close(owner, destination, app);
             candidate
         }) {

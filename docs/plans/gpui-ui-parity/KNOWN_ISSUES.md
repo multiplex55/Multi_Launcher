@@ -24,7 +24,9 @@ The scoped G04/G06 utility write defect is resolved. Both shared writers patch t
 
 ### P0.13/P0.14 pinned launcher obscures overlapping native Settings
 
-A December 1, 2026 replay with the saved Always on top value enabled reproduced overlap in stock egui and in the GPUI window-level candidate. Enabling this preference in the current GPUI branch would make existing native Settings unusable in ordinary overlap. The issue is isolated from the rest of Settings and the daily-driver Dock/Undock work. The remaining window-level work needs an app-window z-order policy validated for visible and hidden launcher, overlapping native utilities, minimization, and exact Dock return. The candidate was compiled and retained in the local disposable replay at `always-on-top-candidate.patch`. [Replay and build identity](evidence/visual/settings-main/README.md#pinned-launcher-overlap)
+The final GPUI candidate resolves overlapping native Settings and Snippets for the exercised activation, minimize and hidden-root Dock paths. Other hosts, physical activation and mixed DPI remain open. [Corrected replay](VALIDATION_LOG.md#g06-p014-always-on-top-baseline)
+
+A December 1, 2026 replay with the saved Always on top value enabled reproduced overlap in stock egui and in the GPUI window-level candidate. The earlier GPUI candidate left native Settings covered in ordinary overlap. The issue is isolated from the rest of Settings and the daily-driver Dock/Undock work. That candidate needed a window-level policy for visible and hidden launcher, overlapping utilities, minimization and exact Dock return. The candidate was compiled and retained in the local disposable replay at `always-on-top-candidate.patch`. [Replay and build identity](evidence/visual/settings-main/README.md#pinned-launcher-overlap)
 
 ### Recording Review target macro lifetime
 

@@ -273,7 +273,7 @@ impl Host {
             focus: false,
             ..Default::default()
         };
-        let (window, child) = gpui_kit::open_window(options, cx, move |window, app| {
+        let (window, child) = crate::gpui_frontend::open_ordinary_window(options, cx, move |window, app| {
             window.set_window_title(&title);
             let child = app.new(|cx| {
                 let mut pane = Pane::editor(manager, root, receipt, payload,

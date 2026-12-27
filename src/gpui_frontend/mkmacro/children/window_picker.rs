@@ -978,7 +978,7 @@ impl Picker {
                     ..Default::default()
                 };
                 let body = picker.clone();
-                let result = gpui_kit::open_window(options, app, move |window, app| {
+                let result = crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
                     let close = body.downgrade();
                     window.on_window_should_close(app, move |window, app| {
                         close

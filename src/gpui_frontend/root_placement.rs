@@ -73,6 +73,132 @@ pub(super) fn should_place_reveal(was_visible: bool, desired_visible: bool, curr
     !was_visible && desired_visible && current
 }
 
+impl RootWindow {
+    pub(super) fn apply_launcher_topmost(&mut self, desired: bool, _cx: &mut Context<Self>) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            // Settings may be detached. Only the launcher's startup binding is authoritative.
+            let native = self.native_window.ok_or("The launcher has no native window.")?;
+            let result = set_window_topmost(native, desired, || {
+                self.root_window.is_some() && self.native_window == Some(native)
+                    && !self.root_visibility.retired.load(Ordering::Acquire)
+                    && !self.restart_admission.is_fenced()
+            }, || true);
+            if let Some(enabled) = launcher_overlap_policy(desired, &result) {
+                self.set_launcher_level_policy(enabled, _cx);
+            }
+            result.map_err(|failure| failure.message)?;
+            self.radial_runtime.set_launcher_topmost(desired);
+        }
+        #[cfg(not(windows))]
+        let _ = desired;
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(super) struct TopmostFailure {
+    pub message: String,
+    pub write_unconfirmed: bool,
+}
+
+#[cfg(any(windows, test))]
+fn launcher_overlap_policy(desired: bool, result: &Result<bool, TopmostFailure>) -> Option<bool> {
+    match result {
+        Ok(_) => Some(desired),
+        // Either direction can leave the launcher pinned. Protect the active
+        // utility until the next confirmed setting without retrying the write.
+        Err(failure) if failure.write_unconfirmed => Some(true),
+        Err(_) => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn checked_topmost_change(
+    desired: bool,
+    current: impl Fn() -> bool,
+    mut read: impl FnMut() -> Result<bool, String>,
+    change: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<bool, TopmostFailure> {
+    let failed = |message| TopmostFailure { message, write_unconfirmed: false };
+    let check = || current().then_some(()).ok_or_else(|| failed("The window is no longer current.".into()));
+    check()?;
+    let previous = read().map_err(failed)?;
+    check()?;
+    if previous == desired {
+        return Ok(false);
+    }
+    change(desired).map_err(failed)?;
+    check()?;
+    let applied = read();
+    check()?;
+    let applied = applied.map_err(|message| TopmostFailure { message, write_unconfirmed: true })?;
+    if applied != desired {
+        return Err(failed("Windows did not apply the Always on top setting.".into()));
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+pub(super) fn level_target_current(native: NativeWindow) -> bool {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    native.identity.process_id == std::process::id()
+        && native.identity.thread_id == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+        && native_window_is_valid(native)
+}
+
+#[cfg(windows)]
+pub(super) fn read_topmost(native: NativeWindow) -> Result<bool, String> {
+    use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError},
+        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST},
+    };
+    let hwnd = HWND(native.identity.hwnd as *mut _);
+    // SAFETY: callers check both HWND identity and GUI thread before and after
+    // the read. A zero extended style is valid unless Windows also set an error.
+    let style = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    };
+    if style == 0 {
+        let error = unsafe { GetLastError() };
+        if error != ERROR_SUCCESS {
+            return Err(format!("Could not read window style (Windows error {}).", error.0));
+        }
+    }
+    Ok(style as u32 & WS_EX_TOPMOST.0 != 0)
+}
+
+#[cfg(windows)]
+pub(super) fn set_window_topmost(
+    native: NativeWindow,
+    desired: bool,
+    live: impl Fn() -> bool,
+    before_change: impl FnOnce() -> bool,
+) -> Result<bool, TopmostFailure> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOSIZE, SetWindowPos,
+        },
+    };
+    let hwnd = HWND(native.identity.hwnd as *mut _);
+    let current = || live() && level_target_current(native);
+    checked_topmost_change(desired, current, || read_topmost(native), |topmost| {
+        if !before_change() {
+            return Err("The requested window level is no longer current.".into());
+        }
+        // SAFETY: only change the verified window's z-order. No activation, geometry,
+        // visibility or owner repositioning is requested.
+        unsafe {
+            SetWindowPos(hwnd, if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER)
+        }.map_err(|error| format!("Could not set Always on top: {error}"))
+    })
+}
+
 #[cfg(windows)]
 pub(super) fn apply_placement(
     placement: RootPlacement,
@@ -188,6 +314,71 @@ mod tests {
     use super::{PlacementEdge, RootPlacement, client_basis, mouse_position, should_place_reveal};
     use crate::gpui_frontend::{NativeWindowMetrics, NativeWindowRect};
     use multi_launcher::settings::Settings;
+
+    #[test]
+    fn launcher_topmost_changes_once_in_each_direction_and_skips_matching_styles() {
+        use std::cell::Cell;
+        for desired in [true, false] {
+            let style = Cell::new(!desired);
+            assert!(super::checked_topmost_change(desired, || true, || Ok(style.get()), |value| {
+                assert_eq!(value, desired);
+                style.set(value);
+                Ok(())
+            }).unwrap());
+            assert_eq!(style.get(), desired);
+            assert!(!super::checked_topmost_change(desired, || true, || Ok(style.get()), |_| unreachable!()).unwrap());
+        }
+    }
+
+    #[test]
+    fn launcher_topmost_rejects_stale_owner_and_unconfirmed_native_updates() {
+        use super::checked_topmost_change;
+        use std::cell::Cell;
+        assert!(checked_topmost_change(true, || false, || unreachable!(), |_| unreachable!()).is_err());
+        let current = Cell::new(true);
+        assert!(checked_topmost_change(true, || current.get(), || {
+            current.set(false);
+            Ok(false)
+        }, |_| unreachable!()).is_err());
+        current.set(true);
+        assert!(checked_topmost_change(true, || current.get(), || Ok(false), |_| {
+            current.set(false);
+            Ok(())
+        }).is_err());
+        assert!(checked_topmost_change(false, || true, || Err("style unavailable".into()), |_| unreachable!()).is_err());
+        assert!(checked_topmost_change(true, || true, || Ok(false), |_| Err("denied".into())).is_err());
+        assert!(checked_topmost_change(true, || true, || Ok(false), |_| Ok(())).is_err());
+        let mut reads = [Ok(true), Err("readback failed".to_owned())].into_iter();
+        let failure = checked_topmost_change(false, || true, || reads.next().unwrap(), |_| Ok(())).unwrap_err();
+        assert!(failure.write_unconfirmed);
+        assert_eq!(failure.message, "readback failed");
+    }
+
+    #[test]
+    fn launcher_topmost_protects_utilities_after_unconfirmed_launcher_write() {
+        use super::{checked_topmost_change, launcher_overlap_policy};
+        for desired in [true, false] {
+            let mut reads = [Ok(!desired), Err("readback failed".to_owned())].into_iter();
+            let result = checked_topmost_change(desired, || true, || reads.next().unwrap(), |_| Ok(()));
+            assert_eq!(launcher_overlap_policy(desired, &result), Some(true));
+            assert_eq!(result.unwrap_err().message, "readback failed");
+            assert_eq!(launcher_overlap_policy(desired, &Ok(false)), Some(desired));
+            let rejected = checked_topmost_change(desired, || false, || unreachable!(), |_| unreachable!());
+            assert_eq!(launcher_overlap_policy(desired, &rejected), None);
+        }
+    }
+
+    #[test]
+    fn launcher_topmost_tracks_only_successful_elevation_with_failed_readback() {
+        use super::checked_topmost_change;
+        let mut reads = [Ok(false), Err("readback failed".to_owned())].into_iter();
+        let failure = checked_topmost_change(true, || true, || reads.next().unwrap(), |_| Ok(())).unwrap_err();
+        assert!(failure.write_unconfirmed);
+        let failed = checked_topmost_change(true, || true, || Ok(false), |_| Err("denied".into())).unwrap_err();
+        assert!(!failed.write_unconfirmed);
+        let failed = checked_topmost_change(true, || true, || Err("missing".into()), |_| unreachable!()).unwrap_err();
+        assert!(!failed.write_unconfirmed);
+    }
 
     #[test]
     fn saved_placement_normalizes_partial_values_and_follow_mouse() {

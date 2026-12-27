@@ -49,6 +49,7 @@ pub(super) enum Target {
     JumpChord,
     JumpAlphabet,
     JumpReset,
+    AlwaysOnTop,
     LauncherIcon,
     LauncherTitle,
     Theme,
@@ -163,6 +164,7 @@ impl Target {
             "launcher.jump_activation_chord" => Self::JumpChord,
             "launcher.jump_hint_alphabet" => Self::JumpAlphabet,
             "launcher.jump_reset" => Self::JumpReset,
+            ids::LAUNCHER_ALWAYS_ON_TOP => Self::AlwaysOnTop,
             ids::LAUNCHER_SHOW_ICON => Self::LauncherIcon,
             ids::LAUNCHER_SHOW_TITLE => Self::LauncherTitle,
             ids::LAUNCHER_FOLLOW_MOUSE => Self::FollowMouse,
@@ -266,7 +268,7 @@ impl Target {
             Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
-            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
@@ -1798,6 +1800,8 @@ mod tests {
         use super::ids;
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         for (query, id, target) in [
+            ("always on top", ids::LAUNCHER_ALWAYS_ON_TOP, Target::AlwaysOnTop),
+            ("topmost", ids::LAUNCHER_ALWAYS_ON_TOP, Target::AlwaysOnTop),
             ("show launcher icon", ids::LAUNCHER_SHOW_ICON, Target::LauncherIcon),
             ("show launcher title", ids::LAUNCHER_SHOW_TITLE, Target::LauncherTitle),
         ] {

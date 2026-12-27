@@ -1,13 +1,45 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture [--cwd-witness] [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]";
+const USAGE: &str = "multi_launcher_test_fixture [--cwd-witness] [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]\nmulti_launcher_test_fixture --launcher-level PID";
+
+#[cfg(any(windows, test))]
+fn level_pid<'a>(mut args: impl Iterator<Item = &'a str>) -> anyhow::Result<u32> {
+    let pid = args.next().unwrap_or_default();
+    anyhow::ensure!(
+        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && args.next().is_none(),
+        "{USAGE}"
+    );
+    let pid = pid.parse::<u32>()?;
+    anyhow::ensure!(pid != 0, "{USAGE}");
+    Ok(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::level_pid;
+
+    #[test]
+    fn launcher_level_requires_one_positive_decimal_pid() {
+        assert_eq!(level_pid(["12345"].into_iter()).unwrap(), 12345);
+        assert!(level_pid(std::iter::empty()).is_err());
+        for invalid in ["", "0", "+23", "-1", "0x12", " 8", "4294967296"] {
+            assert!(level_pid([invalid].into_iter()).is_err());
+        }
+        assert!(level_pid(["23", "--window"].into_iter()).is_err());
+        assert!(level_pid(["23", "24"].into_iter()).is_err());
+    }
+}
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
 
     let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "--launcher-level").is_some() {
+        let rest: Vec<_> = args.collect();
+        return level::report(level_pid(rest.iter().map(String::as_str))?);
+    }
     if args
         .peek()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
@@ -92,6 +124,208 @@ fn main() -> anyhow::Result<()> {
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("The native fixture requires Windows. {USAGE}")
+}
+
+#[cfg(windows)]
+mod level {
+    use anyhow::{Context, Result, ensure};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::{
+        Win32::{
+            Foundation::{
+                BOOL, CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, RECT,
+                SetLastError, WAIT_TIMEOUT,
+            },
+            System::Threading::{
+                OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+            },
+            UI::WindowsAndMessaging::{
+                EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOPMOST,
+            },
+        },
+        core::PWSTR,
+    };
+
+    struct Process(HANDLE);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // This is the only owner of the handle returned by OpenProcess.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Process {
+        fn check_alive(&self) -> Result<()> {
+            ensure!(
+                unsafe { WaitForSingleObject(self.0, 0) } == WAIT_TIMEOUT,
+                "Launcher process no longer live"
+            );
+            Ok(())
+        }
+
+        fn launcher(pid: u32) -> Result<Self> {
+            let process = Self(unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    false,
+                    pid,
+                )?
+            });
+            let mut path = vec![0u16; 32768];
+            let mut len = path.len() as u32;
+            // The path buffer stays allocated for the synchronous query.
+            unsafe {
+                QueryFullProcessImageNameW(
+                    process.0,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(path.as_mut_ptr()),
+                    &mut len,
+                )?;
+            }
+            let actual = PathBuf::from(OsString::from_wide(&path[..len as usize]));
+            let expected = std::env::current_exe()?.with_file_name("multi_launcher.exe");
+            ensure!(
+                actual.canonicalize()? == expected.canonicalize()?,
+                "Wrong launcher image"
+            );
+            process.check_alive()?;
+            Ok(process)
+        }
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Role {
+        Launcher,
+        Settings,
+        Snippets,
+    }
+
+    fn identify(hwnd: HWND, pid: u32) -> Option<(Role, bool)> {
+        let mut owner = 0;
+        // Filter by PID before querying any window text. The buffer is longer
+        // than every allowed caption, so a truncated caption cannot match.
+        if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) } == 0 || owner != pid {
+            return None;
+        }
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title) };
+        let matched = match String::from_utf16(&title[..len as usize]).ok()?.as_str() {
+            "Multi Lnchr" => Some((Role::Launcher, false)),
+            "Multi Launcher GPUI Foundation" => Some((Role::Launcher, true)),
+            "Settings — 1" => Some((Role::Settings, false)),
+            "Multi Launcher Settings" => Some((Role::Settings, true)),
+            "Snippets" => Some((Role::Snippets, true)),
+            _ => None,
+        }?;
+        (matched.0 == Role::Launcher || unsafe { IsWindowVisible(hwnd) }.as_bool())
+            .then_some(matched)
+    }
+
+    #[derive(Default, PartialEq)]
+    struct Scan {
+        pid: u32,
+        matches: Vec<(HWND, Role, bool)>,
+    }
+
+    fn scan(pid: u32) -> Result<Scan> {
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+            // EnumWindows invokes callbacks synchronously with our live Scan.
+            let scan = unsafe { &mut *(param.0 as *mut Scan) };
+            if let Some((role, gpui)) = identify(hwnd, scan.pid) {
+                scan.matches.push((hwnd, role, gpui));
+            }
+            BOOL(1)
+        }
+        let mut scan = Scan {
+            pid,
+            ..Default::default()
+        };
+        unsafe { EnumWindows(Some(visit), LPARAM(&mut scan as *mut Scan as isize))? };
+        Ok(scan)
+    }
+
+    pub(super) fn report(pid: u32) -> Result<()> {
+        let process = Process::launcher(pid)?;
+        let first = scan(pid)?;
+        let (_, _, gpui) = first
+            .matches
+            .iter()
+            .find(|(_, role, _)| *role == Role::Launcher)
+            .context("Missing launcher")?;
+        ensure!(
+            first.matches.iter().all(|(_, _, backend)| backend == gpui)
+                && first
+                    .matches
+                    .iter()
+                    .enumerate()
+                    .all(|(index, (_, role, _))| first.matches[..index]
+                        .iter()
+                        .all(|(_, other, _)| role != other)),
+            "Ambiguous launcher or utility windows"
+        );
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut rows = Vec::new();
+        for &(hwnd, role, _) in &first.matches {
+            let mut rect = RECT::default();
+            // Read only the enumerated windows. Zero is also a valid style.
+            unsafe { GetWindowRect(hwnd, &mut rect)? };
+            unsafe { SetLastError(ERROR_SUCCESS) };
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            ensure!(
+                style != 0 || unsafe { GetLastError() } == ERROR_SUCCESS,
+                "Unreadable window level"
+            );
+            let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+            rows.push((
+                hwnd,
+                role,
+                rect,
+                style as u32 & WS_EX_TOPMOST.0 != 0,
+                visible,
+                minimized,
+            ));
+        }
+        // Revalidate the ordered identities before emitting any part of the snapshot.
+        ensure!(
+            scan(pid)? == first && unsafe { GetForegroundWindow() } == foreground,
+            "Window state changed"
+        );
+        process.check_alive()?;
+        let (_, _, root, ..) = rows
+            .iter()
+            .find(|(_, role, ..)| *role == Role::Launcher)
+            .context("Missing launcher bounds")?;
+        for (z, &(hwnd, role, rect, topmost, visible, minimized)) in rows.iter().enumerate() {
+            let label = match role {
+                Role::Launcher => "launcher",
+                Role::Settings => "settings",
+                Role::Snippets => "snippets",
+            };
+            let overlap = if role != Role::Launcher {
+                let intersects = rect.left < root.right
+                    && rect.right > root.left
+                    && rect.top < root.bottom
+                    && rect.bottom > root.top;
+                format!(" overlap={intersects}")
+            } else {
+                String::new()
+            };
+            println!(
+                "{label} hwnd={} rect={},{},{},{} topmost={topmost} foreground={} visible={visible} minimized={minimized} z={z}{overlap}",
+                hwnd.0 as usize,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                hwnd == foreground
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

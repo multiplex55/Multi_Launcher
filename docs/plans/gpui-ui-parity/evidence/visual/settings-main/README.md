@@ -167,3 +167,23 @@ The captures compare stock page 3, focus on Static window height and retained na
 - [Attached width](gpui/search-page-width.jpg)
 - [Detached width](gpui/search-page-width-detached.jpg)
 - [Detached checkbox](gpui/search-page-checkbox-detached.jpg)
+
+## Always on top baseline
+
+Stock Windows captures show the enabled setting, the non-topmost native Settings window covered by the topmost launcher, and Settings exposed when the launcher is minimized. [Replay](../../../VALIDATION_LOG.md#g06-p014-always-on-top-baseline)
+
+- [Enabled](egui/level-enabled.jpg)
+- [Covered Settings](egui/level-covered.jpg)
+- [Minimized launcher](egui/level-minimized.jpg)
+
+### GPUI Always on top candidate A
+
+- [Enabled](gpui/level-enabled.jpg)
+- [Visible native Settings](gpui/level-visible.jpg)
+- [Docked with retained draft](gpui/level-docked.jpg)
+
+### Corrected relative topmost order
+
+- [Switch to Settings](gpui/level-switch-settings.jpg)
+- [Switch to Snippets](gpui/level-switch-snippets.jpg)
+- [Dock with hidden launcher](gpui/level-hidden-dock.jpg)

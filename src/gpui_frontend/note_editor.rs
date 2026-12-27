@@ -6132,6 +6132,8 @@ impl RootWindow {
                             let Some(old_host) = root.retire_note_editor_host(host_receipt, cx) else {
                                 return Err("The Note Editor native host changed during the accepted Dock switch.".to_owned());
                             };
+                            #[cfg(windows)]
+                            root.queue_window_level(cx);
                             root.mount_note_editor_with_size(
                                 key,
                                 floating_mount,
@@ -6557,6 +6559,12 @@ impl RootWindow {
                         // The exact key was checked vacant above in this
                         // serialized RootWindow update, so this insert cannot race.
                         let _replaced = root.note_native_hosts.insert(host);
+                        #[cfg(windows)]
+                        root.watch_utility_level(candidate_window, Some(candidate_native), move |root, id, native, app| {
+                            id == host_receipt.window && root.inherited_note_host_current(
+                                note_editor_host::InheritedSource { key, native, host: host_receipt }, app,
+                            )
+                        }, cx);
                         root.floating_workspace.unmount(floating_workspace::FloatingWindowKey::NoteEditor(key));
                         candidate_view.update(cx, |host, _| host.set_editor(Some(editor_for_task.clone())));
                         if let Some(tool_key) = note_tool_key {

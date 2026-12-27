@@ -580,6 +580,8 @@ impl RootWindow {
                             let Some(old_host) = root.calculation_pad_native_host.remove_current(&host_receipt) else {
                                 return Err("Calculation Pad native host changed during its accepted Dock switch.".to_owned());
                             };
+                            #[cfg(windows)]
+                            root.queue_window_level(cx);
                             root.calculation_pad_retiring_windows.push(RetiringHashWindow {
                                 window: old_host.window,
                                 native_window: Some(old_host.native),
@@ -893,6 +895,13 @@ impl RootWindow {
                                 return Err(error);
                             }
                         };
+                        #[cfg(windows)]
+                        root.watch_utility_level(candidate_window, Some(candidate_native), |root, id, native, app| {
+                            root.calculation_pad_view.as_ref().is_some_and(|view| {
+                                view.read(app).native_host_receipt().is_some_and(|receipt|
+                                    root.calculation_pad_native_host_is_current(&receipt, id, native))
+                            })
+                        }, cx);
                         root.floating_workspace.unmount(floating_workspace::CALCULATION_PAD_WINDOW);
                         candidate_view.update(cx, |host, _| host.set_editor(Some(editor_for_task.clone())));
                         if geometry_unavailable {

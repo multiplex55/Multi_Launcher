@@ -1541,7 +1541,7 @@ impl FileSearchView {
             let _permit = permit;
             let shell_child = child.clone();
             let opened = cx.update(|app| {
-                gpui_kit::open_window(preview_popup_options(app), app, move |window, app| {
+                crate::gpui_frontend::open_ordinary_window(preview_popup_options(app), app, move |window, app| {
                     let native = checked_native_window(window).ok().flatten();
                     window.on_window_should_close(app, move |window, app| {
                         close_parent.update(app, |parent, cx| parent.preview_window_should_close(window, cx)).unwrap_or(true)
@@ -1755,7 +1755,7 @@ impl FileSearchView {
             let child_visibility = visibility.clone();
             let child_admission = admission.clone();
             let opened = cx.update(|app| {
-                gpui_kit::open_window(preview_popup_options(app), app, move |child_window, app| {
+                crate::gpui_frontend::open_ordinary_window(preview_popup_options(app), app, move |child_window, app| {
                     let native = checked_native_window(child_window).ok().flatten();
                     let host = child_window.window_handle();
                     child_window.on_window_should_close(app, move |window, app| {

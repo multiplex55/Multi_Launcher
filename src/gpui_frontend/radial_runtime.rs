@@ -135,6 +135,10 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn set_launcher_topmost(&mut self, desired: bool) {
+        self.always_on_top = desired;
+    }
+
     pub(super) fn directory_document(&self) -> Arc<RadialDocument> {
         self.document.clone()
     }

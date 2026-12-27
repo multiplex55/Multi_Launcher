@@ -489,7 +489,7 @@ impl NoteEditor {
         if popout {
             let close_owner = editor.clone();
             let opened =
-                gpui_kit::open_window(form_window_options(kind, cx), cx, move |window, app| {
+                crate::gpui_frontend::open_ordinary_window(form_window_options(kind, cx), cx, move |window, app| {
                     watch_form_close(close_owner, kind, window, app);
                     app.new(|cx| ChildForm::new(editor, basis, kind, true, window, cx))
                 });
@@ -1286,7 +1286,7 @@ impl NoteEditor {
         }
         let editor = cx.weak_entity();
         let entity = view.clone();
-        let opened = gpui_kit::open_window(
+        let opened = crate::gpui_frontend::open_ordinary_window(
             form_window_options(expected.kind, cx),
             cx,
             move |window, app| {

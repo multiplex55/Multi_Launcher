@@ -260,7 +260,7 @@ impl Compact {
             ..Default::default()
         };
         let source = root.clone();
-        let (window, view) = gpui_kit::open_window(options, app, move |window, app| {
+        let (window, view) = crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
             // The title bar never means Stop or Discard. Retirement explicitly removes this window.
             window.on_window_should_close(app, |_, _| false);
             app.new(|cx| RecordingView {

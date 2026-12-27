@@ -2,11 +2,11 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after Help documentation `c226b342b`. G06/P0.14 Settings pagination passed 76/76 outside the sandbox. Windows verified page retention and centered Notes controls in both GPUI hosts. Unsupported result membership and UI Automation focus readback remain open. Next Always on top. [Evidence](VALIDATION_LOG.md#g06-p014-settings-search-pagination-baseline)
+Branch `feat/gpui-ui-parity` after `4c0fbae83`. G06/P0.14 Always on top passed 12/12 final focused tests and native Settings and Snippets stacking replay. Save, minimize, hidden-root Dock and Cancel retained expected state. Other hosts, physical activation and mixed DPI remain open. Next Query and List scales. [Evidence](VALIDATION_LOG.md#g06-p014-always-on-top-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned Settings pagination replay windows closed without logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned Always on top replay windows closed without logs. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

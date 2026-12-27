@@ -751,7 +751,7 @@ fn open_native(pane: &Entity<Pane>, app: &mut App) -> Result<(), String> {
     let view = pane.clone();
     let failure = Rc::new(RefCell::new(None));
     let opening_failure = failure.clone();
-    let (host, _) = gpui_kit::open_window(options, app, move |window, app| {
+    let (host, _) = crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
         view.update(app, |pane, cx| {
             let result = (|| -> Result<(), String> {
                 let native = checked_native_window(window)?.ok_or("Missing Recording Annotation window.")?;

@@ -185,7 +185,7 @@ impl BindAction {
                         focus: false,
                         ..Default::default()
                     };
-                    gpui_kit::open_window(options, app, move |window, app| {
+                    crate::gpui_frontend::open_ordinary_window(options, app, move |window, app| {
                         let weak = content.downgrade();
                         window.on_window_should_close(app, move |window, app| {
                             weak.update(app, |child, cx| child.close(window, cx)).ok();

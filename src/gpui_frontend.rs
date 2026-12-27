@@ -205,6 +205,8 @@ mod system_search;
 mod network_search;
 mod layout_preview;
 pub(crate) mod root_placement;
+#[cfg(windows)]
+mod window_level;
 pub(crate) mod saved_folder;
 
 pub(crate) use external_launch::Settings as ExternalLaunchPreferences;
@@ -3166,6 +3168,8 @@ struct RootWindow {
     #[cfg(windows)]
     radial_runtime: radial_runtime::Runtime,
     root_visibility: RootVisibility,
+    #[cfg(windows)]
+    window_level: window_level::WindowLevel,
     query: Entity<InputState>,
     enabled_plugins: Option<HashSet<String>>,
     enabled_capabilities: Option<HashMap<String, Vec<String>>>,
@@ -6400,6 +6404,23 @@ enum SecondaryWindowState {
         window: AnyWindowHandle,
         view: Entity<SecondaryWindow>,
     },
+}
+
+// Use only for ordinary child windows. Rehostable workspaces register at
+// their checked commit, and overlays and topmost prompts own their level.
+fn open_ordinary_window<V: Render>(
+    options: WindowOptions,
+    app: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> anyhow::Result<(AnyWindowHandle, Entity<V>)> {
+    #[cfg(windows)]
+    let ordinary = window_level::ordinary_child(&options.kind);
+    let opened = gpui_kit::open_window(options, app, build)?;
+    #[cfg(windows)]
+    if ordinary {
+        window_level::watch_child(opened.0, app);
+    }
+    Ok(opened)
 }
 
 fn update_kit_window_content<T: 'static, C: AppContext, R>(
@@ -16960,6 +16981,12 @@ impl RootWindow {
         session_epoch: u64,
         cx: &mut Context<Self>,
     ) -> Subscription {
+        #[cfg(windows)]
+        self.watch_utility_level(window, native_window, |root, id, native, app| {
+            matches!(&root.hash_window, HashWindowState::Popout { window, mount_generation, view }
+                if window.window_id() == id && *mount_generation == root.hash_mount_generation.load(Ordering::Acquire)
+                    && view.read(app).native_window == Some(native))
+        }, cx);
         let window_id = window.window_id();
         let root = cx.entity().downgrade();
         let active_mount_generation = Arc::clone(&self.hash_mount_generation);
@@ -18070,6 +18097,8 @@ impl RootWindow {
                 root.hash_mount_generation
                     .store(destination_mount_generation, Ordering::Release);
                 root.hash_rehost_pending.store(false, Ordering::Release);
+                #[cfg(windows)]
+                root.queue_window_level(cx);
                 if let Some((window, subscription)) = new_popout_subscription {
                     root.hash_window_close_subscriptions
                         .push((window, subscription));
@@ -18702,7 +18731,7 @@ impl RootWindow {
         cx.spawn(async move |this, cx| {
             let _operation = operation;
             let opened = cx.update(|cx| {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                open_ordinary_window(options, cx, |window, cx| {
                     let query = cx.new(|cx| {
                         InputState::new(window, cx).placeholder("Keep text while this window is open")
                     });
@@ -23983,6 +24012,7 @@ pub(crate) fn run_foundation_window(
     saved_utility_sizes: UtilityDialogSizes,
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
+    let launcher_topmost = startup_settings.always_on_top;
     let screenshot_history_limit_for_root = startup_settings.history_limit;
     let timer_list_interval = timer_search::list_interval(startup_settings.timer_refresh, startup_settings.disable_timer_updates);
     let clipboard_modify_preferences: multi_launcher::settings::ClipboardModifyPluginSettings = startup_settings.plugin_settings.get("clipboard_modify")
@@ -24617,6 +24647,8 @@ pub(crate) fn run_foundation_window(
                 #[cfg(windows)]
                 radial_runtime,
                 root_visibility: visibility_for_root.clone(),
+                #[cfg(windows)]
+                window_level: window_level::WindowLevel::default(),
                 query,
                 enabled_plugins: enabled_plugins.clone(),
                 enabled_capabilities: enabled_capabilities.clone(),
@@ -25691,6 +25723,11 @@ pub(crate) fn run_foundation_window(
                 let native_window = checked_native_window(window)?;
                 root.native_window = native_window;
                 root.root_window = Some(root_window);
+                #[cfg(windows)]
+                root.watch_launcher_level(window, cx);
+                if let Err(error) = root.apply_launcher_topmost(launcher_topmost, cx) {
+                    tracing::warn!(%error, "could not apply saved launcher Always on top preference");
+                }
                 root.query.focus_handle(cx).focus(window, cx);
                 if !cfg!(windows) || native_window.is_some() {
                     for panel in startup_pin_order {

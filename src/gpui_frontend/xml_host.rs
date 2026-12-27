@@ -515,6 +515,15 @@ impl RootWindow {
                     });
                 if adopted {
                     let _ = root.update(cx, |root, cx| {
+                        #[cfg(windows)]
+                        root.watch_utility_level(window, native, |root, id, native, app| {
+                            root.xml_popup.as_ref().is_some_and(|popup|
+                                popup.window.window_id() == id && popup.native == Some(native))
+                                && root.xml_view.as_ref().is_some_and(|view| {
+                                    let view = view.read(app);
+                                    view.is_mounted_in(id, true) && view.mount_receipt().is_current()
+                                })
+                        }, cx);
                         root.floating_workspace.unmount(xml_utility::KEY);
                         if let (Some(native), Some(key)) = (native, key) {
                             match ShellGeometry::attach(
@@ -704,6 +713,8 @@ impl RootWindow {
                         .is_some_and(|old| old.window.window_id() == popup.window_id())
                     {
                         root.xml_popup = None;
+                        #[cfg(windows)]
+                        root.queue_window_level(cx);
                         root.xml_retiring.push(RetiringHashWindow {
                             window: popup,
                             native_window: popup_native,

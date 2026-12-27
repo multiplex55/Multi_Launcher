@@ -820,7 +820,7 @@ impl RootWindow {
             titlebar: Some(TitlebarOptions { title: Some("Radial Designer".into()), ..Default::default() }),
             ..Default::default()
         };
-        let opened = gpui_kit::open_window(options, cx, move |window, app| {
+        let opened = crate::gpui_frontend::open_ordinary_window(options, cx, move |window, app| {
             let view = app.new(|cx| Designer::new(root, client, skins, admission, work_area, contextual_targets, window, cx));
             let close_view = view.downgrade();
             window.on_window_should_close(app, move |window, app| {

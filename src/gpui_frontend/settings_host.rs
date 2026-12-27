@@ -2188,6 +2188,11 @@ impl RootWindow {
                     "Prepared Settings native window disappeared before commit.".to_owned()
                 })?;
                 candidate.geometry = geometry;
+                #[cfg(windows)]
+                self.watch_utility_level(candidate.window, Some(candidate.native), |root, id, native, _| {
+                    root.settings_host.native.as_ref().is_some_and(|host|
+                        host.native == native && host.current(&host.receipt, id))
+                }, cx);
                 self.settings_host.install_native(candidate);
                 self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
                 None
@@ -2195,6 +2200,8 @@ impl RootWindow {
             Target::Attached => {
                 self.drain_settings_native_geometry(cx, true);
                 let old = self.settings_host.take_native_current(&receipt.source);
+                #[cfg(windows)]
+                self.queue_window_level(cx);
                 self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
                 old
             }

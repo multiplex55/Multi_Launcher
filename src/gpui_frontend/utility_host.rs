@@ -3621,6 +3621,8 @@ fn recover_lost_dock_source<T: HostedUtility>(
             if source_popup_is_tracked {
                 T::drain(root, cx, true);
                 *T::popup_mut(root) = None;
+                #[cfg(windows)]
+                root.queue_window_level(cx);
             }
             if T::popup(root).is_some() {
                 return false;
@@ -6256,6 +6258,14 @@ impl RootWindow {
                 }
                 if installed && displayed && mounted_receipt.is_current() {
                     let _ = root.update(cx, |root, cx| {
+                        #[cfg(windows)]
+                        root.watch_utility_level(window, native, |root, id, native, app| {
+                            T::popup(root).is_some_and(|popup| popup.window.window_id() == id && popup.native == Some(native))
+                                && T::workspace(root).as_ref().is_some_and(|workspace| {
+                                    let view = workspace.read(app);
+                                    view.open() && view.mounted(id, true) && view.receipt().is_current()
+                                })
+                        }, cx);
                         if let (Some(native), Some(key)) = (native, key) {
                             match ShellGeometry::attach(
                                 native,
@@ -6544,6 +6554,8 @@ impl RootWindow {
                     if T::popup(root).is_some_and(|old| old.window.window_id() == popup.window_id())
                     {
                         *T::popup_mut(root) = None;
+                        #[cfg(windows)]
+                        root.queue_window_level(cx);
                         T::retiring(root).push(RetiringHashWindow {
                             window: popup,
                             native_window: popup_native,

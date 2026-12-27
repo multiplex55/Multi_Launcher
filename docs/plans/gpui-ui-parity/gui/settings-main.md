@@ -199,3 +199,7 @@ Hash Generator reset covers window sizing through the current native host. Focus
 ## Settings search pagination
 
 GPUI retains pages through host and activation changes, resets the page as the filter changes, and centers measured offscreen Notes controls on selection. Windows verified the width spinner and unchanged checkbox state. UI Automation focus readback and broader membership remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-settings-search-pagination-baseline)
+
+## Always on top
+
+The preference applies on Save. GPUI keeps the active overlapping native Settings or Snippets above a visible pinned launcher, releases elevation after deactivation, and retains the draft and launcher geometry on hidden-root Dock. Other hosts, physical activation and mixed DPI remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-always-on-top-baseline)

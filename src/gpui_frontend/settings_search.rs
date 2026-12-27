@@ -89,6 +89,7 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Text(Target::PluginOptOut, 9, "Force list for plugins (comma separated)"),
         ],
         Projection::Launcher => &[
+        Checkbox(Target::AlwaysOnTop, Field::AlwaysOnTop, "Always on top"),
         CheckboxGroup(LAUNCHER_BRANDING_FIELDS),
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
@@ -118,6 +119,7 @@ struct Values {
     plugin_opt_out: Vec<String>,
     columns: usize,
     respect: bool,
+    always_on_top: bool,
     show_launcher_icon: bool,
     show_launcher_title: bool,
     follow_mouse: bool,
@@ -138,6 +140,7 @@ impl Values {
             plugin_opt_out: settings.query_results_layout.plugin_opt_out.clone(),
             columns: settings.query_results_layout.cols,
             respect: settings.query_results_layout.respect_plugin_capability,
+            always_on_top: settings.always_on_top,
             show_launcher_icon: settings.show_launcher_icon,
             show_launcher_title: settings.show_launcher_title,
             follow_mouse: settings.follow_mouse,
@@ -197,6 +200,11 @@ impl Values {
                 Field::GridRespectCapability,
                 Value::Bool(self.respect),
                 Value::Bool(next.respect),
+            ),
+            (
+                Field::AlwaysOnTop,
+                Value::Bool(self.always_on_top),
+                Value::Bool(next.always_on_top),
             ),
             (
                 Field::LauncherIcon,
@@ -531,6 +539,7 @@ impl SearchSettings {
             Field::MatchExact,
             Field::GridEnabled,
             Field::GridRespectCapability,
+            Field::AlwaysOnTop,
             Field::LauncherIcon,
             Field::LauncherTitle,
             Field::FollowMouse,
@@ -645,7 +654,7 @@ impl SearchSettings {
         match target {
             Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
             Rows | Columns | Respect | PluginOptOut => draft.grid,
-            LauncherIcon | LauncherTitle | FollowMouse => true,
+            AlwaysOnTop | LauncherIcon | LauncherTitle | FollowMouse => true,
             JumpMode | JumpChord | JumpAlphabet | JumpReset => self.jump_baseline.is_some(),
             StaticPosition => !draft.follow_mouse,
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
@@ -1178,6 +1187,15 @@ fn apply_root_acknowledgement(
         );
     }
     if apply_acknowledged(&mut root.search_catalog, changes, ack) {
+        if changes.iter().any(|change| change.field == Field::AlwaysOnTop)
+            && let Err(error) = root.apply_launcher_topmost(desired.always_on_top, cx)
+            && let Some(view) = &root.settings_search
+        {
+            view.update(cx, |view, cx| {
+                view.status = Some(format!("Search and Launcher settings saved. Could not apply Always on top to the current launcher: {error}"));
+                cx.notify();
+            });
+        }
         let query = root.query.read(cx).value().to_string();
         let policy = refresh_policy(changes, &query);
         if policy.completion {
@@ -1343,6 +1361,7 @@ impl SearchSettings {
             Field::MatchExact => draft.exact,
             Field::GridEnabled => draft.grid,
             Field::GridRespectCapability => draft.respect,
+            Field::AlwaysOnTop => draft.always_on_top,
             Field::LauncherIcon => draft.show_launcher_icon,
             Field::LauncherTitle => draft.show_launcher_title,
             Field::FollowMouse => draft.follow_mouse,
@@ -1372,6 +1391,7 @@ impl SearchSettings {
                             Field::MatchExact => draft.exact = checked,
                             Field::GridEnabled => draft.grid = checked,
                             Field::GridRespectCapability => draft.respect = checked,
+                            Field::AlwaysOnTop => draft.always_on_top = checked,
                             Field::LauncherIcon => draft.show_launcher_icon = checked,
                             Field::LauncherTitle => draft.show_launcher_title = checked,
                             Field::FollowMouse => {
@@ -1807,7 +1827,7 @@ mod tests {
         use Target::*;
 
         let basic = [Autocomplete, Fuzzy, Usage, Exact, Page, Grid];
-        let window = [LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
+        let window = [AlwaysOnTop, LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
         let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
         for grid in [false, true] {
             for static_geometry in [false, true] {
@@ -1862,7 +1882,7 @@ mod tests {
             let found = rows.iter().copied().enumerate()
                 .find(|(_, row)| row.contains(target))
                 .and_then(|(index, row)| row.number_input(target).map(|input| (index, input)));
-            assert_eq!(found, Some((3, input)));
+            assert_eq!(found, Some((4, input)));
         }
         assert_eq!(rows.iter().filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(), 1);
         assert!(rendered_settings_rows(Projection::Launcher, false, false)
@@ -1881,8 +1901,9 @@ mod tests {
         let find = |target| rows.iter().copied().enumerate()
             .find(|(_, row)| row.contains(target))
             .and_then(|(index, row)| row.checkbox_field(target).map(|field| (index, field)));
-        assert_eq!(find(Target::LauncherIcon), Some((0, Field::LauncherIcon)));
-        assert_eq!(find(Target::LauncherTitle), Some((0, Field::LauncherTitle)));
+        assert_eq!(find(Target::AlwaysOnTop), Some((0, Field::AlwaysOnTop)));
+        assert_eq!(find(Target::LauncherIcon), Some((1, Field::LauncherIcon)));
+        assert_eq!(find(Target::LauncherTitle), Some((1, Field::LauncherTitle)));
     }
 
     #[test]
@@ -1937,6 +1958,39 @@ mod tests {
         assert_eq!(catalog.query_results_layout.rows, desired.rows);
         assert_eq!(catalog.query_results_layout.plugin_opt_out, desired.plugin_opt_out);
         assert_eq!(catalog.query_results_layout.cols, original.cols);
+    }
+
+    #[test]
+    fn launcher_always_on_top_is_draft_only_until_exact_ack_and_never_refreshes_search() {
+        use multi_launcher::settings::ScopedSettingsAcknowledgement;
+        for initial in [false, true] {
+            let settings = Settings { always_on_top: initial, ..Settings::default() };
+            let original = Values::from_settings(&settings);
+            let mut desired = original.clone();
+            desired.always_on_top = !initial;
+            let changes = original.changes(&desired);
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].field, Field::AlwaysOnTop);
+            assert_eq!(changes[0].baseline, Value::Bool(initial));
+            assert_eq!(changes[0].desired, Value::Bool(!initial));
+            let policy = refresh_policy(&changes, "active query");
+            assert!(!policy.completion && !policy.relayout && !policy.rescore && !policy.page_jump);
+            let mut baseline = Some(original.clone());
+            let mut draft = Some(desired.clone());
+            let wrong = Ok(ScopedSettingsAcknowledgement {
+                values: vec![(Field::AlwaysOnTop, Value::Bool(initial))], persisted: true,
+            });
+            assert!(!super::accept_draft_ack(&mut baseline, &mut draft, &desired, &changes, &wrong));
+            assert_eq!(baseline.as_ref(), Some(&original));
+            assert_eq!(draft.as_ref(), Some(&desired));
+            assert_eq!(Values::from_settings(&settings), original);
+            let exact = Ok(ScopedSettingsAcknowledgement {
+                values: vec![(Field::AlwaysOnTop, Value::Bool(!initial))], persisted: true,
+            });
+            assert!(super::accept_draft_ack(&mut baseline, &mut draft, &desired, &changes, &exact));
+            assert_eq!(baseline.as_ref(), Some(&desired));
+            assert_eq!(baseline, draft);
+        }
     }
 
     #[test]
