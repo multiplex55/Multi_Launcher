@@ -320,11 +320,16 @@ impl RegexWorkspace {
                 regex_inspectors::render(self, jump_draft, cx)
             }
             Section::History => regex_history::render(self, jump_draft, cx),
-            Section::Presets => regex_presets::render(self, cx),
+            Section::Presets => regex_presets::render(self, jump_draft, cx),
             Section::Substitution => regex_substitution::render(self, cx),
             Section::Clipboard => regex_clipboard::render(self, cx),
             Section::TestCases => regex_cases::render(self, cx),
         };
+        if self.presets.has_confirmation() && self.showing(Section::Presets) {
+            // Review starts at its own origin, independently of the scrolled editor.
+            return div().id("regex-preset-review-scroll").flex_1().min_h(px(0.))
+                .overflow_y_scroll().child(contents).into_any_element();
+        }
         div()
             .id("regex-information-scroll")
             .flex_1()

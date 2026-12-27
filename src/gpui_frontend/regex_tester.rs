@@ -1933,7 +1933,7 @@ impl RegexWorkspace {
         let popup = self.selector_popup_open(cx);
         // A reload can complete while a published row owns keyboard focus.
         // Transfer it before begin drops that generation's handles.
-        if popup.is_none() && self.mount.jump.retiring_history_focus(scope, window)
+        if popup.is_none() && self.mount.jump.retiring_row_focus(scope, window)
             && self.is_mounted_in(window.window_handle().window_id(), self.popout)
             && self.selector_host_active(window)
             && !window.has_active_dialog(cx) && !window.has_active_prompt()
@@ -2007,9 +2007,15 @@ impl RegexWorkspace {
                     && event.keystroke.modifiers == Modifiers::default()
                     && view.presets.has_confirmation()
                 {
-                    view.focus_anchor(window, cx);
-                    view.presets.cancel_confirmation();
-                    cx.notify();
+                    if !event.is_held {
+                        if view.mount.jump.core.controller.is_active() {
+                            view.retire_jump(cx);
+                        } else {
+                            view.focus_anchor(window, cx);
+                            view.presets.cancel_confirmation();
+                            cx.notify();
+                        }
+                    }
                     cx.stop_propagation();
                     return;
                 }

@@ -2,6 +2,7 @@
 use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme;
 use multi_launcher::regex_tester::{
     PresetContent, PresetId, PresetInput, PresetStore, RegexPreset,
 };
@@ -235,9 +236,14 @@ impl RegexWorkspace {
             .mark_test_cases_changed(std::time::Instant::now());
         if preset.pattern.len() <= self.session.policy().pattern_bytes {
             self.mount.pattern.focus_handle(cx).focus(window, cx);
-        } else { self.focus_anchor(window, cx); }
+        } else {
+            self.focus_anchor(window, cx);
+        }
         self.finish_prepared_change(cx);
-        let displayed_pattern = super::regex_tester::editable_pattern(&preset.pattern, self.session.policy().pattern_bytes);
+        let displayed_pattern = super::regex_tester::editable_pattern(
+            &preset.pattern,
+            self.session.policy().pattern_bytes,
+        );
         self.mount.pattern.update(cx, |input, cx| {
             input.set_value(displayed_pattern, window, cx)
         });
@@ -255,12 +261,199 @@ impl RegexWorkspace {
     }
 }
 
+type Draft = Option<std::rc::Rc<std::cell::RefCell<JumpGeometryDraft>>>;
+use super::regex_jump::{Control, Role};
+use multi_launcher::launcher::jump_mode::TargetKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Action {
+    Reload,
+    Row(u64, usize, PresetId),
+    Sample,
+    Replacement,
+    Save,
+    Load(PresetId),
+    Rename(PresetId),
+    Update(PresetId),
+    Delete(PresetId),
+    Review(u64, u64, PresetId, bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct JumpScope {
+    pub generation: u64,
+    pub count: usize,
+    selected: Option<PresetId>,
+    busy: bool,
+    reload: bool,
+    writable: bool,
+    pub review: Option<(u64, PresetId)>,
+}
+
+impl JumpScope {
+    pub fn new(view: &RegexWorkspace) -> Option<Self> {
+        if !view.showing(Section::Presets) {
+            return None;
+        }
+        Self::from_lane(&view.presets, &view.mount.receipt)
+    }
+
+    fn from_lane(lane: &PresetLane, mount: &utility_mount::MountReceipt) -> Option<Self> {
+        if !mount.is_current() {
+            return None;
+        }
+        let selected = lane
+            .selected
+            .filter(|id| lane.entries.iter().any(|entry| entry.id == *id));
+        let review = if let Some(item) = &lane.confirmation {
+            if !item.mount.matches(mount)
+                || !item.mount.is_current()
+                || item.generation != lane.generation
+                || selected != Some(item.reviewed.id)
+                || !lane
+                    .entries
+                    .iter()
+                    .any(|entry| entry == item.reviewed.as_ref())
+            {
+                return None;
+            }
+            Some((item.token, item.reviewed.id))
+        } else {
+            None
+        };
+        Some(Self {
+            count: lane.entries.len(),
+            generation: lane.generation,
+            selected,
+            busy: lane.busy,
+            reload: lane.path.is_some(),
+            writable: lane.initialized && lane.writable,
+            review,
+        })
+    }
+
+    pub fn editor(self) -> bool {
+        !self.busy && self.review.is_none()
+    }
+
+    pub fn retains(self, action: Action) -> bool {
+        match action {
+            Action::Row(generation, index, _) => {
+                generation == self.generation && index < self.count
+            }
+            Action::Load(id) | Action::Rename(id) | Action::Update(id) | Action::Delete(id) => {
+                self.selected == Some(id)
+            }
+            Action::Review(..) => self.allows(action),
+            _ => true,
+        }
+    }
+
+    pub fn allows(self, action: Action) -> bool {
+        if self.busy {
+            return false;
+        }
+        if let Action::Review(generation, token, id, confirm) = action {
+            return generation == self.generation
+                && self.review == Some((token, id))
+                && self.selected == Some(id)
+                && (!confirm || self.writable);
+        }
+        if self.review.is_some() {
+            return false;
+        }
+        match action {
+            Action::Reload => self.reload,
+            Action::Row(generation, index, _) => {
+                generation == self.generation && index < self.count
+            }
+            Action::Sample | Action::Replacement => true,
+            Action::Save => self.writable,
+            Action::Load(id) => self.selected == Some(id),
+            Action::Rename(id) | Action::Update(id) | Action::Delete(id) => {
+                self.writable && self.selected == Some(id)
+            }
+            Action::Review(..) => false,
+        }
+    }
+}
+
+impl Action {
+    pub fn metadata(self) -> (&'static str, TargetKind, u64) {
+        match self {
+            Self::Reload => ("Reload presets", TargetKind::Button, 0),
+            Self::Row(_, index, _) => ("Saved preset", TargetKind::Action, 1 + index as u64),
+            Self::Sample => ("Include sample text", TargetKind::Checkbox, 2),
+            Self::Replacement => ("Include replacement", TargetKind::Checkbox, 3),
+            Self::Save => ("Save preset", TargetKind::Button, 4),
+            Self::Load(_) => ("Load preset", TargetKind::Button, 5),
+            Self::Rename(_) => ("Rename preset", TargetKind::Button, 6),
+            Self::Update(_) => ("Update preset", TargetKind::Button, 7),
+            Self::Delete(_) => ("Request preset removal", TargetKind::Button, 8),
+            Self::Review(_, _, _, true) => ("Confirm preset removal", TargetKind::Button, 0),
+            Self::Review(_, _, _, false) => ("Cancel preset removal", TargetKind::Button, 1),
+        }
+    }
+}
+
+impl RegexWorkspace {
+    pub(super) fn select_saved_preset(
+        &mut self,
+        generation: u64,
+        index: usize,
+        id: PresetId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !current(self, &self.mount.receipt, generation, window, cx)
+            || self.presets.has_confirmation()
+        {
+            return false;
+        }
+        let Some(preset) = self.presets.entries.get(index).filter(|item| item.id == id) else {
+            return false;
+        };
+        let name = preset.name.clone();
+        self.presets.selected = Some(id);
+        self.presets.name = name.clone();
+        self.mount
+            .preset_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        cx.notify();
+        true
+    }
+}
+
+fn wrap(
+    view: &RegexWorkspace,
+    button: Button,
+    action: Action,
+    draft: Draft,
+    app: &App,
+) -> AnyElement {
+    let jump = &view.mount.jump;
+    let button = button.when(jump.core.controller.enabled(), |button| {
+        button.pr(px(super::jump_mode::jump_badge_width(
+            2,
+            appearance::current(app).metrics,
+        ) + 4.))
+    });
+    jump.button(button, Control::Preset(action), draft, app)
+}
+
 fn current(
     view: &RegexWorkspace,
     receipt: &utility_mount::MountReceipt,
     generation: u64,
+    window: &mut Window,
+    cx: &mut App,
 ) -> bool {
-    receipt.is_current()
+    view.mount.window.window_id() == window.window_handle().window_id()
+        && window.is_window_active()
+        && !window.has_active_dialog(cx)
+        && !window.has_active_prompt()
+        && receipt.is_current()
+        && receipt.matches(&view.mount.receipt)
         && view.open
         && !view.rehosting
         && !view.admission.is_fenced()
@@ -269,13 +462,20 @@ fn current(
         && !view.presets.busy
 }
 #[inline(never)]
-pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
+pub(super) fn render(
+    view: &mut RegexWorkspace,
+    draft: Draft,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced() && !view.presets.busy;
     let panel = div().id("regex-presets").flex().flex_col().gap_2();
-    let panel = render_preset_list(view, panel, enabled, cx);
-    let panel = render_preset_editor(view, panel, enabled, cx);
-    let panel = render_preset_actions(view, panel, enabled, cx);
-    render_preset_confirmation(view, panel, enabled, cx).into_any_element()
+    if view.presets.has_confirmation() {
+        return render_preset_confirmation(view, panel, enabled, draft, cx).into_any_element();
+    }
+    let panel = render_preset_list(view, panel, enabled, draft.clone(), cx);
+    let panel = render_preset_editor(view, panel, enabled, draft.clone(), cx);
+    let panel = render_preset_actions(view, panel, enabled, draft, cx);
+    panel.into_any_element()
 }
 
 #[inline(never)]
@@ -283,21 +483,28 @@ fn render_preset_list(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     let receipt = view.mount.receipt.clone();
     let generation = view.presets.generation;
     let reload = receipt.clone();
-    panel = panel.child(
+    panel = panel.child(wrap(
+        view,
         Button::new("regex-presets-reload")
             .label("Reload presets")
             .disabled(!enabled || view.presets.path.is_none() || view.presets.has_confirmation())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if current(view, &reload, generation) && !view.presets.has_confirmation() {
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if current(view, &reload, generation, window, cx)
+                    && !view.presets.has_confirmation()
+                {
                     view.preset_operation(Operation::Reload, cx);
                 }
             })),
-    );
+        Action::Reload,
+        draft.clone(),
+        cx,
+    ));
     if let Some(error) = &view.presets.diagnostic {
         panel = panel.child(Label::new(format!("Presets: {error}")).id("regex-presets-error"));
     }
@@ -313,10 +520,11 @@ fn render_preset_list(
         .flex_col()
         .max_h(px(180.0))
         .overflow_y_scroll();
-    for preset in view.presets.entries.iter() {
+    for (index, preset) in view.presets.entries.iter().enumerate() {
         let id = preset.id;
         let row_receipt = receipt.clone();
-        rows = rows.child(
+        rows = rows.child(wrap(
+            view,
             Button::new(SharedString::from(format!(
                 "regex-preset-{generation}-{}",
                 id.value()
@@ -325,26 +533,14 @@ fn render_preset_list(
             .selected(view.presets.selected == Some(id))
             .disabled(!enabled || view.presets.confirmation.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
-                if current(view, &row_receipt, generation) && !view.presets.has_confirmation() {
-                    let Some(name) = view
-                        .presets
-                        .entries
-                        .iter()
-                        .find(|item| item.id == id)
-                        .map(|item| item.name.clone())
-                    else {
-                        return;
-                    };
-                    view.presets.selected = Some(id);
-                    view.presets.cancel_confirmation();
-                    view.presets.name = name.clone();
-                    view.mount
-                        .preset_name
-                        .update(cx, |input, cx| input.set_value(name, window, cx));
-                    cx.notify();
+                if row_receipt.matches(&view.mount.receipt) && row_receipt.is_current() {
+                    view.select_saved_preset(generation, index, id, window, cx);
                 }
             })),
-        );
+            Action::Row(generation, index, id),
+            draft.clone(),
+            cx,
+        ));
     }
     panel.child(rows)
 }
@@ -354,14 +550,20 @@ fn render_preset_editor(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     let receipt = view.mount.receipt.clone();
     let generation = view.presets.generation;
     panel = panel.child(
-        Input::new(&view.mount.preset_name)
-            .disabled(!enabled || view.presets.confirmation.is_some())
-            .aria_label("Preset name"),
+        view.mount.jump.wrap(
+            Input::new(&view.mount.preset_name)
+                .disabled(!enabled || view.presets.confirmation.is_some())
+                .aria_label("Preset name"),
+            Role::PresetName,
+            draft.clone(),
+            cx,
+        ),
     );
     for (key, label, selected) in [
         ("sample", "Include sample text", view.presets.include_sample),
@@ -373,44 +575,101 @@ fn render_preset_editor(
     ] {
         let receipt = receipt.clone();
         let owner = cx.entity().downgrade();
+        let control = Control::Preset(if key == "sample" {
+            Action::Sample
+        } else {
+            Action::Replacement
+        });
         panel = panel.child(
-            Checkbox::new(SharedString::from(format!("regex-preset-{key}")))
-                .checked(selected)
-                .disabled(!enabled || view.presets.confirmation.is_some())
-                .accessibility_label(label)
-                .on_change(move |state, _, _, app| {
-                    let _ = owner.update(app, |view, cx| {
-                        if current(view, &receipt, generation)
-                            && view.presets.confirmation.is_none()
-                        {
-                            if key == "sample" {
-                                view.presets.include_sample = state == CheckboxState::Checked;
-                            } else {
-                                view.presets.include_replacement = state == CheckboxState::Checked;
+            view.mount.jump.wrap(
+                Checkbox::new(SharedString::from(format!("regex-preset-{key}")))
+                    .track_focus(&view.mount.jump.control_focus(control, cx))
+                    .when(view.mount.jump.core.controller.enabled(), |checkbox| {
+                        let metrics = appearance::current(cx).metrics;
+                        checkbox
+                            .min_h(px(super::jump_mode::jump_badge_height(metrics)))
+                            .pr(px(super::jump_mode::jump_badge_width(2, metrics) + 4.))
+                    })
+                    .checked(selected)
+                    .disabled(!enabled || view.presets.confirmation.is_some())
+                    .accessibility_label(label)
+                    .on_change(move |state, _, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if current(view, &receipt, generation, window, cx)
+                                && view.presets.confirmation.is_none()
+                            {
+                                if key == "sample" {
+                                    view.presets.include_sample = state == CheckboxState::Checked;
+                                } else {
+                                    view.presets.include_replacement =
+                                        state == CheckboxState::Checked;
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    });
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            CheckboxIndicator::new()
-                                .checked(selected)
-                                .size(px(16.0))
-                                .border_1()
-                                .child(if selected { "✓" } else { "" }),
-                        )
-                        .child(
-                            Label::new(label)
-                                .id(SharedString::from(format!("regex-preset-label-{key}"))),
-                        ),
-                ),
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                CheckboxIndicator::new()
+                                    .checked(selected)
+                                    .size(px(16.0))
+                                    .border_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if selected { "✓" } else { "" }),
+                            )
+                            .child(
+                                Label::new(label)
+                                    .id(SharedString::from(format!("regex-preset-label-{key}"))),
+                            ),
+                    ),
+                Role::Control(control),
+                draft.clone(),
+                cx,
+            ),
         );
     }
     panel
+}
+
+fn buffer_summary(preset: &RegexPreset) -> String {
+    let status = |buffer: &Option<String>| {
+        if buffer.is_some() {
+            "stored"
+        } else {
+            "omitted"
+        }
+    };
+    format!(
+        "Sample text: {} · Replacement: {}",
+        status(&preset.sample_text),
+        status(&preset.replacement)
+    )
+}
+
+fn selected_context(preset: &RegexPreset, generation: u64, cx: &App) -> AnyElement {
+    let id = |part: &str| {
+        SharedString::from(format!(
+            "regex-preset-detail-{generation}-{}-{part}",
+            preset.id.value()
+        ))
+    };
+    let muted = cx.theme().muted_foreground;
+    let end = preset.pattern.floor_char_boundary(160);
+    div().flex().flex_col().gap_1().min_w(px(0.)).border_t_1().pt_1()
+        .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border))
+        .child(Label::new(format!("Selected: {}", preset.name)).id(id("name")).font_weight(gpui_kit::FontWeight::BOLD))
+        .child(div().font_family("Consolas").child(Label::new(preset.pattern[..end].to_string()).id(id("pattern"))))
+        .child(Label::new(format!("Flags {} · ID {}", preset.flags.suffix(), preset.id.value())).id(id("flags")).text_color(muted))
+        .child(Label::new("Load restores pattern and flags. Stored buffers replace current values, including empty values; omitted buffers preserve current values.")
+            .id(id("load-help")).text_color(muted))
+        .child(Label::new(buffer_summary(preset)).id(id("buffers")).text_color(muted))
+        .into_any_element()
 }
 
 #[inline(never)]
@@ -418,6 +677,7 @@ fn render_preset_actions(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     let receipt = view.mount.receipt.clone();
@@ -425,18 +685,19 @@ fn render_preset_actions(
     let selected = view
         .presets
         .selected
-        .filter(|id| view.presets.entries.iter().any(|entry| entry.id == *id));
+        .and_then(|id| view.presets.entries.iter().find(|entry| entry.id == id));
     let writable = enabled
         && view.presets.initialized
         && view.presets.writable
         && view.presets.confirmation.is_none();
     let save = receipt.clone();
-    panel = panel.child(
+    panel = panel.child(wrap(
+        view,
         Button::new("regex-preset-save")
             .label("Save new preset")
             .disabled(!writable)
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if current(view, &save, generation)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if current(view, &save, generation, window, cx)
                     && view.presets.writable
                     && view.presets.confirmation.is_none()
                 {
@@ -454,15 +715,21 @@ fn render_preset_actions(
                     );
                 }
             })),
-    );
-    if let Some(id) = selected {
+        Action::Save,
+        draft.clone(),
+        cx,
+    ));
+    if let Some(preset) = selected {
+        let id = preset.id;
+        panel = panel.child(selected_context(preset, generation, cx));
         let load = receipt.clone();
-        panel = panel.child(
+        panel = panel.child(wrap(
+            view,
             Button::new("regex-preset-load")
                 .label("Load selected preset")
                 .disabled(!enabled || view.presets.confirmation.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if current(view, &load, generation)
+                    if current(view, &load, generation, window, cx)
                         && view.presets.selected == Some(id)
                         && view.presets.confirmation.is_none()
                     {
@@ -478,14 +745,18 @@ fn render_preset_actions(
                         view.load_preset(&preset, window, cx);
                     }
                 })),
-        );
+            Action::Load(id),
+            draft.clone(),
+            cx,
+        ));
         let rename = receipt.clone();
-        panel = panel.child(
+        panel = panel.child(wrap(
+            view,
             Button::new("regex-preset-rename")
                 .label("Rename selected preset")
                 .disabled(!writable)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if current(view, &rename, generation)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if current(view, &rename, generation, window, cx)
                         && view.presets.writable
                         && view.presets.confirmation.is_none()
                         && view.presets.selected == Some(id)
@@ -493,14 +764,18 @@ fn render_preset_actions(
                         view.preset_operation(Operation::Rename(id, view.presets.name.clone()), cx);
                     }
                 })),
-        );
+            Action::Rename(id),
+            draft.clone(),
+            cx,
+        ));
         let update = receipt.clone();
-        panel = panel.child(
+        panel = panel.child(wrap(
+            view,
             Button::new("regex-preset-update")
                 .label("Update selected preset")
                 .disabled(!writable)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if current(view, &update, generation)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if current(view, &update, generation, window, cx)
                         && view.presets.writable
                         && view.presets.confirmation.is_none()
                         && view.presets.selected == Some(id)
@@ -508,14 +783,18 @@ fn render_preset_actions(
                         view.preset_operation(Operation::Update(id, view.preset_content()), cx);
                     }
                 })),
-        );
+            Action::Update(id),
+            draft.clone(),
+            cx,
+        ));
         let delete = receipt.clone();
-        panel = panel.child(
+        panel = panel.child(wrap(
+            view,
             Button::new("regex-preset-delete")
                 .label("Delete selected preset…")
                 .disabled(!writable)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if current(view, &delete, generation)
+                    if current(view, &delete, generation, window, cx)
                         && view.presets.writable
                         && view.presets.confirmation.is_none()
                         && view.presets.selected == Some(id)
@@ -543,7 +822,10 @@ fn render_preset_actions(
                         cx.notify();
                     }
                 })),
-        );
+            Action::Delete(id),
+            draft.clone(),
+            cx,
+        ));
     }
     panel
 }
@@ -553,6 +835,7 @@ fn render_preset_confirmation(
     view: &RegexWorkspace,
     mut panel: Stateful<Div>,
     enabled: bool,
+    draft: Draft,
     cx: &mut Context<RegexWorkspace>,
 ) -> Stateful<Div> {
     if let Some(confirmation) = view.presets.confirmation.clone() {
@@ -566,15 +849,29 @@ fn render_preset_confirmation(
                 .flex_col()
                 .gap_1()
                 .child(
-                    Label::new(format!("Delete {:?}?", confirmation.reviewed.name))
-                        .id("regex-preset-confirmation"),
+                    Label::new(format!(
+                        "Delete {:?} (ID {})?",
+                        confirmation.reviewed.name,
+                        confirmation.reviewed.id.value()
+                    ))
+                    .text_color(appearance::to_hsla(appearance::current(cx).palette.error))
+                    .id("regex-preset-confirmation"),
                 )
-                .child(
+                .child(wrap(
+                    view,
                     Button::new("regex-preset-confirm-delete")
                         .label("Confirm delete")
                         .disabled(!enabled || !view.presets.writable)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if current(view, &confirm.mount, confirm.generation)
+                            if current(view, &confirm.mount, confirm.generation, window, cx)
+                                && JumpScope::new(view).is_some_and(|scope| {
+                                    scope.allows(Action::Review(
+                                        confirm.generation,
+                                        confirm.token,
+                                        confirm.reviewed.id,
+                                        true,
+                                    ))
+                                })
                                 && view.presets.writable
                                 && view.presets.confirmation.as_ref().is_some_and(|item| {
                                     item.token == confirm.token
@@ -591,13 +888,30 @@ fn render_preset_confirmation(
                                 );
                             }
                         })),
-                )
-                .child(
+                    Action::Review(
+                        confirmation.generation,
+                        confirmation.token,
+                        confirmation.reviewed.id,
+                        true,
+                    ),
+                    draft.clone(),
+                    cx,
+                ))
+                .child(wrap(
+                    view,
                     Button::new("regex-preset-cancel-delete")
                         .label("Cancel")
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if current(view, &cancel.mount, cancel.generation)
+                            if current(view, &cancel.mount, cancel.generation, window, cx)
+                                && JumpScope::new(view).is_some_and(|scope| {
+                                    scope.allows(Action::Review(
+                                        cancel.generation,
+                                        cancel.token,
+                                        cancel.reviewed.id,
+                                        false,
+                                    ))
+                                })
                                 && view.presets.confirmation.as_ref().is_some_and(|item| {
                                     item.token == cancel.token
                                         && item.generation == cancel.generation
@@ -609,7 +923,15 @@ fn render_preset_confirmation(
                                 cx.notify();
                             }
                         })),
-                ),
+                    Action::Review(
+                        confirmation.generation,
+                        confirmation.token,
+                        confirmation.reviewed.id,
+                        false,
+                    ),
+                    draft.clone(),
+                    cx,
+                )),
         );
     }
     panel
@@ -618,6 +940,103 @@ fn render_preset_confirmation(
 mod tests {
     use super::{Operation, perform};
     use multi_launcher::regex_tester::{PresetInput, PresetStore, RegexFlags, RegexTestCases};
+
+    #[test]
+    fn preset_review_is_exclusive_and_bound_to_the_exact_opening_selection_and_publication() {
+        use super::{
+            Action, Confirmation, JumpScope, PresetId, PresetLane, RegexPreset, utility_mount,
+        };
+        use std::sync::Arc;
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let mut lane = PresetLane::new(Some("unused".into()));
+        let id = PresetId::new(1).unwrap();
+        let other = PresetId::new(2).unwrap();
+        let preset = RegexPreset {
+            id,
+            name: "Digits".into(),
+            pattern: "digit".into(),
+            flags: Default::default(),
+            sample_text: Some(String::new()),
+            replacement: None,
+            test_cases: Default::default(),
+        };
+        lane.entries = Arc::new(vec![preset.clone()]);
+        assert_eq!(
+            super::buffer_summary(&preset),
+            "Sample text: stored · Replacement: omitted"
+        );
+        lane.selected = Some(id);
+        lane.initialized = true;
+        lane.writable = true;
+        lane.generation = 4;
+        let current = |lane: &PresetLane| JumpScope::from_lane(lane, &mount).unwrap();
+        let row = Action::Row(4, 0, id);
+        assert!(current(&lane).allows(row));
+        assert!(!current(&lane).allows(Action::Row(3, 0, id)));
+        assert!(!current(&lane).allows(Action::Delete(other)));
+        lane.busy = true;
+        assert!(!current(&lane).allows(row));
+        assert!(!current(&lane).allows(Action::Reload));
+        lane.busy = false;
+        lane.writable = false;
+        assert!(current(&lane).allows(Action::Load(id)));
+        assert!(!current(&lane).allows(Action::Save));
+        lane.writable = true;
+        let open = |token| Confirmation {
+            generation: 4,
+            token,
+            mount: mount.clone(),
+            reviewed: Arc::new(preset.clone()),
+        };
+        lane.confirmation = Some(open(1));
+        let confirm = Action::Review(4, 1, id, true);
+        let cancel = Action::Review(4, 1, id, false);
+        assert!(current(&lane).allows(confirm) && current(&lane).allows(cancel));
+        assert!(!current(&lane).allows(row) && !current(&lane).editor());
+        assert!(lane.cancel_confirmation());
+        assert!(!current(&lane).allows(confirm));
+        assert_eq!(lane.entries[0], preset);
+        lane.confirmation = Some(open(3));
+        assert!(!current(&lane).allows(confirm) && !current(&lane).allows(cancel));
+        lane.selected = Some(other);
+        assert!(JumpScope::from_lane(&lane, &mount).is_none());
+        lane.selected = Some(id);
+        Arc::make_mut(&mut lane.entries)[0].sample_text = None;
+        assert!(JumpScope::from_lane(&lane, &mount).is_none());
+        lane.entries = Arc::new(vec![preset]);
+        let replacement = owner.attach();
+        assert!(JumpScope::from_lane(&lane, &replacement).is_none());
+    }
+
+    #[test]
+    fn reviewed_delete_rejects_a_changed_optional_buffer_then_removes_only_the_exact_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("review.json");
+        let mut store = PresetStore::open(path.clone());
+        let mut input = PresetInput {
+            name: "Digits".into(),
+            pattern: r"\d".into(),
+            flags: RegexFlags::default(),
+            sample_text: Some(String::new()),
+            replacement: None,
+            test_cases: RegexTestCases::default(),
+        };
+        let reviewed = perform(&mut store, Operation::Create(input.clone())).0[0].clone();
+        input.name = "Second".into();
+        let initial = perform(&mut store, Operation::Create(input)).0;
+        let bytes = std::fs::read(&path).unwrap();
+        let mut stale = reviewed.clone();
+        stale.sample_text = None;
+        let (after, _, diagnostic, _, _) = perform(&mut store, Operation::Delete(stale));
+        assert!(diagnostic.is_some());
+        assert_eq!(after, initial);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let (remaining, _, diagnostic, _, _) = perform(&mut store, Operation::Delete(reviewed));
+        assert!(diagnostic.is_none());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "Second");
+    }
 
     #[test]
     fn failed_reload_preserves_published_rows_and_corrupt_bytes_until_repaired() {

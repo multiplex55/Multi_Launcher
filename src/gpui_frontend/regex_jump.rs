@@ -36,6 +36,7 @@ pub(super) struct Scope {
     text: bool,
     section: Option<Section>,
     details: Option<Details>,
+    presets: Option<regex_presets::JumpScope>,
     history: Option<regex_history::JumpScope>,
     inspector: Option<u64>,
     syntax: Option<regex_syntax::JumpScope>,
@@ -44,6 +45,7 @@ pub(super) struct Scope {
 }
 impl Scope {
     pub fn new(view: &RegexWorkspace, cx: &App) -> Self {
+        let presets = regex_presets::JumpScope::new(view);
         Self {
             syntax: regex_syntax::JumpScope::new(view, cx),
             revision: view.session.evaluated_revision(),
@@ -51,6 +53,7 @@ impl Scope {
             details: if view.showing(Section::SelectedMatch) {
                 details(&view.session, view.information_generation, view.selected_capture)
             } else { None },
+            presets,
             history: view.showing(Section::History).then(|| regex_history::JumpScope::new(view)),
             inspector: matches!(view.active_section(), Some(Section::Reference | Section::Examples))
                 .then_some(view.inspectors.revision),
@@ -62,12 +65,13 @@ impl Scope {
                 || view.rehosting
                 || view.admission.is_fenced()
                 || !view.mount.receipt.is_current()
-                || view.presets.has_confirmation(),
+                || (view.presets.has_confirmation() && presets.is_none()),
         }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Control {
+    Preset(regex_presets::Action),
     HistoryReload,
     HistoryRetry,
     HistoryLoad(u64, usize),
@@ -85,6 +89,7 @@ pub(super) enum Control {
 impl Control {
     fn name(self) -> String {
         match self {
+            Self::Preset(action) => return format!("preset-{action:?}"),
             Self::HistoryReload => "history-reload",
             Self::HistoryRetry => "history-retry",
             Self::HistoryLoad(generation, index) => return format!("history-load-{generation}-{index}"),
@@ -101,7 +106,7 @@ impl Control {
         }.into()
     }
     fn is_inspector(self) -> bool {
-        matches!(self, Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
+        matches!(self, Self::Preset(_) | Self::HistoryReload | Self::HistoryRetry | Self::HistoryLoad(..) | Self::Append(..) | Self::CopySyntax(..) | Self::Load(..))
     }
     fn is_detail(self) -> bool {
         matches!(self, Self::CopyMatch | Self::MatchText | Self::CaptureText | Self::CopyCapture)
@@ -110,6 +115,7 @@ impl Control {
 #[derive(Clone, Copy)]
 pub(super) enum Role {
     Control(Control),
+    PresetName,
     Pattern,
     Text,
     ReferenceSearch,
@@ -125,6 +131,7 @@ impl Role {
     fn name(self) -> String {
         match self {
             Self::Control(control) => control.name(),
+            Self::PresetName => "preset-name".into(),
             Self::Pattern => "pattern".into(),
             Self::Text => "text".into(),
             Self::ReferenceSearch => "reference-search".into(),
@@ -143,6 +150,8 @@ impl Role {
             Self::Control(Control::Flag(index)) => ("Regex flag", TargetKind::Checkbox, 2 * index as u64),
             Self::Control(Control::Toggle) => ("Toggle match information", TargetKind::Button, 1),
             Self::Control(Control::Visualize) => ("Visualize regex syntax", TargetKind::Button, 3),
+            Self::PresetName => ("Preset name", TargetKind::TextEntry, 1),
+            Self::Control(Control::Preset(action)) => action.metadata(),
             Self::Pattern => ("Pattern", TargetKind::TextEntry, 5),
             Self::Text => ("Test Text", TargetKind::TextEntry, 7),
             Self::Control(Control::HistoryReload) => ("Reload history", TargetKind::Button, 10),
@@ -165,9 +174,24 @@ impl Role {
             Self::Match(_, id) => ("Regex match", TargetKind::Button, 100 + id.index() as u64),
         }
     }
+    fn preset_order(self, count: usize) -> u64 {
+        let order = self.metadata().2;
+        // Stock uses three counters: preset controls, flags/navigation and form fields.
+        match self {
+            Self::Control(Control::Preset(regex_presets::Action::Row(..) | regex_presets::Action::Reload)) => order * 3,
+            Self::Control(Control::Preset(regex_presets::Action::Review(..))) => order,
+            Self::PresetName | Self::Control(Control::Preset(_)) => (order + count as u64) * 3,
+            Self::Previous => 16,
+            Self::Next => 17,
+            _ => (order / 2) * 3 + 1 + order % 2,
+        }
+    }
     fn allowed(self, scope: Scope) -> bool {
         !scope.blocked
             && match self {
+                Self::Control(Control::Preset(action)) => scope.presets.is_some_and(|lane| lane.allows(action)),
+                _ if scope.presets.is_some_and(|lane| lane.review.is_some()) => false,
+                Self::PresetName => scope.presets.is_some_and(regex_presets::JumpScope::editor),
                 Self::Pattern => true,
                 Self::Text => scope.text,
                 Self::Information => scope.section.is_some(),
@@ -252,8 +276,14 @@ impl RegexJump {
             *self.core.frame.borrow_mut() = None;
         }
     }
-    pub fn retiring_history_focus(&self, scope: Scope, window: &Window) -> bool {
-        !scope.blocked && scope.history.is_some_and(|history| {
+    pub fn retiring_row_focus(&self, scope: Scope, window: &Window) -> bool {
+        if scope.blocked { return false; }
+        if let Some(presets) = scope.presets {
+            return self.controls.borrow().values().any(|(control, focus)| {
+                matches!(control, Control::Preset(action) if !presets.retains(*action)) && focus.is_focused(window)
+            });
+        }
+        scope.history.is_some_and(|history| {
             self.scope.and_then(|prior| prior.history)
                 .is_some_and(|prior| prior.generation != history.generation)
                 && self.controls.borrow().values().any(|(control, focus)| {
@@ -286,6 +316,12 @@ impl RegexJump {
             }
             if let Some(history) = scope.history {
                 self.controls.borrow_mut().retain(|_, (control, _)| !history.retires(*control));
+            }
+            if let Some(presets) = scope.presets {
+                self.controls.borrow_mut().retain(|_, (control, _)| match control {
+                    Control::Preset(action) => presets.retains(*action),
+                    _ => true,
+                });
             }
             self.scope = Some(scope);
             self.core.controller.retire();
@@ -335,6 +371,9 @@ impl RegexJump {
         app: &App,
     ) -> AnyElement {
         let (label, kind, mut order) = role.metadata();
+        if let Some(presets) = self.scope.and_then(|scope| scope.presets) {
+            order = role.preset_order(presets.count);
+        }
         if self.scope.is_some_and(|scope| matches!(scope.section, Some(Section::Syntax | Section::Reference | Section::Examples | Section::History)))
             && matches!(role, Role::Previous | Role::Next)
         {
@@ -445,10 +484,10 @@ impl RegexWorkspace {
             ) {
                 return true;
             }
-            return super::scoped_jump::consume_owned_held(
-                &mut self.mount.jump.core.controller,
-                receipt,
-            );
+            if !review_focused {
+                self.retire_jump(cx);
+                return super::scoped_jump::consume_owned_held(&mut self.mount.jump.core.controller, receipt);
+            }
         }
         let live = Scope::new(self, cx);
         let popup = self.selector_popup_open(cx);
@@ -528,6 +567,9 @@ impl RegexWorkspace {
             .filter(|target| frame.as_ref().is_some_and(|frame| frame.has_target(target)))
         {
             match target.semantic() {
+                SemanticTargetId::Named(name) if name == "preset-name" && Role::PresetName.allowed(live) => {
+                    self.mount.preset_name.focus_handle(cx).focus(window, cx)
+                }
                 SemanticTargetId::Named(name) if name == "pattern" => {
                     self.mount.pattern.focus_handle(cx).focus(window, cx)
                 }
@@ -564,7 +606,11 @@ impl RegexWorkspace {
                     };
                     let row = self.mount.jump.rows.borrow().get(&target).cloned();
                     if let Some((control, focus)) = control {
-                        if Role::Control(control).allowed(live) {
+                        if Role::Control(control).allowed(live) && match control {
+                            Control::Preset(regex_presets::Action::Row(generation, index, id)) =>
+                                self.select_saved_preset(generation, index, id, window, cx),
+                            _ => true,
+                        } {
                             focus.focus(window, cx);
                         }
                     } else if let Some(focus) = self.mount.jump.syntax.focus_for(&target, self, cx) {
@@ -605,12 +651,34 @@ mod tests {
     }
 
     #[test]
+    fn preset_controls_interleave_three_stock_counters_only_in_presets() {
+        use super::regex_presets::Action;
+        use multi_launcher::regex_tester::PresetId;
+        let first = PresetId::new(1).unwrap();
+        let second = PresetId::new(2).unwrap();
+        let preset = |action| Role::Control(Control::Preset(action));
+        let flag = |index| Role::Control(Control::Flag(index));
+        let order = [
+            preset(Action::Reload), flag(0), Role::Control(Control::Toggle),
+            preset(Action::Row(4, 0, first)), flag(1), Role::Control(Control::Visualize),
+            preset(Action::Row(4, 1, second)), flag(2), Role::Pattern,
+            Role::PresetName, flag(3), Role::Text, preset(Action::Sample), flag(4), Role::Information,
+            preset(Action::Replacement), Role::Previous, Role::Next, preset(Action::Save),
+            preset(Action::Load(first)), preset(Action::Rename(first)), preset(Action::Update(first)),
+            preset(Action::Delete(first)),
+        ];
+        assert!(order.windows(2).all(|pair| pair[0].preset_order(2) < pair[1].preset_order(2)));
+        assert_eq!(preset(Action::Review(4, 1, first, true)).preset_order(2), 0);
+        assert_eq!(preset(Action::Review(4, 1, first, false)).preset_order(2), 1);
+    }
+
+    #[test]
     fn history_jump_requires_current_generation_and_visible_published_rows() {
         use super::*;
         use multi_launcher::launcher::jump_mode::TargetMetadata;
         let history = regex_history::JumpScope { generation: 5, count: 2, reload: true, retry: false };
         let scope = Scope {
-            section: Some(Section::History), history: Some(history), inspector: None, revision: None,
+            section: Some(Section::History), presets: None, history: Some(history), inspector: None, revision: None,
             count: 0, syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let load = |generation, index| Role::Control(Control::HistoryLoad(generation, index));
@@ -635,7 +703,7 @@ mod tests {
     #[test]
     fn inspector_controls_follow_filtered_order_and_pending_copy_without_an_evaluation() {
         let reference = Scope {
-            section: Some(Section::Reference), history: None, inspector: Some(4), revision: None, count: 0,
+            section: Some(Section::Reference), presets: None, history: None, inspector: Some(4), revision: None, count: 0,
             syntax: None, details: None, copying: false, text: true, blocked: false,
         };
         let append = Role::Control(Control::Append("digit", 0));
@@ -699,7 +767,7 @@ mod tests {
             text: true,
             section: Some(Section::SelectedMatch),
             details: details(&session, 1, 1),
-            history: None,
+            presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,
@@ -761,7 +829,7 @@ mod tests {
             revision: Some(7),
             section: Some(Section::Matches),
             details: None,
-            history: None,
+            presets: None, history: None,
             inspector: None,
             syntax: None,
             copying: false,

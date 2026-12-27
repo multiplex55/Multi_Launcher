@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `804e4f693`. G14/P1.12 Regex History Jump passed 55/55 final focused tests. Corrected GPUI Windows replay verified pointer and Jump entry under accessibility, exact History Load, Retry, Reload and rehosting. Inactive refresh remains unverified. Next Presets Jump including confirmation. [Evidence](VALIDATION_LOG.md#g14-p112-regex-history-jump)
+Branch `feat/gpui-ui-parity` after `eaeaf935f`. G14/P1.12 Presets Jump passed 59/59 final focused tests. Corrected Windows replay verified Include toggles, selected context, checked Load and exclusive Delete confirmation. GPUI Confirm produced the exact stock v2 bytes. Next Substitution and Clipboard Jump, then Test Cases. [Evidence](VALIDATION_LOG.md#g14-p112-regex-presets-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
