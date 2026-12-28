@@ -231,6 +231,10 @@ struct TreeTarget {
     control: TreeControl,
     rendered: bool,
 }
+// Seventeen primary buttons, two targets per visible 32px row in
+// the 220px viewport including its partial edges, and two detail buttons.
+const MAX_XML_TARGETS: usize = Role::Source as usize + 2 * 8 + 2;
+
 pub(super) struct XmlJump {
     pub tree_range: RefCell<std::ops::Range<usize>>,
     tree_targets: RefCell<std::collections::HashMap<String, TreeTarget>>,
@@ -289,10 +293,11 @@ impl XmlJump {
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
     ) -> AnyElement {
+        let (id, label, kind, order) = control.spec();
+        let button = self.core.reserve_button_hint(button, MAX_XML_TARGETS, order, app);
         let Some(scope) = self.scope.filter(|scope| scope.tree) else {
             return button.into_any_element();
         };
-        let (id, label, kind, order) = control.spec();
         let name = format!("tree-{:?}-{node:?}-{id}", scope.revision);
         let mut targets = self.tree_targets.borrow_mut();
         let target = targets.entry(name.clone()).or_insert_with(|| TreeTarget {
@@ -313,6 +318,11 @@ impl XmlJump {
             app,
         )
     }
+    pub fn wrap_button(&self, button: Button, role: Role, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, app: &App) -> AnyElement {
+        let button = self.core.reserve_button_hint(button, MAX_XML_TARGETS, role.spec().3, app);
+        self.wrap(button, role, draft, app)
+    }
+
     pub fn wrap<E: IntoElement>(
         &self,
         element: E,

@@ -100,3 +100,9 @@ Stock captures show immediate row selection, explicit expansion, focus-only Copy
 | scroll | [egui](egui/tree-scroll-scroll.jpg) | [GPUI](gpui/tree-scroll-scroll.jpg) |
 | last | [egui](egui/tree-scroll-last.jpg) | [GPUI](gpui/tree-scroll-last.jpg) |
 | back | [egui](egui/tree-scroll-back.jpg) | [GPUI](gpui/tree-scroll-back.jpg) |
+
+## Jump label clearance
+
+Corrected GPUI: [native](gpui/badge-native.jpg), [top](gpui/badge-top.jpg), [bottom](gpui/badge-bottom.jpg), [scroll](gpui/badge-scroll.jpg), [last](gpui/badge-last.jpg), [compact](gpui/badge-compact.jpg), [foot](gpui/badge-foot.jpg)
+
+[Replay](../../../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility)

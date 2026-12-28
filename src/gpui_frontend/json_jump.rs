@@ -197,8 +197,13 @@ impl Scope {
 fn scope_allows(captured: Scope, live: Scope) -> bool {
     captured == live
 }
+fn virtualized_row(scope: Scope, generation: u64, rendered: bool) -> bool {
+    scope.tree && !scope.rehosting && !rendered
+        && scope.stamp.is_some_and(|stamp| stamp.source_generation() == generation)
+}
 type RowMap = Rc<RefCell<HashMap<TargetId, (RowTarget, FocusHandle)>>>;
 pub(super) struct JsonJump {
+    maximum_targets: usize,
     core: super::scoped_jump::ScopedJump,
     rows: RowMap,
     row_focus: Rc<RefCell<HashMap<(u64, JsonTreeNodeId, bool), FocusHandle>>>,
@@ -218,9 +223,22 @@ impl std::ops::DerefMut for JsonJump {
     }
 }
 impl JsonJump {
+    pub fn begin_range(&self) {
+        // The virtual list can request a measurement row before its painted range.
+        self.rendered.borrow_mut().clear();
+    }
+
+    pub fn departing_row(&self, scope: Scope, window: &Window) -> Option<FocusHandle> {
+        let rendered = self.rendered.borrow();
+        self.row_focus.borrow().iter().find_map(|(key, focus)| {
+            (virtualized_row(scope, key.0, rendered.contains(key)) && focus.is_focused(window))
+                .then(|| focus.clone())
+        })
+    }
     pub fn new(controller: JumpModeController, cx: &mut Context<JsonWorkspace>) -> Self {
         Self {
             core: super::scoped_jump::ScopedJump::new("json-utility", controller),
+            maximum_targets: 0,
             rows: Rc::new(RefCell::new(HashMap::new())),
             row_focus: Rc::new(RefCell::new(HashMap::new())),
             scope: None,
@@ -240,6 +258,10 @@ impl JsonJump {
         scope: Scope,
         window: &Window,
     ) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+        // The tree grows into spare height. Count both edge rows and allow
+        // a disclosure plus selection on every row, in addition to Search.
+        let rows = (window.viewport_size().height.as_f32() / super::json_tree::TREE_ROW_HEIGHT).ceil() as usize + 1;
+        self.maximum_targets = Control::ALL.len() + 1 + 2 * rows;
         let rendered = self.rendered.borrow();
         self.row_focus
             .borrow_mut()
@@ -269,6 +291,7 @@ impl JsonJump {
         app: &App,
     ) -> AnyElement {
         let enabled = control.enabled(scope);
+        let button = self.core.reserve_button_hint(button, self.maximum_targets, control.metadata(scope).2, app);
         self.wrap(
             button.track_focus(self.control_focus(control)).tab_stop(enabled).disabled(!enabled),
             Role::Control(control),
@@ -308,6 +331,7 @@ impl JsonJump {
         draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         app: &App,
     ) -> AnyElement {
+        let button = self.core.reserve_button_hint(button, self.maximum_targets, u64::MAX, app);
         if draft.is_none() {
             return button.into_any_element();
         }
@@ -613,6 +637,12 @@ mod tests {
             ..TEXT
         };
         let id = editor.tree_row(1).expect("visible node").id;
+        let generation = first.source_generation();
+        assert!(super::virtualized_row(captured, generation, false));
+        assert!(!super::virtualized_row(captured, generation, true));
+        assert!(!super::virtualized_row(captured, generation.wrapping_add(1), false));
+        assert!(!super::virtualized_row(Scope { rehosting: true, ..captured }, generation, false));
+        assert!(!super::virtualized_row(TEXT, generation, false));
         assert!(editor.tree_select(first, id));
         let next = Scope {
             stamp: editor.tree_stamp(),

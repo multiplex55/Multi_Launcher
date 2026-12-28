@@ -39,6 +39,16 @@ pub(super) fn badge_slot(
     (slot.size.width > px(0.)).then_some(slot)
 }
 
+// The allocator expands the shortest leaves first and assigns shorter codes
+// first. Each expansion replaces one leaf with an alphabet of longer codes.
+fn reserved_symbols(maximum: usize, order: u64, alphabet: usize) -> usize {
+    if maximum <= alphabet { return 1; }
+    let depth = (maximum - 1).ilog(alphabet);
+    let leaves = alphabet.pow(depth);
+    let shorter = leaves - (maximum - leaves).div_ceil(alphabet - 1);
+    depth as usize + usize::from(order >= shorter as u64)
+}
+
 pub(super) struct ScopedJump {
     pub controller: JumpModeController,
     pub generation: u64,
@@ -46,6 +56,13 @@ pub(super) struct ScopedJump {
     kind: &'static str,
 }
 impl ScopedJump {
+    pub fn reserve_button_hint(&self, button: Button, maximum: usize, order: u64, app: &App) -> Button {
+        if !self.controller.enabled() { return button; }
+        let symbols = reserved_symbols(maximum, order, self.controller.alphabet().symbols().len());
+        let metrics = appearance::current(app).metrics;
+        button.pr(px(jump_mode::jump_badge_width(symbols, metrics) + 3.))
+            .min_h(px(jump_mode::jump_badge_height(metrics)))
+    }
     pub fn new(kind: &'static str, controller: JumpModeController) -> Self {
         Self {
             controller,
@@ -503,6 +520,18 @@ pub(super) fn host_matches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserved_hint_symbols_cover_expansion_boundaries_and_short_alphabets() {
+        use super::reserved_symbols;
+        assert_eq!(reserved_symbols(26, 25, 26), 1);
+        assert_eq!(reserved_symbols(35, 24, 26), 1);
+        assert_eq!(reserved_symbols(35, 25, 26), 2);
+        assert_eq!(reserved_symbols(35, u64::MAX, 26), 2);
+        assert_eq!(reserved_symbols(35, 28, 2), 5);
+        assert_eq!(reserved_symbols(35, 29, 2), 6);
+        assert_eq!(reserved_symbols(64, 63, 8), 2);
+        assert_eq!(reserved_symbols(65, 63, 8), 3);
+    }
     use super::{consume_owned_held, ownership_allows};
     use crate::gpui_frontend::{JumpModeController, Modifiers, PhysicalKeydown};
     use multi_launcher::settings::{HintAlphabet, JumpModeChord};

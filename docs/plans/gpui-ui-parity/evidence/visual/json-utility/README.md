@@ -44,3 +44,11 @@ Stock captures show focus-only hints, separate activation, retained source throu
 Toolbar and history: [initial](gpui/jump-initial.jpg), [hints](gpui/jump-hints.jpg), [focus](gpui/jump-focus.jpg), [min](gpui/jump-min.jpg), [format](gpui/jump-format.jpg), [tree](gpui/jump-tree.jpg), [treehints](gpui/jump-treehints.jpg), [text](gpui/jump-text.jpg), [pop](gpui/jump-pop.jpg), [native](gpui/jump-native.jpg), [nfocus](gpui/jump-nfocus.jpg), [nmin](gpui/jump-nmin.jpg), [dockfocus](gpui/jump-dockfocus.jpg), [dock](gpui/jump-dock.jpg), [clear](gpui/jump-clear.jpg), [undo](gpui/jump-undo.jpg), [undo2](gpui/jump-undo2.jpg), [undo3](gpui/jump-undo3.jpg), [undo4](gpui/jump-undo4.jpg), [redo](gpui/jump-redo.jpg)
 
 Tree: [start](gpui/tree-jump-start.jpg), [select](gpui/tree-jump-select.jpg), [expand](gpui/tree-jump-expand.jpg), [search](gpui/tree-jump-search.jpg), [next](gpui/tree-jump-next.jpg), [prev](gpui/tree-jump-prev.jpg), [values](gpui/tree-jump-values.jpg), [clear](gpui/tree-jump-clear.jpg), [compact](gpui/tree-jump-compact.jpg)
+
+## Jump label clearance and Tree scroll
+
+Stock [start](egui/badge-stock-start.jpg), [scroll](egui/badge-stock-end.jpg), [selection](egui/badge-stock-pick.jpg). Initial GPUI [start](gpui/badge-before-start.jpg), [no hints after scroll](gpui/badge-before-end.jpg).
+
+Corrected GPUI: [start](gpui/badge-start.jpg), [end](gpui/badge-end.jpg), [pick](gpui/badge-pick.jpg), [idle](gpui/badge-idle.jpg), [search](gpui/badge-search.jpg), [prefix](gpui/badge-prefix.jpg), [chosen](gpui/badge-chosen.jpg), [compact](gpui/badge-compact.jpg), [native](gpui/badge-native.jpg), [beta](gpui/badge-beta.jpg)
+
+[Replay](../../../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility)

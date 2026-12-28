@@ -8,7 +8,7 @@ use multi_launcher::json_utility_session::TreeMatch;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::Sizable as _;
 
-const TREE_ROW_HEIGHT: f32 = 32.0;
+pub(super) const TREE_ROW_HEIGHT: f32 = 32.0;
 
 fn tree_viewport_height(count: usize) -> f32 {
     // Keep space for the selected node's details. The virtual list scrolls
@@ -46,16 +46,21 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
     let mount = view.mount_receipt();
     let row_mount = mount.clone();
     let row_draft = jump_draft.clone();
-    let rows = gpui_kit::uniform_list("json-tree-rows", count, move |range, _, app| {
+    let rows = gpui_kit::uniform_list("json-tree-rows", count, move |range, window, app| {
         let Some(entity) = owner.upgrade() else {
             return Vec::<AnyElement>::new();
         };
         let Some(stamp) = stamp else {
             return Vec::new();
         };
+        let state = entity.read(app);
+        if !row_mount.is_current() || Scope::new(state) != scope {
+            return Vec::new();
+        }
+        state.mount.jump.begin_range();
         // Seven tree actions precede the painted disclosure and selection targets.
         let mut order = 7;
-        range
+        let items = range
             .filter_map(|index| {
                 let row = entity.read(app).session.tree_row(index)?;
                 let id = row.id;
@@ -110,7 +115,24 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 );
                 Some(line.child(button).into_any_element())
             })
-            .collect()
+            .collect();
+        if let Some(focus) = entity.read(app).mount.jump.departing_row(scope, window) {
+            let receipt = row_mount.clone();
+            let owner = owner.clone();
+            window.defer(app, move |window, app| {
+                if !receipt.is_current() || !window.is_window_active() || !focus.is_focused(window)
+                    || window.has_active_dialog(app) || window.has_active_prompt() { return; }
+                let Some(owner) = owner.upgrade() else { return };
+                let view = owner.read(app);
+                if !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                    || view.admission.is_fenced() || Scope::new(view) != scope
+                    || view.mount.jump.departing_row(scope, window).as_ref() != Some(&focus)
+                { return; }
+                let tab = view.mount.jump.control_focus(Control::Tree).clone();
+                tab.focus(window, app);
+            });
+        }
+        items
     })
     .track_scroll(&view.tree_scroll)
     .size_full();
@@ -123,7 +145,7 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
         super::json_jump::Role::Search, jump_draft.clone(), cx,
     );
     let mut fields = div().flex().items_center().flex_wrap().gap_1().w_full()
-        .child(div().flex_basis(px(160.)).flex_grow(1.).min_w(px(0.)).child(search))
+        .child(div().flex_basis(px(if view.mount.jump.controller.enabled() { 112. } else { 160. })).flex_grow(1.).min_w(px(0.)).child(search))
         .child(
         wrap(Button::new("json-clear-tree-search")
             .small()

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `97d2a197d`. G14/P1.11 XML Tree Jump passed 26/26 final focused tests. Paired Windows verified nested rows, focus-only Copy and scrolling without a refocus click. Attached UI Automation, density, label overlap and native clipboard remain open. Next shared Jump label overlap in XML and JSON. [Evidence](VALIDATION_LOG.md#g14-p111-xml-tree-jump-stock-baseline)
+Branch `feat/gpui-ui-parity` after `1c8a2c8e3`. G14 JSON and XML Jump label clearance passed 44/44 focused tests. Windows verified readable tested labels and JSON Tree Jump after scrolling without refocus. XML needed Tree focus after one grip resize. Next XML XPath and Validation Jump. [Evidence](VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

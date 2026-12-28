@@ -29,4 +29,6 @@ Source, Format and Tree Search hints focus their controls. A fresh activation in
 
 ## Passive pin toolbar and Tree Jump
 
-Paired Windows verified focus-only toolbar hints, separate activation, retained hosts and Tree search, branch, match and pointer behavior. Clear is undoable in GPUI, with more granular steps than stock. Compact Tree details are reachable by scrolling. UI Automation focus, trailing hints and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p110-json-utility-passive-pin-jump-stock-baseline)
+Paired Windows verified focus-only toolbar hints, separate activation, retained hosts and Tree search, branch, match and pointer behavior. Clear is undoable in GPUI, with more granular steps than stock. Compact Tree details are reachable by scrolling. UI Automation focus and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p110-json-utility-passive-pin-jump-stock-baseline)
+
+The [label clearance replay](../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility) verified readable tested labels, two-letter hints, compact wrapping and immediate Tree Jump after scrolling a focused row away.

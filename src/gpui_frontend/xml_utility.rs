@@ -2392,7 +2392,7 @@ impl XmlWorkspace {
             .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
             .child(
-                self.host.jump.wrap(Button::new("xml-rehost")
+                self.host.jump.wrap_button(Button::new("xml-rehost")
                     .track_focus(self.jump_button_focus(JumpRole::Host))
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .disabled(!self.can_offer_rehost())
@@ -2404,7 +2404,7 @@ impl XmlWorkspace {
                     })), JumpRole::Host, draft.clone(), cx),
             )
             .child(
-                self.host.jump.wrap(Button::new("xml-close")
+                self.host.jump.wrap_button(Button::new("xml-close")
                     .track_focus(self.jump_button_focus(JumpRole::Close))
                     .label("Close")
                     .disabled(self.native_close_blocked())
@@ -2476,7 +2476,7 @@ impl XmlWorkspace {
                 }
             }));
         let role = action.role();
-        self.host.jump.wrap(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
+        self.host.jump.wrap_button(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
     }
 
     fn run_toolbar_action(
@@ -2570,7 +2570,7 @@ impl XmlWorkspace {
                     view.select_tab(tab, window, cx);
                 }
             }));
-        self.host.jump.wrap(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
+        self.host.jump.wrap_button(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
     }
 
     fn select_tab(&mut self, tab: XmlTab, window: &mut Window, cx: &mut Context<Self>) {
