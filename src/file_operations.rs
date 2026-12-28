@@ -9743,6 +9743,12 @@ fn windows_error_to_io(error: windows::core::Error) -> std::io::Error {
 }
 
 #[cfg(windows)]
+/// Compare two open files without resolving their paths again.
+pub fn same_open_file(left: &std::fs::File, right: &std::fs::File) -> std::io::Result<bool> {
+    Ok(native_file_identity(left)? == native_file_identity(right)?)
+}
+
+#[cfg(windows)]
 pub(crate) fn native_file_identity(file: &std::fs::File) -> std::io::Result<NativeFileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;

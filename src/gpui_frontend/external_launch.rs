@@ -770,6 +770,92 @@ fn checked_association_with(
     launch(&command.target)
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct DocumentCatalog {
+    pub path: std::path::PathBuf,
+    pub rows: Arc<[Action]>,
+    pub revision: u64,
+    pub epoch: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GuardedDocument {
+    catalog: DocumentCatalog,
+    row: Action,
+    command: ExternalCommand,
+    original: Arc<std::fs::File>,
+}
+
+impl GuardedDocument {
+    pub(super) fn prepare(catalog: &DocumentCatalog, step: &Action) -> anyhow::Result<Self> {
+        anyhow::ensure!(step.args.is_none(), "Document arguments are not supported");
+        let mut candidates = catalog.rows.iter().filter(|row| {
+            row.label == step.label && row.action == step.action && row.args.is_none()
+        });
+        let row = candidates.next().ok_or_else(|| anyhow::anyhow!("Saved document not found"))?;
+        anyhow::ensure!(candidates.next().is_none(), "Saved document is ambiguous");
+        let command = saved_document(row).ok_or_else(|| anyhow::anyhow!("Invalid saved document"))?;
+        anyhow::ensure!(catalog.epoch.load(Ordering::Acquire) == catalog.revision
+            && saved_catalog_matches(&catalog.path, &catalog.rows, row), "Saved documents changed");
+        let original = Arc::new(Self::open_local(row, &command)?);
+        Ok(Self { catalog: catalog.clone(), row: row.clone(), command, original })
+    }
+
+    fn open_local(row: &Action, command: &ExternalCommand) -> anyhow::Result<std::fs::File> {
+        let path = std::path::Path::new(&command.target);
+        anyhow::ensure!(path.is_absolute() && !command.target.starts_with("//"), "Expected a local document");
+        #[cfg(windows)]
+        multi_launcher::actions::exec::checked_local_file(path)?;
+        checked_document_association_with(row, command, |_| Ok(()))?;
+        Ok(std::fs::File::open(path)?)
+    }
+
+    fn same_file(&self) -> anyhow::Result<bool> {
+        let file = Self::open_local(&self.row, &self.command)?;
+        #[cfg(windows)]
+        { Ok(multi_launcher::file_operations::same_open_file(&self.original, &file)?) }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (self.original.metadata()?, file.metadata()?);
+            Ok(a.dev() == b.dev() && a.ino() == b.ino())
+        }
+        #[cfg(not(any(windows, unix)))]
+        { Ok(false) }
+    }
+
+    pub(super) fn projection_current(&self) -> bool {
+        self.catalog.epoch.load(Ordering::Acquire) == self.catalog.revision
+    }
+
+    pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool, live: impl Fn() -> bool) -> anyhow::Result<()> {
+        self.run_with(|| guard.current() && live(), canonical,
+            || guard.effect_current_while(|| live() && self.projection_current()),
+            |target, verify| launch_saved_document_if_current(target, None, verify))
+    }
+
+    fn run_with(
+        &self, current: impl Fn() -> bool, canonical: impl Fn() -> bool, claim: impl Fn() -> bool,
+        launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(current() && self.projection_current() && self.same_file()?, "Saved document changed");
+        let mut attempted = false;
+        let mut accepted = false;
+        let result = launch(&self.command.target, &mut || {
+            if std::mem::replace(&mut attempted, true) { return false; }
+            accepted = current() && self.projection_current()
+                && canonical()
+                && saved_catalog_matches(&self.catalog.path, &self.catalog.rows, &self.row)
+                && self.same_file().unwrap_or(false)
+                && self.projection_current() && current() && claim();
+            accepted
+        });
+        result?;
+        anyhow::ensure!(accepted, "Saved document launch is no longer current");
+        Ok(())
+    }
+}
+
 /// An exact stock Folder row and its typed literal association destination.
 #[derive(Clone, Debug)]
 pub(super) struct GuardedFolder {
@@ -789,10 +875,10 @@ impl GuardedFolder {
         Ok(Self { row, command, store_path: store_path.to_owned() })
     }
 
-    pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool) -> anyhow::Result<()> {
+    pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool, live: impl Fn() -> bool) -> anyhow::Result<()> {
         checked_folder_effect_with(
             &self.row, &self.command, &self.store_path,
-            || guard.current(), canonical, || guard.effect_current(),
+            || guard.current() && live(), canonical, || guard.effect_current_while(&live),
             |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
         )
     }
@@ -816,7 +902,7 @@ fn checked_folder_effect_with(
                 && multi_launcher::plugins::folders::folder_search_result_is_current(store_path, row).unwrap_or(false)
                 && canonical()
                 && std::path::Path::new(target).is_dir()
-                && claim();
+                && current() && claim();
             refused |= !admitted;
             admitted
         });
@@ -1371,13 +1457,13 @@ impl GestureSavedReceipt {
     }
 
     fn saved_on_disk(&self, action: &Action) -> bool {
-        saved_gesture_catalog_matches(
+        saved_catalog_matches(
             std::path::Path::new(super::add_action::ACTIONS_FILE), &self.canonical, action,
         )
     }
 }
 
-fn saved_gesture_catalog_matches(path: &std::path::Path, canonical: &[Action], action: &Action) -> bool {
+fn saved_catalog_matches(path: &std::path::Path, canonical: &[Action], action: &Action) -> bool {
     use multi_launcher::common::persistence::LoadState;
     matches!(multi_launcher::actions::load_actions_typed(path),
         Ok(LoadState::Loaded(rows)) if rows.as_slice() == canonical
@@ -1391,7 +1477,10 @@ impl OmniGuard {
             && super::json_utility::native_host_current(&self.visibility, self.revision, Some(self.native), false)
     }
     fn effect_current(&self) -> bool {
-        claim_omni_effect(&self.effect_gate, || self.current()) && self.current()
+        self.effect_current_while(|| true)
+    }
+    fn effect_current_while(&self, live: impl Fn() -> bool) -> bool {
+        claim_omni_effect(&self.effect_gate, || self.current() && live()) && self.current() && live()
     }
     pub(super) fn receipt_current(&self) -> bool {
         self.catalog.load(Ordering::Acquire) && self.visible_lease_current()
@@ -1925,7 +2014,7 @@ impl OmniHost<'_> {
     fn effect_current(&self) -> bool {
         #[cfg(windows)]
         if let Some(receipt) = self.gesture && let Some(saved) = &receipt.saved
-            && !saved_gesture_catalog_matches(std::path::Path::new(super::add_action::ACTIONS_FILE), saved, &receipt.action) {
+            && !saved_catalog_matches(std::path::Path::new(super::add_action::ACTIONS_FILE), saved, &receipt.action) {
             return false;
         }
         self.guard.effect_gate.claim(|| self.current()) && self.current()
@@ -2191,7 +2280,7 @@ impl ExternalCommandHost for DashboardDocumentHost<'_> {
                 let folder = GuardedFolder::prepare(
                     multi_launcher::plugins::folders::FOLDERS_FILE, action.clone(),
                 )?;
-                return folder.run(self.guard, || origin.durable_folder());
+                return folder.run(self.guard, || origin.durable_folder(), || true);
             }
             DashboardAssociation::Document(origin) => {
                 let claim = || claim_dashboard_document(
@@ -8500,17 +8589,17 @@ mod tests {
         let write = |rows: &[Action]| std::fs::write(&path, serde_json::to_vec(rows).unwrap()).unwrap();
         let canonical = std::slice::from_ref(&action);
         write(canonical);
-        assert!(saved_gesture_catalog_matches(&path, canonical, &action));
+        assert!(saved_catalog_matches(&path, canonical, &action));
         for changed in [
             Action { args: Some("--name changed".into()), ..action.clone() },
             Action { desc: "Changed description".into(), ..action.clone() },
         ] {
             write(&[changed]);
-            assert!(!saved_gesture_catalog_matches(&path, canonical, &action));
+            assert!(!saved_catalog_matches(&path, canonical, &action));
         }
         let duplicated = [action.clone(), action.clone()];
         write(&duplicated);
-        assert!(!saved_gesture_catalog_matches(&path, &duplicated, &action));
+        assert!(!saved_catalog_matches(&path, &duplicated, &action));
     }
 
     #[test]
@@ -9700,6 +9789,57 @@ mod tests {
     }
 
     #[test]
+    fn guarded_document_rechecks_file_catalog_and_authority_at_single_claim() {
+        use super::{DocumentCatalog, EffectGate, GuardedDocument};
+        use std::cell::Cell;
+        for change in ["row", "epoch", "late_epoch", "late_projection", "missing", "replace", "lease", "macro", "claim", "platform", "success"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("Document.txt");
+            std::fs::write(&file, "original").unwrap();
+            let row = Action { label: "Report".into(), desc: "Retained".into(), action: file.to_str().unwrap().into(), args: None };
+            let catalog = DocumentCatalog {
+                path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
+                revision: 4, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(4)),
+            };
+            std::fs::write(&catalog.path, serde_json::to_vec(&[row.clone()]).unwrap()).unwrap();
+            let receipt = GuardedDocument::prepare(&catalog, &Action { desc: String::new(), ..row.clone() }).unwrap();
+            assert_eq!(receipt.row.desc, "Retained");
+            let live = Cell::new(true);
+            let canonical = Cell::new(true);
+            let gate = EffectGate::default();
+            let result = receipt.run_with(|| live.get(), || {
+                if change == "late_epoch" { live.set(false); }
+                if change == "late_projection" { catalog.epoch.store(5, std::sync::atomic::Ordering::Release); }
+                canonical.get()
+            }, || gate.claim(|| true), |target, verify| {
+                assert_eq!(target, row.action);
+                match change {
+                    "row" => std::fs::write(&catalog.path, serde_json::to_vec(&[Action { desc: "Changed".into(), ..row.clone() }]).unwrap()).unwrap(),
+                    "epoch" => catalog.epoch.store(5, std::sync::atomic::Ordering::Release),
+                    "missing" => std::fs::rename(&file, dir.path().join("moved.txt")).unwrap(),
+                    "replace" => {
+                        std::fs::rename(&file, dir.path().join("old.txt")).unwrap();
+                        std::fs::write(&file, "original").unwrap();
+                    }
+                    "lease" => live.set(false),
+                    "macro" => canonical.set(false),
+                    "claim" => { gate.revoke_pending(); }
+                    _ => {}
+                }
+                assert_eq!(verify(), matches!(change, "success" | "platform"));
+                live.set(true);
+                canonical.set(true);
+                assert!(!verify());
+                if change == "platform" { anyhow::bail!("fake association failure"); }
+                Ok(())
+            });
+            assert_eq!(gate.is_entered(), matches!(change, "success" | "platform"));
+            assert_eq!(result.is_ok(), change == "success");
+            if change == "platform" { assert_eq!(result.unwrap_err().to_string(), "fake association failure"); }
+        }
+    }
+
+    #[test]
     fn guarded_folder_rechecks_lease_canonical_source_and_exact_row_at_effect() {
         use super::{EffectGate, GuardedFolder, checked_folder_effect_with};
         use std::cell::Cell;
@@ -9717,14 +9857,17 @@ mod tests {
         let prepared = GuardedFolder::prepare(store.to_str().unwrap(), row).unwrap();
         let attempts = Cell::new(0);
 
-        for revoke in ["lease", "macro", "folder", "none"] {
+        for revoke in ["lease", "macro", "folder", "late_epoch", "none"] {
             write(&prepared.row.label);
             let live = Cell::new(true);
             let canonical = Cell::new(true);
             let gate = EffectGate::default();
             let result = checked_folder_effect_with(
                 &prepared.row, &prepared.command, &prepared.store_path,
-                || live.get(), || canonical.get(), || gate.claim(|| live.get()),
+                || live.get(), || {
+                    if revoke == "late_epoch" { live.set(false); }
+                    canonical.get()
+                }, || gate.claim(|| true),
                 |target, verify| {
                     assert_eq!(target, literal);
                     match revoke {

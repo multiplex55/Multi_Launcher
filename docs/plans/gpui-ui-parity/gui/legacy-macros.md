@@ -9,3 +9,7 @@ G19 owns `legacy-macros`. Exact bare `macro` offers `macro: edit macros` and emi
 | LEGACY-MACRO-03 | Preserve root geometry/pinning and existing reload semantics. Pinned open keeps the current editable state. Bare typed opener reloads the snapshot and resets edit/filter. |
 
 Select `constrained_legacy_macro_preserves_pinned_draft_and_keeps_long_editor_reachable`, `invalid_reload_and_commit_keep_last_good_and_read_only`, `legacy_macro_contract_remains_unchanged`, `typed_states_defaults_and_legacy_filename_remain_compatible` and `malformed_store_rejects_update_and_full_replacement_unchanged`. `G19-EGUI-LEGACY-DRAFT-RECORDER-SETUP` verifies native exact stored row, edit and Cancel with identical bytes. Save/remove, execution and GPUI remain pending.
+
+## Final saved document
+
+Paired Windows verified ordered steps and exact saved local document delivery as the final step. GPUI refused the unavailable target before completing any steps. The checked route requires one unique saved document without arguments. Sequential checks verify the current file identity. Saved application and broader effectful steps remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-document)

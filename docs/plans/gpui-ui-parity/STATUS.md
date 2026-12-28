@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `2c51c7687`. G06/P0.14 document utility membership passed 108/108 focused tests. Paired Windows verified exact Settings transitions for JSON, XML, Regex, Table and CSV, independent Table membership and cold readback. Open-draft behavior was untested. Next G19/P1.08 named Legacy Macro exact final saved local document. [Evidence](VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)
+Branch `feat/gpui-ui-parity` after `dea4874c6`. G19/P1.08 Legacy Macro final saved document passed both 15/15 focused runs. Paired Windows verified ordered steps and the exact owned document, plus GPUI refusal before any completed step when the target was unavailable. Next assess final saved application through the established launch contract. [Evidence](VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-document)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

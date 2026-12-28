@@ -43,3 +43,11 @@ A disposable stock profile selected a named macro with one inert status step, a 
 ## GPUI checked final saved Folder
 
 Artifact `4B5312859932FD99DB7200CA7BF7E0149CCC6E5A89FAA2E1F482E772B841427E` ran the same ordered fixture. It acknowledged the inert step then the checked saved Folder step. A new Explorer window opened at the exact saved address, and GPUI reported **Macro completed · 2 steps**. The original Explorer windows stayed open. The disposable process exited 0, and both canonical files matched the stock bytes. [Named result](gpui/named-folder-before.jpg) · [Completion](gpui/named-folder-completed.jpg)
+
+## Final saved document
+
+The stock capture shows the exact named Legacy Macro row before activation. The replay verified ordered history in the named log and the exact disposable document tab. [Stock before activation](egui/named-document-before.jpg) · [Replay](../../../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-document)
+
+- [GPUI before activation](gpui/named-document-before.jpg)
+- [GPUI completed](gpui/named-document-completed.jpg)
+- [GPUI missing-target refusal](gpui/named-document-refused.jpg)
