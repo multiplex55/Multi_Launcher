@@ -537,9 +537,11 @@ impl Render for DashboardSettingsView {
                     .child(settings_editor::checkbox_content(label, checked, cx)),
             );
             if index == 0 {
-                panel = panel.child(div().flex().items_center().gap_2()
+                panel = panel.child(div().flex().flex_wrap().items_center().gap_2().max_w_full()
                     .child(Label::new("Default location"))
-                    .child(Input::new(&self.location_input).aria_label("Default location").disabled(!enabled)));
+                    .child(div().w(px(280.0)).max_w_full().child(
+                        Input::new(&self.location_input).aria_label("Default location").disabled(!enabled),
+                    )));
             }
         }
         panel = panel.child(

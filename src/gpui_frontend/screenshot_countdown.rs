@@ -1,5 +1,5 @@
 use super::{
-    ActivationSource, CommandInvocation, Context, InstalledSearchRoute, NativeWindow, Ordering,
+    ActivationSource, App, CommandInvocation, Context, InstalledSearchRoute, NativeWindow, Ordering,
     RestartAdmission, RootVisibility, RootWindow, Window, capture_foreground_identity,
     classify_installed_search_command, current_foreground_identity, native_window_is_valid,
     native_window_is_visible, set_native_window_visible,
@@ -17,6 +17,7 @@ use multi_launcher::gui::screenshot_countdown::{
     CountdownEvent, NATIVE_POLL_INTERVAL, ScreenshotCountdownPresentation,
 };
 use multi_launcher::launcher_parking::LauncherParkingTransaction;
+use multi_launcher::settings::PluginMembershipTarget;
 use multi_launcher::universal_actions::RootLauncherPolicy;
 use std::{
     sync::{Arc, Weak, atomic::AtomicBool},
@@ -24,6 +25,20 @@ use std::{
 };
 
 pub(super) const WAIT: &str = "Wait for screenshot capture to finish, or cancel it.";
+pub(super) const MEMBERSHIP_UNAVAILABLE: &str =
+    "Screenshot is disabled or its membership is being reconciled.";
+
+fn membership_enabled(
+    enabled: Option<&std::collections::HashSet<String>>,
+    capabilities: Option<&std::collections::HashMap<String, Vec<String>>>,
+    pending: Option<PluginMembershipTarget>,
+    uncertain: bool,
+) -> bool {
+    !uncertain
+        && pending != Some(PluginMembershipTarget::Screenshot)
+        && enabled.is_none_or(|plugins| plugins.contains("screenshot"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "screenshot")
+}
 
 pub(super) fn published_action_supported(action: &Action) -> bool {
     action.args.is_none()
@@ -255,6 +270,25 @@ impl CaptureSession {
 }
 
 impl RootWindow {
+    pub(super) fn screenshot_membership_enabled(&self) -> bool {
+        !self.pending_search_save.pending_for("screenshot") && membership_enabled(
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+            self.plugin_membership_pending,
+            self.plugin_membership_uncertain,
+        )
+    }
+
+    pub(super) fn screenshot_membership_blocked(&self, cx: &App) -> bool {
+        self.screenshot_countdown.is_busy()
+            || self.screenshot_countdown.capture.is_busy()
+            || self.screenshot_countdown.countdown.is_busy()
+            || self.settings_screenshot.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.busy() || view.dirty()
+            })
+    }
+
     pub(super) fn schedule_screenshot_editor(
         &mut self,
         delay: ScreenshotDelay,
@@ -316,6 +350,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !self.screenshot_membership_enabled() {
+            return Err(MEMBERSHIP_UNAVAILABLE.into());
+        }
         self.ensure_screenshot_settings_reconciled()?;
         if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         if self.ocr_session.is_some() {
@@ -479,5 +516,35 @@ impl RootWindow {
         }
         cx.notify();
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DelayedScreenshot, PluginMembershipTarget, membership_enabled};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn screenshot_membership_requires_search_and_no_pending_transition() {
+        let enabled = HashSet::from(["screenshot".to_owned()]);
+        let disabled = HashSet::from(["notes".to_owned()]);
+        let capabilities = HashMap::from([("screenshot".to_owned(), Vec::new())]);
+        assert!(membership_enabled(None, None, None, false));
+        assert!(membership_enabled(Some(&enabled), None, None, false));
+        assert!(!membership_enabled(Some(&disabled), None, None, false));
+        assert!(!membership_enabled(Some(&enabled), Some(&capabilities), None, false));
+        assert!(!membership_enabled(Some(&enabled), None, Some(PluginMembershipTarget::Screenshot), false));
+        assert!(!membership_enabled(Some(&enabled), None, None, true));
+        assert!(membership_enabled(Some(&enabled), None, Some(PluginMembershipTarget::Recording), false));
+    }
+
+    #[test]
+    fn screenshot_membership_waits_for_independent_note_region_retirement() {
+        let mut delayed = DelayedScreenshot::default();
+        assert!(!delayed.is_busy());
+        let note_region = delayed.begin_note_region().unwrap();
+        assert!(delayed.is_busy());
+        drop(note_region);
+        assert!(!delayed.is_busy());
     }
 }

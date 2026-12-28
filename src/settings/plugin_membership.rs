@@ -167,6 +167,9 @@ pub enum PluginMembershipTarget {
     MultiManager,
     MouseGestures,
     Favorites,
+    Screenshot,
+    Recording,
+    ScreenDraw,
     Bookmarks,
     Folders,
     VirtualDesktop,
@@ -209,6 +212,9 @@ impl PluginMembershipTarget {
             Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
             Self::MouseGestures => <crate::plugins::mouse_gestures::MouseGesturesPlugin as BuiltinIdentity>::ID,
             Self::Favorites => <crate::plugins::fav::FavPlugin as BuiltinIdentity>::ID,
+            Self::Screenshot => <crate::plugins::screenshot::ScreenshotPlugin as BuiltinIdentity>::ID,
+            Self::Recording => <crate::plugins::recording::RecordingPlugin as BuiltinIdentity>::ID,
+            Self::ScreenDraw => <crate::plugins::screen_draw::ScreenDrawPlugin as BuiltinIdentity>::ID,
             Self::Bookmarks => <crate::plugins::bookmarks::BookmarksPlugin as BuiltinIdentity>::ID,
             Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
             Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
@@ -246,6 +252,9 @@ impl PluginMembershipTarget {
         else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
         else if id == Self::MouseGestures.id() { Some(Self::MouseGestures) }
         else if id == Self::Favorites.id() { Some(Self::Favorites) }
+        else if id == Self::Screenshot.id() { Some(Self::Screenshot) }
+        else if id == Self::Recording.id() { Some(Self::Recording) }
+        else if id == Self::ScreenDraw.id() { Some(Self::ScreenDraw) }
         else if id == Self::Bookmarks.id() { Some(Self::Bookmarks) }
         else if id == Self::Folders.id() { Some(Self::Folders) }
         else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
@@ -958,6 +967,65 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
         assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get("favorites"),
             Some(&vec!["search".to_owned()]));
+    }
+
+    #[test]
+    fn capture_membership_preserves_siblings_and_requires_review_for_implicit_all() {
+        let targets = [
+            (PluginMembershipTarget::Screenshot, "screenshot"),
+            (PluginMembershipTarget::Recording, "recording"),
+            (PluginMembershipTarget::ScreenDraw, "screen_draw"),
+        ];
+        for (plugin, id) in targets {
+            assert_eq!(plugin.id(), id);
+            assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin));
+            assert!(PluginMembershipTarget::from_id(&id.to_uppercase()).is_none());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            let original = r#"{"enabled_plugins":["screenshot","recording","screen_draw","custom"],"enabled_capabilities":{"screenshot":["search"],"recording":["search"],"screen_draw":["search"]},"plugin_settings":{"screenshot":{"delay":3},"recording":{"format":"gif"}},"opaque":123456789012345678901}"#;
+            std::fs::write(&path, original).unwrap();
+            let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+            let request = PluginMembershipRequest {
+                plugin,
+                enabled: false,
+                reviewed_all_to_explicit: false,
+            };
+            let disabled = Settings::save_plugin_membership_checked(&path, &baseline, request, || true)
+                .unwrap().snapshot;
+            let expected = ["screenshot", "recording", "screen_draw", "custom"]
+                .into_iter().filter(|member| *member != id).map(str::to_owned).collect();
+            assert_eq!(disabled.enabled, Some(expected));
+            assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true),
+                Err(PluginMembershipError::Conflict));
+            let restored = Settings::save_plugin_membership_checked(&path, &disabled,
+                PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+            assert_eq!(restored.snapshot.enabled, baseline.enabled);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("123456789012345678901"));
+            let before: serde_json::Value = serde_json::from_str(
+                &original.replace("123456789012345678901", "0"),
+            ).unwrap();
+            let after: serde_json::Value = serde_json::from_str(
+                &saved.replace("123456789012345678901", "0"),
+            ).unwrap();
+            assert_eq!(after["enabled_capabilities"], before["enabled_capabilities"]);
+            assert_eq!(after["plugin_settings"], before["plugin_settings"]);
+
+            std::fs::write(&path, "{}").unwrap();
+            let implicit = Settings::plugin_membership_snapshot(&path).unwrap();
+            assert_eq!(implicit.propose(request), Err(PluginMembershipError::ReviewRequired));
+            let members = implicit.propose(PluginMembershipRequest {
+                reviewed_all_to_explicit: true, ..request
+            }).unwrap();
+            assert!(!members.contains(id));
+            for (_, sibling) in targets {
+                if sibling != id { assert!(members.contains(sibling)); }
+            }
+            assert_eq!(members.len(), crate::plugin::builtin_plugin_ids().len() - 1);
+            std::fs::write(&path, r#"{"plugin_dirs":["plugins"]}"#).unwrap();
+            let external = Settings::plugin_membership_snapshot(&path).unwrap();
+            assert_eq!(external.propose(request), Err(PluginMembershipError::PluginDirectoriesConfigured));
+        }
     }
 
     #[test]

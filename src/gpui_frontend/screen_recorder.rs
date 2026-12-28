@@ -126,7 +126,51 @@ struct OutputChoice {
     target: SetupTarget,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecorderEntry {
+    Activity,
+    Search(RecordingCommand),
+}
+
+impl RecorderEntry {
+    fn allowed(self, search_available: bool) -> bool {
+        self != Self::Search(RecordingCommand::Open) || search_available
+    }
+}
+
+// A pending or uncertain membership write must not admit a new recorder.
+// Stop and cleanup use their existing run receipts independently.
+fn recording_membership_available(
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<&str>,
+    uncertain: bool,
+) -> bool {
+    !uncertain
+        && pending != Some("recording")
+        && enabled.is_none_or(|enabled| enabled.contains("recording"))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, "recording")
+}
+
 impl RootWindow {
+    pub(super) fn recording_membership_blocked(&self, cx: &App) -> bool {
+        // A mounted setup can contain unsaved choices. A retired popup or
+        // in-flight native chooser must also settle before membership changes.
+        self.screen_recorder.view.is_some()
+            || self.screen_recorder.popup.is_some()
+            || self.screen_recorder.blocks_close(cx)
+            || self.recording.active()
+    }
+
+    fn recording_membership_available(&self) -> bool {
+        !self.pending_search_save.pending_for("recording") && recording_membership_available(
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+            self.plugin_membership_pending.map(|plugin| plugin.id()),
+            self.plugin_membership_uncertain,
+        )
+    }
+
     pub(super) fn sync_screen_recorder_mount(
         &mut self, cx: &mut Context<Self>,
     ) -> Option<floating_workspace::MountIdentity> {
@@ -154,6 +198,14 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.enter_recorder(RecorderEntry::Search(command), window, cx);
+    }
+
+    pub(super) fn reveal_activity_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_recorder(RecorderEntry::Activity, window, cx);
+    }
+
+    fn enter_recorder(&mut self, entry: RecorderEntry, window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self
                 .root_window
@@ -168,7 +220,10 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return;
         };
-        if command == RecordingCommand::Stop {
+        if !entry.allowed(self.recording_membership_available()) {
+            return;
+        }
+        if entry == RecorderEntry::Search(RecordingCommand::Stop) {
             self.launcher_search_error = self
                 .recording
                 .stop_from_search(self.launcher_results.generation)
@@ -543,17 +598,7 @@ impl RootWindow {
             && window.is_window_active()
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
-            && self
-                .enabled_plugins
-                .as_ref()
-                .is_none_or(|enabled| enabled.contains("recording"))
-            && !self
-                .plugin_membership_pending
-                .is_some_and(|plugin| plugin.id() == "recording")
-            && multi_launcher::settings::provider_search_capability_enabled(
-                self.enabled_capabilities.as_ref(),
-                "recording",
-            )
+            && self.recording_membership_available()
     }
 
     fn recorder_screen_available(&self, cx: &App) -> bool {
@@ -936,11 +981,30 @@ fn checked_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, checked_output, region_admission_current};
+    use super::{Host, checked_output, recording_membership_available, region_admission_current};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn recording_membership_blocks_new_work_during_changes_or_uncertainty() {
+        use super::{RecorderEntry, RecordingCommand};
+        let enabled = HashSet::from(["recording".to_owned()]);
+        let disabled = HashSet::new();
+        let caps = HashMap::from([("recording".to_owned(), Vec::new())]);
+        assert!(recording_membership_available(None, None, None, false));
+        assert!(recording_membership_available(Some(&enabled), None, Some("other"), false));
+        assert!(!recording_membership_available(Some(&disabled), None, None, false));
+        assert!(!recording_membership_available(Some(&enabled), Some(&caps), None, false));
+        let unavailable = recording_membership_available(Some(&enabled), Some(&caps), None, false);
+        assert!(RecorderEntry::Activity.allowed(unavailable));
+        assert!(RecorderEntry::Search(RecordingCommand::Stop).allowed(unavailable));
+        assert!(!RecorderEntry::Search(RecordingCommand::Open).allowed(unavailable));
+        assert!(!recording_membership_available(Some(&enabled), None, Some("recording"), false));
+        assert!(!recording_membership_available(Some(&enabled), None, None, true));
+    }
 
     #[test]
     fn recorder_chooser_cancel_and_stale_returns_do_not_validate_or_start_output() {

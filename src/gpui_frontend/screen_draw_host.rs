@@ -53,6 +53,20 @@ struct ScreenDrawOwner {
     completed_recovery: Option<(u64, DeferredRecovery)>,
 }
 
+impl ScreenDrawOwner {
+    fn blocks_membership_change(&self, toolbar_mounted: bool) -> bool {
+        // A mounted toolbar owns pending preference and native-move effects.
+        // Its normal Close settles those effects before membership can change.
+        toolbar_mounted
+            || self.session.is_some()
+            || !controller_is_idle(&self.controller)
+            || self.controller.export_in_flight()
+            || self.recovery.is_active()
+            || self.deferred_generation.is_some()
+            || self.completed_recovery.is_some()
+    }
+}
+
 pub(super) type StartHandler = Rc<dyn Fn(Mount, &mut App) -> Result<(), String>>;
 
 struct ToolbarWindow {
@@ -160,6 +174,12 @@ impl ScreenDrawHost {
 
     pub(super) fn is_busy(&self) -> bool {
         self.owner.borrow().session.is_some()
+    }
+
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.owner
+            .borrow()
+            .blocks_membership_change(self.toolbar.borrow().is_some())
     }
 
     pub(super) fn focus_current(&self, app: &mut App) -> Result<(), String> {
@@ -1254,6 +1274,19 @@ fn controller_is_idle(controller: &ScreenDrawController) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_draw_membership_waits_for_toolbar_and_controller_retirement() {
+        let host = super::ScreenDrawHost::new(
+            std::path::PathBuf::new(),
+            super::ScreenDrawSettings::default(),
+        );
+        assert!(!host.blocks_membership_change());
+        assert!(host.owner.borrow().blocks_membership_change(true));
+        let generation = host.owner.borrow_mut().controller.request_start().unwrap();
+        assert!(host.blocks_membership_change());
+        assert_eq!(host.owner.borrow().controller.state().generation(), Some(generation));
+    }
+
     #[test]
     fn deferred_recovery_requires_the_retired_lifetime_and_no_live_session() {
         assert!(super::recovery_receipt_current(4, 4, false, false));

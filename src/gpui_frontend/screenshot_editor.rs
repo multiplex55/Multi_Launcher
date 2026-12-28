@@ -1396,6 +1396,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !self.screenshot_membership_enabled() {
+            return Err(super::screenshot_countdown::MEMBERSHIP_UNAVAILABLE.into());
+        }
         self.ensure_screenshot_settings_reconciled()?;
         if self.coordinate_commands.is_busy() { return Err(super::coordinate_commands::WAIT.into()); }
         if self.ocr_session.is_some() {

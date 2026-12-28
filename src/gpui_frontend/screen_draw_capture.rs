@@ -170,7 +170,21 @@ fn direct_search_invocation(
         && matches!(parse_action(action), Ok(Command::ScreenDraw(parsed)) if parsed == command)
 }
 
+fn membership_allows_activation(
+    enabled: Option<&std::collections::HashSet<String>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+    uncertain: bool,
+) -> bool {
+    !uncertain
+        && pending != Some(multi_launcher::settings::PluginMembershipTarget::ScreenDraw)
+        && enabled.is_none_or(|plugins| plugins.contains("screen_draw"))
+}
+
 impl RootWindow {
+    pub(super) fn screen_draw_membership_blocked(&self) -> bool {
+        self.screen_draw_host.blocks_membership_change()
+    }
+
     pub(super) fn dispatch_screen_draw(
         &mut self,
         invocation: CommandInvocation,
@@ -183,6 +197,15 @@ impl RootWindow {
         let Command::ScreenDraw(command) = invocation.command else {
             return Err("The selected Search row is not a Screen Draw command.".into());
         };
+        if !matches!(command, ScreenDrawCommand::Close)
+            && (!membership_allows_activation(
+                self.enabled_plugins.as_ref(),
+                self.plugin_membership_pending,
+                self.plugin_membership_uncertain,
+            ) || self.pending_search_save.pending_for("screen_draw"))
+        {
+            return Err("Wait for Screen Draw plugin settings to be reconciled.".into());
+        }
         if !direct_search_invocation(
             command,
             &invocation.original_action,
@@ -264,13 +287,11 @@ impl RootWindow {
         let root = self
             .checked_screen_draw_root(window)
             .ok_or("The launcher window changed before Screen Draw.")?;
-        if self
-            .enabled_plugins
-            .as_ref()
-            .is_some_and(|enabled| !enabled.contains("screen_draw"))
-            || self
-                .plugin_membership_pending
-                .is_some_and(|plugin| plugin.id() == "screen_draw")
+        if !membership_allows_activation(
+            self.enabled_plugins.as_ref(),
+            self.plugin_membership_pending,
+            self.plugin_membership_uncertain,
+        )
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
@@ -1089,6 +1110,25 @@ mod tests {
         task::{Context as FutureContext, Poll, Waker},
         time::Duration,
     };
+
+    #[test]
+    fn screen_draw_activation_requires_reconciled_membership() {
+        use multi_launcher::settings::PluginMembershipTarget;
+        use std::collections::HashSet;
+
+        let enabled = HashSet::from(["screen_draw".to_owned()]);
+        let disabled = HashSet::new();
+        assert!(super::membership_allows_activation(None, None, false));
+        assert!(super::membership_allows_activation(Some(&enabled), None, false));
+        assert!(!super::membership_allows_activation(Some(&disabled), None, false));
+        assert!(!super::membership_allows_activation(
+            Some(&enabled), Some(PluginMembershipTarget::ScreenDraw), false,
+        ));
+        assert!(!super::membership_allows_activation(Some(&enabled), None, true));
+        assert!(super::membership_allows_activation(
+            Some(&enabled), Some(PluginMembershipTarget::Favorites), false,
+        ));
+    }
 
     #[test]
     fn screen_draw_search_requires_explicit_matching_action_and_current_session() {

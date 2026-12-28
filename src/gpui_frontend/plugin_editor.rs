@@ -167,6 +167,10 @@ fn editor_capabilities(name: &str) -> &'static [PluginCapabilityLeaf] {
 pub(super) struct PendingSearchSave(Option<String>);
 
 impl PendingSearchSave {
+    pub(super) fn pending_for(&self, name: &str) -> bool {
+        self.0.as_deref() == Some(name)
+    }
+
     fn begin(&mut self, name: &str, leaf: PluginCapabilityLeaf) {
         if leaf == PluginCapabilityLeaf::Search {
             self.0 = Some(name.to_owned());
@@ -174,14 +178,14 @@ impl PendingSearchSave {
     }
 
     fn finish(&mut self, name: &str, leaf: PluginCapabilityLeaf) {
-        if leaf == PluginCapabilityLeaf::Search && self.0.as_deref() == Some(name) {
+        if leaf == PluginCapabilityLeaf::Search && self.pending_for(name) {
             self.0 = None;
         }
     }
 
     pub(super) fn blocks_result(&self, result: &LauncherSearchResult) -> bool {
         self.blocks(&result.origin)
-            || (self.0.as_deref() == Some("notes")
+            || (self.pending_for("notes")
                 && result.origin == LauncherResultOrigin::CachedCommand
                 && (is_note_reload_candidate(result) || result.action.action == "note:unused_assets"))
     }
@@ -914,6 +918,9 @@ impl PluginEditorView {
                     })
                     || root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::Shell => root.shell_editor.blocks_membership_change(),
+                PluginMembershipTarget::Screenshot => root.screenshot_membership_blocked(cx),
+                PluginMembershipTarget::Recording => root.recording_membership_blocked(cx),
+                PluginMembershipTarget::ScreenDraw => root.screen_draw_membership_blocked(),
                 PluginMembershipTarget::PasteSequences => false,
                 PluginMembershipTarget::MkMacro => root.mkmacro_membership_blocked(cx),
                 PluginMembershipTarget::NotificationInbox => root.inbox_membership_blocked(),
@@ -2500,6 +2507,26 @@ mod tests {
         assert!(matches!(effective_membership(Some(&canonical), None), Some(Cow::Borrowed(value)) if value == &canonical));
         let implicit = effective_membership(None, Some(StatelessPlugin::DateArithmetic.into())).unwrap();
         assert!(!implicit.contains("date_arithmetic") && implicit.contains("base_convert"));
+    }
+
+    #[test]
+    fn pending_capture_membership_fences_only_the_changing_provider() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let routes = [("screenshot", "ss delay 3"), ("recording", "record"), ("screen_draw", "sd toolbar")];
+        let explicit = routes.iter().map(|(name, _)| name.to_string()).collect::<HashSet<_>>();
+        for (name, _) in routes {
+            let target = editable_membership(name).unwrap();
+            assert_eq!(target.id(), name);
+            for baseline in [None, Some(&explicit)] {
+                let members = effective_membership(baseline, Some(target)).unwrap();
+                for (provider, query) in routes {
+                    let rows = search_routed(providers.plugins(), query, Some(&members), None);
+                    assert_eq!(rows.iter().any(|(id, _)| id == provider), provider != name,
+                        "pending {name}, query {query}");
+                }
+            }
+        }
     }
 
     #[test]

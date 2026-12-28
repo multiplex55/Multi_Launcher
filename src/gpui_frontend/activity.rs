@@ -286,9 +286,7 @@ impl ActivityView {
                         }
                     }
                     ActivityOwner::HotFolder => root.open_hotfolder_view(window, cx),
-                    ActivityOwner::Recording => root.activate_screen_recorder(
-                        multi_launcher::commands::RecordingCommand::Open, window, cx,
-                    ),
+                    ActivityOwner::Recording => root.reveal_activity_recorder(window, cx),
                     ActivityOwner::LivePin => { let _ = root.open_pinboard_list(window, cx); }
                     #[cfg(windows)]
                     ActivityOwner::FileTransfer => {
