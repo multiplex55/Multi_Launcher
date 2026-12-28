@@ -208,3 +208,7 @@ The paired local-dialog captures show Settings navigation and checked membership
 ### GPUI filter selection correction
 
 [Triple-click replacement](gpui/local-dialog-filter-triple-after.jpg) pairs with the earlier filter discrepancy. [Selection evidence](../../../VALIDATION_LOG.md#single-line-triple-click-selection) records the native replay and focused tests.
+
+### Image and tool membership
+
+The local-tool captures show paired membership changes and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-image-and-tool-membership) covers the DropCalc search result and refresh timing.

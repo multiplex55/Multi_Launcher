@@ -1594,8 +1594,12 @@ mod tests {
             ("crop enabled", "crop"), ("folder_size enabled", "folder_size"),
             ("batch_rename enabled", "batch_rename"), ("search_replace enabled", "search_replace"),
             ("duplicate_finder enabled", "duplicate_finder"),
+            ("image_compare enabled", "image_compare"), ("ocr enabled", "ocr"),
+            ("dropcalc enabled", "dropcalc"),
             #[cfg(windows)] ("zip_extractor enabled", "zip_extractor"),
-            #[cfg(windows)] ("file_lock enabled", "file_lock")] {
+            #[cfg(windows)] ("file_lock enabled", "file_lock"),
+            #[cfg(windows)] ("downloads_triage enabled", "downloads_triage"),
+            #[cfg(windows)] ("file_operations enabled", "file_operations")] {
             let target = catalog.search(query).into_iter()
                 .filter_map(SettingsCatalog::plugin_editor_control)
                 .find(|target| target.name == name && target.kind == PluginEditorControlKind::Enabled)

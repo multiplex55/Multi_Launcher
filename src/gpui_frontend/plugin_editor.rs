@@ -2498,6 +2498,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_image_ocr_and_drop_membership_preserves_exact_provider_routes() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use multi_launcher::actions::Action;
+        use multi_launcher::settings::PluginMembershipTarget;
+        use std::collections::HashMap;
+        use StatelessPlugin::*;
+
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let utilities: &[(StatelessPlugin, &str, &str, Option<&str>)] = &[
+            (ImageCompare, "imgdiff", "imgdiff:open", Some("query:imgdiff")),
+            (Ocr, "ocr", "ocr:start", None),
+            (DropCalc, "drop 1/2 2", "calc:75.00", Some("query:drop ")),
+            #[cfg(windows)]
+            (DownloadsTriage, "downloads", "downloads_triage:open", Some("query:downloads")),
+            #[cfg(windows)]
+            (FileOperations, "fileops", "file_operations:open", Some("query:fileops")),
+        ];
+        let mut explicit: HashSet<_> = utilities.iter().map(|(plugin, ..)| plugin.id().to_owned()).collect();
+        explicit.insert("calculator".to_owned());
+        let current = |plugin: StatelessPlugin, query: &str, action: &Action,
+                       enabled: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            match plugin {
+                ImageCompare => super::super::image_compare::current_row(query, action, Some(enabled), caps),
+                Ocr => super::super::ocr_selection::current_provider(query, action, Some(enabled), caps),
+                DropCalc => super::super::calculator_search::classify_dropcalc(
+                    plugin.id(), query, action, Some(enabled), caps,
+                ).is_some(),
+                #[cfg(windows)]
+                DownloadsTriage => super::super::is_downloads_triage_opener(action)
+                    && search_routed(providers.plugins(), query, Some(enabled), caps)
+                        .iter().any(|(name, row)| name == plugin.id() && row == action),
+                #[cfg(windows)]
+                FileOperations => super::super::file_operations_center::provider_is_current(
+                    query, action, Some(enabled), caps,
+                ),
+                _ => unreachable!(),
+            }
+        };
+        for &(plugin, query, action_id, cached) in utilities {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let rows = search_routed(providers.plugins(), query, Some(&explicit), None);
+            let own: Vec<_> = rows.iter().filter(|(name, _)| name == plugin.id()).collect();
+            assert_eq!(own.len(), 1, "{query}");
+            let action = &own[0].1;
+            assert_eq!(action.action, action_id);
+            assert!(action.args.is_none());
+            assert!(current(plugin, query, action, &explicit, None));
+            let denied = HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!current(plugin, query, action, &explicit, Some(&denied)));
+            assert!(!search_routed(providers.plugins(), query, Some(&explicit), Some(&denied))
+                .iter().any(|(name, _)| name == plugin.id()));
+            if plugin == Ocr {
+                assert!(matches!(multi_launcher::commands::parse_action(action),
+                    Ok(multi_launcher::commands::Command::Ocr(multi_launcher::commands::OcrCommand::Start))));
+                let provider = providers.plugins().find(|provider| provider.name() == plugin.id()).unwrap();
+                assert_eq!(provider.commands(), vec![action.clone()]);
+                let only_ocr = HashSet::from([plugin.id().to_owned()]);
+                assert!(providers.cached_commands(Some(&only_ocr)).is_empty());
+            }
+            if plugin == DropCalc {
+                let scalar = super::super::calculator_search::classify_dropcalc(
+                    plugin.id(), query, action, Some(&explicit), None,
+                ).unwrap();
+                assert_eq!(scalar.result, "75.00");
+                assert!(scalar.expression.is_none());
+                assert!(super::super::calculator_search::classify("calculator", query, action).is_none());
+                assert!(super::super::calculator_search::classify_dropcalc(
+                    "calculator", query, action, Some(&explicit), None,
+                ).is_none());
+            }
+            for pending in [None, Some(&explicit)] {
+                let members = effective_membership(pending, Some(plugin.into())).unwrap();
+                assert!(!current(plugin, query, action, &members, None));
+                let cache = providers.cached_commands(Some(&members));
+                for &(sibling, sibling_query, sibling_action, sibling_cached) in utilities {
+                    let rows = search_routed(providers.plugins(), sibling_query, Some(&members), None);
+                    let own: Vec<_> = rows.iter().filter(|(name, _)| name == sibling.id()).collect();
+                    assert_eq!(own.len(), usize::from(sibling != plugin), "{sibling_query}");
+                    if let Some((_, row)) = own.first() {
+                        assert_eq!(row.action, sibling_action);
+                        assert!(current(sibling, sibling_query, row, &members, None));
+                    }
+                    if let Some(cached) = sibling_cached {
+                        assert_eq!(cache.iter().any(|row| row.action == cached), sibling != plugin, "{sibling_query}");
+                    }
+                }
+                assert!(super::super::calculator_search::enabled(Some(&members), None));
+            }
+            let calculator: PluginMembershipTarget = PluginMembershipTarget::Calculator;
+            let without_calculator = effective_membership(Some(&explicit), Some(calculator)).unwrap();
+            assert!(current(plugin, query, action, &without_calculator, None));
+            let cache = providers.cached_commands(Some(&explicit));
+            if let Some(cached) = cached {
+                assert!(cache.iter().any(|row| row.action == cached), "{query}");
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn pending_diagram_studio_membership_fences_search_and_keeps_sibling_installed() {
         use super::super::search_providers::{InstalledLauncherProviders, search_routed};

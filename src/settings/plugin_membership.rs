@@ -39,10 +39,17 @@ pub enum StatelessPlugin {
     BatchRename,
     SearchReplace,
     DuplicateFinder,
+    ImageCompare,
+    Ocr,
+    DropCalc,
     #[cfg(windows)]
     ZipExtractor,
     #[cfg(windows)]
     FileLock,
+    #[cfg(windows)]
+    DownloadsTriage,
+    #[cfg(windows)]
+    FileOperations,
 }
 
 impl StatelessPlugin {
@@ -91,10 +98,17 @@ impl StatelessPlugin {
             Self::BatchRename => <crate::plugins::batch_rename::BatchRenamePlugin as BuiltinIdentity>::ID,
             Self::SearchReplace => <crate::plugins::search_replace::SearchReplacePlugin as BuiltinIdentity>::ID,
             Self::DuplicateFinder => <crate::plugins::duplicate_finder::DuplicateFinderPlugin as BuiltinIdentity>::ID,
+            Self::ImageCompare => <crate::plugins::image_compare::ImageComparePlugin as BuiltinIdentity>::ID,
+            Self::Ocr => <crate::plugins::ocr::OcrPlugin as BuiltinIdentity>::ID,
+            Self::DropCalc => <crate::plugins::dropcalc::DropCalcPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
             Self::ZipExtractor => <crate::plugins::zip_extractor::ZipExtractorPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
             Self::FileLock => <crate::plugins::file_lock::FileLockPlugin as BuiltinIdentity>::ID,
+            #[cfg(windows)]
+            Self::DownloadsTriage => <crate::plugins::downloads_triage::DownloadsTriagePlugin as BuiltinIdentity>::ID,
+            #[cfg(windows)]
+            Self::FileOperations => <crate::plugins::file_operations::FileOperationsPlugin as BuiltinIdentity>::ID,
         }
     }
 
@@ -106,7 +120,9 @@ impl StatelessPlugin {
          Self::Help, Self::Activity, Self::MarkdownStudio, Self::Emoji, Self::AsciiArt,
          Self::Lorem, Self::ConvertPanel, Self::Qr, Self::Crop, Self::FolderSize,
          Self::BatchRename, Self::SearchReplace, Self::DuplicateFinder,
-         #[cfg(windows)] Self::ZipExtractor, #[cfg(windows)] Self::FileLock]
+         Self::ImageCompare, Self::Ocr, Self::DropCalc,
+         #[cfg(windows)] Self::ZipExtractor, #[cfg(windows)] Self::FileLock,
+         #[cfg(windows)] Self::DownloadsTriage, #[cfg(windows)] Self::FileOperations]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -957,8 +973,11 @@ mod tests {
             (ConvertPanel, "convert_panel"), (Qr, "qr"), (Crop, "crop"),
             (FolderSize, "folder_size"), (BatchRename, "batch_rename"),
             (SearchReplace, "search_replace"), (DuplicateFinder, "duplicate_finder"),
+            (ImageCompare, "image_compare"), (Ocr, "ocr"), (DropCalc, "dropcalc"),
             #[cfg(windows)] (ZipExtractor, "zip_extractor"),
-            #[cfg(windows)] (FileLock, "file_lock")];
+            #[cfg(windows)] (FileLock, "file_lock"),
+            #[cfg(windows)] (DownloadsTriage, "downloads_triage"),
+            #[cfg(windows)] (FileOperations, "file_operations")];
         for (plugin, id) in utilities {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
@@ -972,7 +991,9 @@ mod tests {
                         "help": [], "activity": ["opaque"], "markdown_studio": [],
                         "emoji": [], "asciiart": ["search"], "lorem": [], "convert_panel": [], "qr": [],
                         "crop": [], "folder_size": ["search"], "batch_rename": [],
-                        "search_replace": [], "duplicate_finder": [], "zip_extractor": [], "file_lock": []},
+                        "search_replace": [], "duplicate_finder": [], "zip_extractor": [], "file_lock": [],
+                        "image_compare": [], "ocr": ["search"], "dropcalc": [],
+                        "downloads_triage": [], "file_operations": []},
                     "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });
                 if !implicit {
