@@ -18,3 +18,7 @@ A fresh profile without dashboard.json opens the default layout without a remova
 ## Quick Tools XML and Regex
 
 Paired Windows verified manual query fill and fresh automatic activation for XML and Regex. Disabled providers leave the query visible without opening a utility. Corrected GPUI distinguishes automatic buttons in UI Automation and opens the exact utility on the first cold keyboard or pointer activation. This replay covers the two exact routes. [Evidence](../VALIDATION_LOG.md#g23-p101-quick-tools-xml-and-regex-stock-baseline)
+
+## Quick Tools Table and CSV
+
+Paired Windows verified manual fill and automatic opening, disabled provider refusal, explicit parsing and native reuse across profiles. GPUI now updates the native title in both directions without parsing the source. A separate Dock failure rolled back and retained the native draft. [Evidence](../VALIDATION_LOG.md#g23-p101-quick-tools-table-and-csv-stock-baseline)

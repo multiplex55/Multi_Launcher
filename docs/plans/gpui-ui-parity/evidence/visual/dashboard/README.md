@@ -494,3 +494,17 @@ Stock captures show manual query fill, focus-only Jump and fresh automatic activ
 [manualxml](gpui/utility-manualxml.jpg), [manualregex](gpui/utility-manualregex.jpg), [hints](gpui/utility-hints.jpg), [focus](gpui/utility-focus.jpg), [xml](gpui/utility-xml.jpg), [regex](gpui/utility-regex.jpg), [disabledxml](gpui/utility-disabledxml.jpg), [disabledregex](gpui/utility-disabledregex.jpg)
 
 Corrected GPUI [keyboard focus](gpui/utility-keyfocus.jpg), [first keyboard activation](gpui/utility-firstkey.jpg) and [first pointer activation](gpui/utility-firstclick.jpg).
+
+## Quick Tools Table and CSV stock baseline
+
+Stock captures show manual query fill, focus-only Jump, automatic Table and CSV, disabled-provider behavior and native window reuse without parsing. [Replay](../../../VALIDATION_LOG.md#g23-p101-quick-tools-table-and-csv-stock-baseline)
+
+[table](egui/quick-table-table.jpg), [parsed](egui/quick-table-parsed.jpg), [manual](egui/quick-table-manual.jpg), [hints](egui/quick-table-hints.jpg), [focus](egui/quick-table-focus.jpg), [csv](egui/quick-table-csv.jpg), [strict](egui/quick-table-strict.jpg), [disabledtable](egui/quick-table-disabledtable.jpg), [disabledcsv](egui/quick-table-disabledcsv.jpg), [pop](egui/quick-table-pop.jpg), [reveal](egui/quick-table-reveal.jpg)
+
+### GPUI Table and CSV, attached and disabled
+
+[table](gpui/quick-table-table.jpg), [parsed](gpui/quick-table-parsed.jpg), [manual](gpui/quick-table-manual.jpg), [hints](gpui/quick-table-hints.jpg), [focus](gpui/quick-table-focus.jpg), [csv](gpui/quick-table-csv.jpg), [strict](gpui/quick-table-strict.jpg), [disabledtable](gpui/quick-table-disabledtable.jpg), [disabledcsv](gpui/quick-table-disabledcsv.jpg)
+
+### GPUI native Table and CSV title switch
+
+[Pop Out](gpui/quick-table-pop.jpg), [CSV reuse](gpui/quick-table-reveal.jpg), [Table reverse](gpui/quick-table-reverse.jpg), [Dock rollback](gpui/quick-table-dockcheck.jpg).

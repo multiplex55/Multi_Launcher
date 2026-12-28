@@ -806,6 +806,17 @@ pub(super) fn jump_hint_badge(
     )
 }
 
+fn deliver_latest_frame(
+    slot: &RefCell<Option<JumpGeometryFrame>>,
+    deliver: impl FnOnce(&JumpGeometryFrame),
+) {
+    // Reconciliation can retire or replace this same frame during host transfer.
+    let latest = slot.borrow().clone();
+    if let Some(frame) = latest {
+        deliver(&frame);
+    }
+}
+
 pub(super) fn jump_geometry_publisher<T: 'static>(
     draft: Rc<RefCell<JumpGeometryDraft>>,
     frame_slot: Rc<RefCell<Option<JumpGeometryFrame>>>,
@@ -841,18 +852,16 @@ pub(super) fn jump_geometry_publisher<T: 'static>(
                 let on_frame = Rc::clone(&on_frame);
                 let latest_frame_slot = Rc::clone(&frame_slot);
                 window.defer(app, move |window, app| {
-                    let latest_frame = latest_frame_slot.borrow();
-                    let Some(frame) = latest_frame.as_ref() else {
-                        return;
-                    };
-                    let _ = owner.update(app, |owner, cx| {
-                        on_frame(
-                            owner,
-                            frame,
-                            window,
-                            cx,
-                            geometry_changed && expected_generation.is_some(),
-                        );
+                    deliver_latest_frame(&latest_frame_slot, |frame| {
+                        let _ = owner.update(app, |owner, cx| {
+                            on_frame(
+                                owner,
+                                frame,
+                                window,
+                                cx,
+                                geometry_changed && expected_generation.is_some(),
+                            );
+                        });
                     });
                 });
             }
@@ -861,4 +870,35 @@ pub(super) fn jump_geometry_publisher<T: 'static>(
     )
     .absolute()
     .size(px(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JumpGeometryFrame, RefCell, deliver_latest_frame};
+
+    #[test]
+    fn deferred_jump_frame_allows_owner_to_retire_or_replace_latest_publication() {
+        let frame = |generation| JumpGeometryFrame {
+            generation,
+            targets: Vec::new(),
+            target_ids: Vec::new(),
+            target_indices: Default::default(),
+            matches_active_session: false,
+        };
+        let slot = RefCell::new(Some(frame(1)));
+        let deferred = || {
+            deliver_latest_frame(&slot, |latest| {
+                slot.replace(Some(frame(3)));
+                assert_eq!(latest.generation, 2);
+            });
+        };
+        slot.replace(Some(frame(2)));
+        deferred();
+        deliver_latest_frame(&slot, |latest| {
+            slot.take();
+            assert_eq!(latest.generation, 3);
+        });
+        assert!(slot.borrow().is_none());
+        deliver_latest_frame(&slot, |_| panic!("retired frames must not be delivered"));
+    }
 }

@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `d6b44fd2b`. G23/P1.01 Quick Tools XML and Regex passed 63/63 final tests. Paired Windows verified manual fill, automatic opening and disabled provider refusal. Corrected GPUI verified distinct accessible names and cold first keyboard and pointer activation. Next Table and CSV Dashboard. [Evidence](VALIDATION_LOG.md#g23-p101-quick-tools-xml-and-regex-stock-baseline)
+Branch `feat/gpui-ui-parity` after `c5c7927eb`. G23/P1.01 Quick Tools Table and CSV passed 45/45 final tests. Paired Windows verified manual and automatic paths, disabled refusal, explicit parse and same-window native profile and title switching. GPUI Dock failed to focus the launcher and rolled back safely. Next diagnose Table Dock, then G06 Help, Activity and Markdown Studio membership. [Evidence](VALIDATION_LOG.md#g23-p101-quick-tools-table-and-csv-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

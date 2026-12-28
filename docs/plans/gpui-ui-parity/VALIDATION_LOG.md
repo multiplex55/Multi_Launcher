@@ -8580,3 +8580,33 @@ A temporary probe without payload logging in PID 59884 used build SHA-256 `97306
 The same isolated locked fast-dev binary command added `test(dashboard::quick_tools) | test(dashboard_quick)`. Run `838a7970-2500-467c-b7d4-c2298486341c` passed 63/63 with 3015 skipped, build 2m 24s with 21 warnings and tests 3.842s. Worker regression passed. The stable build exited 0 in 1m 41s with 29 warnings, SHA-256 `8A21F3DEE7ACF6195EA8EBC10122463415D168620F5A51F2BAF9FEDF5C53892D`.
 
 Cold PID 46992 used Jump D with blank Search, then fresh Enter. Separately, cold PID 50328 used its first pointer click on Regex — Auto submit enabled. Each opened exactly one Regex Tester with empty Pattern. Owned processes closed, hashes stayed unchanged and disposable logs were removed. All 19 captures decoded.
+
+## G23 P1.01 Quick Tools Table and CSV stock baseline
+
+After `c5c7927eb`, stock used stable SHA-256 `8A21F3DEE7ACF6195EA8EBC10122463415D168620F5A51F2BAF9FEDF5C53892D`. Matched sanitized profiles under `target/gpui-quick-table[-disabled|-popup]-c5c7927eb/{egui,gpui}` enabled Table Utility and CSV or Settings only in the disabled fixture. Dashboard SHA-256 `B1F8EC1FD14805ED2301FFD4BE080C1E707B79B58119C5BE5BDAE71F140FE89F` stayed exact.
+
+Stock PID 59776 opened attached empty Table Utility with the first automatic Table click. The profile was Auto and lenient. Typing `name,count` then `pear,2` on separate lines and choosing Parse / Refresh produced 2 × 2. Close and clear, then manual CSV, filled the query and result without opening a utility. After clear, Shift+Space and D focused automatic CSV without submitting. Fresh Enter opened attached strict CSV with the prior source and 2 × 2 result. Only Parse / Refresh switched to the 1 × 2 result with headers. Disabled PID 62020 retained each automatic query without a result or utility.
+
+Stock PID 26020 opened Table automatically, entered the same unparsed source and popped out. After activating Search and clearing it, an automatic CSV click reused exact native ID 138612414, changed title and profile and kept the unparsed text. All owned windows closed without logs. No file or clipboard action ran. Eleven stock images decoded at 1518 × 969 except native Pop Out and reveal at 1182 × 792. [Stock captures](evidence/visual/dashboard/README.md#quick-tools-table-and-csv-stock-baseline).
+
+Initial isolated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(dashboard_quick) | test(dashboard::quick_tools) | test(table_and_csv_stock_search_publish_and_dispatch_only_the_current_profile) | test(table_utility::)'` passed 29/29 with 3049 skipped and exit 0 in run `9b029dc6-806a-4a20-8872-2f03f3a970d1`, build 2m 42s and tests 2.487s with 21 binary test warnings. Review found a stale popup origin issue. Correction verification remains pending.
+
+### First GPUI Quick Tools Table and CSV replay
+
+The reviewed popup-origin correction rechecks exact generation, query, command epoch, row index, profile and pending capability before reveal, application and remembered rehost. The same isolated Nextest filter plus `test(table_search_reveal_requires_the_issued_publication_and_current_provider)` passed 30/30 with 3049 skipped in run `277e83fb-8197-422e-bc8e-5656b8602cd4`, build 4m 22s and tests 1.826s with 21 binary test warnings. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` exited 0 in 3m 52s with 29 warnings, SHA-256 `D8A487591DD5B5EE909B448377F90D4DA31D095E0A80998C3FD1F237BDC11DE9`.
+
+GPUI PID 20336 matched manual query fill and pointer Table open in lenient mode, with 2 × 2 results. Jump D focused automatic CSV without opening it. UI Automation still reported Search. Fresh Enter retained the 2 × 2 result in CSV until explicit Parse, which produced name,count headers and the single pear,2 row. GPUI PID 59500 matched both disabled-provider cases.
+
+GPUI PID 34244 exited after Pop Out with the sample still unparsed. PID 55844 reproduced exit -1073740791 with `RUST_BACKTRACE=1`. The trace showed the publisher at jump_mode.rs:849 holding a frame borrow through table_utility.rs:1576 return_jump_keys, while TableJump::retire at table_jump.rs:48 attempted borrow_mut and panicked. Diagnostic logs were removed. Correction and final native proof remain pending.
+
+### Shared Jump frame release and native Table rehost
+
+Deferred Jump delivery now snapshots the frame and releases its borrow before dispatch. Review cleared the fix. The preceding union added `test(jump_mode::) | test(scoped_jump::) | test(table_jump::) | test(jump_mode_root) | test(hash_jump) | test(deferred_jump_frame_allows_owner_to_retire_or_replace_latest_publication)`. Nextest passed 45/45 with 3035 skipped and exit 0 in run `722f1831-1eca-4c9c-9b06-04aa5d933562`, build 2m 45s and tests 2.750s with 21 warnings. The stable build exited 0 in 2m 20s with 29 warnings, SHA-256 `35AB463F311686CDEDA5AF21E44E6C5753957A30CF49A1B4C7380687BFD384AD`.
+
+GPUI PID 42020 under `quick-table-popup-final-c5c7927eb` entered the same unparsed two-line source and popped out without a panic. Automatic CSV reused native ID 66126074, switched the profile and retained the source without parsing. The title still read Table Utility. The owned launcher exited 0 and logs were removed. The accepted native profile transition now updates the title with `set_window_title`. The final replay follows.
+
+### Corrected Table and CSV native title
+
+The same expanded selector passed 45/45 with 3035 skipped and exit 0 in run `b12da8a4-dbfa-4ab0-a0cb-082440d13461`, build 2m 14s and tests 2.906s with 21 warnings. The stable build exited 0 in 1m 54s with 29 warnings, SHA-256 `CFC847EADBC82BAE076FA06EB305F9EEEC59F58F32E861D9462A849A1C02D756`.
+
+GPUI PID 59600 under `quick-table-title-c5c7927eb` used pointer auto Table, typed the same two unparsed lines and popped out. Search activation and clearing followed by auto CSV, then auto Table, kept native ID 124519414. Its title changed Table Utility → CSV Viewer → Table Utility, with the corresponding profiles and intact unparsed source. A separate Dock attempt reported “Could not focus the launcher to dock Table Utility.” Rollback kept the native editor and source intact. Close exited 0, all owned processes closed, Dashboard hashes stayed unchanged and logs were removed. [Final captures](evidence/visual/dashboard/README.md#gpui-native-table-and-csv-title-switch). Table Dock remains open.

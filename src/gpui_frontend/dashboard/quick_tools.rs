@@ -232,6 +232,10 @@ enum FirstResult {
     SearchRow,
 }
 
+fn offline_tool_provider(name: &str) -> bool {
+    matches!(name, "xml_toolkit" | "regex_tester" | "table_utility" | "csv")
+}
+
 fn offline_tool_current(
     row: &LauncherSearchResult,
     query: &str,
@@ -240,6 +244,9 @@ fn offline_tool_current(
 ) -> bool {
     let LauncherResultOrigin::Provider(name) = &row.origin else { return false; };
     if row.action.args.is_some() { return false; }
+    if matches!(name.as_str(), "table_utility" | "csv") {
+        return table_utility::current_profile(name, query, &row.action, enabled, caps).is_some();
+    }
     match (name.as_str(), parse_action(&row.action)) {
         ("xml_toolkit", Ok(Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open))) =>
             xml_utility::provider_is_current(query, &row.action, enabled, caps),
@@ -252,7 +259,7 @@ fn offline_tool_current(
 // Only routes with an existing checked activation owner are eligible. The owner
 // revalidates its source when the published row is dispatched.
 fn supported_search_row(row: &LauncherSearchResult, query: &str) -> bool {
-    if matches!(row.action.action.as_str(), "xml:open" | "regex:open") {
+    if matches!(row.action.action.as_str(), "xml:open" | "regex:open" | "table:open" | "csv:open") {
         return offline_tool_current(row, query, None, None);
     }
     match &row.origin {
@@ -327,7 +334,7 @@ impl Submission {
         if matches!(row.origin, LauncherResultOrigin::Saved | LauncherResultOrigin::CachedCommand
             | LauncherResultOrigin::Provider(_))
             && !matches!(&row.origin, LauncherResultOrigin::Provider(name)
-                if matches!(name.as_str(), "xml_toolkit" | "regex_tester"))
+                if offline_tool_provider(name))
             && let Ok(installed) = parse_installed_search_invocation(
                 row.action.clone(), ActivationSource::Dashboard,
             )
@@ -376,7 +383,7 @@ impl RootWindow {
 
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
         match &row.origin {
-            LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "xml_toolkit" | "regex_tester") => {
+            LauncherResultOrigin::Provider(name) if offline_tool_provider(name) => {
                 !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name.as_str())
                     && offline_tool_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
             }
@@ -1063,7 +1070,12 @@ mod tests {
         use multi_launcher::plugin::Plugin;
         let xml = multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
         let regex = multi_launcher::plugins::regex_tester::RegexTesterPlugin;
-        for (query, plugin) in [("xml", &xml as &dyn Plugin), ("regex", &regex as &dyn Plugin)] {
+        let table = multi_launcher::plugins::table_utility::TableUtilityPlugin;
+        let csv = multi_launcher::plugins::csv::CsvPlugin;
+        for (query, plugin) in [
+            ("xml", &xml as &dyn Plugin), ("regex", &regex as &dyn Plugin),
+            ("table", &table as &dyn Plugin), ("csv", &csv as &dyn Plugin),
+        ] {
             let name = plugin.name().to_owned();
             let row = LauncherSearchResult {
                 action: plugin.search(query).pop().unwrap(),
@@ -1084,6 +1096,23 @@ mod tests {
             assert!(!offline_tool_current(&row, "other", None, None));
 
             let mut rejected = Vec::new();
+            if matches!(query, "table" | "csv") {
+                let (other_query, other) = if query == "table" {
+                    ("csv", &csv as &dyn Plugin)
+                } else {
+                    ("table", &table as &dyn Plugin)
+                };
+                let sibling_only = HashSet::from([other.name().to_owned()]);
+                assert!(!offline_tool_current(&row, query, Some(&sibling_only), None));
+                let sibling_disabled = HashMap::from([(other.name().to_owned(), Vec::new())]);
+                assert!(offline_tool_current(&row, query, None, Some(&sibling_disabled)));
+                rejected.push(LauncherSearchResult {
+                    origin: LauncherResultOrigin::Provider(other.name().into()), ..row.clone()
+                });
+                rejected.push(LauncherSearchResult {
+                    action: other.search(other_query).pop().unwrap(), ..row.clone()
+                });
+            }
             for origin in [LauncherResultOrigin::Saved, LauncherResultOrigin::CachedCommand,
                 LauncherResultOrigin::Provider("json_utility".into())] {
                 rejected.push(LauncherSearchResult { origin, ..row.clone() });

@@ -15755,7 +15755,9 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "table_utility" | "csv")) {
             if let Some(profile) = table_utility::current_activation(
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
-            ) && let Err(error) = self.open_table_utility(profile, window, cx) {
+            ) && let Err(error) = self.open_table_search(table_utility::SearchOpen {
+                generation, index, command_epoch: search_command_epoch, query, row: result, profile, origin, source,
+            }, window, cx) {
                 self.launcher_search_error = Some(error);
                 cx.notify();
             }
@@ -28519,6 +28521,18 @@ mod tests {
             assert_eq!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result), Some(profile));
             assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result), Some(profile));
             assert_eq!(activate(Origin::DeferredGesture, ActivationSource::Gesture, &result), None);
+            assert_eq!(activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result), Some(profile));
+            for source in [ActivationSource::Enter, ActivationSource::Click, ActivationSource::Gesture] {
+                assert_eq!(activate(Origin::DashboardQuickTool, source, &result), None);
+            }
+            for origin in [Origin::DeferredSearchEnter, Origin::ResultWidget, Origin::DeferredGesture] {
+                assert_eq!(activate(origin, ActivationSource::Dashboard, &result), None);
+            }
+            for origin in [LauncherResultOrigin::Provider(other.into()), LauncherResultOrigin::Saved,
+                LauncherResultOrigin::CachedCommand] {
+                result.origin = origin;
+                assert_eq!(activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result), None);
+            }
             result.origin = LauncherResultOrigin::CachedCommand;
             assert_eq!(activate(Origin::ResultWidget, ActivationSource::Click, &result), None);
         }

@@ -267,6 +267,9 @@ impl TableUtilityView {
         switch_profile(&mut self.session, profile);
         self.profile = profile;
         // The native shell and its geometry subscription retain this mount.
+        if self.popout {
+            window.set_window_title(self.title());
+        }
         self.editors = Some(self.make_editors(receipt.clone(), window, cx));
         self._jump_observers = Some(self.observe_jump(receipt, window, cx));
         cx.notify();
@@ -1778,6 +1781,9 @@ pub(super) fn current_activation(
         ) | (
             LauncherResultActivationOrigin::ResultWidget,
             ActivationSource::Click | ActivationSource::Enter
+        ) | (
+            LauncherResultActivationOrigin::DashboardQuickTool,
+            ActivationSource::Dashboard
         )
     ) {
         return None;
@@ -1786,6 +1792,47 @@ pub(super) fn current_activation(
         return None;
     };
     current_profile(provider, query, &result.action, enabled, capabilities)
+}
+
+pub(super) struct SearchOpen {
+    pub(super) generation: u64,
+    pub(super) index: usize,
+    pub(super) command_epoch: u64,
+    pub(super) query: String,
+    pub(super) row: LauncherSearchResult,
+    pub(super) profile: TableUtilityProfile,
+    pub(super) origin: LauncherResultActivationOrigin,
+    pub(super) source: ActivationSource,
+}
+
+impl SearchOpen {
+    fn matches(
+        &self,
+        results: &LauncherSearchResults,
+        query: &str,
+        command_epoch: u64,
+        pending: Option<&str>,
+        enabled: Option<&HashSet<String>>,
+        capabilities: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        self.command_epoch == command_epoch
+            && self.query == query
+            && (self.origin != LauncherResultActivationOrigin::DashboardQuickTool || pending.is_none())
+            && matches!(&self.row.origin, LauncherResultOrigin::Provider(name) if pending != Some(name.as_str()))
+            && results.resolve_result(self.generation, self.index, query).as_ref() == Some(&self.row)
+            && current_activation(self.origin, self.source, query, &self.row, enabled, capabilities) == Some(self.profile)
+    }
+
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.matches(
+            &root.launcher_results,
+            root.query.read(cx).value().as_str(),
+            root.search_command_epoch,
+            root.plugin_membership_pending.map(|plugin| plugin.id()),
+            root.enabled_plugins.as_ref(),
+            root.enabled_capabilities.as_ref(),
+        )
+    }
 }
 
 fn mount_identity(receipt: &MountReceipt) -> MountIdentity {
@@ -1930,7 +1977,27 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if !self.floating_workspace_host_is_current()
+        self.open_table_utility_if(profile, window, cx, |_, _| true)
+    }
+
+    pub(super) fn open_table_search(
+        &mut self,
+        request: SearchOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.open_table_utility_if(request.profile, window, cx, move |root, cx| request.current(root, cx))
+    }
+
+    fn open_table_utility_if(
+        &mut self,
+        profile: TableUtilityProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
+    ) -> Result<(), String> {
+        if !origin_current(self, cx)
+            || !self.floating_workspace_host_is_current()
             || self
                 .root_window
                 .is_none_or(|root| root.window_id() != window.window_handle().window_id())
@@ -1945,7 +2012,7 @@ impl RootWindow {
             return Ok(());
         };
         if self.table_utility_popup.is_some() {
-            self.reveal_hosted_popup_if::<TableUtilityView>(window, cx, |_, _| true, move |view, window, cx| {
+            self.reveal_hosted_popup_if::<TableUtilityView>(window, cx, origin_current, move |view, window, cx| {
                 view.change_profile(profile, window, cx);
                 view.focus_source(window, cx);
             });
@@ -1983,7 +2050,12 @@ impl RootWindow {
             self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
         if fresh && prefers_popup {
             let weak = view.downgrade();
-            window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(window, cx)); });
+            let root = cx.weak_entity();
+            window.defer(cx, move |window, app| {
+                if receipt.is_current() && root.upgrade().is_some_and(|root| origin_current(root.read(app), app)) {
+                    let _ = weak.update(app, |view, cx| view.request_rehost(window, cx));
+                }
+            });
         }
         cx.notify();
         Ok(())
@@ -2238,6 +2310,52 @@ mod tests {
     };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn table_search_reveal_requires_the_issued_publication_and_current_provider() {
+        use super::{
+            ActivationSource, CsvPlugin, HashMap, HashSet, LauncherResultActivationOrigin,
+            LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults, Plugin, SearchOpen,
+        };
+        let row = LauncherSearchResult {
+            action: CsvPlugin.search("csv").pop().unwrap(),
+            origin: LauncherResultOrigin::Provider("csv".into()),
+            display_label: None,
+            hide_description: false,
+        };
+        let mut results = LauncherSearchResults::default();
+        results.replace("csv".into(), vec![row.clone()], Default::default(), 10);
+        let mut request = SearchOpen {
+            generation: results.generation,
+            index: 0,
+            command_epoch: 9,
+            query: "csv".into(),
+            row: row.clone(),
+            profile: TableUtilityProfile::Csv,
+            origin: LauncherResultActivationOrigin::DashboardQuickTool,
+            source: ActivationSource::Dashboard,
+        };
+        let current = |request: &SearchOpen, results: &LauncherSearchResults| {
+            request.matches(results, "csv", 9, None, None, None)
+        };
+        assert!(current(&request, &results));
+        assert!(!request.matches(&results, "table", 9, None, None, None));
+        assert!(!request.matches(&results, "csv", 10, None, None, None));
+        assert!(!request.matches(&results, "csv", 9, Some("csv"), None, None));
+        assert!(!request.matches(&results, "csv", 9, None, Some(&HashSet::new()), None));
+        let denied = HashMap::from([("csv".to_owned(), Vec::new())]);
+        assert!(!request.matches(&results, "csv", 9, None, None, Some(&denied)));
+        request.index = 1;
+        assert!(!current(&request, &results));
+        request.index = 0;
+        request.profile = TableUtilityProfile::Table;
+        assert!(!current(&request, &results));
+        request.profile = TableUtilityProfile::Csv;
+        results.actions[0].action.label.push('!');
+        assert!(!current(&request, &results));
+        results.replace("csv".into(), vec![row], Default::default(), 10);
+        assert!(!current(&request, &results));
+    }
 
     #[::core::prelude::v1::test]
     fn transfer_requires_a_current_unblocked_mount() {
