@@ -122,3 +122,17 @@ Stock Windows captures show typed navigation, focus, disabled membership, detach
 
 - [Remembered native target](gpui/mm-remembered.jpg), [disabled](gpui/mm-remembered-off.jpg), [enabled](gpui/mm-remembered-on.jpg), 542 × 472
 - [Attached target](gpui/mm-attached.jpg), 1518 × 969
+
+## MultiManager capabilities
+
+Stock 1518 × 969 captures show exact capability navigation, the visible toggles off, inherited Search results and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline)
+
+- [Workspace](egui/caps-workspace.jpg), [first off](egui/caps-first-off.jpg), [window](egui/caps-window.jpg), [hotkeys](egui/caps-hotkeys.jpg)
+- [All visible capabilities off](egui/caps-all-off.jpg), [Search commands](egui/caps-commands.jpg), [disabled membership](egui/caps-disabled.jpg), [cold](egui/caps-cold.jpg)
+
+### GPUI MultiManager capabilities
+
+- [Workspace](gpui/caps-workspace.jpg), [first off](gpui/caps-first-off.jpg), [window](gpui/caps-window.jpg), [hotkeys](gpui/caps-hotkeys.jpg)
+- [All visible capabilities off](gpui/caps-all-off.jpg), [Search commands](gpui/caps-commands.jpg), [disabled membership](gpui/caps-disabled.jpg), [cold](gpui/caps-cold.jpg)
+- [Enabled prerequisite](gpui/caps-prerequisite.jpg), 1518 × 969
+- [Detached focus](gpui/caps-detached.jpg), 542 × 472

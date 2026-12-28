@@ -309,6 +309,9 @@ impl std::error::Error for SettingsBooleanSaveError {}
 pub enum PluginCapabilityLeaf {
     Search,
     TimerCompletionDialog,
+    MultiManagerWorkspaceManager,
+    MultiManagerWindowManager,
+    MultiManagerHotkeys,
 }
 
 impl PluginCapabilityLeaf {
@@ -316,6 +319,9 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search => "search",
             Self::TimerCompletionDialog => "completion_dialog",
+            Self::MultiManagerWorkspaceManager => "workspace_manager",
+            Self::MultiManagerWindowManager => "window_manager",
+            Self::MultiManagerHotkeys => "hotkeys",
         }
     }
 
@@ -323,6 +329,8 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search => "Search",
             Self::TimerCompletionDialog => "Completion dialog",
+            Self::MultiManagerWorkspaceManager | Self::MultiManagerWindowManager
+            | Self::MultiManagerHotkeys => self.id(),
         }
     }
 
@@ -330,6 +338,8 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search if !provider.is_empty() && provider.trim() == provider => Ok(()),
             Self::TimerCompletionDialog if provider == "timer" => Ok(()),
+            Self::MultiManagerWorkspaceManager | Self::MultiManagerWindowManager
+            | Self::MultiManagerHotkeys if provider == "MultiManager" => Ok(()),
             _ => Err(PluginCapabilityError::Store(format!(
                 "{} capability is unavailable for provider {provider:?}", self.label(),
             ))),
@@ -1885,6 +1895,47 @@ mod tests {
                 .is_err()
             );
             assert_eq!(std::fs::read(&path).unwrap(), malformed.as_bytes());
+        }
+    }
+
+    #[test]
+    fn multi_manager_capability_edits_preserve_hidden_search_only_when_inherited_or_explicit() {
+        use super::{PluginCapabilityError, PluginCapabilityLeaf as Leaf, PluginCapabilitySaveRequest, RawSettingsObject};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let inherited = ["workspace_manager", "window_manager", "hotkeys", "search"];
+        let update = |provider: &str, leaf, expected_baseline, desired| Settings::save_plugin_capability_checked(
+            &path, PluginCapabilitySaveRequest {
+                provider: provider.into(), leaf, expected_baseline, desired,
+                inherited_enabled_siblings: inherited.iter().map(|id| (*id).to_owned()).collect(),
+            },
+        );
+        for leaf in [Leaf::MultiManagerWorkspaceManager, Leaf::MultiManagerWindowManager, Leaf::MultiManagerHotkeys] {
+            let source = br#"{"enabled_capabilities":{"other":[ "opaque" ]},"unknown":{"raw": 1}}"#;
+            std::fs::write(&path, source).unwrap();
+            for wrong in ["multimanager", "MultiManager ", "timer"] {
+                assert!(Settings::read_plugin_capability(&path, wrong, leaf).is_err());
+                assert!(update(wrong, leaf, true, false).is_err());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            let saved = update("MultiManager", leaf, true, false).unwrap();
+            let expected: Vec<_> = inherited.into_iter().filter(|id| *id != leaf.id()).collect();
+            assert_eq!(saved.snapshot.capabilities.unwrap()["MultiManager"], expected);
+            let bytes = std::fs::read(&path).unwrap();
+            let root: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+            let caps: RawSettingsObject = serde_json::from_str(root["enabled_capabilities"].get()).unwrap();
+            assert_eq!(caps["other"].get(), r#"[ "opaque" ]"#);
+            assert_eq!(root["unknown"].get(), r#"{"raw": 1}"#);
+            assert!(matches!(update("MultiManager", leaf, true, false),
+                Err(PluginCapabilityError::Conflict { actual: false, .. })));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            for mut explicit in [vec![], vec!["opaque"], vec!["search", "opaque"]] {
+                let initial = serde_json::json!({"enabled_capabilities":{"MultiManager":explicit}});
+                std::fs::write(&path, initial.to_string()).unwrap();
+                let saved = update("MultiManager", leaf, false, true).unwrap();
+                explicit.push(leaf.id());
+                assert_eq!(saved.snapshot.capabilities.unwrap()["MultiManager"], explicit);
+            }
         }
     }
 

@@ -147,8 +147,32 @@ fn editor_target_installed<'a>(
 }
 
 fn provider_exposes_capability(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> bool {
-    (leaf != PluginCapabilityLeaf::TimerCompletionDialog || provider.name() == "timer")
-        && provider.capabilities().contains(&leaf.id())
+    editor_capabilities(provider.name()).contains(&leaf) && provider.capabilities().contains(&leaf.id())
+}
+
+fn editor_capabilities(name: &str) -> &'static [PluginCapabilityLeaf] {
+    use PluginCapabilityLeaf::*;
+    match name {
+        "MultiManager" => &[MultiManagerWorkspaceManager, MultiManagerWindowManager, MultiManagerHotkeys],
+        "timer" => &[Search, TimerCompletionDialog],
+        _ => &[Search],
+    }
+}
+
+fn capability_editable(leaf: PluginCapabilityLeaf, member: bool) -> bool {
+    member || leaf == PluginCapabilityLeaf::Search
+}
+
+fn inherited_siblings(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> Vec<String> {
+    let mut siblings = provider.capabilities().iter().copied()
+        .filter(|cap| *cap != leaf.id() && provider_capability_enabled(None, provider.name(), cap))
+        .map(str::to_owned).collect::<Vec<_>>();
+    // Stock also inherits Search for providers that do not advertise a Search checkbox.
+    // The store only consumes this default when the provider entry is absent.
+    if leaf != PluginCapabilityLeaf::Search && !siblings.iter().any(|cap| cap == "search") {
+        siblings.push("search".into());
+    }
+    siblings
 }
 
 pub(super) fn exact_target_available(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
@@ -210,6 +234,9 @@ impl PendingKind {
             Self::MembershipSave => "Wait for the plugin membership save.",
             Self::CapabilitySave(PluginCapabilityLeaf::Search) => "Wait for the plugin Search capability save.",
             Self::CapabilitySave(PluginCapabilityLeaf::TimerCompletionDialog) => "Wait for the Timer completion dialog capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerWorkspaceManager) => "Wait for the MultiManager workspace_manager capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerWindowManager) => "Wait for the MultiManager window_manager capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerHotkeys) => "Wait for the MultiManager hotkeys capability save.",
         }
     }
 }
@@ -1230,7 +1257,7 @@ impl PluginEditorView {
         if !self.open
             || self.pending
             || baseline == desired
-            || (leaf == PluginCapabilityLeaf::TimerCompletionDialog && !rendered_member)
+            || !capability_editable(leaf, rendered_member)
             || self.session != rendered_session
             || self.request != rendered_request
             || self.filter.read(cx).value().to_lowercase() != rendered_filter
@@ -1275,16 +1302,7 @@ impl PluginEditorView {
             let request = PluginCapabilitySaveRequest {
                 provider: name.clone(),
                 leaf,
-                inherited_enabled_siblings: provider
-                    .capabilities()
-                    .iter()
-                    .copied()
-                    .filter(|capability| {
-                        *capability != leaf.id()
-                            && provider_capability_enabled(None, &name, capability)
-                    })
-                    .map(str::to_owned)
-                    .collect(),
+                inherited_enabled_siblings: inherited_siblings(provider, leaf),
                 expected_baseline: baseline,
                 desired,
             };
@@ -1512,8 +1530,8 @@ impl Render for PluginEditorView {
                     })
                     .map(|provider| {
                         let name = provider.name();
-                        let capabilities = [PluginCapabilityLeaf::Search, PluginCapabilityLeaf::TimerCompletionDialog]
-                            .into_iter().filter(|&leaf| provider_exposes_capability(provider, leaf))
+                        let capabilities = editor_capabilities(name).iter().copied()
+                            .filter(|&leaf| provider_exposes_capability(provider, leaf))
                             .map(|leaf| (leaf, provider_capability_enabled(
                                 root.enabled_capabilities.as_ref(), name, leaf.id(),
                             )))
@@ -1549,7 +1567,7 @@ impl Render for PluginEditorView {
                     let id = SharedString::from(format!("plugin-editor-{}-{name}", leaf.id()));
                     Checkbox::new(id)
                         .checked(enabled)
-                        .disabled(self.pending || (leaf == PluginCapabilityLeaf::TimerCompletionDialog && !member))
+                        .disabled(self.pending || !capability_editable(leaf, member))
                         .accessibility_label(format!("{name} {}", leaf.label()))
                         .self_start()
                         .when_some(self.exact_reveal.as_ref().filter(|request| {
@@ -2018,6 +2036,65 @@ mod tests {
             assert!(editor_target_installed(providers.plugins(), name, Capability(PluginCapabilityLeaf::Search)));
         }
         assert!(editor_target_installed(providers.plugins(), "timer", Capability(PluginCapabilityLeaf::TimerCompletionDialog)));
+    }
+
+    #[test]
+    fn multi_manager_capabilities_use_advertised_order_and_require_membership() {
+        use super::{PluginEditorControlKind::Capability, editor_capabilities, editor_target_installed};
+        use multi_launcher::settings_editor::catalog::SettingsCatalog;
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let provider = providers.plugins().find(|p| p.name() == "MultiManager").unwrap();
+        let leaves = editor_capabilities(provider.name());
+        let labels: Vec<_> = leaves.iter().map(|leaf| leaf.label()).collect();
+        assert_eq!(labels, ["workspace_manager", "window_manager", "hotkeys"]);
+        assert_eq!(labels.as_slice(), provider.capabilities());
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        for &leaf in leaves {
+            let target = catalog.search(leaf.id()).into_iter()
+                .filter_map(SettingsCatalog::plugin_editor_control)
+                .find(|target| target.name == provider.name() && target.kind == Capability(leaf)).unwrap();
+            assert!(editor_target_installed(providers.plugins(), provider.name(), target.kind));
+            assert!(!editor_target_installed(providers.plugins(), "timer", target.kind));
+            assert!(super::membership_allows_target(&target, None));
+            assert!(!super::membership_allows_target(&target, Some(&HashSet::new())));
+            assert!(!super::capability_editable(leaf, false));
+            assert!(super::capability_editable(leaf, true));
+            assert!(PendingKind::CapabilitySave(leaf).message().contains(leaf.id()));
+        }
+    }
+
+    #[test]
+    fn multi_manager_capabilities_keep_inherited_or_explicit_search_behavior() {
+        use multi_launcher::settings::{PluginCapabilitySaveRequest, Settings};
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let provider = providers.plugins().find(|p| p.name() == "MultiManager").unwrap();
+        let command = provider.commands().into_iter().find(|action| action.label == "mm").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for &leaf in super::editor_capabilities(provider.name()) {
+            let siblings = super::inherited_siblings(provider, leaf);
+            let expected: Vec<_> = provider.capabilities().iter().copied().filter(|id| *id != leaf.id())
+                .chain(["search"]).collect();
+            assert_eq!(siblings, expected);
+            for inherited in [true, false] {
+                let source = if inherited {
+                    serde_json::json!({"enabled_capabilities": {}})
+                } else {
+                    serde_json::json!({"enabled_capabilities": {"MultiManager": ["opaque", leaf.id()]}})
+                };
+                std::fs::write(&path, source.to_string()).unwrap();
+                let map = Settings::save_plugin_capability_checked(&path, PluginCapabilitySaveRequest {
+                    provider: provider.name().into(), leaf, inherited_enabled_siblings: siblings.clone(),
+                    expected_baseline: true, desired: false,
+                }).unwrap().snapshot.capabilities.unwrap();
+                if inherited {
+                    assert_eq!(map[provider.name()], siblings);
+                } else {
+                    assert_eq!(map[provider.name()], ["opaque"]);
+                }
+                assert_eq!(super::super::multi_manager::current_provider("mm", &command, None, Some(&map)), inherited);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Daily-Driver Readiness
 
-P0.14 MultiManager Enabled has paired Windows evidence for typed navigation, membership and exact remembered-host reveal. UI Automation focus readback and the three capability settings remain open. [Replay](VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
+P0.14 MultiManager Enabled has paired Windows evidence for typed navigation, membership and exact remembered-host reveal. The [three capability settings](VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline) now have paired Windows evidence. UI Automation focus readback and runtime effects remain open. [Replay](VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
 
 P0.14 Hot Folder membership and G19-C Screen Recorder Desktop/Region/MP4 have focused automated evidence. Native paused reenable, full membership transactions, capture and visual replay remain pending. [Verification](VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
 

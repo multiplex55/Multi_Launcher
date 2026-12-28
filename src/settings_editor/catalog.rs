@@ -314,6 +314,15 @@ impl SettingsCatalog {
             ".capability.completion_dialog" if name == "timer" => {
                 PluginEditorControlKind::Capability(crate::settings::PluginCapabilityLeaf::TimerCompletionDialog)
             }
+            suffix if name == "MultiManager" => {
+                use crate::settings::PluginCapabilityLeaf as Leaf;
+                PluginEditorControlKind::Capability(match suffix {
+                    ".capability.workspace_manager" => Leaf::MultiManagerWorkspaceManager,
+                    ".capability.window_manager" => Leaf::MultiManagerWindowManager,
+                    ".capability.hotkeys" => Leaf::MultiManagerHotkeys,
+                    _ => return None,
+                })
+            }
             _ => return None,
         };
         Some(BuiltinPluginEditorControl { id: entry.id.clone(), name: name.clone(), kind })
@@ -2625,6 +2634,26 @@ mod tests {
         plugins: Vec<crate::plugin::PluginCatalogEntry>,
     ) -> PluginCatalogSnapshot {
         PluginCatalogSnapshot { revision, plugins }
+    }
+
+    #[test]
+    fn settings_search_catalog_multi_manager_capabilities_require_exact_builtin_owner() {
+        use crate::settings::PluginCapabilityLeaf as Leaf;
+        let ids = ["workspace_manager", "window_manager", "hotkeys"];
+        for (name, origin, prefix, supported) in [
+            ("MultiManager", PluginCatalogOrigin::Builtin, "builtin", true),
+            ("multimanager", PluginCatalogOrigin::Builtin, "builtin", false),
+            ("MultiManager", PluginCatalogOrigin::Registered, "registered", false),
+        ] {
+            let catalog = SettingsCatalog::from_plugin_snapshot(&snapshot(1, vec![
+                plugin(name, origin, 7, false, true, &ids),
+            ]));
+            for leaf in [Leaf::MultiManagerWorkspaceManager, Leaf::MultiManagerWindowManager, Leaf::MultiManagerHotkeys] {
+                let id = format!("plugin_editor.{prefix}.{name}.7.capability.{}", leaf.id());
+                let target = SettingsCatalog::plugin_editor_control(catalog.entry(&id).unwrap());
+                assert_eq!(target.map(|target| target.kind), supported.then_some(PluginEditorControlKind::Capability(leaf)));
+            }
+        }
     }
 
     #[test]

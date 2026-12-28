@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `77218844a`. G06/P0.14 MultiManager Enabled verified paired navigation, membership and immediate GPUI query refresh. Corrected Windows replay kept exact focus through remembered native reopen and Dock. All 71 focused tests passed. Next MultiManager's three capability settings with hidden inherited Search preserved. [Evidence](VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
+Branch `feat/gpui-ui-parity` after `ed2fb0bd8`. G06/P0.14 MultiManager capabilities passed 84/84 focused tests. Windows verified three exact controls, inherited Search, disabled membership prerequisites and native retention. Workspace and hotkey runtime effects remain open. Next Folders show_full_path, Hot Folder file_watch and automation, and the disabled Search guard. [Evidence](VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

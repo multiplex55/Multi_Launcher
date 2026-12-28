@@ -101,3 +101,7 @@ Settings search reveals the exact Todo membership row through Dock and Pop Out. 
 ## MultiManager Enabled
 
 Typed Settings navigation reaches the exact MultiManager checkbox in either host. Paired Windows verified toggling and preserved workspace and binding bytes. GPUI refreshes the unchanged query immediately and retains the target on remembered native reopen. UI Automation still reports Filter rather than the checkbox. [Evidence](../VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
+
+## MultiManager capabilities
+
+Paired Windows verified exact workspace_manager, window_manager and hotkeys settings targets. All three can be off while inherited Search remains and offers the same commands. Disabled membership makes the capability controls inert and reveals the required Enabled setting. Runtime effects and accessibility focus readback remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline)
