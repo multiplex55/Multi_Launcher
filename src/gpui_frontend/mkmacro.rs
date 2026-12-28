@@ -2435,7 +2435,6 @@ impl Manager {
         let mut rows = div().flex().flex_col().flex_shrink_0().w_full().gap(px(1.));
         let mut boundaries = Vec::new();
         for projection in self.step_folds.project(item.id, &item.steps, flat) {
-            use multi_launcher::mkmacro::runtime::StepState;
             let step = &item.steps[projection.source_index];
             let (kind, mut text) = match &step.action {
                 MkAction::Delay(delay) => (
@@ -2515,15 +2514,7 @@ impl Manager {
                 let hidden = disclosure.block.closer_index - disclosure.block.opener_index;
                 let _ = write!(text, " — {hidden} hidden steps");
             }
-            let status = match snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.steps.get(&step.id))
-            {
-                Some(StepState::Running) => "Running",
-                Some(StepState::Success) => "✓",
-                Some(StepState::Failed) => "Failed",
-                _ => "",
-            };
+            let status = snapshot.as_ref().map_or("", |snapshot| playback::step_status(snapshot, item.id, step.id));
             let mut indicators = Vec::with_capacity(3);
             if step.metadata.accent != multi_launcher::mkmacro::MkStepAccent::Default {
                 indicators.push(format!("● {:?}", step.metadata.accent));
@@ -2960,6 +2951,7 @@ impl Manager {
 
     #[inline(never)]
     fn toolbar(&self, record: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let subsets = self.normal_subsets(cx);
         let scoped = self.child_blocks_manager(cx) || self.close_prompt;
         let recording_review_blocks_playback = self.recording_review_block_reason().is_some();
         let active = self.active_run(cx);
@@ -3029,6 +3021,8 @@ impl Manager {
             .child(self.pause_button(active, active_state, cx))
             .child(self.resume_button(active, active_state, cx))
             .child(self.stop_button(active, cx))
+            .child(self.normal_subset_button(true, subsets.from, cx))
+            .child(self.normal_subset_button(false, subsets.selected, cx))
             .child(self.button(
                 "mkmacro-undo-recording-insert",
                 "Undo Recording Insert",

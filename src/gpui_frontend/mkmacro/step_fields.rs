@@ -17,6 +17,25 @@ pub(super) const STEP_EDIT_GAP: f32 = 8.;
 pub(super) const MACRO_LIST_SHARE: f32 = 0.206;
 pub(super) const PANE_GAP: f32 = 8.;
 
+// A tooltip can already be painted when the row menu opens underneath it.
+// Check at render, not just when GPUI starts the hover timer.
+struct StepTooltip(Entity<gpui_kit::component::tooltip::Tooltip>);
+
+impl Render for StepTooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if context_stack_has_primary(&window.context_stack(), "PopupMenu") {
+            Empty.into_any_element()
+        } else {
+            self.0.clone().into_any_element()
+        }
+    }
+}
+
+fn step_tooltip(text: SharedString, cx: &mut App) -> AnyView {
+    let tooltip = cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text));
+    cx.new(|_| StepTooltip(tooltip)).into()
+}
+
 pub(super) fn breakpoint_outline(color: impl Into<gpui::Hsla>) -> Div {
     let color: gpui::Hsla = color.into();
     div()
@@ -1082,9 +1101,14 @@ Normal Run and macro hotkeys ignore breakpoints."
                     let steps = &view.selected()?.steps;
                     let selected = &view.step_selection.ids;
                     let flat = flat_step_rows(steps);
+                    let normal = view.normal_subsets(cx);
                     let debug_items = RowDebug::MENU.map(|(command, label)| {
                         let enabled = flat && view.debug_row_subset(command, receipt.key, cx).is_some();
-                        (command, label, enabled)
+                        let run = match command {
+                            RowDebug::ThisStep => ("Run This Step", normal.selected.clone()),
+                            RowDebug::FromHere => ("Run From Here", normal.from.clone()),
+                        };
+                        (command, label, enabled, run)
                     });
                     Some((
                         flat,
@@ -1158,28 +1182,37 @@ Normal Run and macro hotkeys ignore breakpoints."
                     },
                 ));
                 if flat && label == "Edit" {
-                    for (debug_command, title, enabled) in debug_items {
-                        let owner = debug_owner.clone();
-                        let receipt = debug_receipt.clone();
-                        let popup_focus = debug_popup_focus.clone();
-                        let epoch = debug_epoch.clone();
-                        menu = menu.item(PopupMenuItem::new(title).disabled(!enabled).on_click(
-                            move |_, window, app| {
-                                let _ = owner.update(app, |view, cx| {
-                                    if !enabled || !window.is_window_active()
-                                        || !(view.step_table_focus.is_focused(window)
-                                            || popup_focus.contains_focused(window, cx))
-                                        || !epoch.current(view.draft.revision(), &view.step_selection_epoch)
-                                        || view.admitted_row(&receipt, window, cx).is_none()
-                                    {
-                                        return;
-                                    }
-                                    if let Some(subset) = view.debug_row_subset(debug_command, receipt.key, cx) {
-                                        view.start_debug_run_subset(subset, window, cx);
-                                    }
-                                });
-                            },
-                        ));
+                    for (debug_command, title, debug_enabled, (run_title, run)) in &debug_items {
+                        for debug in [false, true] {
+                            let owner = debug_owner.clone();
+                            let receipt = debug_receipt.clone();
+                            let popup_focus = debug_popup_focus.clone();
+                            let epoch = debug_epoch.clone();
+                            let debug_command = *debug_command;
+                            let run = run.clone();
+                            let (title, enabled) = if debug { (*title, *debug_enabled) } else { (*run_title, run.is_some()) };
+                            menu = menu.item(PopupMenuItem::new(title).disabled(!enabled).on_click(
+                                move |_, window, app| {
+                                    let _ = owner.update(app, |view, cx| {
+                                        if !enabled || !window.is_window_active()
+                                            || !(view.step_table_focus.is_focused(window)
+                                                || popup_focus.contains_focused(window, cx))
+                                            || !epoch.current(view.draft.revision(), &view.step_selection_epoch)
+                                            || view.admitted_row(&receipt, window, cx).is_none()
+                                        {
+                                            return;
+                                        }
+                                        if debug {
+                                            if let Some(subset) = view.debug_row_subset(debug_command, receipt.key, cx) {
+                                                view.start_debug_run_subset(subset, window, cx);
+                                            }
+                                        } else if let Some(subset) = &run {
+                                            view.start_normal_subset(subset.clone(), window, cx);
+                                        }
+                                    });
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -1198,19 +1231,19 @@ Normal Run and macro hotkeys ignore breakpoints."
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let single_line = matches!(id, "step-action" | "step-detail");
-        let tooltip = (single_line && !value.is_empty()).then(|| SharedString::from(value.clone()));
+        let pending = id == "step-status" && value == "Pending";
+        let tooltip = ((single_line || pending) && !value.is_empty()).then(|| SharedString::from(value.clone()));
         let cell = column
             .size_cell(div().id(id))
+            .when(pending, |cell| cell.role(Role::Group).aria_label("Pending"))
             .overflow_hidden()
             .when_some(tooltip, |cell, text| {
-                cell.tooltip(move |_, cx| {
-                    cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text.clone()))
-                        .into()
-                })
+                cell.tooltip(move |_, cx| step_tooltip(text.clone(), cx))
             })
             .child(
-                Label::new(value)
+                Label::new(if pending { "○".to_owned() } else { value })
                     .id("value")
+                    .when(id == "step-status", |label| label.text_size(px(13.)))
                     .when(single_line, |label| label.w_full().min_w_0().truncate()),
             );
         Self::finish_step_cell(cell, receipt, selection, cx)
@@ -1301,9 +1334,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let cell = StepColumn::Action
             .size_cell(div().id("step-action"))
             .overflow_hidden()
-            .tooltip(move |_, cx| {
-                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
-            })
+            .tooltip(move |_, cx| step_tooltip(tooltip.clone(), cx))
             .child(content.child(
                 div()
                     .flex()

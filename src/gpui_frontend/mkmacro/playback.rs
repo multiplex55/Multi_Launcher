@@ -553,6 +553,66 @@ fn toolbar_from_subset(selected: &std::collections::BTreeSet<u64>) -> Option<MkI
     selected.iter().next().copied().map(MkInvocationSubset::From)
 }
 
+struct NormalRunSource {
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    store: Arc<MkMacroStore>,
+    document: Arc<MkMacroDocument>,
+    selected: std::collections::BTreeSet<u64>,
+    revision: Arc<()>,
+    selection: Arc<()>,
+}
+
+#[derive(Default)]
+pub(super) struct NormalSubsets {
+    pub(super) selected: Option<MkInvocationSubset>,
+    pub(super) from: Option<MkInvocationSubset>,
+}
+
+impl NormalSubsets {
+    fn checked(document: &MkMacroDocument, id: u64, ids: &std::collections::BTreeSet<u64>, dirty: bool) -> Self {
+        if dirty || id == 0 || ids.is_empty() { return Self::default(); }
+        let Some(item) = document.macros.iter().find(|item| item.id == id) else { return Self::default() };
+        if !item.enabled || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
+            || !item.steps.iter().all(|step| matches!(step.action, MkAction::Delay(_)))
+            || !step_fields::flat_step_rows(&item.steps)
+            || !matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput))
+        { return Self::default(); }
+        let Some(selected) = selected_step_subset(Some(item), ids) else { return Self::default() };
+        let Some(&first) = ids.first() else { return Self::default() };
+        Self {
+            selected: item.steps.iter().any(|step| step.enabled && ids.contains(&step.id)).then_some(selected),
+            from: toolbar_from_subset(ids).filter(|_| item.steps.iter()
+                .skip_while(|step| step.id != first).any(|step| step.enabled)),
+        }
+    }
+
+    fn contains(&self, subset: &MkInvocationSubset) -> bool {
+        self.selected.as_ref() == Some(subset) || self.from.as_ref() == Some(subset)
+    }
+}
+
+fn progress_banner(snapshot: &RuntimeSnapshot, name: &str) -> String {
+    let label = if snapshot.state == RuntimeState::Paused { "Paused" } else { "Running" };
+    let step = snapshot.completed_steps.saturating_add(1).min(snapshot.total_steps);
+    format!("{label}: {name} — step {step}/{}", snapshot.total_steps)
+}
+
+pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) -> &'static str {
+    use multi_launcher::mkmacro::runtime::{RuntimePauseReason, StepState};
+    match snapshot.steps.get(&id) {
+        Some(StepState::Pending) if snapshot.state == RuntimeState::Paused
+            && matches!(snapshot.pause_reason, Some(RuntimePauseReason::Breakpoint { step_id, frame })
+                if step_id == id && frame.macro_id == macro_id && snapshot.active_frame() == Some(frame)) => "Paused",
+        Some(StepState::Pending) => "Pending",
+        Some(StepState::Running) => "Running",
+        Some(StepState::Success) => "✓",
+        Some(StepState::Skipped) => "–",
+        Some(StepState::Failed) => "Failed",
+        _ => "",
+    }
+}
+
 fn check_marker_subset(
     document: &MkMacroDocument,
     macro_id: u64,
@@ -669,14 +729,7 @@ impl Owner {
                 if let Some(snapshot) = self.snapshot().filter(|snapshot| snapshot.run_id == id) {
                     if let Some(name) = snapshot.root_macro_name.as_deref() {
                         self.status = Some(match snapshot.state {
-                            RuntimeState::Running => {
-                                let step = snapshot
-                                    .completed_steps
-                                    .saturating_add(1)
-                                    .min(snapshot.total_steps);
-                                format!("Running: {name} — step {step}/{}", snapshot.total_steps)
-                            }
-                            RuntimeState::Paused => format!("Paused: {name}"),
+                            RuntimeState::Running | RuntimeState::Paused => progress_banner(&snapshot, name),
                             RuntimeState::Stopping => format!("Stopping: {name}"),
                             _ => "Macro running.".into(),
                         });
@@ -1323,12 +1376,50 @@ impl Manager {
             .into_any_element()
     }
 
+    pub(super) fn normal_subsets(&self, cx: &App) -> NormalSubsets {
+        let Some(id) = self.selected else { return NormalSubsets::default() };
+        if self.step_selection.ids.is_empty() || self.baseline.is_none() || !self.authoring_unblocked(cx)
+            || !self.rows_valid(cx) || self.preserves_numeric_text(cx) || self.active_run(cx).is_some()
+            || self.recording_review_block_reason().is_some()
+        { return NormalSubsets::default(); }
+        NormalSubsets::checked(&self.draft, id, &self.step_selection.ids, self.dirty(cx))
+    }
+
+    pub(super) fn normal_subset_button(&self, from: bool, subset: Option<MkInvocationSubset>, cx: &mut Context<Self>) -> Button {
+        let (id, label) = if from { ("mkmacro-run-from", "Run From Here") } else { ("mkmacro-run-selected", "Run Selected") };
+        let subset = subset.filter(|_| !from || self.step_selection.ids.len() == 1);
+        let revision = self.draft.revision().clone();
+        let selection = self.step_selection_epoch.clone();
+        let ids = self.step_selection.ids.clone();
+        self.button(id, label, subset.is_none(), cx, move |view, window, cx| {
+            if let Some(subset) = &subset
+                && Arc::ptr_eq(&revision, view.draft.revision())
+                && Arc::ptr_eq(&selection, &view.step_selection_epoch)
+                && ids == view.step_selection.ids
+            {
+                view.start_normal_subset(subset.clone(), window, cx);
+            }
+        })
+    }
+
+    pub(super) fn start_normal_subset(&mut self, subset: MkInvocationSubset, window: &mut Window, cx: &mut Context<Self>) {
+        if subset != MkInvocationSubset::Whole {
+            self.start_run_mode(false, subset, window, cx);
+        }
+    }
+
     fn start_run_mode(&mut self, debug: bool, subset: MkInvocationSubset, window: &mut Window, cx: &mut Context<Self>) {
         self.start_run_mode_with_arguments(debug, subset, None, window, cx);
     }
 
     pub(super) fn start_run_mode_with_arguments(&mut self, debug: bool, subset: MkInvocationSubset,
         arguments: Option<multi_launcher::mkmacro::MkInvocationValues>, window: &mut Window, cx: &mut Context<Self>) {
+        let normal_subset = !debug && subset != MkInvocationSubset::Whole;
+        if normal_subset && (arguments.is_some() || !self.live(&self.mount, window)
+            || self.host != window.window_handle() || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+            || cx.has_active_drag() || !self.normal_subsets(cx).contains(&subset))
+        { return; }
         if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || self.selected().is_none_or(|item| !item.enabled)
@@ -1348,6 +1439,18 @@ impl Manager {
         if root.read(cx).mkmacro_playback.active_id().is_some() {
             return;
         }
+        let normal_source = if normal_subset {
+            let Some(baseline) = &self.baseline else { return };
+            Some(NormalRunSource {
+                host: self.host,
+                field_host: self.field_host,
+                store: store.clone(),
+                document: baseline.document().clone(),
+                selected: self.step_selection.ids.clone(),
+                revision: self.draft.revision().clone(),
+                selection: self.step_selection_epoch.clone(),
+            })
+        } else { None };
         let Some(permit) = self.admission.admit() else {
             return;
         };
@@ -1360,6 +1463,7 @@ impl Manager {
             Err(reason) => { self.status = Some(reason); cx.notify(); return; }
         };
         let dirty = self.dirty(cx);
+        if normal_subset && dirty { return; }
         let kind = match if debug {
             if dirty {
                 PreparedExplicitRun::classify_debug_subset_draft(&self.draft, id, &subset)
@@ -1372,6 +1476,7 @@ impl Manager {
             Ok(kind) => kind,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
         };
+        if normal_subset && kind != ExplicitRunKind::NoInput { return; }
         let parameters = &self.selected().expect("selected macro checked above").signature.parameters;
         let outputs = &self.selected().expect("selected macro checked above").signature.outputs;
         let prepared_values = match multi_launcher::mkmacro::prepare_parameters(
@@ -1477,6 +1582,30 @@ impl Manager {
                 result
             }).ok().flatten();
             if let Some(ready) = ready {
+                if let Some(source) = &normal_source {
+                    // The worker checked the saved document. Recheck the issuing
+                    // window and selection after restoring that baseline, before
+                    // handing the prepared invocation to the root runtime.
+                    let current = source.host.update(cx, |_, window, app| {
+                        if window.has_active_dialog(app) || window.has_active_prompt() || app.has_active_drag() {
+                            return false;
+                        }
+                        let Some(manager) = view.upgrade() else { return false };
+                        let manager = manager.read(app);
+                        manager.live(&mount, window)
+                            && manager.host == source.host && window.window_handle() == source.host
+                            && manager.field_host == source.field_host
+                            && window.is_window_active()
+                            && manager.selected == Some(id)
+                            && manager.step_selection.ids == source.selected
+                            && Arc::ptr_eq(&manager.step_selection_epoch, &source.selection)
+                            && Arc::ptr_eq(manager.draft.revision(), &source.revision)
+                            && manager.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.store))
+                            && manager.baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline.document(), &source.document))
+                            && manager.normal_subsets(app).contains(&subset)
+                    }).unwrap_or(false);
+                    if !current { return; }
+                }
                 if let Some(keyboard) = &keyboard {
                     let can_hand_back = keyboard.host.update(cx, |_, window, app| {
                         view.upgrade().is_some_and(|view| keyboard.host_current(view.read(app), window)
@@ -1781,6 +1910,64 @@ mod marker_preflight_tests {
                 .unwrap(),
             MkInvocationSubset::From(canonical.macros[0].steps[1].id)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_normal_subsets_preserve_document_order_and_lowest_selected_from() {
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = [100, 50, 200].map(|id| step(id, MkAction::Delay(Default::default()))).to_vec();
+        let ids = [50, 100].into();
+        let result = NormalSubsets::checked(&document, id, &ids, false);
+        assert_eq!(result.selected, Some(MkInvocationSubset::Selected(vec![100, 50])));
+        assert_eq!(result.from, Some(MkInvocationSubset::From(50)));
+        assert!(!result.contains(&MkInvocationSubset::Whole));
+        assert!(!result.contains(&MkInvocationSubset::Selected(vec![50])));
+        assert!(!result.contains(&MkInvocationSubset::From(100)));
+        for rejected in [
+            NormalSubsets::checked(&document, id, &ids, true),
+            NormalSubsets::checked(&document, id, &[999, 50].into(), false),
+            NormalSubsets::checked(&document, id, &Default::default(), false),
+        ] {
+            assert!(rejected.selected.is_none() && rejected.from.is_none());
+        }
+        document.macros[0].steps[2].enabled = false;
+        let disabled = NormalSubsets::checked(&document, id, &[200].into(), false);
+        assert!(disabled.selected.is_none() && disabled.from.is_none());
+        document.macros[0].steps[2].action = MkAction::Text(multi_launcher::mkmacro::MkTextPayload {
+            text: "excluded".into(), mode: multi_launcher::mkmacro::MkTextMode::Type,
+        });
+        let mixed = NormalSubsets::checked(&document, id, &ids, false);
+        assert!(mixed.selected.is_none() && mixed.from.is_none());
+        document.macros[0].steps[2] = step(50, MkAction::Delay(Default::default()));
+        let ambiguous = NormalSubsets::checked(&document, id, &ids, false);
+        assert!(ambiguous.selected.is_none() && ambiguous.from.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_paused_feedback_requires_exact_pending_breakpoint_frame() {
+        use multi_launcher::mkmacro::{ExecutionFrameContext, ExecutionFrameSnapshot,
+            runtime::{RuntimePauseReason, StepState}};
+        let frame = ExecutionFrameContext::root(7);
+        let mut snapshot = RuntimeSnapshot {
+            state: RuntimeState::Paused, completed_steps: 1, total_steps: 3,
+            pause_reason: Some(RuntimePauseReason::Breakpoint { step_id: 19, frame }),
+            steps: Arc::new([(19, StepState::Pending), (20, StepState::Pending), (21, StepState::Skipped)].into()),
+            ..Default::default()
+        };
+        assert_eq!(progress_banner(&snapshot, "Demo"), "Paused: Demo — step 2/3");
+        assert_eq!(step_status(&snapshot, 7, 19), "Pending");
+        snapshot.call_stack = Arc::new(vec![ExecutionFrameSnapshot {
+            context: frame, macro_name: "Demo".into(), active_step_id: Some(19),
+        }]);
+        assert_eq!(step_status(&snapshot, 7, 19), "Paused");
+        assert_eq!(step_status(&snapshot, 7, 20), "Pending");
+        assert_eq!(step_status(&snapshot, 7, 21), "–");
+        assert_eq!(step_status(&snapshot, 8, 19), "Pending");
+        snapshot.pause_reason = Some(RuntimePauseReason::User);
+        assert_eq!(step_status(&snapshot, 7, 19), "Pending");
+        snapshot.state = RuntimeState::Running;
+        assert_eq!(progress_banner(&snapshot, "Demo"), "Running: Demo — step 2/3");
     }
 
     #[::core::prelude::v1::test]

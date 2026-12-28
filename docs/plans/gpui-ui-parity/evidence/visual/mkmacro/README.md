@@ -717,3 +717,13 @@ Stock attached captures show the ordinary row menu, This Step pause and completi
 
 - [Menu](gpui/debug-row-menu.jpg), [This Step pause](gpui/debug-row-one.jpg), [This Step completion](gpui/debug-row-done.jpg)
 - [From Here pause](gpui/debug-row-from.jpg), [next breakpoint](gpui/debug-row-next.jpg), [completion](gpui/debug-row-finish.jpg)
+
+## Normal subset Run stock baseline
+
+Stock attached captures show toolbar and context Run subsets proceeding without pauses, and Debug From Here pausing on both enabled breakpoints. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-normal-subset-run-stock-baseline)
+
+[initial](egui/run-row-initial.jpg), [selected](egui/run-row-selected.jpg), [single](egui/run-row-single.jpg), [success](egui/run-row-success.jpg), [from](egui/run-row-from.jpg), [finish](egui/run-row-finish.jpg), [menu](egui/run-row-menu.jpg), [this](egui/run-row-this.jpg), [suffix](egui/run-row-suffix.jpg), [second](egui/run-row-second.jpg), [pause](egui/run-row-pause.jpg), [pause2](egui/run-row-pause2.jpg), [done](egui/run-row-done.jpg)
+
+### GPUI normal subset Run
+
+[initial](gpui/run-row-initial.jpg), [selected](gpui/run-row-selected.jpg), [single](gpui/run-row-single.jpg), [success](gpui/run-row-success.jpg), [from](gpui/run-row-from.jpg), [finish](gpui/run-row-finish.jpg), [menu](gpui/run-row-menu.jpg), [this](gpui/run-row-this.jpg), [suffix](gpui/run-row-suffix.jpg), [second](gpui/run-row-second.jpg), [pause](gpui/run-row-pause.jpg), [pause2](gpui/run-row-pause2.jpg), [done](gpui/run-row-done.jpg)

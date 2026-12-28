@@ -39,4 +39,8 @@ Paired Windows replay verified the full annotated Delay details, warning row and
 
 ## Ordinary Delay debug
 
-Paired Windows verified Debug This Step and Debug From Here on flat Delay rows, exact breakpoint progression, retained selection and unchanged saved bytes. GPUI omits the pause counters, and the pause glyph and tooltip remain difficult to read with the menu open. Multi-selection has automated evidence only. Structured runtime and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)
+Paired Windows verified Debug This Step and Debug From Here on flat Delay rows, exact breakpoint progression, retained selection and unchanged saved bytes. The later subset Run replay below verified corrected pause counters, row feedback and tooltip placement. Multi-selection has automated evidence only. Structured runtime and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)
+
+## Normal subset Run
+
+Paired Windows verified Run Selected, Run From Here and both ordinary row equivalents for clean, saved, flat Delay drafts. Normal Run proceeded without breakpoint pauses. Debug retained both pauses and now shows counters and row status. Broader playback and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-normal-subset-run-stock-baseline)

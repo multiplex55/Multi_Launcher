@@ -8380,6 +8380,58 @@ mod run_mode_tests {
     }
 
     #[test]
+    fn explicit_normal_subsets_visit_only_requested_delay_steps_in_document_order() {
+        let steps = [41, 8, 30, 2].into_iter().map(|id| {
+            let mut item = step(id, MkAction::Delay(MkDelayPayload { fixed_ms: 0, ..Default::default() }));
+            item.breakpoint = true;
+            item
+        }).collect();
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![test_macro(701, true, steps)]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        let compile = |subset: &MkInvocationSubset| PreparedExplicitRun::compile_with_arguments(
+            &baseline, 701, false, subset, MkInvocationValues::new(),
+        );
+        for invalid in [
+            MkInvocationSubset::Selected(vec![]),
+            MkInvocationSubset::Selected(vec![8, 999]),
+            MkInvocationSubset::From(999),
+        ] {
+            assert!(compile(&invalid).is_err());
+        }
+        for (subset, expected, command, summary_subset) in [
+            (
+                MkInvocationSubset::Selected(vec![2, 8]),
+                vec![8, 2],
+                RuntimeCommand::RunSelection(701, vec![8, 2]),
+                SummarySubset::Selected { step_count: 2 },
+            ),
+            (
+                MkInvocationSubset::From(8),
+                vec![8, 30, 2],
+                RuntimeCommand::RunFrom(701, 8),
+                SummarySubset::FromStep { step_id: 8 },
+            ),
+        ] {
+            let run = runtime.start_explicit(compile(&subset).unwrap(), None, || true).unwrap();
+            let id = run.id();
+            assert_eq!(run.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+            assert_eq!(wait_for_run_summary(&runtime, id), SummaryOutcome::Completed);
+            wait_for_admission_release(&runtime);
+            assert_eq!(runtime.test_commands.lock().unwrap().last(), Some(&command));
+            runtime.with_run_summaries(|_, summaries| {
+                let summary = summaries.iter().find(|row| row.run_id == id).unwrap();
+                assert_eq!(summary.mode, RuntimeRunMode::Normal);
+                assert_eq!(summary.subset, summary_subset);
+                assert_eq!(summary.visits.started, expected.len() as u64);
+                assert_eq!(summary.visits.succeeded, summary.visits.started);
+                assert_eq!(summary.step_aggregates.iter().map(|row| row.step_id).collect::<Vec<_>>(), expected);
+            });
+        }
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
     fn explicit_targeted_debug_runs_only_the_compiled_root_subset() {
         let target = test_macro(
             701,

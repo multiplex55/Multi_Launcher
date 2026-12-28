@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `b9d062bb3`. G19/P1.08 ordinary flat Delay debug passed 57/57 focused tests. Paired Windows verified Debug This Step and Debug From Here with retained selection, exact pauses and unchanged saved bytes. GPUI pause counters, glyph and tooltip differ. Next normal subset Run. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)
+Branch `feat/gpui-ui-parity` after `dac7d8452`. G19/P1.08 normal flat Delay subsets passed 59/59 UI tests. Paired Windows verified all four Run routes, active-state gating, corrected debug pause feedback and unchanged saved bytes. All 5 runtime tests passed. Next P1.11 paired positive and negative local XML imports. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-normal-subset-run-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
