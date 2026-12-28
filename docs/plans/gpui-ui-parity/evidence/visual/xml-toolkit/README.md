@@ -81,3 +81,22 @@ Stock captures show Source focus and parse status, explicit Format and Apply, Ou
 ### GPUI primary Jump
 
 [initial](gpui/primary-jump-initial.jpg), [empty](gpui/primary-jump-empty.jpg), [editor](gpui/primary-jump-editor.jpg), [bad](gpui/primary-jump-bad.jpg), [ready](gpui/primary-jump-ready.jpg), [focus](gpui/primary-jump-focus.jpg), [format](gpui/primary-jump-format.jpg), [output](gpui/primary-jump-output.jpg), [tab](gpui/primary-jump-tab.jpg), [applyhints](gpui/primary-jump-applyhints.jpg), [apply](gpui/primary-jump-apply.jpg), [post](gpui/primary-jump-post.jpg), [treehints](gpui/primary-jump-treehints.jpg), [source](gpui/primary-jump-source.jpg), [dockfocus](gpui/primary-jump-dockfocus.jpg), [dock](gpui/primary-jump-dock.jpg), [dockhints](gpui/primary-jump-dockhints.jpg), [minfocus](gpui/primary-jump-minfocus.jpg), [minhints](gpui/primary-jump-minhints.jpg), [popfocus](gpui/primary-jump-popfocus.jpg), [pophints](gpui/primary-jump-pophints.jpg), [minified-output](gpui/primary-jump-minified-output.jpg), [clearfocus](gpui/primary-jump-clearfocus.jpg), [cleared](gpui/primary-jump-cleared.jpg), [closefocus](gpui/primary-jump-closefocus.jpg), [footer](gpui/primary-jump-footer.jpg)
+
+## Tree Jump stock baseline
+
+Stock captures show immediate row selection, explicit expansion, focus-only Copy controls, collapse retaining Details, Dock and fresh Source retirement. [Replay](../../../VALIDATION_LOG.md#g14-p111-xml-tree-jump-stock-baseline)
+
+[start](egui/tree-jump-start.jpg), [root](egui/tree-jump-root.jpg), [roothints](egui/tree-jump-roothints.jpg), [textfocus](egui/tree-jump-textfocus.jpg), [expandfocus](egui/tree-jump-expandfocus.jpg), [expandhints](egui/tree-jump-expandhints.jpg), [fragmentfocus](egui/tree-jump-fragmentfocus.jpg), [attribute](egui/tree-jump-attribute.jpg), [attributehints](egui/tree-jump-attributehints.jpg), [valuefocus](egui/tree-jump-valuefocus.jpg), [childfocus](egui/tree-jump-childfocus.jpg), [childhints](egui/tree-jump-childhints.jpg), [leaf](egui/tree-jump-leaf.jpg), [leafhints](egui/tree-jump-leafhints.jpg), [collapsehints](egui/tree-jump-collapsehints.jpg), [dock](egui/tree-jump-dock.jpg), [newhints](egui/tree-jump-newhints.jpg)
+
+### GPUI small Tree Jump
+
+[start](gpui/tree-jump-start.jpg), [root](gpui/tree-jump-root.jpg), [roothints](gpui/tree-jump-roothints.jpg), [textfocus](gpui/tree-jump-textfocus.jpg), [expandfocus](gpui/tree-jump-expandfocus.jpg), [expandhints](gpui/tree-jump-expandhints.jpg), [fragmentfocus](gpui/tree-jump-fragmentfocus.jpg), [attribute](gpui/tree-jump-attribute.jpg), [attributehints](gpui/tree-jump-attributehints.jpg), [valuefocus](gpui/tree-jump-valuefocus.jpg), [childfocus](gpui/tree-jump-childfocus.jpg), [childhints](gpui/tree-jump-childhints.jpg), [leaf](gpui/tree-jump-leaf.jpg), [leafhints](gpui/tree-jump-leafhints.jpg), [collapsehints](gpui/tree-jump-collapsehints.jpg), [dock](gpui/tree-jump-dock.jpg), [newhints](gpui/tree-jump-newhints.jpg)
+
+### Paired Tree scroll
+
+| Step | Stock egui | GPUI |
+| --- | --- | --- |
+| top | [egui](egui/tree-scroll-top.jpg) | [GPUI](gpui/tree-scroll-top.jpg) |
+| scroll | [egui](egui/tree-scroll-scroll.jpg) | [GPUI](gpui/tree-scroll-scroll.jpg) |
+| last | [egui](egui/tree-scroll-last.jpg) | [GPUI](gpui/tree-scroll-last.jpg) |
+| back | [egui](egui/tree-scroll-back.jpg) | [GPUI](gpui/tree-scroll-back.jpg) |

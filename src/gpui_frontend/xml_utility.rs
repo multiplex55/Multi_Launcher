@@ -844,6 +844,12 @@ impl XmlWorkspace {
             && self.mount.is_current()
             && !self.admission.is_fenced()
     }
+    pub(super) fn tree_jump_epoch(&self) -> u64 {
+        self.tree_epoch.load(Ordering::Acquire)
+    }
+    pub(super) fn tree_copy_pending(&self) -> bool {
+        self.tree_copy_visibility.is_some() && self.tree_service_due
+    }
     pub(super) fn tree_toggle(
         &mut self,
         node: XmlNodeId,
@@ -2603,7 +2609,7 @@ impl XmlWorkspace {
             return super::xml_xpath::render(self, jump_draft, cx);
         }
         if self.tree_tab {
-            return super::xml_tree::render(self, cx);
+            return super::xml_tree::render(self, jump_draft, cx);
         }
         if !self.output_tab {
             let editor = Textarea::new(&self.input)

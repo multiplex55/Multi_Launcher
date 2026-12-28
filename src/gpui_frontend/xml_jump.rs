@@ -2,11 +2,16 @@
 use super::xml_utility::XmlWorkspace;
 use super::*;
 use multi_launcher::launcher::jump_mode::{SemanticTargetId, TargetKind};
+use multi_launcher::xml_toolkit_engine::XmlNodeId;
+use multi_launcher::xml_toolkit_session::{XmlNodeSelection, XmlSourceRevision};
 use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct Scope {
     revisions: (u64, u64),
     tree: bool,
+    tree_epoch: u64,
+    revision: Option<XmlSourceRevision>,
+    selection: Option<XmlNodeSelection>,
     validation: bool,
     popout: bool,
     host: bool,
@@ -20,6 +25,14 @@ pub(super) struct Scope {
     blocked: bool,
 }
 impl Scope {
+    // Busy or clipped controls still own their Kit focus while mounted.
+    fn retain_tree_focus(self, rendered: &mut bool) -> bool {
+        self.tree && std::mem::take(rendered)
+    }
+
+    pub fn accepts_tree(self, epoch: u64) -> bool {
+        self.tree && !self.blocked && self.tree_epoch == epoch
+    }
     pub fn new(view: &XmlWorkspace) -> Self {
         let snapshot = view.current_snapshot();
         let blocked = !view.open
@@ -27,7 +40,8 @@ impl Scope {
             || view.admission.is_fenced()
             || view.save_review_pending()
             || view.file_effect_pending()
-            || view.clipboard_pending;
+            || view.clipboard_pending
+            || view.tree_copy_pending();
         let run = view.xpath.namespace_error().is_none()
             && snapshot.as_ref().is_some_and(|s| {
                 matches!(
@@ -38,6 +52,13 @@ impl Scope {
         Self {
             revisions: view.jump_revisions(),
             tree: view.tree_tab,
+            tree_epoch: if view.tree_tab {
+                view.tree_jump_epoch()
+            } else {
+                0
+            },
+            revision: snapshot.as_ref().and_then(|s| s.revision),
+            selection: view.tree_tab.then(|| view.tree.selected()).flatten(),
             validation: view.schema_tab,
             popout: view.popout,
             host: view.can_offer_rehost(),
@@ -158,16 +179,84 @@ impl Role {
             }
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum TreeControl {
+    Toggle(usize),
+    Select(usize),
+    CopyText,
+    CopyXml,
+    CopyValue,
+}
+impl TreeControl {
+    fn virtualized(self, range: &std::ops::Range<usize>) -> bool {
+        match self {
+            Self::Select(index) | Self::Toggle(index) => !range.contains(&index),
+            _ => false,
+        }
+    }
+    fn spec(self) -> (&'static str, &'static str, TargetKind, u64) {
+        let row = |index: usize| Role::ALL.len() as u64 + 2 * index as u64;
+        match self {
+            Self::Toggle(index) => (
+                "toggle",
+                "Expand or collapse XML node",
+                TargetKind::Button,
+                row(index),
+            ),
+            Self::Select(index) => (
+                "select",
+                "XML tree node",
+                TargetKind::Action,
+                row(index) + 1,
+            ),
+            Self::CopyText => (
+                "copy-text",
+                "Copy XML text",
+                TargetKind::Button,
+                u64::MAX - 2,
+            ),
+            Self::CopyXml => (
+                "copy-xml",
+                "Copy XML fragment",
+                TargetKind::Button,
+                u64::MAX - 1,
+            ),
+            Self::CopyValue => ("copy-value", "Copy XML value", TargetKind::Button, u64::MAX),
+        }
+    }
+}
+struct TreeTarget {
+    focus: FocusHandle,
+    node: XmlNodeId,
+    control: TreeControl,
+    rendered: bool,
+}
 pub(super) struct XmlJump {
+    pub tree_range: RefCell<std::ops::Range<usize>>,
+    tree_targets: RefCell<std::collections::HashMap<String, TreeTarget>>,
     pub core: super::scoped_jump::ScopedJump,
     scope: Option<Scope>,
     buttons: [FocusHandle; Role::ALL.len()],
     pub run_focus: FocusHandle,
 }
 impl XmlJump {
+    pub fn departing_row(
+        &self,
+        range: &std::ops::Range<usize>,
+        window: &Window,
+    ) -> Option<FocusHandle> {
+        self.tree_targets
+            .borrow()
+            .values()
+            .find(|target| target.control.virtualized(range) && target.focus.is_focused(window))
+            .map(|target| target.focus.clone())
+    }
+
     pub fn new(controller: JumpModeController, cx: &mut Context<XmlWorkspace>) -> Self {
         Self {
             core: super::scoped_jump::ScopedJump::new("xml-toolkit", controller),
+            tree_range: RefCell::new(0..0),
+            tree_targets: RefCell::default(),
             scope: None,
             buttons: std::array::from_fn(|_| cx.focus_handle()),
             run_focus: cx.focus_handle(),
@@ -177,6 +266,10 @@ impl XmlJump {
         &self.buttons[role as usize]
     }
     pub fn begin(&mut self, scope: Scope) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+        // Keep only the last virtualized range between paints.
+        self.tree_targets
+            .get_mut()
+            .retain(|_, target| scope.retain_tree_focus(&mut target.rendered));
         if self.scope != Some(scope) {
             self.scope = Some(scope);
             self.core.controller.retire();
@@ -187,6 +280,38 @@ impl XmlJump {
         } else {
             self.core.begin()
         }
+    }
+    pub fn wrap_tree(
+        &self,
+        button: Button,
+        node: XmlNodeId,
+        control: TreeControl,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let Some(scope) = self.scope.filter(|scope| scope.tree) else {
+            return button.into_any_element();
+        };
+        let (id, label, kind, order) = control.spec();
+        let name = format!("tree-{:?}-{node:?}-{id}", scope.revision);
+        let mut targets = self.tree_targets.borrow_mut();
+        let target = targets.entry(name.clone()).or_insert_with(|| TreeTarget {
+            focus: app.focus_handle(),
+            node,
+            control,
+            rendered: true,
+        });
+        target.control = control;
+        target.rendered = true;
+        self.core.wrap(
+            button.track_focus(&target.focus),
+            name,
+            label,
+            kind,
+            order,
+            draft.filter(|_| !scope.blocked),
+            app,
+        )
     }
     pub fn wrap<E: IntoElement>(
         &self,
@@ -337,6 +462,33 @@ impl XmlWorkspace {
                         Role::Run => self.host.jump.run_focus.focus(window, cx),
                         _ => self.jump_button_focus(role).focus(window, cx),
                     }
+                } else if live.tree && self.tree_live() {
+                    let target = self
+                        .host
+                        .jump
+                        .tree_targets
+                        .borrow()
+                        .get(name)
+                        .filter(|target| target.rendered)
+                        .map(|target| (target.control, target.node, target.focus.clone()));
+                    if let (Some((control, node, focus)), Some(revision)) = (target, live.revision)
+                    {
+                        let current = match control {
+                            TreeControl::Toggle(index) | TreeControl::Select(index) => self
+                                .tree
+                                .row(index)
+                                .is_some_and(|(_, id, _)| id == Some(node)),
+                            _ => live
+                                .selection
+                                .is_some_and(|s| s.node == node && s.revision == revision),
+                        };
+                        if current {
+                            if matches!(control, TreeControl::Select(_)) {
+                                self.tree_select(node, revision, cx);
+                            }
+                            focus.focus(window, cx);
+                        }
+                    }
                 }
             }
         }
@@ -349,6 +501,107 @@ impl XmlWorkspace {
 #[cfg(test)]
 mod tests {
     use super::{Role, Scope};
+    #[test]
+    fn tree_jump_virtualization_only_rehomes_rows_outside_final_range() {
+        use super::TreeControl::*;
+        let visible = 23..30;
+        assert!(Toggle(1).virtualized(&visible));
+        assert!(Select(22).virtualized(&visible));
+        assert!(!Select(23).virtualized(&visible));
+        assert!(!Toggle(29).virtualized(&visible));
+        assert!(Select(30).virtualized(&visible));
+        assert!(!CopyValue.virtualized(&visible));
+    }
+    #[test]
+    fn tree_jump_keeps_mounted_focus_without_granting_busy_activation() {
+        let live = Scope {
+            tree: true,
+            ..Scope::default()
+        };
+        let busy = Scope {
+            blocked: true,
+            ..live
+        };
+        let mut rendered = true;
+        assert!(busy.retain_tree_focus(&mut rendered));
+        assert!(!busy.accepts_tree(0));
+        rendered = true;
+        assert!(live.retain_tree_focus(&mut rendered));
+        assert!(!live.retain_tree_focus(&mut rendered));
+        rendered = true;
+        assert!(!Scope::default().retain_tree_focus(&mut rendered));
+    }
+    #[test]
+    fn tree_jump_orders_visible_disclosures_and_selections_before_detail_buttons() {
+        use super::TreeControl::*;
+        let scope = Scope {
+            tree: true,
+            ready: true,
+            save: true,
+            close: true,
+            host: true,
+            ..Scope::default()
+        };
+        let primary: Vec<_> = Role::ALL
+            .into_iter()
+            .filter(|role| role.allowed(scope))
+            .collect();
+        assert_eq!(primary.len(), 14);
+        assert!(primary.last().unwrap().spec().3 < Toggle(0).spec().3);
+        let controls = [
+            Toggle(0),
+            Select(0),
+            Toggle(1),
+            Select(1),
+            Select(100),
+            CopyText,
+            CopyXml,
+        ];
+        assert!(
+            controls
+                .windows(2)
+                .all(|pair| pair[0].spec().3 < pair[1].spec().3)
+        );
+        assert!(Select(100).spec().3 < CopyValue.spec().3);
+        for control in controls {
+            assert_eq!(
+                control.spec().2 == super::TargetKind::Action,
+                matches!(control, Select(_))
+            );
+        }
+    }
+
+    #[test]
+    fn tree_jump_rejects_detached_tab_pending_effect_and_changed_traversal() {
+        let live = Scope {
+            tree: true,
+            tree_epoch: 7,
+            ..Scope::default()
+        };
+        assert!(live.accepts_tree(7));
+        assert!(!live.accepts_tree(6));
+        assert!(
+            !Scope {
+                tree: false,
+                ..live
+            }
+            .accepts_tree(7)
+        );
+        assert!(
+            !Scope {
+                blocked: true,
+                ..live
+            }
+            .accepts_tree(7)
+        );
+        assert_ne!(
+            live,
+            Scope {
+                revisions: (1, 0),
+                ..live
+            }
+        );
+    }
     use multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES;
 
     #[test]

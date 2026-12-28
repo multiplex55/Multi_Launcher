@@ -58,4 +58,8 @@ Paired Windows verified a local import, validation failures after editing the im
 
 ## Primary Jump
 
-Paired Windows verified separate activation, malformed XML feedback, exact Format and Minify results, Apply, Tree and Source navigation, rehost and Clear. The GPUI compact Source policy stayed visible. Nested Tree hints, trailing label overlap and accessibility focus readback remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-primary-jump-stock-baseline)
+Paired Windows verified separate activation, malformed XML feedback, exact Format and Minify results, Apply, Tree and Source navigation, rehost and Clear. The GPUI compact Source policy stayed visible. Nested Tree hints are recorded below. Trailing label overlap and accessibility focus readback remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-primary-jump-stock-baseline)
+
+## Tree Jump and scroll focus
+
+Paired Windows verified nested row selection, explicit expansion, focus-only Copy and Details retention when the selected row scrolls away. GPUI transfers the focus of a departing row to the Tree tab, allowing immediate Jump without an extra click. Visible ranges, density and Copy control presentation differ. Native clipboard and busy rejection remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-tree-jump-stock-baseline)

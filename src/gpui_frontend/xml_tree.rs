@@ -1,4 +1,5 @@
 //! Bounded virtual XML tree and checked detail actions.
+use super::xml_jump::{Scope, TreeControl};
 use super::xml_utility::XmlWorkspace;
 use super::*;
 use gpui_kit::base::Selectable;
@@ -8,8 +9,13 @@ use multi_launcher::xml_toolkit_engine::{
 };
 use multi_launcher::xml_toolkit_session::{XmlDetailIntent, XmlDetailStatus, XmlTreeStatus};
 use multi_launcher::xml_tree_model::{self, TreeRowIdentity};
+use std::{cell::RefCell, rc::Rc};
 
-pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) -> AnyElement {
+pub(super) fn render(
+    view: &mut XmlWorkspace,
+    draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+    cx: &mut Context<XmlWorkspace>,
+) -> AnyElement {
     let Some(snapshot) = view.current_snapshot() else {
         return div()
             .child("Enter XML source to browse its tree.")
@@ -21,21 +27,65 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
     let owner = cx.entity().downgrade();
     let mount = view.tree_mount();
     let row_mount = mount.clone();
+    let row_draft = draft.clone();
+    let epoch = view.tree_jump_epoch();
+    let enabled = Scope::new(view).accepts_tree(epoch);
     let rows = gpui_kit::uniform_list(
         "xml-tree-rows",
         view.tree.row_count(),
-        move |range, _, app| {
+        move |range, window, app| {
             let Some(entity) = owner.upgrade() else {
                 return Vec::<AnyElement>::new();
             };
             let state = entity.read(app);
-            if !state.tree_live()
+            if !row_mount.is_current()
+                || !state.tree_live()
+                || state.tree_jump_epoch() != epoch
                 || state
                     .current_snapshot()
                     .is_none_or(|s| s.revision != Some(revision))
             {
                 return Vec::new();
             }
+            // UniformList may first request a single row for measurement. Only
+            // transfer focus if the final painted range also excludes its owner.
+            let jump = &state.host.jump;
+            *jump.tree_range.borrow_mut() = range.clone();
+            if let Some(focus) = jump.departing_row(&range, window) {
+                let owner = owner.clone();
+                let receipt = row_mount.clone();
+                window.defer(app, move |window, app| {
+                    if !receipt.is_current()
+                        || !window.is_window_active()
+                        || !focus.is_focused(window)
+                        || window.has_active_dialog(app)
+                        || window.has_active_prompt()
+                    {
+                        return;
+                    }
+                    let Some(owner) = owner.upgrade() else { return };
+                    let view = owner.read(app);
+                    let jump = &view.host.jump;
+                    if !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                        || !view.tree_live()
+                        || !Scope::new(view).accepts_tree(epoch)
+                        || view
+                            .current_snapshot()
+                            .is_none_or(|s| s.revision != Some(revision))
+                        || jump
+                            .departing_row(&jump.tree_range.borrow(), window)
+                            .as_ref()
+                            != Some(&focus)
+                    {
+                        return;
+                    }
+                    let tab = view
+                        .jump_button_focus(super::xml_jump::Role::TreeTab)
+                        .clone();
+                    tab.focus(window, app);
+                });
+            }
+            let state = entity.read(app);
             range
                 .filter_map(|index| {
                     let (identity, node, depth) = state.tree.row(index)?;
@@ -69,39 +119,59 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
                         let target = owner.clone();
                         let receipt = row_mount.clone();
                         row = row.child(
-                            Button::new(SharedString::from(format!("xml-toggle-{id}")))
-                                .label(if state.tree.is_expanded(node) {
-                                    "▾"
-                                } else {
-                                    "▸"
-                                })
-                                .small()
-                                .tab_stop(true)
-                                .on_click(move |_, _, app| {
-                                    if receipt.is_current() {
-                                        let _ = target.update(app, |view, cx| {
-                                            view.tree_toggle(node, revision, cx)
-                                        });
-                                    }
-                                }),
+                            state.host.jump.wrap_tree(
+                                Button::new(SharedString::from(format!("xml-toggle-{id}")))
+                                    .label(if state.tree.is_expanded(node) {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    })
+                                    .small()
+                                    .disabled(!enabled)
+                                    .tab_stop(enabled)
+                                    .on_click(move |_, _, app| {
+                                        if receipt.is_current() {
+                                            let _ = target.update(app, |view, cx| {
+                                                if !Scope::new(view).accepts_tree(epoch) {
+                                                    return;
+                                                }
+                                                view.tree_toggle(node, revision, cx)
+                                            });
+                                        }
+                                    }),
+                                node,
+                                TreeControl::Toggle(index),
+                                row_draft.clone(),
+                                app,
+                            ),
                         );
                     }
                     let target = owner.clone();
                     let receipt = row_mount.clone();
                     Some(
                         row.child(
-                            Button::new(SharedString::from(format!("xml-select-{id}")))
-                                .label(xml_tree_model::tree_node_label(projected))
-                                .small()
-                                .tab_stop(true)
-                                .selected(state.tree.selected().is_some_and(|s| s.node == node))
-                                .on_click(move |_, _, app| {
-                                    if receipt.is_current() {
-                                        let _ = target.update(app, |view, cx| {
-                                            view.tree_select(node, revision, cx)
-                                        });
-                                    }
-                                }),
+                            state.host.jump.wrap_tree(
+                                Button::new(SharedString::from(format!("xml-select-{id}")))
+                                    .label(xml_tree_model::tree_node_label(projected))
+                                    .small()
+                                    .disabled(!enabled)
+                                    .tab_stop(enabled)
+                                    .selected(state.tree.selected().is_some_and(|s| s.node == node))
+                                    .on_click(move |_, _, app| {
+                                        if receipt.is_current() {
+                                            let _ = target.update(app, |view, cx| {
+                                                if !Scope::new(view).accepts_tree(epoch) {
+                                                    return;
+                                                }
+                                                view.tree_select(node, revision, cx)
+                                            });
+                                        }
+                                    }),
+                                node,
+                                TreeControl::Select(index),
+                                row_draft.clone(),
+                                app,
+                            ),
                         )
                         .into_any_element(),
                     )
@@ -208,16 +278,28 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
     };
     for (label, kind) in kinds {
         let receipt = mount.clone();
+        let control = match kind {
+            XmlNodeDetailKind::ElementText => TreeControl::CopyText,
+            XmlNodeDetailKind::XmlFragment => TreeControl::CopyXml,
+            _ => TreeControl::CopyValue,
+        };
         detail = detail.child(
-            Button::new(SharedString::from(format!("xml-detail-copy-{kind:?}")))
-                .label(label)
-                .small()
-                .tab_stop(true)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if receipt.is_current() {
-                        view.tree_detail(selection, kind, XmlDetailIntent::Copy, cx);
-                    }
-                })),
+            view.host.jump.wrap_tree(
+                Button::new(SharedString::from(format!("xml-detail-copy-{kind:?}")))
+                    .label(label)
+                    .small()
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if receipt.is_current() && Scope::new(view).accepts_tree(epoch) {
+                            view.tree_detail(selection, kind, XmlDetailIntent::Copy, cx);
+                        }
+                    })),
+                selection.node,
+                control,
+                draft.clone(),
+                cx,
+            ),
         );
     }
     match &snapshot.detail {
