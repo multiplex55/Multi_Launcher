@@ -244,7 +244,7 @@ impl RootWindow {
         }
         if state.writing
             || state.read.is_some()
-            || (self.dashboard_source.reduce_work_when_unfocused && !window.is_window_active())
+            || (self.dashboard_source.reduce_work_when_unfocused() && !window.is_window_active())
             || state
                 .last_read
                 .is_some_and(|time| time.elapsed() < Duration::from_secs(2))

@@ -253,7 +253,6 @@ impl Editor {
         let default = root
             .read(cx)
             .dashboard_source
-            .settings
             .default_location
             .as_deref();
         let result = self
@@ -387,7 +386,6 @@ impl Editor {
             .upgrade()?
             .read(cx)
             .dashboard_source
-            .settings
             .default_location
             .clone();
         let jump = self.weather_bindings(token, disabled, cx);

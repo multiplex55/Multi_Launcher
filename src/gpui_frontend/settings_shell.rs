@@ -108,7 +108,6 @@ impl ShellSettings {
         };
         self.reading = true;
         self.status = None;
-        let host_window = window.window_handle();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let _permit = permit;
@@ -125,10 +124,8 @@ impl ShellSettings {
                     }
                 }
             };
-            let Some(entity) = weak.upgrade() else {
-                return;
-            };
-            let _ = update_kit_window_content(host_window, &entity, cx, |view, window, cx| {
+            // A retained read can settle after the issuing popup has closed.
+            let _ = weak.update(cx, |view, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || !view.reading
                 {
@@ -141,7 +138,7 @@ impl ShellSettings {
                         cx.entity_id(),
                         &view.mount,
                         view.attempt,
-                    ) && receipt.shell_receipt().window == window.window_handle().window_id()
+                    )
                         && root.settings_path == path
                         && root
                             .settings_shell
@@ -165,6 +162,7 @@ impl ShellSettings {
                         view.status = Some(format!("Could not read Shell Settings: {error}"))
                     }
                 }
+                let _ = view.root.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
         })
@@ -290,7 +288,6 @@ impl ShellSettings {
         let weak = cx.entity().downgrade();
         let root = self.root.clone();
         let section = cx.entity_id();
-        let host_window = window.window_handle();
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             let result = loop {
@@ -301,9 +298,8 @@ impl ShellSettings {
                 }
             };
             workers_done.acknowledge_boolean_preference_save(token.id());
-            let Some(entity) = weak.upgrade() else { return; };
             let mut saved = false;
-            let _ = update_kit_window_content(host_window, &entity, cx, |view, _, cx| {
+            let _ = weak.update(cx, |view, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || view.pending.as_ref().is_none_or(|pending| pending.id() != token.id()) { return; }
                 view.pending = None;
@@ -322,6 +318,7 @@ impl ShellSettings {
                     Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some("Shell Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()),
                     Err(error) => view.status = Some(format!("Could not save Shell Settings: {error}")),
                 }
+                let _ = view.root.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
             if saved { apply_shell_setting(desired); }

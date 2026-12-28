@@ -57,7 +57,6 @@ impl Identity {
             .upgrade()?
             .read(cx)
             .dashboard_source
-            .settings
             .default_location
             .clone();
         Some(Self {

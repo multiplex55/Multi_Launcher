@@ -282,7 +282,7 @@ impl RootWindow {
             .or_insert_with(|| CardState::new(generation, config))
             .apply_layout(generation, config);
         let dashboard_visible = self.root_visibility.visible.load(Ordering::Acquire);
-        let pause_unfocused = self.dashboard_source.reduce_work_when_unfocused
+        let pause_unfocused = self.dashboard_source.reduce_work_when_unfocused()
             && (!dashboard_visible || !window.is_window_active());
         let actions_enabled = !window.has_active_dialog(cx)
             && !window.has_active_prompt()

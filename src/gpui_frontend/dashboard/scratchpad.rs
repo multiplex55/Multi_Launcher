@@ -341,7 +341,7 @@ impl RootWindow {
             self.dashboard_ui.scratchpad.reconcile(&snapshot, Instant::now());
         }
         let visible = self.root_visibility.visible.load(Ordering::Acquire) && self.dashboard_body_owned(cx)
-            && (!self.dashboard_source.reduce_work_when_unfocused || self.root_visibility.active.load(Ordering::Acquire))
+            && (!self.dashboard_source.reduce_work_when_unfocused() || self.root_visibility.active.load(Ordering::Acquire))
             && !self.restart_admission.is_fenced();
         let state = &mut self.dashboard_ui.scratchpad;
         let (job, wake) = state.next_job(Instant::now(), visible);

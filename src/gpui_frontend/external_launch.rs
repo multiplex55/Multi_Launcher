@@ -7050,7 +7050,7 @@ impl RootWindow {
         {
             // Use the live Dashboard preference only after the exact query,
             // generation, window and foreground checks above have settled.
-            finish_calendar_jump(outcome, self.dashboard_source.settings.enabled);
+            finish_calendar_jump(outcome, self.dashboard_source.enabled());
         }
         if receipt.result.outcome.is_ok() {
             if let RunCommand::RecycleClean { delivery, .. } = &receipt.request.command {

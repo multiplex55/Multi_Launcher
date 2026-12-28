@@ -16,6 +16,9 @@ pub(super) enum Target {
     Gesture(GestureTarget),
     Mouse(&'static str),
     DashboardEditor,
+    DashboardEnabled,
+    DashboardShowWhenEmpty,
+    DashboardReduceWork,
     LauncherHotkey,
     QuitHotkey,
     HelpHotkey,
@@ -139,6 +142,9 @@ impl Target {
             "mouse_gestures.no_match_behavior" => Self::Gesture(GestureTarget::NoMatchBehavior),
             "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
+            ids::DASHBOARD_ENABLED => Self::DashboardEnabled,
+            ids::DASHBOARD_SHOW_WHEN_EMPTY => Self::DashboardShowWhenEmpty,
+            ids::DASHBOARD_REDUCE_WORK => Self::DashboardReduceWork,
             ids::LAUNCHER_THEME_SETTINGS => Self::Theme,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
             ids::HOTKEY_QUIT_ENABLED | ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey,
@@ -266,7 +272,8 @@ impl Target {
 
     pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
-            Self::DashboardEditor | Self::Gesture(_) => None,
+            Self::Gesture(_) => None,
+            Self::DashboardEditor | Self::DashboardEnabled | Self::DashboardShowWhenEmpty | Self::DashboardReduceWork => Some(MainSection::Dashboard),
             Self::Mouse(_) => Some(MainSection::Mouse),
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
@@ -294,6 +301,16 @@ impl Target {
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
         }
+    }
+
+    fn dashboard_field(self) -> Option<multi_launcher::settings::ScopedSetting> {
+        use multi_launcher::settings::ScopedSetting as Field;
+        Some(match self {
+            Self::DashboardEnabled => Field::DashboardEnabled,
+            Self::DashboardShowWhenEmpty => Field::DashboardShowWhenEmpty,
+            Self::DashboardReduceWork => Field::ReduceDashboardWorkWhenUnfocused,
+            _ => return None,
+        })
     }
 }
 
@@ -465,6 +482,7 @@ impl SettingsNavigation {
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
         shell: Option<Entity<settings_shell::ShellSettings>>,
+        dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
         browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
         radial: Option<Entity<settings_radial::RadialSettings>>,
         file_search: Option<Entity<settings_file_search::FileSearchSection>>,
@@ -495,6 +513,7 @@ impl SettingsNavigation {
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(shell) = shell { watchers.push(cx.observe(&shell, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(dashboard) = dashboard { watchers.push(cx.observe(&dashboard, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(radial) = radial { watchers.push(cx.observe(&radial, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(file_search) = file_search { watchers.push(cx.observe(&file_search, |_: &mut Self, _, cx| cx.notify())); }
@@ -1159,7 +1178,15 @@ impl NavigationDelivery {
             if !root.settings_editor.disclosure_rendered(window_id, self.revision) {
                 return true;
             }
-            let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) else { return false; };
+            if !root.settings_section_present(section) { return false; }
+            let presence = MainSection::ORDER.map(|section| root.settings_section_visible(section, cx));
+            let Some(header) = root.settings_editor.section_scroll_bounds(window_id, self.revision, section, presence) else {
+                if let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) {
+                    root.settings_panel_scroll.scroll_to_top_of_item(item);
+                }
+                window.refresh();
+                return true;
+            };
             let focused = match section {
                 MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
                     let shortcut = match self.target {
@@ -1178,6 +1205,17 @@ impl NavigationDelivery {
                 }),
                 MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes => root.settings_actions.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::Dashboard if self.target == Target::DashboardEditor => {
+                    root.settings_dashboard_action_available(cx) && {
+                        root.settings_dashboard_focus_handle.focus(window, cx);
+                        true
+                    }
+                }
+                MainSection::Dashboard => root.settings_dashboard.as_ref().is_some_and(|view| {
+                    self.target.dashboard_field().is_some_and(|field| {
+                        view.update(cx, |view, cx| view.focus_control(field, window, cx))
+                    })
                 }),
                 MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
@@ -1216,7 +1254,12 @@ impl NavigationDelivery {
                     let mut offset = scroll.offset();
                     offset.y = reveal_control_offset(scroll.bounds(), row, offset.y, scroll.max_offset().y);
                     scroll.set_offset(offset);
-                } else {
+                } else if section.is_plugin() {
+                    let mut offset = scroll.offset();
+                    offset.y = (offset.y + scroll.bounds().top() - header.top())
+                        .clamp(-scroll.max_offset().y, px(0.));
+                    scroll.set_offset(offset);
+                } else if let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) {
                     scroll.scroll_to_top_of_item(item);
                 }
                 cx.notify();
@@ -1304,12 +1347,19 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     if matches!(target, Target::Gesture(_)) {
         return root.gesture_owner.is_some();
     }
+    if target.main_section().is_some_and(|section| section.is_plugin() && !root.settings_section_present(section)) {
+        return false;
+    }
     match target.main_section() {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow) if target == Target::Theme => root.settings_theme.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::Dashboard) if target == Target::DashboardEditor => root.settings_dashboard_action_available(cx),
+        Some(MainSection::Dashboard) => root.settings_dashboard.as_ref().is_some_and(|view| {
+            target.dashboard_field().is_some_and(|field| view.read(cx).can_focus(field))
+        }),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
@@ -2055,10 +2105,27 @@ mod tests {
         assert_eq!(target_scroll_item(Target::StaticY), Some(4));
         assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
         assert_eq!(target_scroll_item(Target::CalculationPadRememberSource), Some(6));
-        assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
+        assert_eq!(target_scroll_item(Target::OmniCategories), Some(9));
         assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
-        assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(10));
-        assert_eq!(target_scroll_item(Target::DashboardEditor), None);
+        assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(9));
+        assert_eq!(target_scroll_item(Target::DashboardEditor), Some(7));
         assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
+    }
+
+    #[test]
+    fn dashboard_search_targets_reveal_the_dashboard_section() {
+        use multi_launcher::settings::ScopedSetting as Field;
+        use super::ids;
+        for (id, target, field) in [
+            (ids::DASHBOARD_ENABLED, Target::DashboardEnabled, Field::DashboardEnabled),
+            (ids::DASHBOARD_SHOW_WHEN_EMPTY, Target::DashboardShowWhenEmpty, Field::DashboardShowWhenEmpty),
+            (ids::DASHBOARD_REDUCE_WORK, Target::DashboardReduceWork, Field::ReduceDashboardWorkWhenUnfocused),
+        ] {
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Dashboard));
+            assert_eq!(target.dashboard_field(), Some(field));
+        }
+        assert_eq!(Target::DashboardEditor.main_section(), Some(MainSection::Dashboard));
+        assert_eq!(Target::DashboardEditor.dashboard_field(), None);
     }
 }

@@ -662,9 +662,23 @@ impl LayoutReader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Visibility {
+    enabled: bool,
+    show_when_empty: bool,
+    reduce_work_when_unfocused: bool,
+    revision: u64,
+}
+
+impl Visibility {
+    fn shows_dashboard(self) -> bool {
+        self.enabled && self.show_when_empty
+    }
+}
+
 pub(super) struct Source {
-    pub settings: multi_launcher::settings::DashboardSettings,
-    pub reduce_work_when_unfocused: bool,
+    pub(super) default_location: Option<String>,
+    visibility: Arc<Mutex<Visibility>>,
     path: std::path::PathBuf,
     clipboard_path: std::path::PathBuf,
     clipboard_epoch: Arc<AtomicU64>,
@@ -745,7 +759,12 @@ impl Source {
         let clipboard_epoch = Arc::new(AtomicU64::new(1));
         let clipboard_history = Arc::new(Mutex::new(None));
         let system_snapshot = Arc::new(system_snapshot::Bridge::default());
-        let dashboard_enabled = settings.enabled && settings.show_when_query_empty;
+        let visibility = Arc::new(Mutex::new(Visibility {
+            enabled: settings.enabled,
+            show_when_empty: settings.show_when_query_empty,
+            reduce_work_when_unfocused,
+            revision: 0,
+        }));
         let active = Arc::new(AtomicBool::new(true));
         let pinned_choices_subscribers = Arc::new(AtomicU64::new(0));
         let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
@@ -757,6 +776,7 @@ impl Source {
             let clipboard_history = clipboard_history.clone();
             let system_snapshot = system_snapshot.clone();
             let state = state.clone();
+            let visibility = visibility.clone();
             let active = active.clone();
             let pinned_choices_subscribers = pinned_choices_subscribers.clone();
             let pinned_favorites_epoch = pinned_favorites_epoch.clone();
@@ -787,11 +807,18 @@ impl Source {
                         .push(format!("Dashboard watch failed: {error}"));
                 }
                 let mut generation = 1u64;
+                let mut visibility_revision = 0;
                 let mut slots = project(&layout);
                 loop {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
+                    let policy = *visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if policy.revision != visibility_revision {
+                        visibility_revision = policy.revision;
+                        generation = generation.wrapping_add(1);
+                    }
+                    let dashboard_enabled = policy.shows_dashboard();
                     system_worker.refresh(&slots, generation, dashboard_enabled, &system_snapshot, &active, &wake);
                     clipboard_watch.refresh(pinned_choices_subscribers.load(Ordering::Acquire) > 0
                         || (dashboard_enabled && slots.iter().any(|slot| slot.widget.clipboard_count().is_some())), &sender, &active);
@@ -846,6 +873,13 @@ impl Source {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
+                    // Visibility may change while projecting the layout. Never
+                    // republish receipts retired by a concurrent settings save.
+                    if visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision
+                        != visibility_revision
+                    {
+                        continue;
+                    }
                     *published = Some(Arc::new(snapshot));
                     drop(published);
                     wake.notify();
@@ -875,8 +909,8 @@ impl Source {
             })
         };
         Self {
-            settings,
-            reduce_work_when_unfocused,
+            default_location: settings.default_location,
+            visibility,
             path,
             clipboard_path,
             clipboard_epoch,
@@ -890,6 +924,47 @@ impl Source {
             sender,
             worker: Mutex::new(Some(worker)),
         }
+    }
+
+    fn policy(&self) -> Visibility {
+        *self.visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn visibility(&self) -> (bool, bool, bool) {
+        let policy = self.policy();
+        (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.policy().enabled
+    }
+
+    fn reduce_work_when_unfocused(&self) -> bool {
+        self.policy().reduce_work_when_unfocused
+    }
+
+    fn set_visibility(&self, enabled: bool, show_when_empty: bool, reduce: bool) -> bool {
+        // Take the same publication lock as worker-side action claims before
+        // retiring the old generation, including a rapid off/on round trip.
+        let mut published = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut policy = self.visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.active.load(Ordering::Acquire)
+            || (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
+                == (enabled, show_when_empty, reduce)
+        {
+            return false;
+        }
+        if policy.shows_dashboard() != (enabled && show_when_empty) {
+            policy.revision = policy.revision.wrapping_add(1);
+            *published = None;
+        }
+        policy.enabled = enabled;
+        policy.show_when_empty = show_when_empty;
+        policy.reduce_work_when_unfocused = reduce;
+        drop(policy);
+        drop(published);
+        self.request_reload();
+        true
     }
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
@@ -1007,9 +1082,28 @@ impl RenderOnce for DashboardBody {
 }
 
 impl RootWindow {
+    pub(super) fn apply_dashboard_visibility(
+        &mut self,
+        enabled: bool,
+        show_when_empty: bool,
+        reduce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let was_visible = self.dashboard_body_owned(cx);
+        if !self.dashboard_source.set_visibility(enabled, show_when_empty, reduce) {
+            return;
+        }
+        self.invalidate_dashboard_actions();
+        self.refresh_dashboard_timer_recent_limit();
+        if was_visible != self.dashboard_body_owned(cx) {
+            let query = self.query.read(cx).value().to_string();
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn dashboard_needs_notes(&self) -> bool {
-        self.dashboard_source.settings.enabled
-            && self.dashboard_source.settings.show_when_query_empty
+        self.dashboard_source.policy().shows_dashboard()
             && self.dashboard_source.snapshot().is_some_and(|layout| {
                 layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_) | Widget::NotesRecent { .. } | Widget::NotesGraph { .. } | Widget::NotesTags(_) | Widget::ContextLinks))
             })
@@ -1028,8 +1122,8 @@ impl RootWindow {
             _ => None,
         }).collect();
         let has_graph = layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::NotesGraph { .. }));
-        if (configs.is_empty() && !has_graph) || !self.dashboard_source.settings.enabled
-            || !self.dashboard_source.settings.show_when_query_empty || self.restart_admission.is_fenced()
+        if (configs.is_empty() && !has_graph) || !self.dashboard_source.policy().shows_dashboard()
+            || self.restart_admission.is_fenced()
         {
             self.dashboard_ui.recent_notes_target = None;
             self.dashboard_ui.recent_notes = None;
@@ -1208,9 +1302,10 @@ impl RootWindow {
     }
 
     pub(super) fn dashboard_body_owned(&self, cx: &App) -> bool {
+        let policy = self.dashboard_source.policy();
         body_visible(
-            self.dashboard_source.settings.enabled,
-            self.dashboard_source.settings.show_when_query_empty,
+            policy.enabled,
+            policy.show_when_empty,
             self.query.read(cx).value().as_str(),
         )
     }
@@ -1314,7 +1409,7 @@ impl RootWindow {
 
     fn dashboard_heartbeat(&self) -> Duration {
         let eligible = self.root_visibility.visible.load(Ordering::Acquire)
-            && (!self.dashboard_source.reduce_work_when_unfocused
+            && (!self.dashboard_source.reduce_work_when_unfocused()
                 || self.root_visibility.active.load(Ordering::Acquire));
         let now = std::time::Instant::now();
         let ordinary = self.dashboard_ui.pinned_results.heartbeat(eligible, now);
@@ -1369,7 +1464,7 @@ impl RootWindow {
                         if let Some(snapshot) = root.dashboard_source.snapshot() {
                             let visible = root.root_visibility.visible.load(Ordering::Acquire)
                                 && root.dashboard_body_owned(cx)
-                                && (!root.dashboard_source.reduce_work_when_unfocused
+                                && (!root.dashboard_source.reduce_work_when_unfocused()
                                     || root.root_visibility.active.load(Ordering::Acquire));
                             root.drive_dashboard_system(&snapshot, visible);
                             root.drive_dashboard_layouts(&snapshot, visible, cx);
@@ -1384,7 +1479,7 @@ impl RootWindow {
                             && root.dashboard_source.snapshot().is_some_and(|snapshot| {
                                 (root.dashboard_timer_rows.iter().any(|row| !row.paused)
                                     && snapshot.slots.iter().any(|slot| matches!(&slot.widget, Widget::Timers(_))))
-                                    || ((!root.dashboard_source.reduce_work_when_unfocused
+                                    || ((!root.dashboard_source.reduce_work_when_unfocused()
                                         || root.root_visibility.active.load(Ordering::Acquire))
                                         && (diagnostics::configured(&snapshot.slots) || root.dashboard_ui.notes_graph.needs_tick() || root.dashboard_ui.tempfiles.needs_tick(&snapshot)
                                              || browser_tabs::needs_tick(&snapshot, root.browser_tabs_membership_enabled()) || stopwatch::needs_tick(&snapshot)
@@ -1534,7 +1629,7 @@ impl RootWindow {
             .min_h(px(0.0));
         let generation = snapshot.generation;
         let system_visible = self.root_visibility.visible.load(Ordering::Acquire)
-            && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active());
+            && (!self.dashboard_source.reduce_work_when_unfocused() || window.is_window_active());
         self.sample_dashboard_diagnostics(&snapshot, system_visible);
         if system_visible && diagnostics::configured(&snapshot.slots) { self.dashboard_tick(cx); }
         self.drive_dashboard_system(&snapshot, system_visible);
@@ -1789,7 +1884,7 @@ impl RootWindow {
                         .child(self.dashboard_notes_graph_tile(slot, generation, epoch, revision, cx)));
                     if self.dashboard_ui.notes_graph.needs_tick()
                         && self.root_visibility.visible.load(Ordering::Acquire)
-                        && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
+                        && (!self.dashboard_source.reduce_work_when_unfocused() || window.is_window_active())
                     { self.dashboard_tick(cx); }
                 }
                 Widget::Scratchpad { .. } => {
@@ -2137,7 +2232,7 @@ impl RootWindow {
             || self.dashboard_ui.layouts.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some()
             || self.dashboard_ui.recycle_bin.heartbeat(&snapshot.slots, generation, system_visible, std::time::Instant::now()).is_some())
             && self.root_visibility.visible.load(Ordering::Acquire)
-            && (!self.dashboard_source.reduce_work_when_unfocused || window.is_window_active())
+            && (!self.dashboard_source.reduce_work_when_unfocused() || window.is_window_active())
         {
             self.dashboard_tick(cx);
         }
@@ -2148,8 +2243,7 @@ impl RootWindow {
     }
 
     fn refresh_dashboard_timer_recent_limit(&mut self) {
-        let settings = &self.dashboard_source.settings;
-        let limit = if settings.enabled && settings.show_when_query_empty {
+        let limit = if self.dashboard_source.policy().shows_dashboard() {
             self.dashboard_source.snapshot().and_then(|snapshot| timer_recent_limit(&snapshot.slots))
         } else {
             None
@@ -2519,6 +2613,63 @@ mod tests {
         assert_eq!(selected[0].start_ts, 1_900_000_003);
         assert_eq!(format_remaining(selected[0].remaining), "01:05");
         assert_eq!(format_remaining(rows[0].remaining), "01:01:41");
+    }
+
+    #[test]
+    fn dashboard_visibility_updates_live_worker_and_retires_previous_card_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let history = dir.path().join("clipboard_history.json");
+        let layout = br#"{"slots":[{"widget":"clipboard_recent","row":0,"col":0}]}"#;
+        std::fs::write(&path, layout).unwrap();
+        std::fs::write(&history, br#"["fixture row"]"#).unwrap();
+        let settings = multi_launcher::settings::DashboardSettings {
+            enabled: false,
+            show_when_query_empty: true,
+            default_location: Some("fixture".into()),
+            config_path: Some(path.to_string_lossy().into_owned()),
+        };
+        let source = Source::start(settings, true, history, Arc::new(HashWakeSignal::default()));
+        let wait_for_publication = |previous: Option<u64>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot()
+                    && Some(snapshot.generation) != previous
+                {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline, "Dashboard visibility refresh timed out");
+                std::thread::yield_now();
+            }
+        };
+        let first = wait_for_publication(None);
+        assert_eq!(source.visibility(), (false, true, true));
+        assert!(source.current_clipboard_history().is_none());
+        assert!(!source.set_visibility(false, true, true));
+        assert!(source.set_visibility(true, true, true));
+        let visible = wait_for_publication(Some(first.generation));
+        assert_eq!(source.current_clipboard_history().unwrap().rows_with_version().1[0], "fixture row");
+        assert!(source.set_visibility(true, true, false));
+        assert!(!source.reduce_work_when_unfocused());
+        assert!(source.claim(|snapshot| snapshot.generation == visible.generation));
+
+        assert!(source.set_visibility(true, false, false));
+        assert!(source.enabled());
+        assert!(!source.policy().shows_dashboard());
+        assert!(!source.claim(|snapshot| snapshot.generation == visible.generation));
+        let hidden = wait_for_publication(Some(visible.generation));
+        assert!(source.current_clipboard_history().is_none());
+        assert!(source.set_visibility(true, true, false));
+        assert!(source.set_visibility(false, true, false));
+        assert!(source.set_visibility(true, true, false));
+        let restored = wait_for_publication(Some(hidden.generation));
+        assert_ne!(visible.generation, restored.generation);
+        assert!(source.current_clipboard_history().is_some());
+        assert_eq!(source.path(), path);
+        assert_eq!(source.default_location.as_deref(), Some("fixture"));
+        source.shutdown();
+        assert!(!source.set_visibility(false, false, true));
+        assert_eq!(std::fs::read(path).unwrap(), layout);
     }
 
     #[test]

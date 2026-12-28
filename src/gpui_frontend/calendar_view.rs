@@ -2211,7 +2211,7 @@ impl RootWindow {
 
     fn finish_gesture_calendar_query(&mut self, source: &super::gesture_query::GestureCalendarOpenReceipt,
         window: &mut Window, cx: &mut Context<Self>) {
-        if self.dashboard_source.settings.enabled && source.begin_clear(self, cx) {
+        if self.dashboard_source.enabled() && source.begin_clear(self, cx) {
             self.query_history.reset();
             self.search_completion.clear_for_query_replacement();
             self.query.update(cx, |state, cx| state.replace_all(String::new(), window, cx));

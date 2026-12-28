@@ -226,47 +226,25 @@ pub(super) enum MainSection {
     Calculator,
     Shell,
     BrowserTabs,
-    VirtualDesktop,
-    Network,
     Radial,
     MouseGestures,
     Notes,
     FileSearch,
     Mouse,
+    VirtualDesktop,
+    Network,
+    Dashboard,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 18] = [
+    pub(super) const ORDER: [Self; 19] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network,
+        Self::Calculator, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
     ];
 
     fn index(self) -> usize {
         self as usize
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Hotkeys => "Hotkeys",
-            Self::PasteSequences => "Paste Sequences",
-            Self::LauncherWindow => "Launcher Window & Appearance",
-            Self::SearchResults => "Search & Results",
-            Self::ActionsFeedback => "Actions and Feedback",
-            Self::Omni => "Omni Search",
-            Self::Screenshot => "Screenshot",
-            Self::ColorPicker => "Color Picker",
-            Self::Calculator => "Calculator",
-            Self::Shell => "Shell",
-            Self::BrowserTabs => "Browser Tabs",
-            Self::VirtualDesktop => "Virtual Desktop",
-            Self::Network => "Network",
-            Self::Radial => "Radial",
-            Self::FileSearch => "File Search",
-            Self::MouseGestures => "mouse_gestures settings",
-            Self::Mouse => "Mouse",
-            Self::Notes => "Notes",
-        }
     }
 
     fn default_open(self) -> bool {
@@ -277,14 +255,62 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Shell | Self::Radial
+            Self::Dashboard => Stock::Dashboard,
+            Self::Radial => Stock::Radial,
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Shell
             | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
 
+    fn top_level(self) -> Option<multi_launcher::settings_editor::catalog::MainSettingsSection> {
+        use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
+        Some(match self {
+            Self::Hotkeys => Stock::Hotkeys,
+            Self::PasteSequences => Stock::PasteSequences,
+            Self::LauncherWindow => Stock::LauncherWindow,
+            Self::SearchResults => Stock::SearchResults,
+            Self::ActionsFeedback => Stock::ActionsFeedback,
+            Self::Dashboard => Stock::Dashboard,
+            Self::Radial => Stock::Radial,
+            _ => return None,
+        })
+    }
+
+    fn plugin_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Omni => "omni_search",
+            Self::Screenshot => "screenshot",
+            Self::ColorPicker => "color_picker",
+            Self::Calculator => "calculator",
+            Self::Shell => "shell",
+            Self::BrowserTabs => "browser_tabs",
+            Self::VirtualDesktop => "virtual_desktop",
+            Self::Network => "network",
+            Self::MouseGestures => "mouse_gestures",
+            Self::Notes => "notes",
+            Self::FileSearch => "file_search",
+            Self::Mouse => "mouse",
+            _ => return None,
+        })
+    }
+
+    pub(super) fn is_plugin(self) -> bool {
+        self.plugin_name().is_some()
+    }
+
+    fn plugin_order() -> impl Iterator<Item = Self> {
+        multi_launcher::plugin::builtin_plugin_ids().iter().filter_map(|name| {
+            Self::ORDER.into_iter().find(|section| section.plugin_name() == Some(*name))
+        })
+    }
+
     pub(super) fn scroll_item(self, present: impl Fn(Self) -> bool) -> Option<usize> {
-        Self::ORDER.into_iter().filter(|section| present(*section))
-            .position(|section| section == self).map(|index| index + 2)
+        use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
+        if !present(self) { return None; }
+        let top = self.top_level().unwrap_or(Stock::Plugins);
+        Stock::ALL.into_iter().filter(|top| {
+            *top == Stock::Plugins || Self::ORDER.into_iter().any(|s| s.top_level() == Some(*top) && present(s))
+        }).position(|section| section == top).map(|index| index + 2)
     }
 }
 
@@ -300,13 +326,31 @@ type RenderedDisclosure = std::rc::Rc<std::cell::Cell<Option<RenderedSettingsBod
 #[derive(Clone)]
 struct SettingsDisclosure {
     expanded: [bool; MainSection::ORDER.len()],
+    plugins_open: bool,
+    plugins_expanded: bool,
     revision: u64,
     rendered: RenderedDisclosure,
+    section_bounds: std::rc::Rc<std::cell::RefCell<[Option<SectionBounds>; MainSection::ORDER.len()]>>,
+}
+
+#[derive(Clone, Copy)]
+struct SectionBounds {
+    window: WindowId,
+    revision: u64,
+    presence: [bool; MainSection::ORDER.len()],
+    bounds: Bounds<Pixels>,
 }
 
 impl Default for SettingsDisclosure {
     fn default() -> Self {
-        Self { expanded: MainSection::ORDER.map(MainSection::default_open), revision: 1, rendered: Default::default() }
+        Self {
+            expanded: MainSection::ORDER.map(MainSection::default_open),
+            plugins_open: false,
+            plugins_expanded: false,
+            revision: 1,
+            rendered: Default::default(),
+            section_bounds: Default::default(),
+        }
     }
 }
 
@@ -325,7 +369,42 @@ impl SettingsDisclosure {
     fn set(&mut self, section: MainSection, expanded: bool) -> bool {
         let mut next = self.expanded;
         next[section.index()] = expanded;
-        self.change(next)
+        let open_parent = section.is_plugin() && expanded && !self.plugins_open;
+        if open_parent { self.plugins_open = true; }
+        let changed = self.change(next);
+        if open_parent && !changed { self.advance(); }
+        changed || open_parent
+    }
+
+    fn advance(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    fn set_plugins_open(&mut self, open: bool) -> bool {
+        if self.plugins_open == open { return false; }
+        self.plugins_open = open;
+        self.advance();
+        true
+    }
+
+    fn set_top_level(&mut self, open: bool) -> bool {
+        let mut next = self.expanded;
+        for section in MainSection::ORDER.into_iter().filter(|section| !section.is_plugin()) {
+            next[section.index()] = open;
+        }
+        let parent_changed = self.plugins_open != open;
+        self.plugins_open = open;
+        let changed = self.change(next);
+        if parent_changed && !changed { self.advance(); }
+        changed || parent_changed
+    }
+
+    fn toggle_plugins(&mut self, present: [bool; MainSection::ORDER.len()]) {
+        self.plugins_expanded = !self.plugins_expanded;
+        for section in MainSection::plugin_order().filter(|section| present[section.index()]) {
+            self.expanded[section.index()] = self.plugins_expanded;
+        }
+        self.advance();
     }
 }
 
@@ -341,6 +420,7 @@ pub(super) struct SettingsEditorState {
     host: SettingsHostOwner,
     disclosure: SettingsDisclosure,
     section_focus: Option<[FocusHandle; MainSection::ORDER.len()]>,
+    plugins_focus: Option<FocusHandle>,
     playback_reveal: Option<PlaybackSectionReveal>,
     utility_size_selected: Option<UtilityToolKey>,
     utility_size_picker_open: bool,
@@ -404,6 +484,7 @@ impl SettingsEditorState {
         self.host.retire();
         self.disclosure = SettingsDisclosure::default();
         self.section_focus = None;
+        self.plugins_focus = None;
         self.playback_reveal = None;
         self.utility_size_selected = None;
         self.utility_size_picker_open = false;
@@ -421,6 +502,16 @@ impl SettingsEditorState {
 
     pub(super) fn section_expanded(&self, section: MainSection) -> bool {
         self.disclosure.expanded[section.index()]
+            && (!section.is_plugin() || self.disclosure.plugins_open)
+    }
+
+    pub(super) fn section_scroll_bounds(
+        &self, window: WindowId, revision: u64, section: MainSection,
+        presence: [bool; MainSection::ORDER.len()],
+    ) -> Option<Bounds<Pixels>> {
+        self.disclosure.section_bounds.borrow()[section.index()]
+            .filter(|measured| measured.window == window && measured.revision == revision && measured.presence == presence)
+            .map(|measured| measured.bounds)
     }
 
     pub(super) fn attached_collapsed(&self) -> bool {
@@ -558,6 +649,12 @@ impl SettingsEditorState {
 
 impl RootWindow {
     pub(super) fn settings_section_present(&self, section: MainSection) -> bool {
+        if let Some(name) = section.plugin_name()
+            && name != "notes"
+            && self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains(name))
+        {
+            return false;
+        }
         match section {
             MainSection::Hotkeys => self.settings_hotkey.is_some(),
             MainSection::LauncherWindow | MainSection::SearchResults => self.settings_search.is_some(),
@@ -577,6 +674,25 @@ impl RootWindow {
             ),
             MainSection::Notes => self.settings_actions.is_some(),
             MainSection::Mouse => self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("mouse")),
+            MainSection::Dashboard => true,
+        }
+    }
+
+    // Keep a mounted editor reachable until its pending operation or draft is
+    // resolved, even if the plugin is disabled in another window.
+    pub(super) fn settings_section_visible(&self, section: MainSection, cx: &App) -> bool {
+        if self.settings_section_present(section) { return true; }
+        match section {
+            MainSection::Omni => self.settings_omni.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::Screenshot => self.settings_screenshot.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::ColorPicker => self.settings_color_picker.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty(cx)),
+            MainSection::Calculator => self.settings_calculator.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::Shell => self.settings_shell.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::BrowserTabs => self.settings_browser_tabs.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::VirtualDesktop => self.settings_virtual_desktop.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::Network => self.settings_network.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::FileSearch => self.settings_file_search.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            _ => false,
         }
     }
 
@@ -786,6 +902,7 @@ impl RootWindow {
         let transitioning = self.settings_host.transition_pending()
             || self.settings_host.recovery_pending();
         let busy = transitioning
+            || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -801,6 +918,9 @@ impl RootWindow {
         let visible = !transitioning;
         let section_focus = self.settings_editor.section_focus
             .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle())).clone();
+        let plugins_focus = self.settings_editor.plugins_focus
+            .get_or_insert_with(|| cx.focus_handle()).clone();
+        let section_presence = MainSection::ORDER.map(|section| self.settings_section_visible(section, cx));
         let gestures = (visible && self.settings_section_present(MainSection::MouseGestures)).then(|| {
             let origin = self.gesture_owner.as_ref().and_then(|owner| {
                 Some(GestureSectionOrigin {
@@ -847,11 +967,14 @@ impl RootWindow {
             },
             search: visible.then(|| self.settings_search.clone()).flatten(),
             actions: visible.then(|| self.settings_actions.clone()).flatten(),
+            dashboard: visible.then(|| self.settings_dashboard.clone()).flatten(),
             hotkey: visible.then(|| self.settings_hotkey.clone()).flatten(),
             playback_reveal: visible.then(|| self.settings_editor.playback_reveal.clone()).flatten()
                 .filter(|reveal| reveal.entry.is_current()),
             disclosure: self.settings_editor.disclosure.clone(),
             section_focus,
+            plugins_focus,
+            section_presence,
             omni: visible.then(|| self.settings_omni.clone()).flatten(),
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
@@ -1005,6 +1128,7 @@ pub(super) struct SettingsEditorPanel {
     pub scroll: ScrollHandle,
     pub search: Option<Entity<settings_search::SearchSettings>>,
     pub actions: Option<Entity<settings_actions::ActionsSettings>>,
+    pub dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
     pub omni: Option<Entity<settings_omni::SettingsOmni>>,
     pub screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
@@ -1020,6 +1144,8 @@ pub(super) struct SettingsEditorPanel {
     disclosure: SettingsDisclosure,
     playback_reveal: Option<PlaybackSectionReveal>,
     section_focus: [FocusHandle; MainSection::ORDER.len()],
+    plugins_focus: FocusHandle,
+    section_presence: [bool; MainSection::ORDER.len()],
     pub busy: bool,
     pub status: Option<String>,
     restart_status: Option<String>,
@@ -1274,7 +1400,7 @@ impl RenderOnce for SettingsEditorPanel {
                         .on_click(move |_, window, app| {
                             let _ = root.update(app, |root, cx| {
                                 if !disclosure_action_current(root, mount, window, cx) { return; }
-                                if root.settings_editor.disclosure.change([expanded; MainSection::ORDER.len()]) {
+                                if root.settings_editor.disclosure.set_top_level(expanded) {
                                     if !expanded {
                                         navigation.update(cx, |navigation, cx| navigation.focus_filter(window, cx));
                                     }
@@ -1304,137 +1430,8 @@ impl RenderOnce for SettingsEditorPanel {
         });
         let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
         let utility_sizes = self.utility_sizes;
-        let bodies = [
-            self.hotkey.map(IntoElement::into_any_element),
-            self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
-            projection(settings_search::Projection::Launcher).map(|launcher| {
-                div().flex().flex_col().gap_2()
-                    .when_some(self.theme, |panel, theme| panel.child(theme))
-                    .child(launcher)
-                    .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
-                    .into_any_element()
-            }),
-            projection(settings_search::Projection::Search),
-            self.actions.map(IntoElement::into_any_element),
-            self.omni.map(IntoElement::into_any_element),
-            self.screenshot.map(IntoElement::into_any_element),
-            self.color_picker.map(IntoElement::into_any_element),
-            self.calculator.map(IntoElement::into_any_element),
-            self.shell.map(IntoElement::into_any_element),
-            self.browser_tabs.map(IntoElement::into_any_element),
-            self.radial.map(IntoElement::into_any_element),
-            self.gestures.map(IntoElement::into_any_element),
-            notes,
-            self.file_search.map(IntoElement::into_any_element),
-            self.mouse.map(IntoElement::into_any_element),
-            self.virtual_desktop.map(IntoElement::into_any_element),
-            self.network.map(IntoElement::into_any_element),
-        ];
-        let sections: Vec<_> = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
-            let body = body?;
-            let expanded = self.disclosure.expanded[section.index()];
-            let root = self.root.clone();
-            let focus = self.section_focus[section.index()].clone();
-            let return_focus = focus.clone();
-            let label = section.label();
-            Some(div().id(("settings-section", section.index())).flex().flex_col()
-                .child(div().flex().child(
-                    Button::new(("settings-section-heading", section.index())).small().ghost()
-                        .label(format!("{} {label}", if expanded { "▾" } else { "▸" }))
-                        .accessibility_label(format!("{label}, {}", if expanded { "expanded" } else { "collapsed" }))
-                        .track_focus(&focus)
-                        .on_click(move |_, window, app| {
-                            let _ = root.update(app, |root, cx| {
-                                if !disclosure_action_current(root, mount, window, cx)
-                                    || !root.settings_section_present(section)
-                                    || root.settings_editor.section_expanded(section) != expanded
-                                { return; }
-                                if expanded { return_focus.focus(window, cx); }
-                                root.settings_editor.disclosure.set(section, !expanded);
-                                window.refresh();
-                                cx.notify();
-                            });
-                        }),
-                ))
-                .when(expanded, |section| section.child(body))
-            )
-        }).collect();
-        // The real Dashboard button follows the optional search and disclosure
-        // rows and the exact set of rendered section children.
-        let dashboard_item = self.navigation.is_some()
-            .then_some(1 + usize::from(commands.is_some()) + sections.len());
-        let rendered = self.disclosure.rendered.clone();
-        let revision = self.disclosure.revision;
-        let reveal = self.playback_reveal;
-        let reveal_root = self.root.clone();
-        let reveal_scroll = self.scroll.clone();
-        let content = div().on_children_prepainted(move |_, window, _| {
-                let issued_host = window.window_handle().window_id();
-                // Tracked scroll containers store child bounds on the handle.
-                if let Some(dashboard_item) = dashboard_item.filter(|item| reveal_scroll.bounds_for_item(*item).is_some()) {
-                    rendered.set(Some(RenderedSettingsBody { window: issued_host, revision, dashboard_item }));
-                }
-                let Some(reveal) = reveal.as_ref() else { return; };
-                if !reveal.entry.is_current() {
-                    return;
-                }
-                let reveal = reveal.clone();
-                let Some(item) = reveal_scroll.bounds_for_item(reveal.item) else { return; };
-                // ScrollHandle's indexed prepaint runs before it refreshes the
-                // viewport bounds. Measure after this host has laid out its body.
-                let offset = playback_scroll_offset(reveal_scroll.bounds(), item, reveal_scroll.max_offset().y);
-                let root = reveal_root.clone();
-                let scroll = reveal_scroll.clone();
-                window.on_next_frame(move |window, app| {
-                    let _ = root.update(app, |root, cx| {
-                        if !reveal.entry.is_current()
-                            || root.settings_editor.playback_reveal.is_none()
-                            || !root.settings_editor.is_current(mount)
-                            || !root.settings_editor.section_expanded(MainSection::PasteSequences)
-                            || issued_host != window.window_handle().window_id()
-                            || window.has_active_dialog(cx)
-                            || root.restart_admission.is_fenced()
-                            || root.settings_host.transition_pending()
-                            || root.settings_host.cold_popout().is_some()
-                            || !root.settings_editor.shell_receipt().is_some_and(|shell| {
-                                root.settings_shell_host_current(&shell, issued_host, cx)
-                            })
-                        {
-                            return;
-                        }
-                        root.settings_editor.playback_reveal = None;
-                        scroll.set_offset(point(scroll.offset().x, offset));
-                        window.refresh();
-                        cx.notify();
-                    });
-                });
-            });
-        let scroll_body = content.id("settings-editor-content")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .min_w(px(0.0))
-            .gap_y(px(self.metrics.item_spacing_y))
-            .w(px(self.width))
-            .max_w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .on_scroll(move |event, _, cx| {
-                settings_wheel_handoff(&scroll, event.delta, line_height, cx);
-            })
-            .p(px(self.metrics.panel_padding))
-            .bg(appearance::to_hsla(self.palette.panel_surface))
-            .rounded(px(self.metrics.corner_radius))
-            .text_color(appearance::to_hsla(self.palette.primary_text))
-            .text_size(px(self.metrics.body_text_size))
-            .line_height(px(self.metrics.line_height))
-            .when_some(self.navigation, |panel, navigation| panel.child(navigation))
-            .when_some(commands, |panel, commands| panel.child(commands))
-            .children(sections)
-            .child(
-                Button::new("settings-customize-dashboard")
-                    .label("Customize Dashboard")
+        let dashboard_button = Button::new("settings-customize-dashboard")
+                    .label("Customize Dashboard...")
                     .track_focus(&self.dashboard_focus)
                     .disabled(self.busy)
                     .on_click(move |event, window, app| {
@@ -1549,8 +1546,225 @@ impl RenderOnce for SettingsEditorPanel {
                                 cx.notify();
                             }
                         });
+                    });
+        let bodies = [
+            self.hotkey.map(IntoElement::into_any_element),
+            self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
+            projection(settings_search::Projection::Launcher).map(|launcher| {
+                div().flex().flex_col().gap_2()
+                    .when_some(self.theme, |panel, theme| panel.child(theme))
+                    .child(launcher)
+                    .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
+                    .into_any_element()
+            }),
+            projection(settings_search::Projection::Search),
+            self.actions.map(IntoElement::into_any_element),
+            self.omni.map(IntoElement::into_any_element),
+            self.screenshot.map(IntoElement::into_any_element),
+            self.color_picker.map(IntoElement::into_any_element),
+            self.calculator.map(IntoElement::into_any_element),
+            self.shell.map(IntoElement::into_any_element),
+            self.browser_tabs.map(IntoElement::into_any_element),
+            self.radial.map(IntoElement::into_any_element),
+            self.gestures.map(IntoElement::into_any_element),
+            notes,
+            self.file_search.map(IntoElement::into_any_element),
+            self.mouse.map(IntoElement::into_any_element),
+            self.virtual_desktop.map(IntoElement::into_any_element),
+            self.network.map(IntoElement::into_any_element),
+            Some(div().flex().flex_col().gap_2()
+                .when_some(self.dashboard, |panel, view| panel.child(view))
+                .child(dashboard_button).into_any_element()),
+        ];
+        use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
+        let mut bodies_by_section: Vec<Option<AnyElement>> =
+            (0..MainSection::ORDER.len()).map(|_| None).collect();
+        for (section, body) in MainSection::ORDER.into_iter().zip(bodies) {
+            bodies_by_section[section.index()] = body;
+        }
+        let root = self.root.clone();
+        let disclosure = self.disclosure.clone();
+        let section_focus = self.section_focus.clone();
+        let render_section = |section: MainSection, body: AnyElement| {
+            let expanded = disclosure.expanded[section.index()];
+            let root = root.clone();
+            let focus = section_focus[section.index()].clone();
+            let return_focus = focus.clone();
+            let label = section.top_level().map_or_else(
+                || if section == MainSection::Notes {
+                    "Note settings".to_owned()
+                } else {
+                    format!("{} settings", section.plugin_name().unwrap_or_default())
+                },
+                |top| top.title().to_owned(),
+            );
+            let measured = disclosure.section_bounds.clone();
+            let revision = disclosure.revision;
+            let presence = self.section_presence;
+            let heading = div().on_children_prepainted(move |bounds, window, _| {
+                if let Some(bounds) = bounds.into_iter().reduce(|a, b| a.union(&b)) {
+                    measured.borrow_mut()[section.index()] = Some(SectionBounds {
+                        window: window.window_handle().window_id(), revision, presence, bounds,
+                    });
+                }
+            }).child(
+                Button::new(("settings-section-heading", section.index())).small().ghost()
+                    .label(format!("{} {label}", if expanded { "▾" } else { "▸" }))
+                    .accessibility_label(format!("{label}, {}", if expanded { "expanded" } else { "collapsed" }))
+                    .track_focus(&focus)
+                    .on_click(move |_, window, app| {
+                        let _ = root.update(app, |root, cx| {
+                            if !disclosure_action_current(root, mount, window, cx)
+                                || !root.settings_section_visible(section, cx)
+                                || root.settings_editor.section_expanded(section) != expanded
+                                || (section.is_plugin() && !root.settings_editor.disclosure.plugins_open)
+                            { return; }
+                            if expanded { return_focus.focus(window, cx); }
+                            root.settings_editor.disclosure.set(section, !expanded);
+                            window.refresh();
+                            cx.notify();
+                        });
                     }),
-            )
+            );
+            let description = section.top_level().map(Stock::description);
+            div().id(("settings-section", section.index())).flex().flex_col()
+                .child(heading)
+                .when(expanded, |panel| panel
+                    .when_some(description, |panel, description| panel.child(Label::new(description).text_sm()))
+                    .child(body))
+                .into_any_element()
+        };
+        let mut sections: Vec<(Option<MainSection>, AnyElement)> = Vec::new();
+        for top in Stock::ALL {
+            if top == Stock::Plugins {
+                let open = disclosure.plugins_open;
+                let expanded = disclosure.plugins_expanded;
+                let root = self.root.clone();
+                let toggle_root = self.root.clone();
+                let focus = self.plugins_focus.clone();
+                let return_focus = focus.clone();
+                let present = self.section_presence;
+                let children: Vec<_> = MainSection::plugin_order()
+                    .filter(|section| *section != MainSection::Notes)
+                    .chain(std::iter::once(MainSection::Notes))
+                    .filter(|section| present[section.index()])
+                    .filter_map(|section| bodies_by_section[section.index()].take()
+                        .map(|body| render_section(section, body)))
+                    .collect();
+                let group = div().id("settings-plugin-sections").flex().flex_col()
+                    .child(Button::new("settings-plugins-heading").small().ghost()
+                        .label(format!("{} {}", if open { "▾" } else { "▸" }, top.title()))
+                        .accessibility_label(format!("{}, {}", top.title(), if open { "expanded" } else { "collapsed" }))
+                        .track_focus(&focus)
+                        .on_click(move |_, window, app| {
+                            let _ = root.update(app, |root, cx| {
+                                if !disclosure_action_current(root, mount, window, cx)
+                                    || root.settings_editor.disclosure.plugins_open != open
+                                { return; }
+                                if open { return_focus.focus(window, cx); }
+                                root.settings_editor.disclosure.set_plugins_open(!open);
+                                window.refresh();
+                                cx.notify();
+                            });
+                        }))
+                    .when(open, |panel| panel
+                        .child(Label::new(top.description()).text_sm())
+                        .child(Button::new("settings-toggle-plugin-sections").small()
+                            .label(if expanded { "Collapse plugin sections" } else { "Expand plugin sections" })
+                            .on_click(move |_, window, app| {
+                                let _ = toggle_root.update(app, |root, cx| {
+                                    if !disclosure_action_current(root, mount, window, cx)
+                                        || !root.settings_editor.disclosure.plugins_open
+                                        || root.settings_editor.disclosure.plugins_expanded != expanded
+                                    { return; }
+                                    let current = MainSection::ORDER.map(|section| root.settings_section_present(section));
+                                    root.settings_editor.disclosure.toggle_plugins(current);
+                                    window.refresh();
+                                    cx.notify();
+                                });
+                            }))
+                        .children(children));
+                sections.push((None, group.into_any_element()));
+            } else if let Some(section) = MainSection::ORDER.into_iter().find(|s| s.top_level() == Some(top))
+                && self.section_presence[section.index()]
+                && let Some(body) = bodies_by_section[section.index()].take()
+            {
+                sections.push((Some(section), render_section(section, body)));
+            }
+        }
+        let dashboard_item = self.navigation.is_some().then(|| {
+            sections.iter().position(|(section, _)| *section == Some(MainSection::Dashboard))
+                .map(|index| index + 2)
+        }).flatten();
+        let rendered = self.disclosure.rendered.clone();
+        let revision = self.disclosure.revision;
+        let reveal = self.playback_reveal;
+        let reveal_root = self.root.clone();
+        let reveal_scroll = self.scroll.clone();
+        let content = div().on_children_prepainted(move |_, window, _| {
+                let issued_host = window.window_handle().window_id();
+                // Tracked scroll containers store child bounds on the handle.
+                if let Some(dashboard_item) = dashboard_item.filter(|item| reveal_scroll.bounds_for_item(*item).is_some()) {
+                    rendered.set(Some(RenderedSettingsBody { window: issued_host, revision, dashboard_item }));
+                }
+                let Some(reveal) = reveal.as_ref() else { return; };
+                if !reveal.entry.is_current() {
+                    return;
+                }
+                let reveal = reveal.clone();
+                let Some(item) = reveal_scroll.bounds_for_item(reveal.item) else { return; };
+                // ScrollHandle's indexed prepaint runs before it refreshes the
+                // viewport bounds. Measure after this host has laid out its body.
+                let offset = playback_scroll_offset(reveal_scroll.bounds(), item, reveal_scroll.max_offset().y);
+                let root = reveal_root.clone();
+                let scroll = reveal_scroll.clone();
+                window.on_next_frame(move |window, app| {
+                    let _ = root.update(app, |root, cx| {
+                        if !reveal.entry.is_current()
+                            || root.settings_editor.playback_reveal.is_none()
+                            || !root.settings_editor.is_current(mount)
+                            || !root.settings_editor.section_expanded(MainSection::PasteSequences)
+                            || issued_host != window.window_handle().window_id()
+                            || window.has_active_dialog(cx)
+                            || root.restart_admission.is_fenced()
+                            || root.settings_host.transition_pending()
+                            || root.settings_host.cold_popout().is_some()
+                            || !root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                root.settings_shell_host_current(&shell, issued_host, cx)
+                            })
+                        {
+                            return;
+                        }
+                        root.settings_editor.playback_reveal = None;
+                        scroll.set_offset(point(scroll.offset().x, offset));
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+            });
+        let scroll_body = content.id("settings-editor-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .gap_y(px(self.metrics.item_spacing_y))
+            .w(px(self.width))
+            .max_w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(move |event, _, cx| {
+                settings_wheel_handoff(&scroll, event.delta, line_height, cx);
+            })
+            .p(px(self.metrics.panel_padding))
+            .bg(appearance::to_hsla(self.palette.panel_surface))
+            .rounded(px(self.metrics.corner_radius))
+            .text_color(appearance::to_hsla(self.palette.primary_text))
+            .text_size(px(self.metrics.body_text_size))
+            .line_height(px(self.metrics.line_height))
+            .when_some(self.navigation, |panel, navigation| panel.child(navigation))
+            .when_some(commands, |panel, commands| panel.child(commands))
+            .children(sections.into_iter().map(|(_, element)| element))
             .child(
                 Button::new("settings-reload-application-index")
                     .label("Reload application index")
@@ -2066,6 +2280,7 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{MainSection, SettingsEditorState, SettingsPresentation, default_size};
+    use super::{Bounds, point, px, size};
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
     use gpui_kit::{EntityId, WindowId};
 
@@ -2120,7 +2335,7 @@ mod tests {
         let without = |section| section != MainSection::MouseGestures;
         assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
         assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
-        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(15));
+        assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(9));
     }
 
     #[test]
@@ -2229,6 +2444,54 @@ mod tests {
         state.attach(attached, native);
         assert_eq!(state.disclosure.expanded, default_disclosure);
         assert!(!state.disclosure_rendered(attached, revision));
+    }
+
+    #[test]
+    fn plugin_disclosure_preserves_children_and_reveals_the_parent_for_navigation() {
+        let mut disclosure = super::SettingsDisclosure::default();
+        assert!(!disclosure.plugins_open);
+        assert!(disclosure.set(MainSection::Shell, true));
+        assert!(disclosure.plugins_open);
+        let revision = disclosure.revision;
+        assert!(disclosure.set_plugins_open(false));
+        assert!(disclosure.revision > revision);
+        assert!(disclosure.expanded[MainSection::Shell.index()]);
+        assert!(disclosure.set(MainSection::Shell, true));
+        assert!(disclosure.plugins_open);
+        assert!(!disclosure.set(MainSection::Shell, true));
+
+        let mut present = [false; MainSection::ORDER.len()];
+        present[MainSection::Shell.index()] = true;
+        present[MainSection::Notes.index()] = true;
+        disclosure.toggle_plugins(present);
+        assert!(disclosure.expanded[MainSection::Shell.index()]);
+        assert!(disclosure.expanded[MainSection::Notes.index()]);
+        assert!(!disclosure.expanded[MainSection::ColorPicker.index()]);
+        disclosure.set_top_level(false);
+        assert!(!disclosure.plugins_open);
+        assert!(disclosure.expanded[MainSection::Notes.index()]);
+        disclosure.set_top_level(true);
+        assert!(disclosure.plugins_open);
+        assert!(!disclosure.expanded[MainSection::ColorPicker.index()]);
+        disclosure.toggle_plugins(present);
+        assert!(!disclosure.expanded[MainSection::Shell.index()]);
+        assert!(!disclosure.expanded[MainSection::Notes.index()]);
+    }
+
+    #[test]
+    fn section_bounds_are_bound_to_host_disclosure_and_current_membership() {
+        let state = SettingsEditorState::default();
+        let presence = [true; MainSection::ORDER.len()];
+        let window = WindowId::from(91);
+        let bounds = Bounds::new(point(px(1.), px(2.)), size(px(30.), px(10.)));
+        state.disclosure.section_bounds.borrow_mut()[MainSection::Shell.index()] =
+            Some(super::SectionBounds { window, revision: 1, presence, bounds });
+        assert_eq!(state.section_scroll_bounds(window, 1, MainSection::Shell, presence), Some(bounds));
+        assert_eq!(state.section_scroll_bounds(WindowId::from(92), 1, MainSection::Shell, presence), None);
+        assert_eq!(state.section_scroll_bounds(window, 2, MainSection::Shell, presence), None);
+        let mut changed = presence;
+        changed[MainSection::ColorPicker.index()] = false;
+        assert_eq!(state.section_scroll_bounds(window, 1, MainSection::Shell, changed), None);
     }
 
     #[test]

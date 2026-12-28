@@ -191,6 +191,9 @@ pub enum ScopedSetting {
     StaticLocationEnabled,
     StaticPosition,
     StaticSize,
+    DashboardEnabled,
+    DashboardShowWhenEmpty,
+    ReduceDashboardWorkWhenUnfocused,
     MouseGesturesEnabled,
     MouseGesturesPracticeMode,
     MouseGesturesDebugLogging,
@@ -420,6 +423,9 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => ("static_location_enabled", None),
             Self::StaticPosition => ("static_pos", None),
             Self::StaticSize => ("static_size", None),
+            Self::DashboardEnabled => ("dashboard", Some("enabled")),
+            Self::DashboardShowWhenEmpty => ("dashboard", Some("show_when_query_empty")),
+            Self::ReduceDashboardWorkWhenUnfocused => ("reduce_dashboard_work_when_unfocused", None),
             Self::ClipboardModifyWidth => ("plugin_settings", Some("dialog_width")),
             Self::ClipboardModifyHeight => ("plugin_settings", Some("dialog_height")),
             Self::ClipboardModifyNavigationWidth => ("plugin_settings", Some("navigation_width")),
@@ -503,6 +509,9 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => Bool(settings.static_location_enabled),
             Self::StaticPosition => OptionalPair(settings.static_pos),
             Self::StaticSize => OptionalPair(settings.static_size),
+            Self::DashboardEnabled => Bool(settings.dashboard.enabled),
+            Self::DashboardShowWhenEmpty => Bool(settings.dashboard.show_when_query_empty),
+            Self::ReduceDashboardWorkWhenUnfocused => Bool(settings.reduce_dashboard_work_when_unfocused),
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::ClipboardModifyWidth => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().dialog_width),
@@ -609,6 +618,9 @@ impl ScopedSetting {
                 | Self::AlwaysOnTop
                 | Self::LauncherIcon
                 | Self::LauncherTitle
+                | Self::DashboardEnabled
+                | Self::DashboardShowWhenEmpty
+                | Self::ReduceDashboardWorkWhenUnfocused
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
@@ -1532,6 +1544,9 @@ impl Settings {
         let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon,
             ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale]
             .into_iter().find(|field| seen.contains(field));
+        let dashboard_field = [ScopedSetting::DashboardEnabled, ScopedSetting::DashboardShowWhenEmpty,
+            ScopedSetting::ReduceDashboardWorkWhenUnfocused]
+            .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let shell_group = seen.contains(&ScopedSetting::ShellOpenInWezTerm);
@@ -1560,7 +1575,7 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive);
@@ -1583,6 +1598,8 @@ impl Settings {
         } else if file_search_group {
             ScopedSetting::FileSearchConfiguration
         } else if let Some(field) = launcher_field {
+            field
+        } else if let Some(field) = dashboard_field {
             field
         } else if let Some(field) = note_field {
             field
@@ -1631,7 +1648,7 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (launcher_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+        if (launcher_field.is_some() || dashboard_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && !bytes.iter().all(u8::is_ascii_whitespace)
@@ -1641,6 +1658,10 @@ impl Settings {
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
             };
             if note_external { note_external_objects(&root)?; }
+            if dashboard_field.is_some() && let Some(dashboard) = root.get("dashboard") {
+                super::omni_preferences::unique_object(dashboard.get())
+                    .map_err(|error| ScopedSettingsError::Store(format!("Invalid Dashboard settings: {error}")))?;
+            }
             if note_preview_field.is_some() && let Some(note) = root.get("note") {
                 super::omni_preferences::unique_object(note.get())
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
@@ -1922,7 +1943,7 @@ impl Settings {
             let (key, member) = change.field.keys();
             if let Some(member) = member {
                 let mut nested: RawSettingsObject = match root.get(key) {
-                    Some(value) if matches!(key, "paste_sequence" | "note" | "radial") => super::omni_preferences::unique_object(value.get())
+                    Some(value) if matches!(key, "paste_sequence" | "note" | "radial" | "dashboard") => super::omni_preferences::unique_object(value.get())
                         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
                     Some(value) => match serde_json::from_str(value.get()) {
                         Ok(object) => object,
@@ -2083,6 +2104,103 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn dashboard_preferences_patch_only_requested_leaves_and_preserve_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"dashboard":{"enabled":true,"show_when_query_empty":true,"config_path":"custom.json","default_location":"top-right","future":{"wide":123456789012345678901}},"reduce_dashboard_work_when_unfocused":true,"opaque":7}"#;
+        std::fs::write(&path, original).unwrap();
+        let fields = [
+            Field::DashboardEnabled,
+            Field::DashboardShowWhenEmpty,
+            Field::ReduceDashboardWorkWhenUnfocused,
+        ];
+        let settings = Settings::read_current(&path).unwrap();
+        let changes: Vec<_> = fields.into_iter().map(|field| Change {
+            field,
+            baseline: field.value(&settings),
+            desired: Value::Bool(false),
+        }).collect();
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, fields.map(|field| (field, Value::Bool(false))));
+        let bytes = std::fs::read(&path).unwrap();
+        let raw: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let dashboard = super::super::omni_preferences::unique_object(raw["dashboard"].get()).unwrap();
+        assert_eq!(dashboard["config_path"].get(), r#""custom.json""#);
+        assert_eq!(dashboard["default_location"].get(), r#""top-right""#);
+        assert_eq!(dashboard["future"].get(), r#"{"wide":123456789012345678901}"#);
+        assert_eq!(raw["opaque"].get(), "7");
+        let repeated = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(repeated.values, ack.values);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn dashboard_preferences_reject_invalid_or_conflicting_batches_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let change = Change { field: Field::DashboardEnabled, baseline: Value::Bool(true), desired: Value::Bool(false) };
+        for original in [
+            r#"{"dashboard":{"enabled":"bad"}}"#,
+            r#"{"dashboard":{"enabled":true,"enabled":false}}"#,
+            r#"{"dashboard":{"enabled":true,"future":1,"future":2}}"#,
+            r#"{"dashboard":null}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let original = r#"{"dashboard":{"enabled":true},"toast_duration":2.0}"#;
+        std::fs::write(&path, original).unwrap();
+        let conflict = Change { field: Field::ToastDuration, baseline: Value::Float(1.0), desired: Value::Float(3.0) };
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[change, conflict]),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn dashboard_preferences_preserve_legacy_positional_slots_and_create_missing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let original = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &original).unwrap();
+        let before: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&original).unwrap();
+        let fields = super::super::omni_preferences::ordered_fields(&defaults).unwrap();
+        let dashboard = fields.iter().position(|(name, _)| name == "dashboard").unwrap();
+        let reduce = fields.iter().position(|(name, _)| name == "reduce_dashboard_work_when_unfocused").unwrap();
+        let changes = [Field::DashboardEnabled, Field::ReduceDashboardWorkWhenUnfocused].map(|field| {
+            let baseline = field.value(&defaults);
+            let Value::Bool(value) = baseline else { unreachable!() };
+            Change { field, baseline, desired: Value::Bool(!value) }
+        });
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        let after: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // The legacy fixture ends at pinned_panels, before the Dashboard slots.
+        assert!(before.len() <= reduce && reduce < dashboard);
+        assert_eq!(after.len(), dashboard + 1);
+        for (index, prior) in before.iter().enumerate() {
+            assert_eq!(prior.get(), after[index].get());
+        }
+        for index in before.len()..dashboard {
+            if index != reduce {
+                assert_eq!(after[index].get(), fields[index].1.get());
+            }
+        }
+        let saved = parse_effective_settings(&path, &std::fs::read(&path).unwrap()).unwrap();
+        for change in &changes {
+            assert_eq!(change.field.value(&saved), change.desired);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        let raw: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw.len(), 2);
+    }
 
     #[::core::prelude::v1::test]
     fn radial_tooltip_patch_preserves_siblings_and_detects_conflicts() {

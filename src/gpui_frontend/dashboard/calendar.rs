@@ -337,7 +337,7 @@ impl RootWindow {
 
     pub(super) fn refresh_dashboard_calendar(&mut self, layout: &Snapshot, cx: &mut Context<Self>) {
         if !enabled(layout) || !self.root_visibility.visible.load(Ordering::Acquire) { return; }
-        if !self.dashboard_source.reduce_work_when_unfocused || self.root_visibility.active.load(Ordering::Acquire) {
+        if !self.dashboard_source.reduce_work_when_unfocused() || self.root_visibility.active.load(Ordering::Acquire) {
             self.dashboard_tick(cx);
         }
         let Some(Ok(owner)) = self.calendar_owner.lock().ok().and_then(|slot| slot.clone()) else { return; };

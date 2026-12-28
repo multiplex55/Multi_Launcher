@@ -2854,6 +2854,8 @@ impl RootWindow {
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).busy())

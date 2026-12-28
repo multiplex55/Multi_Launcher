@@ -63,7 +63,7 @@ impl WeatherOrigin {
                 self.generation,
                 &self.slot,
                 &self.config,
-                self.source.settings.default_location.as_deref(),
+                self.source.default_location.as_deref(),
                 &self.projected,
             ) && enter()
         })
@@ -89,7 +89,7 @@ impl RootWindow {
             epoch,
             revision,
             projected: config
-                .widget_action(self.dashboard_source.settings.default_location.as_deref()),
+                .widget_action(self.dashboard_source.default_location.as_deref()),
         };
         let label = origin.projected.action.label.clone();
         div()

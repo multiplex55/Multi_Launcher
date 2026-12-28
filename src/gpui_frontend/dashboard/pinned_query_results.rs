@@ -1387,7 +1387,7 @@ impl RootWindow {
             && !window.has_active_prompt()
             && !self.external_launch.operation_pending()
             && !self.restart_admission.is_fenced();
-        if self.dashboard_source.reduce_work_when_unfocused
+        if self.dashboard_source.reduce_work_when_unfocused()
             && (!self.root_visibility.visible.load(Ordering::Acquire) || !window.is_window_active())
         {
             card.last = Instant::now();
