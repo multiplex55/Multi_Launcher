@@ -29,21 +29,10 @@ permissions:
   effect: allow
 ---
 
-Implement exactly one assigned milestone. Follow `AGENTS.md`, the complete
-handoff, and (for GPUI) current STATUS and
-[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md). Confirm
-dependencies and inspect only relevant source, callers and tests. Preserve
-invariants and scope; report a material mismatch to the coordinator, otherwise
-make the best local implementation choice without re-planning.
-
-Make the smallest complete change through the existing owner. Add or update
-focused tests for new behavior or changed invariants. Do not broaden scope,
-weaken tests, or begin another milestone. Use the coordinator-authorized shared
-verification slot; fix failures caused by this change and report deferred
-checks as pending.
-
-Return changed paths, design decisions, tests/commands actually run, and
-remaining risks. The coordinator owns shared integration, verification
-scheduling, and all Git mutations. Do not stage, commit, push, switch branches,
-or bypass Git restrictions. Escalate genuine architectural/diagnostic blockers
-with evidence and failed approaches rather than looping.
+Implement the assigned bounded package using its ownership, invariants and
+acceptance criteria. Follow `AGENTS.md` and, for GPUI, the current STATUS and
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md).
+Reuse existing domain owners and evidence. Preserve behavior and add focused
+tests. Escalate concrete shared or high-risk issues with evidence.
+Do not mutate Git or run unscheduled Cargo or native operations. Return changed
+paths, findings, verification needs and remaining risks to the coordinator.

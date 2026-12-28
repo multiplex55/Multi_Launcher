@@ -10,7 +10,7 @@ The text below is the user's supplied scope, preserved as the governing product 
 4. **Program ownership:** all initial work goals remain on one migration branch. Old standalone-goal templates that create a new branch per goal are not adopted.
 5. **Validation budget:** no automatic full Nextest run at initial discovery, each GUI, each goal, or final closure. A broader run requires an explicit concrete reason. Compilation/linking time is separate from individual test limits.
 6. **Framework-independent native facilities:** the selected frontend may call existing native file dialogs, capture/overlay backends, and Windows services where they do not depend on an egui host. Every egui-defined control/presentation still needs a GPUI counterpart; native reuse is not an omission.
-7. **Planning status:** the documents are ready-to-execute prompts. They are not evidence of code migration, runtime inventory completeness, tests or native acceptance.
+7. **Execution authority:** the [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) and Pass A–D packets govern scheduling. Historical prompt and sequencing language below preserves the original product brief. Scoped completion and evidence are recorded in the current registers. Minor native styling differences are acceptable when structure, density and interaction match egui. Settings has highest visual priority. P4 is the low-priority tail.
 
 The program invariants PAR-01 through PAR-10 and the detailed per-GUI records provide traceability; no requirement in the supplied brief may be dropped because it lacks a separate identifier.
 

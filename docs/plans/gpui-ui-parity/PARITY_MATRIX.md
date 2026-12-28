@@ -2,6 +2,10 @@
 
 This is the authoritative register for the 219 GUI criterion statuses and their acceptance distinctions. The implementation stage, functional verification, native verification, visual equivalence, formal acceptance, evidence applicability and reviewer disposition below are separate facts; do not collapse them into one completion state. Provider-level maturity is tracked in [PLUGIN_MATURITY_REGISTER.md](PLUGIN_MATURITY_REGISTER.md), the 19 P0 workflow gates in [DAILY_DRIVER_READINESS.md](DAILY_DRIVER_READINESS.md), goal ownership and dependencies in [GOAL_REGISTER.md](GOAL_REGISTER.md), and the active continuation in [STATUS.md](STATUS.md). These registers use different denominators and do not replace the criterion-level status here.
 
+## Pass disposition
+
+The existing source-backed rows and their remaining-evidence entries carry forward as the Pass B behavior and structure backlog, Pass C native and integration evidence backlog, and Pass D visual delivery backlog. Preserve the recorded evidence and resolve only the affected gaps. A specified or implemented surface still needs its applicable verification and acceptance. The [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) and [Pass D rubric](../../PASS_D_VISUAL_PARITY_DELIVERY.md) govern comparison with egui. Settings is the first visual priority. Match meaningful control placement, navigation, density and interaction while allowing minor native rendering differences. Radial-specific and Clipboard History criteria remain deferred to the Pass D tail. Existing scoped proof remains valid for its recorded scenarios.
+
 Use one criterion per meaningful behavior/control group or supported window mode, with enough granularity to expose omissions. Do not require a separate test for each row when a scenario proves several rows.
 
 | Field | Meaning |

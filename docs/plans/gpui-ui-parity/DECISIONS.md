@@ -35,3 +35,7 @@ December 14, 2026. The canonical worker prepares an exact typed descriptor witho
 ## Future decisions
 
 Record date, source/evidence, alternatives only when material, chosen owner/contract, compatibility impact, affected validation and reversal implications. Ordinary helper naming and equivalent Rust details do not require decision paperwork or user approval.
+
+## 2026-12-28 · Functionality-first transition
+
+Adopt the [A–D policy](../../FUNCTIONALITY_FIRST_POLICY.md) for independent delivery while retaining product contracts, evidence and maturity. [Superseded instructions](../../archive/gpui-functionality-first/2026-12-28-53f742c02/MANIFEST.md).

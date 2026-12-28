@@ -1,10 +1,8 @@
 # Codex Goal: complete Multi Launcher GPUI UI parity
 
-[The authoritative egui replication and execution directive](plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md) governs this migration.
-
-Use the [screenshot-guided visual parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md) for structural comparisons and ordinary daily-driver acceptance.
-
-**Required startup and resumption.** Every Planner, Implementer, Reviewer and orchestrator follows the [Kickstart startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md) governs user-defined scheduling. [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) governs batching and verification. This Goal defines scope and final acceptance. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
+The [functionality-first policy](FUNCTIONALITY_FIRST_POLICY.md) governs execution.
+Resume from [STATUS](plans/gpui-ui-parity/STATUS.md) using the
+[Kickstart](CODEX_KICKSTART_GPUI_UI_PARITY.md). [AGENTS.md](../AGENTS.md) governs repository engineering.
 
 ## Assignment
 
@@ -20,19 +18,16 @@ The interim [Daily-Driver Readiness milestone](plans/gpui-ui-parity/DAILY_DRIVER
 
 ## 1. Applicable contracts
 
-Follow [role-specific recovery](plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption), the [Kickstart](CODEX_KICKSTART_GPUI_UI_PARITY.md), repository `AGENTS.md` and applicable nested instructions. At cold start check the trusted `.codex/config.toml` and relevant `.codex/agents/*` definitions. Use the following contracts for the affected scope and recover missing sections as needed.
+Use the [Kickstart](CODEX_KICKSTART_GPUI_UI_PARITY.md), [policy](FUNCTIONALITY_FIRST_POLICY.md), repository instructions and relevant technical contracts. Check trusted agent configuration without changing model or permission settings.
 
-- [Requirements](plans/gpui-ui-parity/REQUIREMENTS.md).
-- [Source baseline](plans/gpui-ui-parity/SOURCE_BASELINE.md).
-- [Frontend selection](plans/gpui-ui-parity/FRONTEND_SELECTION.md).
-- [Core contracts](plans/gpui-ui-parity/CORE_CONTRACTS.md).
-- [Goal register](plans/gpui-ui-parity/GOAL_REGISTER.md).
-- [Validation strategy](plans/gpui-ui-parity/VALIDATION_STRATEGY.md).
-- [Documentation protocol](plans/gpui-ui-parity/DOCUMENTATION_PROTOCOL.md).
+- [Requirements](plans/gpui-ui-parity/REQUIREMENTS.md)
+- [Source baseline](plans/gpui-ui-parity/SOURCE_BASELINE.md)
+- [Frontend selection](plans/gpui-ui-parity/FRONTEND_SELECTION.md)
+- [Core contracts](plans/gpui-ui-parity/CORE_CONTRACTS.md)
+- [Goal register](plans/gpui-ui-parity/GOAL_REGISTER.md)
+- [Pass C native integration](PASS_C_NATIVE_INTEGRATION.md)
 
-Use the checked-out source as execution truth. The planning reference is `multiplex55/Multi_Launcher` master commit `f7bc610a86bcad1c14b69dce65b1d804df1b7934`, inspected November 21, 2026. At first kickoff, fetch current `origin/master` and record its exact SHA. Reconcile any new commits against this package before implementation. Once established, keep that behavioral baseline stable; later upstream integration requires a recorded decision and affected-scope reconciliation.
-
-Historical plans may explain an existing subsystem. They do not silently impose old branch chains, model assignments, test campaigns, or acceptance cycles. This program explicitly uses one branch across its goals.
+Use checked-out source and preserved evidence as execution truth. The historical planning reference is master commit `f7bc610a86bcad1c14b69dce65b1d804df1b7934`. Keep the established behavioral baseline stable unless an authorized integration is recorded and affected evidence is reconciled.
 
 ## 2. Product invariants
 
@@ -44,7 +39,7 @@ Preserve command syntax and prefixes, defaults, validation, limits, enablement, 
 
 ### PAR-02 — Faithful egui visual replication
 
-Match the current egui interface as closely as technically achievable. Preserve arrangement, control placement, density, typography, theme, geometry, states and interaction affordances. Keep material variance open under the Execution Directive.
+Match the current egui interface as closely as technically achievable. Preserve arrangement, control placement, density, typography, theme, geometry, states and interaction affordances. Keep material variance open under the functionality-first policy.
 
 Use a 1516 × 937 pixel window in both frontends for primary visual and functional parity checks. Match display scaling and application state. Capture primary screenshots at that size and compare information density, control placement, spacing, alignment, and usable workspace. Compact and minimum sizes supplement this baseline. Application defaults, minimum sizes, and saved window geometry retain their existing ownership.
 
@@ -140,72 +135,25 @@ Switching uses a restart. Account for unsaved documents, pending writes, active 
 
 ## 7. Work sequence and checkpoint discipline
 
-Use the [goal register](plans/gpui-ui-parity/GOAL_REGISTER.md). G00 reconciles source and inventory; G01 resolves major feasibility; G02–G04 establish reusable ownership, selection, and one complete real GUI. G05–G24 cover the actual product. G25 reconciles cross-feature behavior. G26 closes the production acceptance.
+Phase 0 installs the policy once. Pass A delivers genuine primary operations with recognizable interfaces. Pass B completes significant secondary behavior. Pass C consolidates native and integration evidence. Pass D closes material visual gaps and delivery. Settings and daily-driver workflows have priority. Radial-specific work and Clipboard History remain the lowest-priority tail. Independent enabling work may proceed when a primary workflow needs it.
 
-Use the affected goal and GUI records to confirm an approved package. Reuse an applicable handoff or adapt it from current source for established work. Ask the configured planner to resolve material architectural questions or unclear dependencies. Each packet names objective, owner, source paths/symbols, requested changes, invariants, dependencies, non-goals, targeted tests, evidence, and an objective exit condition. Keep one implementer responsible for the package through related corrections.
-
-Complete coherent vertical slices: retained state, all controls, domain operations, modes, errors/cancellation, persistence, and interaction verification. Do not spread empty shells across the application to inflate progress.
-
-Use natural checkpoint commits such as `feat(gpui): [G07-B] preserve file search filters and result actions`. Commit coherent increments before materially different work. A checkpoint may be committed with required native evidence still pending when accurately recorded; that does not make its GUI Accepted or its goal complete. Preserve a buildable, working egui path at accepted checkpoints.
-
-Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) for scheduling, batching, role routing and verification. Apply the GUI records, requirements and validation contract to every criterion.
+Use the [Pass A](PASS_A_FUNCTIONALITY_FIRST.md), [Pass B](PASS_B_BEHAVIORAL_PARITY.md), [Pass C](PASS_C_NATIVE_INTEGRATION.md) and [Pass D](PASS_D_VISUAL_PARITY_DELIVERY.md) packets for scope.
 
 ## 8. Branch and agent workflow
 
-At first program initialization, create the dedicated branch from the latest safely fetched `origin/master`. Record the parent SHA, branch, initial baseline commit, and upstream. Preserve staged, unstaged, and untracked user work.
-
-All G00–G26 work stays on this one branch. Resume the existing checkout from its preserved state. Use the single branch throughout ordinary implementation. For an authorized upstream merge, integrate master into the feature branch at a clean checkpoint, record both parent revisions and the result, and reconcile evidence only for the affected scope. Retain the historical behavioral baseline.
-
-Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) and the current agent configuration for role allocation. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
-
-Use `origin` for GitLab fetches and pulls. Check branch tracking and configured push URLs on resumption. Immediately after every successful commit, push only the current development branch to the configured GitLab URL and verify the remote contains the committed SHA as described in [AGENTS.md](../AGENTS.md#best-effort-push-after-commits). Record the GitLab outcome. Preserve the local commit and continue independent work if the push fails. Publishing the migration into master or publishing a release requires separate authorization.
+Continue on `feat/gpui-ui-parity`. The coordinator owns integration, Git, acceptance and shared build/native slots. Use up to four concurrent subagents for independent ownership. Preserve configured models and permissions. Commit coherent checkpoints and push once to the verified GitLab URL using the explicit branch refspec. Verify the remote tip. Preserve local work and record failures without force pushing or rewriting history.
 
 ## 9. Persistent planning and evidence
 
-Maintain the dedicated directory `docs/plans/gpui-ui-parity/`. The package supplies initial contracts, goals, source seeds, tracking schemas, and templates. It deliberately does not claim a completed runtime inventory.
-
-Update the authoritative records, not every document:
-
-- GUI_INVENTORY identifies surfaces, modes, routes, dependencies, and accountable goals.
-- PARITY_MATRIX links control/behavior requirements to implementation and evidence.
-- Individual `gui/<stable-id>.md` records contain each GUI’s specification and acceptance.
-- GOAL_REGISTER identifies order, dependencies, checkpoints, and status.
-- PROGRESS summarizes implemented and accepted work with explicit denominators.
-- VALIDATION_LOG records real commands, selected tests, outcomes, timings, binary/commit identity, and coverage.
-- CHECKPOINTS preserves resumable next actions and Git state.
-- KNOWN_ISSUES and BLOCKERS distinguish baseline defects, migration regressions, and environmental gaps.
-- DECISIONS records genuine tradeoffs and explicit scope exceptions.
-- FINAL_ACCEPTANCE reconciles the delivered artifact against the original scope.
-
-Create substantive per-GUI records as discovery proceeds; do not generate hundreds of empty files. Seed candidates are leads, not counted accepted GUIs. New discoveries expand the denominator openly.
-
-Statuses are Not started, Specified, In implementation, Implemented, Validation pending, Accepted. Track Blocked separately from the last achieved stage. Documentation preparation has accepted zero migration GUIs.
+[STATUS](plans/gpui-ui-parity/STATUS.md) is the sole continuation pointer. The plugin register, readiness gates, GUI matrix, goal register and technical contracts retain their separate responsibilities. Record detailed verification in the validation log and preserve historical checkpoints and evidence. Historical policies are archived under `docs/archive/gpui-functionality-first/`.
 
 ## 10. Focused validation contract
 
-Follow [EXECUTION.md](plans/gpui-ui-parity/EXECUTION.md) for verification cadence and the [Validation Strategy](plans/gpui-ui-parity/VALIDATION_STRATEGY.md) for evidence requirements. Select the relevant Cargo target before Nextest filters and reuse meaningful existing tests and fixtures.
-
-For the inspected baseline, preserve the Windows Nextest wrapper and stack floor; apply the AGENTS fixture rule disabling Paste Sequence Next/Cancel shortcuts before app construction without changing production defaults. Confirm actual commands and runner configuration at kickoff.
-
-Build time, linking, test execution, native checks, and visual checks are separate evidence. Do not apply a blanket 100-second deadline to an entire Cargo command. Filters selecting zero intended tests do not establish verification.
-
-Use meaningful core tests plus working egui behavior for early extractions before a GPUI route exists; mark the GPUI checks pending. Once implemented, exercise both routes and compare to the baseline’s intended outcomes. Two new frontends agreeing with each other is not sufficient if both now share the same regression.
-
-Kit headless tests should exercise production views and resulting operations. Native checks cover OS behavior. Screenshots cover visual appearance. Verify relevant accessible names, roles, states, actions, keyboard operation, and focus; dependency presence is not accessibility acceptance.
-
-Use a named broader union only for a concrete changed shared boundary or evidence of collateral failures. A full suite may be justified but is not an automatic initial, per-goal, or final gate. After sufficient scoped evidence, stop optional re-testing and continue implementation.
-
-Later changes must selectively invalidate affected earlier acceptance. Record why old evidence still applies or which scenario must be repeated. Do not blanket-reset all GUI acceptance for an unrelated change.
+Follow the policy and Pass C. Use focused nonzero test selections, the existing Windows stack wrapper and disposable fixtures. Unset Paste Sequence Next and Cancel shortcuts in test profiles before construction. Keep compilation, automated, native, visual and accessibility evidence distinct. Revalidate only affected contracts. Preserve mandatory risk gates and record pending checks.
 
 ## 11. Continue to the full result
 
-After completing a checkpoint or goal, update records, commit/push as appropriate, and continue to the next eligible task. Do not request routine permission at each screen or stop at the pilot.
-
-At a session boundary, checkpoint branch/HEAD, working-tree state, active goal, GUI IDs, partial edits, tests, pending native checks, blockers, and the exact next action. Include the active Execution Strategy in the handoff and agent assignments. Resume from this state.
-
-Normal compiler failures, local UI defects, and failing migration tests are work to resolve. For a persistent blocker with no new evidence, stop identical retries, record what was attempted and the smallest needed capability, and continue independent work. If all independent work is exhausted, create the current AGENTS-required stall report and report truthful partial status.
-
-Do not promise unattended progress beyond the execution environment’s lifetime. Durable records make a future run resumable; they do not make a stopped run continue invisibly.
+Record the branch, current checkpoint, outstanding evidence and next action in STATUS. Continue eligible independent packages after checkpoints. Record genuine blockers and preserve completed work. Full original parity remains open while any applicable criteria, including the low-priority tail, remain unfinished.
 
 ## 12. Final definition of complete
 

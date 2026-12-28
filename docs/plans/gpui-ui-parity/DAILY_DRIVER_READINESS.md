@@ -13,9 +13,9 @@ P0.14 Todo membership has paired Windows evidence for checked enablement, busy r
 
 P0.14 Snippets and Clipboard Modify membership and P0.07 Clipboard Modify layout preferences have focused automated evidence. Native clipboard and visual replay remain open. [Verification](VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
 
-[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
+[The functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) governs execution. [Pass A](../../PASS_A_FUNCTIONALITY_FIRST.md) schedules the primary workflows and [Pass C](../../PASS_C_NATIVE_INTEGRATION.md) consolidates applicable native checks.
 
-Stage 3 requires ordinary structural parity and a representative actual comparison alongside essential functional and native evidence. Stage 4 and Stage 5 retain broader visual acceptance. [Visual parity directive](VISUAL_PARITY.md)
+Stage 3 requires ordinary structural parity and a representative actual comparison alongside essential functional and native evidence. Stage 4 and Stage 5 retain broader visual acceptance. [Pass D](../../PASS_D_VISUAL_PARITY_DELIVERY.md) governs remaining visual work.
 
 **Milestone open.** This register owns the 19 P0 workflow-level gates and their aggregate maturity/readiness; its denominator is not the set of providers, goals or individual GUI criteria. To complete Pass A, each P0 workflow must reach Stage 3 with essential Windows evidence. The [windowing contract](DAILY_DRIVER_WINDOWING.md) also requires applicable tools to support floating attached windows, concurrent independent use and state-preserving native Undock/Dock where available in egui. Individual GUI criterion status and acceptance remain in the [parity matrix](PARITY_MATRIX.md); provider stages remain in the [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md). The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md).
 

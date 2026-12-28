@@ -1,5 +1,23 @@
 # Blockers
 
+## Inherited migration risks
+
+The former Known Issues record identified the following source-inspection risks. Their original scope and disposition remain in the [archived policy and issue records](../../archive/gpui-functionality-first/). These are historical hazards, with current closure determined by the linked contracts and verification receipts.
+
+| Risk | Owner and disposition |
+|---|---|
+| LauncherApp and event outcomes carry egui dependencies | G02 · Preserve semantic command contracts and egui behavior when changing the shared boundary. |
+| Default no-op command-host methods can conceal missing routes | G02/G25 · Require explicit intent coverage and real interaction for affected routes. |
+| AlreadyRunning can ignore an explicit backend request | G03 · Preserve observable instance/restart behavior and native ownership checks. |
+| eframe worker-thread topology may differ from GPUI ownership | G01 · Preserve selected event-loop and thread ownership. |
+| Plugin/dashboard settings include specialized egui callbacks | G06/G23 and feature owners · Verify controls and children against actual routes. |
+| The original source retrieval of render.rs was incomplete | G00 · Use checked-out source as the reference. |
+| Shared changes can invalidate earlier GUI evidence | G25/G26 and affected owners · Revalidate selectively and record applicability. |
+
+Classify new findings as confirmed baseline defect, introduced regression, parity gap, environment limitation or optional observation. Record evidence, affected criterion, severity, owner and next action. Baseline provenance is required before calling a defect pre-existing.
+
+The former capture tool timed out on G01-A/B imagery while owned windows exposed UI Automation content. G01-B native keyboard focus/text evidence remains applicable to its tested scope. Visual evidence was pending at that point and must be reconciled against later captures. [Validation log](VALIDATION_LOG.md)
+
 ### Calendar and MkMacro window readback
 
 PID 28184 previously held the stable executable. Its ownership was unknown at that inspection and the process was preserved. A later elevated inspection found the slot free, and a fresh stable build supported paired Reference replay. Calendar editor and recurrence interaction, MkMacro window picker interaction and visual acceptance remain pending. [Calendar and MkMacro receipt](VALIDATION_LOG.md#calendar-authoring-and-mkmacro-window-actions) · [Stable rebuild and replay](VALIDATION_LOG.md#g06-calculation-pad-reference-windows-sizing-replay)

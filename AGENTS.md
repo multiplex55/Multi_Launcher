@@ -1,10 +1,9 @@
 # AGENTS.md
 
 Repository-wide engineering rules. Current task and checked-out source define
-scope and behavior. For GPUI parity, [EXECUTION](docs/plans/gpui-ui-parity/EXECUTION.md),
-[egui directive](docs/plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md), and
-[documentation protocol](docs/plans/gpui-ui-parity/DOCUMENTATION_PROTOCOL.md)
-govern migration operations and records.
+scope and behavior. For GPUI parity, [functionality-first policy](docs/FUNCTIONALITY_FIRST_POLICY.md)
+governs migration operations. [Kickstart](docs/CODEX_KICKSTART_GPUI_UI_PARITY.md)
+and its A–D packets define the approved execution scope.
 
 ## Authority and source of truth
 
@@ -15,9 +14,8 @@ repository state, not historical assumptions. Report material conflicts.
 
 For GPUI, [STATUS.md](docs/plans/gpui-ui-parity/STATUS.md) is the single current
 continuation record across Codex and OpenCode. Resume from it, reconciled with
-the checkout—not from old snapshots or kickstarts. Follow
-[startup/resumption](docs/plans/gpui-ui-parity/EXECUTION.md#mandatory-startup-and-resumption)
-and preserve the complete [master goal](docs/CODEX_GOAL_GPUI_UI_PARITY.md).
+the checkout. Follow the Kickstart startup procedure and preserve the complete
+[master goal](docs/CODEX_GOAL_GPUI_UI_PARITY.md).
 
 ## Engineering and scope
 
@@ -64,10 +62,11 @@ Report deferred evidence as pending.
 
 Native/visual claims require actual evidence. Distinguish implemented, static,
 automated, runtime, visual and accepted states. For GPUI stable executable and
-fixture policy, use [stable Windows test applications](docs/plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md#stable-windows-test-applications).
+fixture policy, use [Pass C](docs/PASS_C_NATIVE_INTEGRATION.md).
 Before completion inspect the diff/status, intended integration, tests,
 compatibility and remaining risks. Report changes, decisions, files, tests,
-actual commands/results and open checks; do not start another milestone.
+actual commands/results and open checks. For GPUI, continue independent
+approved packages after checkpoints until the delivery gate or a genuine blocker.
 
 ## Git rules
 
@@ -98,7 +97,7 @@ Sequences Next/Cancel shortcuts before construction; preserve production
 defaults and use disposable data. Never casually use production data or
 clipboard contents. Keep one authoritative record per fact; update docs for
 material behavior/workflow changes without creating duplicate status/plans.
-For GPUI records see [DOCUMENTATION_PROTOCOL](docs/plans/gpui-ui-parity/DOCUMENTATION_PROTOCOL.md).
+For GPUI records follow the [functionality-first policy](docs/FUNCTIONALITY_FIRST_POLICY.md).
 
 ## Autonomous decisions and blockers
 
@@ -111,7 +110,10 @@ independent work when safe; never claim unfinished acceptance is complete.
 
 ## Agent orchestration and escalation
 
-Maximize accepted, verified work per weekly allowance; speed is secondary.
+Maximize accepted, verified work per weekly allowance. For GPUI, optimize
+accepted functionality per elapsed hour and allowance, preserving correctness.
+Use up to four concurrent subagents for independent packages. Batch 5–10
+compatible low-risk increments per costly link where practical.
 For Codex, the active profile in `.codex/config.toml` and
 `.codex/agents/*.toml` governs model assignments, reasoning effort, service
 tier and concurrency. Select roles by responsibility and risk. Use their

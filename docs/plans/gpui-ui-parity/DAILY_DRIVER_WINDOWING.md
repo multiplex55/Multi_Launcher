@@ -152,27 +152,9 @@ Keep advanced secondary features and lower-priority plugins tracked under the ex
 
 At the same time, do not classify missing ordinary window behavior as optional visual polish.
 
-## 6. Implementation sequence
+## 6. Implementation ownership
 
-At the next coherent checkpoint:
-
-1. Finish and record the current bounded change.
-
-2. Update the existing priorities, execution strategy, daily-driver readiness criteria, and affected GUI records to persist this clarification. Add concise references from the goal or kickstart where needed. Keep one consistent migration plan.
-
-3. Inspect the actual egui window behavior and the current GPUI hosts. Create a compact working inventory of the applicable daily-driver tools: expected host modes, current presentation, important missing behavior, and verification status.
-
-4. Establish the internal floating-window presentation using Hash’s existing native transition work and at least one stateful editor such as Notes. Include another representative daily-driver tool, such as Snippets or Calculation Pad, to verify concurrent use.
-
-5. Apply the proven behavior to the remaining applicable daily-driver GUIs in related batches. Continue closing important ordinary-use gaps across the daily-driver set.
-
-6. Improve the dashboard composition and useful widget coverage according to the existing priorities, while retaining the query/dashboard/results relationship defined above.
-
-7. Produce and verify a coherent runnable candidate before declaring daily-driver readiness.
-
-Use the existing shared engine, canonical data, typed commands, settings, and working plugin implementations. Keep any common hosting work focused on GPUI presentation and lifecycle responsibilities. Keep exactly one selected frontend active; a GPUI session must provide these interfaces through GPUI without an egui host or fallback window.
-
-Retain the current branch and overall migration goal. Follow the existing checkpoint and Git policies and the [execution strategy](EXECUTION_STRATEGY.md#balanced-agent-allocation) for source ownership, build scheduling and the single native desktop controller.
+Use the [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) for independent Pass A–D batches. Preserve the existing shared hosting work, focus and geometry. Update affected readiness and GUI records when evidence changes. The coordinator owns the single build and native controller.
 
 ## 7. Required acceptance scenarios
 
@@ -219,4 +201,4 @@ Report progress separately for:
 
 **Do not call GPUI daily-driveable while required daily-driver tools still use inline panels in place of their egui floating windows, while required Dock/Undock transitions lose state, or while essential native readiness checks remain unverified.**
 
-Proceed with implementation and verification of this revised milestone. Once these requirements are satisfied, resume the remaining prioritized migration work through the established window behavior.
+Apply these requirements to each affected workflow as it becomes eligible under Pass A–D.

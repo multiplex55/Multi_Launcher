@@ -35,6 +35,12 @@ Check installed Nextest accepts flags and actual fast-dev profile; use existing 
 
 ## 2. Native fixture policy
 
+For new or touched test profiles, unset `settings.paste_sequence.next_hotkey` and `settings.paste_sequence.cancel_hotkey` before constructing the app. Preserve production defaults and ordinary error notifications. Use explicit temporary roots and synthetic data. Avoid process-wide current-directory changes when explicit-root APIs exist. Shut down owned services before removing their root. Do not read personal history or clipboard contents in ordinary tests.
+
+Preserve meaningful assertions when moving tests to a canonical owner. Calculation Pad host migration must exercise a real pending decision across dock/popout. Panel inventory must use each surface's actual open and ownership seam. Keep egui adapter tests and add framework-neutral intent and GPUI adapter coverage where the boundary changes. Mock viewport commands cannot establish native GPUI focus.
+
+The real protected-clipboard interoperability test is deliberately ignored. Run it only for an affected boundary with isolated Windows clipboard prerequisites. Its selector is `test(=platform::protected_clipboard::platform::tests::native_reader_interoperates_with_protected_publisher)` with `--run-ignored ignored-only` on the `multi_launcher` library. Keep native UI Load/Reload/Apply/Undo evidence separate. Preserve asynchronous admission/completion, stale-result fences, failed-read drafts, private-marker refusal and Undo.
+
 Use **same built** target/fast-dev/multi_launcher.exe candidate for both `--ui=egui` and `--ui=gpui`. Each run gets a distinct disposable working/data root seeded with equivalent synthetic fixtures, matching theme/DPI/profile/config, not a live user profile. Unset Paste Sequences Next/Cancel shortcuts in app test profiles before construction; production defaults unchanged. Use exact app identity and normal approval flow, never bypass. Stable fixture `target/fast-dev/multi_launcher_test_fixture.exe` for owned windows, e.g.:
 
 ```powershell

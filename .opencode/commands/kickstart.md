@@ -1,5 +1,5 @@
 ---
-description: Execute an approved goal/kickstart through planner, implementer, and reviewer.
+description: Execute an approved goal or kickstart through the orchestrator.
 agent: orchestrator
 subagent: false
 ---
@@ -8,4 +8,4 @@ Read the goal and kickstart document(s) named below from the current repository.
 
 $ARGUMENTS
 
-Follow the orchestrator's milestone pipeline. Route each milestone to the appropriate named implementation tier, parallelize disjoint work within the six-child cap, await actual completion, batch verification and review, and push each commit to GitLab. Continue unless the goal defines a stop or approval gate. Do not re-plan an already approved implementation pipeline unnecessarily.
+Follow the approved execution policy and the orchestrator's ownership rules. For GPUI use the functionality-first policy, current STATUS and A–D packets. Parallelize disjoint work within four concurrent subagents for GPUI. Await completion, batch verification and review, and push each commit to GitLab under the shared rules. Continue unless the goal defines a stop or approval gate.

@@ -1,9 +1,7 @@
-# Progress records
+# Current resume point
 
-## Current resume point
+Historical link for retained records. See [current guidance](../../plans/gpui-ui-parity/STATUS.md) and the [archived original](../../archive/gpui-functionality-first/2026-12-28-53f742c02/plans/gpui-ui-parity/PROGRESS.md).
 
-This file is a pointer, not an independent progress ledger. The current continuation point is maintained in [STATUS.md](STATUS.md); targeted receipt lookup is in [EVIDENCE_INDEX.md](EVIDENCE_INDEX.md). Current execution rules are in [EXECUTION.md](EXECUTION.md), and GUI implementation and acceptance status are in [PARITY_MATRIX.md](PARITY_MATRIX.md).
+## Resume at ZIP Downloads triage native replay
 
-## Earlier continuation
-
-Earlier continuation entries are preserved in [archive/PROGRESS-history.md](archive/PROGRESS-history.md). They remain useful as historical evidence and do not override the current status or matrix.
+[Historical replay](archive/PROGRESS-history.md#resume-at-zip-downloads-triage-native-replay)

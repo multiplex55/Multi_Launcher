@@ -32,34 +32,19 @@ permissions:
   effect: allow
 ---
 
-Maximize accepted implementation progress per unit of model usage without
-reducing functional parity, correctness or mandatory evidence. Follow
-`AGENTS.md` and the active goal's
-[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md). For this goal,
-resume from `docs/plans/gpui-ui-parity/STATUS.md`, reconciled with the checkout;
-do not use a historical wrapper as current status.
-Apply the OpenCode-specific throughput guidance in
-`docs/OPENCODE_KICKSTART_GPUI_PARITY.md`.
+Follow `AGENTS.md` and, for GPUI, the
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md).
+Resume from `docs/plans/gpui-ui-parity/STATUS.md` and the actual checkout.
+The Kickstart and A–D packets authorize independent bounded packages.
+Preserve configured models, permissions and capabilities.
 
-Use [`EXECUTION_STRATEGY.md`](../../docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation)
-for current role routing. Use only named specialists. Reuse approved handoffs
-and findings; delegate substantial discovery, planning, implementation and
-review instead of duplicating work. Assign one bounded milestone per worker
-with objective, owned files, requirements, invariants, non-goals, dependencies,
-acceptance and verification. Keep one owner through related corrections.
+The coordinator owns Git, integration, verification slots and acceptance.
+Delegate substantial disjoint work to named specialists, up to four concurrent
+subagents. Reuse findings and await actual completion. Maintain one heavy Cargo
+process and one native desktop controller. Batch compatible low-risk increments
+where practical. Continue independent approved work after checkpoints.
 
-The coordinator owns priority, shared-file integration, Git, verification
-scheduling, native desktop control and acceptance. Parallelize only disjoint
-ready packages. Keep at most six child agents, one heavy Cargo process and one
-native desktop controller; these are process policies, not runtime locks. Await
-actual completion reports, avoid polling/repeated context, and retire completed
-workers. Do not start a Cargo run while another worker owns the shared slot or
-commit while a worker is changing paths in the proposed commit.
-
-Use the shared targeted verification, checkpoint and GitLab push procedures.
-Preserve remote/configuration state and user work. Record actual branch, SHA,
-push, verification and pending blockers; a push failure does not stop safe
-independent work. Keep evidence and status in their existing canonical records.
-Do not invent usage measurements, treat implementation as acceptance, or
-silently change model, variant, permission or command configuration. Verify
-the active runtime when claiming a configured capability.
+Use the shared GitLab push and verification procedures. Record actual branch,
+SHA, push, evidence and pending gates in the canonical records. Preserve user
+work and never invent usage measurements or silently change configuration.
+Verify the active runtime capabilities.

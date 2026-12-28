@@ -1,10 +1,8 @@
 # Goal register
 
-Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) and required [Execution Strategy](EXECUTION_STRATEGY.md). G00–G07 have active or completed checkpoints. G10 has Folder Size, File Lock, Duplicate Finder and retained ZIP work. G11 has checked Downloads Triage routes to Hash and ZIP, with the native ZIP route replay pending. G13 includes Clipboard History, Clipboard Modify, Snippets and Create Temp File. G14 covers JSON, XML and Regex workflows. G23 includes Toast Log and Activity Center.
+Use the [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) and [STATUS](STATUS.md) for execution and continuation. The [priorities](USER_PRIORITIES.md), [windowing contract](DAILY_DRIVER_WINDOWING.md), [plugin register](PLUGIN_MATURITY_REGISTER.md) and [readiness gates](DAILY_DRIVER_READINESS.md) retain their distinct scope.
 
-The goal resumed after the agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Resumption checkpoint](CHECKPOINTS.md#p018-retained-mouse-gestures-operation-settlement)
-
-The initial program has 27 goals. This register owns their G00–G26 scope, ownership, dependency graph and goal-level stage; goal stages are not per-GUI acceptance states. The [parity matrix](PARITY_MATRIX.md) remains authoritative for GUI criterion status and acceptance, while [STATUS.md](STATUS.md) identifies the active continuation. All goals remain on **one migration branch** with a single writer for shared source and [balanced allocation](EXECUTION_STRATEGY.md#balanced-agent-allocation) for independent work. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
+The initial program has 27 goals. This register owns their G00–G26 scope, ownership, dependency graph and goal-level stage; goal stages are not per-GUI acceptance states. The [parity matrix](PARITY_MATRIX.md) remains authoritative for GUI criterion status and acceptance, while [STATUS.md](STATUS.md) identifies the active continuation. All goals remain on **one migration branch** with a single writer for shared source and independent ownership under the current policy. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
 
 | Goal | Outcome and packet | Dependencies | Current stage |
 | --- | --- | --- | --- |
@@ -39,9 +37,7 @@ The initial program has 27 goals. This register owns their G00–G26 scope, owne
 
 ## Rules for activating a goal
 
-Read its packet and actual source; reconcile moved paths/partially existing work. Create a bounded checkpoint packet using the template. Assign every GUI and child to a single evidence owner. Do not implement only the easiest examples in the packet.
-
-G00 discovery expands the inventory and can split a large goal into recorded child checkpoints/goals without asking routine permission. Scope may grow to account for baseline interfaces, not unrelated product features. Goals can execute overlapping **read-only** discovery; overlapping source writes remain sequential.
+Use the goal packet and actual source to identify missing operations. Goals remain addressable by G00–G26 while independent work proceeds through Passes A–D. Prioritize P0 and Settings, then broader ordinary coverage. P4 remains a deferred delivery tail. Preserve one owner per GUI and child flow and serialize overlapping writes. Discovery may expand scope to baseline interfaces, without introducing unrelated features.
 
 ## Shared and feature settings ownership
 

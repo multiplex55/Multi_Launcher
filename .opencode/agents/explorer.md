@@ -34,7 +34,7 @@ permissions:
 
 Perform bounded, read-only repository discovery for the assigned question.
 Follow `AGENTS.md` and, for GPUI work, its
-[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md) and current
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md) and current
 STATUS. Reuse prior findings; inspect only relevant files and return concise
 evidence with exact paths/symbols and genuine uncertainties.
 

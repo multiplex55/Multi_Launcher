@@ -1,8 +1,8 @@
 # Final acceptance
 
-**Current outcome: not started. No original migration criterion is accepted.**
+**Current outcome: incomplete. Final delivery remains pending.**
 
-G26 must replace this preparation state with a reconciled result for the actual final artifact. Link evidence; do not mark a checkbox merely because a previous goal says “done.”
+G26 reconciles these gates against the actual final artifact. Existing scoped evidence remains in the registers and validation log. Pending statuses below describe final program gates and do not erase completed scoped work. Passes A–D may advance independently. Near-identical structural presentation allows minor native rasterization and spacing differences. P4 remains in original scope until delivered or explicitly excepted.
 
 | Criterion | Required evidence | Current status |
 | --- | --- | --- |

@@ -1,8 +1,6 @@
 # Visual design contract
 
-[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
-
-Use [actual egui references and paired GPUI captures](VISUAL_PARITY.md) to establish control placement, grouping, density and window proportions.
+The [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) and [Pass D](../../PASS_D_VISUAL_PARITY_DELIVERY.md) govern visual comparison. Use the existing egui source and [visual evidence](evidence/visual/) for control placement, grouping, density and window proportions. Match Settings during functional implementation and compare remaining material gaps in batches.
 
 Status: G04 appearance mapping is implemented and verified with scoped token tests and native Hash behavior on the default and egui-saved larger profiles. Comparable desktop screenshots and narrow-window visual acceptance remain pending.
 
@@ -34,6 +32,6 @@ At scale 1 the resolver yields 14-point body, 18-point heading, 12-point small t
 
 ## Reference and evidence
 
-Capture comparable egui and GPUI screenshots with synthetic data, equivalent theme, dimensions and scale. Record material differences and keep affected requirements open under the Execution Directive. Verify operation outcomes separately.
+Capture comparable egui and GPUI screenshots with synthetic data, equivalent theme, dimensions and scale. Record material differences and keep affected requirements open under the functionality-first policy. Verify operation outcomes separately.
 
 When a shared visual change affects earlier screens, inspect only representative impacted layouts and specific known edge cases; re-open affected acceptance criteria. Avoid a giant screenshot-diff infrastructure solely for this migration.

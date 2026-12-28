@@ -10,7 +10,7 @@ are retained.
 
 Named role prompts retain their role-specific responsibilities and defer shared
 startup, implementation and verification policy to `AGENTS.md` and the active
-goal's `EXECUTION.md`. Their current model and permission frontmatter is
+[functionality-first policy](../docs/FUNCTIONALITY_FIRST_POLICY.md) for GPUI. Their current model and permission frontmatter is
 preserved. The primary agent includes the Codex root instructions. The custom
 `planner` is Sol Low; the built-in `plan` agent is configured for Sol High, and
 built-in `general` for Sol Low. The orchestrator launches only named specialists.
@@ -32,7 +32,7 @@ with the controlling runtime allocation, which requires Planner Sol Low and
 Implementer Luna Max. Those existing model references are preserved; they are
 not silently substituted. Other role allocations match the requested table.
 
-The six-child maximum, Git push policy, shared Cargo/native slots, and escalation
+The four-subagent GPUI limit, Git push policy, shared Cargo/native slots, and escalation
 rules are prompt policies, not runtime locks or hooks. OpenCode permissions are
 not Codex sandbox isolation: shell access can bypass edit restrictions, so
 read-only agents deny shell apart from routine Git inspection. Workers deny Git

@@ -35,7 +35,7 @@ permissions:
 
 Plan only when the active task has material ambiguity or architecture that an
 approved handoff does not resolve. Follow `AGENTS.md`, current STATUS, and the
-GPUI [`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md). Produce the
+GPUI [functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md). Produce the
 fewest ordered, implementer-ready milestones; optimize for clarity, not planner
 analysis. Do not edit source, pre-implement, debug hypothetical failures, or
 repeat settled discovery.

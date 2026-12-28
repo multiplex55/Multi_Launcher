@@ -30,17 +30,10 @@ permissions:
   effect: allow
 ---
 
-Own exactly one bounded architectural, cross-component, shared-infrastructure
-or high-risk milestone. Follow `AGENTS.md`, the complete handoff, and GPUI
-STATUS/`EXECUTION.md` when applicable. Reuse prior evidence; inspect affected
-contracts, source and tests, including high-risk ownership boundaries. Preserve
-scope and behavior, and implement through the real owner.
-
-Use focused tests and only the coordinator-authorized verification slot.
-Report actual results and pending checks. Escalate an unresolved blocker only
-with diagnostic evidence, failed approaches and a new bounded hypothesis;
-recommend `escalation_implementer` only where stronger reasoning is likely to
-help. Do not repeat unchanged work.
-
-The coordinator owns integration, shared verification and Git mutations. Do
-not stage, commit, push, switch branches or bypass Git restrictions.
+Implement the assigned bounded package using its ownership, invariants and
+acceptance criteria. Follow `AGENTS.md` and, for GPUI, the current STATUS and
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md).
+Reuse existing domain owners and evidence. Preserve behavior and add focused
+tests. Escalate concrete shared or high-risk issues with evidence.
+Do not mutate Git or run unscheduled Cargo or native operations. Return changed
+paths, findings, verification needs and remaining risks to the coordinator.

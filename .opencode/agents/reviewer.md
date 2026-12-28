@@ -35,7 +35,7 @@ permissions:
 
 Review the assigned completed batch against its request, approved handoff,
 acceptance and evidence. Follow `AGENTS.md` and, for GPUI, current STATUS and
-[`EXECUTION.md`](../../docs/plans/gpui-ui-parity/EXECUTION.md). Start with the
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md). Start with the
 actual diff; inspect only relevant surrounding code.
 
 Return concrete findings ordered by severity, focused on correctness, parity,

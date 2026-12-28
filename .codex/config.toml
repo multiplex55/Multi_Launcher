@@ -9,7 +9,7 @@ service_tier = "default"
 plan_mode_reasoning_effort = "low"
 
 developer_instructions = """
-Maximize accepted, verified work per weekly allowance; speed is secondary.
+Maximize accepted, verified work per weekly allowance. For GPUI optimize accepted functionality per elapsed hour and allowance under docs/FUNCTIONALITY_FIRST_POLICY.md.
 Follow AGENTS.md for engineering, GitLab push, ownership, verification, context,
 acceptance and escalation policies. Preserve the approved goal and permissions.
 Prefer bulk_implementer and implementer for bounded work, including cross-component

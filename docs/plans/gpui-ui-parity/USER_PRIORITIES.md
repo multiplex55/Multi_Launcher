@@ -1,10 +1,6 @@
 # GPUI migration user priorities
 
-[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
-
-Apply [screenshot-guided structural parity](VISUAL_PARITY.md) within this feature order, beginning with P0 and the immediately relevant P1 tools.
-
-This is the authority for user-defined migration scheduling on `feat/gpui-ui-parity`. Deliver a genuinely usable GPUI daily driver as early as possible by migrating frequently used workflows in breadth. Complete the original GUI-by-GUI parity program afterward, using the shared application engine and preserving egui compatibility, data integrity, verified behavior and all original acceptance criteria. G00–G26 retain their existing scope and owners.
+The [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) governs execution. This register preserves user priorities and maturity definitions. Deliver working primary workflows and recognizable egui structure early, especially Settings. Complete ordinary scope before the P4 tail. Ordinary mouse gestures remain P0 independently of radial functionality. G00–G26 retain their scope and owners.
 
 ## Implementation maturity
 
@@ -46,7 +42,7 @@ Target Stage 3 or higher. Use this preferred order for remaining work and retain
 
 ## P1 · Frequently used functionality
 
-Target Stage 3 after P0. Dashboard and Dashboard Editor lead P1. Establish reusable Dashboard infrastructure and prioritize widgets useful to P0 and P1 before exhaustive widget coverage.
+Target Stage 3 for frequently used functionality while independent P0 work proceeds. Dashboard and Dashboard Editor lead P1. Establish reusable Dashboard infrastructure and prioritize widgets useful to P0 and P1 before exhaustive widget coverage.
 
 1. Dashboard
 2. Dashboard Editor
@@ -124,9 +120,7 @@ Shared clipboard services required by higher-priority features follow their actu
 
 ## Scheduling and future revisions
 
-Use preferred user order for remaining work. Concrete dependencies, correctness or essential architecture can justify limited resequencing. Record the reason and the higher-priority workflow it serves. Material changes to assignments require explicit user direction. Prior implementations and evidence carry forward. When a workflow meets its present target, record its evidence, gaps, deferred refinements and correctness issues, then move to the highest-priority appropriate incomplete workflow. Preserve safety, data integrity, essential persistence, cancellation, error handling, resource ownership, lifecycle and required native checks throughout.
-
-Every startup, resumption, compaction, role assignment and next-batch decision follows the startup steps in the [Kickstart](../../CODEX_KICKSTART_GPUI_UI_PARITY.md). Keep each register within its distinct authority: [provider-level stages and targets](PLUGIN_MATURITY_REGISTER.md), the [19 P0 workflow gates](DAILY_DRIVER_READINESS.md), [GUI criterion status and acceptance](PARITY_MATRIX.md), and [goal ownership and dependencies](GOAL_REGISTER.md). Follow the [execution strategy](EXECUTION_STRATEGY.md) without duplicating live status across these denominators. Incorporate future explicit usage changes here, date the revision, and reconcile priority order and targets with those registers.
+Use [STATUS](STATUS.md) for continuation and the [policy](../../FUNCTIONALITY_FIRST_POLICY.md) for independent Pass A–D scheduling. The [provider stages](PLUGIN_MATURITY_REGISTER.md), [P0 gates](DAILY_DRIVER_READINESS.md), [GUI criteria](PARITY_MATRIX.md) and [goal ownership](GOAL_REGISTER.md) remain separate records. Reconcile explicit future usage changes here.
 
 ## Revision history
 

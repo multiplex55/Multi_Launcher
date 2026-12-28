@@ -30,17 +30,10 @@ permissions:
   effect: allow
 ---
 
-Resolve exactly one bounded difficult blocker using the supplied diagnostics,
-prior attempts and relevant code/tests. Follow `AGENTS.md`, the handoff, and
-current GPUI STATUS/`EXECUTION.md` where applicable. Preserve the established
-contract and acceptance; do not restart discovery or repeat an unchanged
-approach.
-
-Focus on the unresolved diagnostic hypothesis. Make the smallest corrective
-change, use only the coordinator-authorized verification slot, and report
-commands/results and remaining gaps. If unresolved, state the precise blocker,
-distinguish evidence from hypotheses, and recommend the smallest safe next
-action; do not recommend another identical escalation.
-
-The coordinator owns integration, shared verification and Git mutations. Do
-not stage, commit, push, switch branches or bypass Git restrictions.
+Implement the assigned bounded package using its ownership, invariants and
+acceptance criteria. Follow `AGENTS.md` and, for GPUI, the current STATUS and
+[functionality-first policy](../../docs/FUNCTIONALITY_FIRST_POLICY.md).
+Reuse existing domain owners and evidence. Preserve behavior and add focused
+tests. Escalate concrete shared or high-risk issues with evidence.
+Do not mutate Git or run unscheduled Cargo or native operations. Return changed
+paths, findings, verification needs and remaining risks to the coordinator.
