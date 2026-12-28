@@ -24,3 +24,7 @@ GPUI Windows replay verified individual, folded-block and selected-block moves w
 ## Compact step table
 
 GPUI default native size shows all Delay details and aligns the eight headers and controls. At 700 × 492 attached, details ellipsize while UI Automation retains the full values. The visible controls remain aligned. Windows replay verified toggle, reorder, Pop Out and discard with no saved-file change. [Evidence](../VALIDATION_LOG.md#g19-mkmacro-step-table-layout)
+
+## Structured ordinary step context menus
+
+Paired attached Windows replay verified full Action Editor annotations, retained selection through fold and unfold, and exact breakpoint and enable changes on Save. GPUI exposes Edit, Toggle Breakpoint, Enable or Disable and Edit annotations. Additional stock commands and compact label clipping remain open. The drag shortcut guard has automated evidence only. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-context-stock-baseline)

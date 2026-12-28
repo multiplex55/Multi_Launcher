@@ -8272,3 +8272,19 @@ Initial SHA-256 `B6284EE09C3F88307532F228099F46B26C62779D926411CF8CDA511D63D50E8
 Positive PID 56864 clicked the same exact query result, showed Running 1/2 then Macro completed · 2 steps, and recorded both steps at 03:40:34.765119Z and 03:40:34.802032Z. The sole parent-verified child PID 53032 showed the quoted Legacy Argument Pair title and the absolute GPUI profile working directory. Both rounds exited without owned fixtures remaining. Actions and macros stayed unchanged. Disposable logs were removed and checked. DXGI debug unavailable and missing Radial were reported on the sparse profile.
 
 This evidence covers an exact saved local .exe with checked arguments as the final step. It makes no trust or signature claim. Broader effectful steps remain open. [GPUI captures](evidence/visual/legacy-macros/README.md#final-saved-application-stock-baseline).
+
+## G19 P1.08 MkMacro structured step context stock baseline
+
+After `826141320`, paired disposable `target/gpui-structured-826141320/{egui,gpui}` profiles enabled only MkMacro, with no plugin directories, disabled Radial and unset Paste Sequence Next and Cancel. Settings seed SHA-256 `0813BE37F65A6D822AF25B29E36B93A8F146630A243E1B800BDDFB8B360B3C47`. Original mkmacros SHA-256 `D155CEBCE272E30FFBC5F959F8B7E3E0AB3160E8BE80792A1E3E4F6EE32D1137`.
+
+Stock PID 40360 used stable SHA-256 `563637ABDBD5D27BC55E73931A758E626376C543B099FF56A9D3CEEA7E8F78A5`. In attached `mkmacro` → Open Mouse/Keyboard Macros → Nested Delays, right-click on the nested Delay 3 Details (333 ms, ID 4) exposed Edit annotations and opened the full Action Editor. Changing Label to Inside loop and applying retained the label and 333 ms after folding and unfolding Repeat.
+
+Right-click on trailing Delay 4 (444 ms, ID 5) exposed Toggle Breakpoint and Disable. Save matched the seed except Label on ID 4, and enabled false and breakpoint true on ID 5. Saved SHA-256 `D0719497F1E1D2D69144140808002B1BF22E09D8407F098F6D1AD2495AF55D50`. Close and exit were verified without logs. Run, recording and clipboard were outside the replay. [Stock captures](evidence/visual/mkmacro/README.md#structured-step-context-stock-baseline).
+
+### GPUI structured ordinary row context replay
+
+Elevated isolated `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(mkmacro::step_fields) | test(mkmacro::step_folding) | test(mkmacro::action_draft) | test(mkmacro_ordinary_) | test(mkmacro_single_step_scope_) | test(mkmacro_step_selection_)'` passed 83/83 in run `af22957d-084c-4463-a63e-66489f94777f`. Review corrected shortcut consumption during drag while preserving Escape. The same filter plus `test(mkmacro_step_table_consumes_shortcuts_during_drag_but_leaves_escape_to_cancel)` passed 84/84 in run `b4050283-5a9f-4025-9967-8725700ea4e4`. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` completed with 29 warnings, SHA-256 `958583AD26E13F09D6BA570F23E6F2FE5BAB0BADD7EDD6F049756FE65C9BD0A4`.
+
+GPUI PID 54656 matched the attached stock sequence, including the full Action Editor, retained selection after unfold, top-level breakpoint and enable toggles and the exact saved SHA-256 `D0719497F1E1D2D69144140808002B1BF22E09D8407F098F6D1AD2495AF55D50`. No owned processes or logs remained.
+
+GPUI ordinary structured rows expose Edit, Toggle Breakpoint, Enable or Disable and Edit annotations. Stock offers additional commands. GPUI ellipsizes End Repeat and the long Inside loop — Fixed 333 ms detail. [Paired captures](evidence/visual/mkmacro/README.md#structured-step-context-stock-baseline). Runtime modifier and drag-shortcut behavior remain unverified. Full visual acceptance remains open.

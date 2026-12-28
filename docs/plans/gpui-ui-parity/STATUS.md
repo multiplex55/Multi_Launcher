@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `41fc79e5f`. G19/P1.08 Legacy Macro final saved application passed both 20/20 focused runs. Paired Windows verified one exact child with quoted arguments and working directory. GPUI refused mismatched saved arguments before any step completed. Broader effectful steps remain open. Next MkMacro visible ordinary step context menus inside structured drafts. [Evidence](VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-application-stock-baseline)
+Branch `feat/gpui-ui-parity` after `826141320`. G19/P1.08 MkMacro structured ordinary row menus passed 84/84 final focused tests. Paired Windows verified annotations, fold retention, breakpoint and enable toggles and exact saved bytes. Runtime modifier and drag-shortcut behavior remain open. Next extend guarded structured ordinary row commands. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-context-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

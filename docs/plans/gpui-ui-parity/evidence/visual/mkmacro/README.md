@@ -675,3 +675,13 @@ The same locked Windows launcher (SHA-256 `E98F3089263BF1212F1A91F6A6A7525573E97
 Stock uses direction radio controls and a compact Notches control. GPUI uses direction buttons and a labeled field. Both show the same directions and five button choices. Preview playback of mouse actions and coordinate-based action editing remain open.
 
 [Stock wheel](g19-review-mouse-egui-wheel.jpg) · [GPUI wheel](g19-review-mouse-gpui-wheel.jpg) · [Stock menu](g19-review-mouse-egui-button.jpg) · [GPUI menu](g19-review-mouse-gpui-button.jpg) · [Stock proposals](g19-review-mouse-egui-proposal.jpg) · [GPUI proposals](g19-review-mouse-gpui-proposal.jpg)
+
+## Structured step context stock baseline
+
+Attached stock captures show the nested Delay context menu, Action Editor annotation, fold and unfold, trailing breakpoint and disable, and explicit Save. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-context-stock-baseline)
+
+[initial](egui/structured-initial.jpg), [menu](egui/structured-menu.jpg), [editor](egui/structured-editor.jpg), [applied](egui/structured-applied.jpg), [fold](egui/structured-fold.jpg), [unfold](egui/structured-unfold.jpg), [break](egui/structured-break.jpg), [disabled](egui/structured-disabled.jpg), [saved](egui/structured-saved.jpg)
+
+### GPUI structured step context
+
+[initial](gpui/structured-initial.jpg), [menu](gpui/structured-menu.jpg), [editor](gpui/structured-editor.jpg), [applied](gpui/structured-applied.jpg), [fold](gpui/structured-fold.jpg), [unfold](gpui/structured-unfold.jpg), [break](gpui/structured-break.jpg), [disabled](gpui/structured-disabled.jpg), [saved](gpui/structured-saved.jpg)

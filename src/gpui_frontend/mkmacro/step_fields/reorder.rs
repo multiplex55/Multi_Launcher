@@ -109,13 +109,12 @@ impl Manager {
                 "Select or drag this step; selected steps move together")).into())
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 match selection {
-                    CellSelection::Flat => { view.select_step_row(&click, RowSelectionInput::Click(event.modifiers()), window, cx); }
-                    CellSelection::ElseBody => view.select_else_body_row(&click, window, cx),
+                    CellSelection::Ordinary => { view.select_step_row(&click, RowSelectionInput::Click(event.modifiers()), window, cx); }
                     CellSelection::Disabled => {}
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
-                if matches!(selection, CellSelection::Flat) {
+                if matches!(selection, CellSelection::Ordinary) {
                     view.select_step_row(&right, RowSelectionInput::Context, window, cx);
                 }
             }))

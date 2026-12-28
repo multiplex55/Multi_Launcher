@@ -147,6 +147,10 @@ enum RowCommand {
     Edit,
 }
 
+fn consume_drag_shortcut(key: &str, mods: Modifiers, dragging: bool) -> bool {
+    dragging && row_key(key, mods).is_some()
+}
+
 fn row_key(key: &str, mods: Modifiers) -> Option<RowCommand> {
     let plain = mods == Modifiers::default();
     let alt = mods
@@ -326,6 +330,34 @@ pub(super) fn flat_step_rows(steps: &[MkStep]) -> bool {
         .all(|step| step.id != 0 && ids.insert(step.id) && step.action.block_marker().is_none())
 }
 
+fn ordinary_row_index(steps: &[MkStep], folds: &step_folding::Folds, key: RowId) -> Option<usize> {
+    let index = steps.iter().position(|step| step.id == key.1 && !step.action.is_block_marker())?;
+    if flat_step_rows(steps) { return Some(index); }
+    let mut ids = BTreeSet::new();
+    if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id))
+        || !analyze_structure(steps).diagnostics.is_empty()
+    {
+        return None;
+    }
+    folds.project(key.0, steps, false).iter().any(|row| row.source_index == index).then_some(index)
+}
+
+fn ordinary_command_allowed(flat: bool, command: RowCommand) -> bool {
+    flat || matches!(command, RowCommand::Edit | RowCommand::ToggleEnabled | RowCommand::ToggleBreakpoint)
+}
+
+#[derive(Clone)]
+struct RowMenuEpoch {
+    revision: Arc<()>,
+    selection: Arc<()>,
+}
+
+impl RowMenuEpoch {
+    fn current(&self, revision: &Arc<()>, selection: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.revision, revision) && Arc::ptr_eq(&self.selection, selection)
+    }
+}
+
 pub(super) fn breakpoint_edit_locked(state: Option<RuntimeState>) -> bool {
     matches!(state, Some(RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping))
 }
@@ -479,8 +511,7 @@ fn mutate_rows(
 #[derive(Clone, Copy)]
 enum CellSelection {
     Disabled,
-    Flat,
-    ElseBody,
+    Ordinary,
 }
 
 #[derive(Clone, Copy)]
@@ -581,12 +612,15 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if !self.row_host_current(receipt, window, cx) {
+        if !self.row_host_current(receipt, window, cx)
+            || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active() || window.has_active_prompt()
+            || self.preserves_numeric_text(cx)
+        {
             return None;
         }
         let item = self.selected()?;
-        flat_step_rows(&item.steps).then_some(())?;
-        item.steps.iter().position(|step| step.id == receipt.key.1)
+        ordinary_row_index(&item.steps, &self.step_folds, receipt.key)
     }
 
     fn select_step_row(
@@ -605,40 +639,11 @@ impl Manager {
         let rows: Vec<_> = item.steps.iter().map(|step| step.id).collect();
         if select_row(&mut self.step_selection, &rows, index, input) {
             self.step_selection_epoch = Arc::new(());
+            self.step_reveal = None;
             cx.notify();
         }
         self.step_table_focus.focus(window, cx);
         true
-    }
-
-    fn select_else_body_row(&mut self, receipt: &RowReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.row_host_current(receipt, window, cx)
-            || self.field_host != window.window_handle().window_id()
-            || !window.is_window_active()
-            || window.has_active_prompt()
-            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-            || self.preserves_numeric_text(cx)
-        {
-            return;
-        }
-        let Some(item) = self.selected() else { return; };
-        let step_id = receipt.key.1;
-        let Some(index) = item.steps.iter().position(|step| {
-            step.id == step_id && !step.action.is_block_marker()
-        }) else {
-            return;
-        };
-        if multi_launcher::mkmacro::editor_mutation::else_insertion_target(&item.steps, &[step_id]).is_err()
-            || !self.step_folds.project(item.id, &item.steps, false)
-                .iter().any(|row| row.source_index == index)
-        {
-            return;
-        }
-        self.step_selection.replace([step_id]);
-        self.step_selection_epoch = Arc::new(());
-        self.step_reveal = None;
-        self.step_table_focus.focus(window, cx);
-        cx.notify();
     }
 
     fn breakpoints_runtime_locked(&self, cx: &App) -> bool {
@@ -729,9 +734,6 @@ Normal Run and macro hotkeys ignore breakpoints."
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if command == RowCommand::ToggleBreakpoint {
-            return self.toggle_row_breakpoint(receipt, window, cx);
-        }
         if !self.step_selection.ids.contains(&receipt.key.1) || self.preserves_numeric_text(cx) {
             return false;
         }
@@ -741,6 +743,12 @@ Normal Run and macro hotkeys ignore breakpoints."
         let Some(item) = self.selected() else {
             return false;
         };
+        if !ordinary_command_allowed(flat_step_rows(&item.steps), command) { return false; }
+        if command == RowCommand::ToggleBreakpoint {
+            let changed = self.toggle_row_breakpoint(receipt, window, cx);
+            if changed { self.step_table_focus.focus(window, cx); }
+            return changed;
+        }
         if !command_availability(command, &item.steps, index, &self.step_selection.ids) {
             return matches!(command, RowCommand::MoveUp | RowCommand::MoveDown);
         }
@@ -789,13 +797,18 @@ Normal Run and macro hotkeys ignore breakpoints."
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if event.is_held
-            || !self.live(mount, window)
+        if !self.live(mount, window)
             || !self.step_table_focus.is_focused(window)
             || super::super::context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
             return false;
         }
+        // Reordering focuses the table. Consume even repeats before clipboard
+        // or parent handlers can mutate the drag source. Escape stays separate.
+        if consume_drag_shortcut(&event.keystroke.key, event.keystroke.modifiers, cx.has_active_drag()) {
+            return true;
+        }
+        if event.is_held { return false; }
         let Some(command) = row_key(&event.keystroke.key, event.keystroke.modifiers) else {
             return false;
         };
@@ -940,6 +953,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         if !self.step_folds.toggle(macro_id, steps, &disclosure) {
             return;
         }
+        self.step_table_epoch = Arc::new(());
         if let Some(primary) = self.step_selection.primary {
             let visible = self.step_folds.visible_primary(macro_id, primary, steps);
             if visible != primary {
@@ -989,16 +1003,19 @@ pub(super) fn finish_step_clipboard_edit(
 
     #[inline(never)]
     fn step_row_context_menu(
+        &self,
         row: Stateful<Div>,
         receipt: RowReceipt,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.weak_entity();
+        let rendered_revision = self.draft.revision().clone();
         row.context_menu(move |mut menu, window, app| {
             let popup_focus = menu.focus_handle(app);
             let admitted = owner
                 .update(app, |view, cx| {
-                    if view.preserves_numeric_text(cx)
+                    if !Arc::ptr_eq(&rendered_revision, view.draft.revision())
+                        || view.preserves_numeric_text(cx)
                         || !view.select_step_row(&receipt, RowSelectionInput::Context, window, cx)
                     {
                         return None;
@@ -1007,18 +1024,27 @@ pub(super) fn finish_step_clipboard_edit(
                     view.step_selection_epoch = Arc::new(());
                     let steps = &view.selected()?.steps;
                     let selected = &view.step_selection.ids;
-                    let debug_subset = MkInvocationSubset::From(receipt.key.1);
-                    let debug_support = if view.dirty(cx) {
-                        multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
-                            &view.draft, receipt.key.0, &debug_subset,
-                        )
-                    } else {
-                        multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
-                            &view.draft, receipt.key.0, &debug_subset,
-                        )
-                    };
+                    let flat = flat_step_rows(steps);
+                    let debug_from = flat && view.baseline.is_some()
+                        && view.active_run(cx).is_none() && view.selected().is_some_and(|item| item.enabled)
+                        && {
+                            let debug_subset = MkInvocationSubset::From(receipt.key.1);
+                            if view.dirty(cx) {
+                                multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
+                                    &view.draft, receipt.key.0, &debug_subset,
+                                ).is_ok()
+                            } else {
+                                multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
+                                    &view.draft, receipt.key.0, &debug_subset,
+                                ).is_ok()
+                            }
+                        };
                     Some((
-                        view.step_selection_epoch.clone(),
+                        flat,
+                        RowMenuEpoch {
+                            revision: view.draft.revision().clone(),
+                            selection: view.step_selection_epoch.clone(),
+                        },
                         command_availability(RowCommand::Edit, steps, index, selected),
                         !view.breakpoints_runtime_locked(cx),
                         if steps[index].enabled {
@@ -1029,17 +1055,13 @@ pub(super) fn finish_step_clipboard_edit(
                         command_availability(RowCommand::ToggleEnabled, steps, index, selected),
                         command_availability(RowCommand::MoveUp, steps, index, selected),
                         command_availability(RowCommand::MoveDown, steps, index, selected),
-                        view.draft.revision().clone(),
                         view.step_clipboard.epoch.clone(),
-                        view.baseline.is_some()
-                            && view.active_run(cx).is_none()
-                            && view.selected().is_some_and(|item| item.enabled)
-                            && debug_support.is_ok(),
+                        debug_from,
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, revision, clipboard_epoch, debug_from)) = admitted else {
+            let Some((flat, epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, clipboard_epoch, debug_from)) = admitted else {
                 return menu;
             };
             for (label, command, enabled, separator_before) in [
@@ -1062,13 +1084,13 @@ pub(super) fn finish_step_clipboard_edit(
                 ("Paste", RowCommand::Clipboard(step_clipboard::Command::Paste), true, false),
                 ("Edit annotations", RowCommand::Edit, edit, false),
             ] {
+                if !ordinary_command_allowed(flat, command) { continue; }
                 if separator_before {
                     menu = menu.separator();
                 }
                 let epoch = epoch.clone();
                 let owner = owner.clone();
                 let receipt = receipt.clone();
-                let revision = revision.clone();
                 let clipboard_epoch = clipboard_epoch.clone();
                 let popup_focus = popup_focus.clone();
                 let debug_epoch = epoch.clone();
@@ -1079,17 +1101,16 @@ pub(super) fn finish_step_clipboard_edit(
                     move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             window.is_window_active()
-                                && Arc::ptr_eq(&epoch, &view.step_selection_epoch)
+                                && epoch.current(view.draft.revision(), &view.step_selection_epoch)
+                                && (view.step_table_focus.is_focused(window)
+                                    || popup_focus.contains_focused(window, cx))
                                 && (!matches!(command, RowCommand::Clipboard(_))
-                                    || (Arc::ptr_eq(&revision, view.draft.revision())
-                                        && Arc::ptr_eq(&clipboard_epoch, &view.step_clipboard.epoch)
-                                        && (view.step_table_focus.is_focused(window)
-                                            || popup_focus.contains_focused(window, cx))))
+                                    || Arc::ptr_eq(&clipboard_epoch, &view.step_clipboard.epoch))
                                 && view.run_row_command(&receipt, command, window, cx)
                         });
                     },
                 ));
-                if label == "Edit" {
+                if flat && label == "Edit" {
                     menu = menu.item(PopupMenuItem::new("Debug From Here")
                         .disabled(!debug_from)
                         .on_click(move |_, window, app| {
@@ -1107,7 +1128,7 @@ pub(super) fn finish_step_clipboard_edit(
                                 let current = window.is_window_active()
                                     && (view.step_table_focus.is_focused(window)
                                         || debug_popup_focus.contains_focused(window, cx))
-                                    && Arc::ptr_eq(&debug_epoch, &view.step_selection_epoch)
+                                    && debug_epoch.current(view.draft.revision(), &view.step_selection_epoch)
                                     && view.admitted_row(&debug_receipt, window, cx).is_some()
                                     && view.baseline.is_some()
                                     && view.active_run(cx).is_none()
@@ -1164,15 +1185,7 @@ pub(super) fn finish_step_clipboard_edit(
         let right = receipt.clone();
         match selection {
             CellSelection::Disabled => cell.into_any_element(),
-            CellSelection::ElseBody => cell.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                    if event.modifiers == Modifiers::default() {
-                        view.select_else_body_row(&left, window, cx);
-                    }
-                }),
-            ).into_any_element(),
-            CellSelection::Flat => cell.on_mouse_down(
+            CellSelection::Ordinary => cell.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     view.select_step_row(&left, RowSelectionInput::Click(event.modifiers), window, cx);
@@ -1236,6 +1249,7 @@ pub(super) fn finish_step_clipboard_edit(
                             return;
                         };
                         if view.step_folds.toggle(item.id, &item.steps, &disclosure) {
+                            view.step_table_epoch = Arc::new(());
                             cx.notify();
                         }
                     })),
@@ -1289,11 +1303,9 @@ pub(super) fn finish_step_clipboard_edit(
     ) -> AnyElement {
         let key = (owner, step.id);
         let receipt = self.step_row_receipt(key);
-        let commands = !locked && flat && !self.preserves_numeric_text(cx);
+        let commands = !locked && !step.action.is_block_marker() && !self.preserves_numeric_text(cx);
         let selection = if commands {
-            CellSelection::Flat
-        } else if !locked && !flat && projection.depth > 0 && !step.action.is_block_marker() {
-            CellSelection::ElseBody
+            CellSelection::Ordinary
         } else {
             CellSelection::Disabled
         };
@@ -1459,7 +1471,7 @@ pub(super) fn finish_step_clipboard_edit(
             );
         }
         if commands {
-            Self::step_row_context_menu(row, receipt, cx)
+            self.step_row_context_menu(row, receipt, cx)
         } else if !locked && matches!(
             step.action,
             MkAction::If(_) | MkAction::Else | MkAction::EndIf
@@ -2238,6 +2250,66 @@ mod tests {
     }
 
     #[test]
+    fn mkmacro_ordinary_rows_require_visible_valid_structure_and_preserve_else_target() {
+        use super::{RowSelectionInput, Selection, ordinary_row_index, select_row, step_folding::Folds};
+        use multi_launcher::mkmacro::{MkCondition, editor_mutation::else_insertion_target};
+        let mut steps = [row(81), row(3), row(52), row(4), row(19)];
+        steps[1].action = MkAction::If(MkCondition::All { conditions: vec![] });
+        steps[3].action = MkAction::EndIf;
+        let mut folds = Folds::default();
+        let ids = steps.each_ref().map(|step| step.id);
+        assert_eq!(ordinary_row_index(&steps, &folds, (1, 81)), Some(0));
+        assert_eq!(ordinary_row_index(&steps, &folds, (1, 3)), None);
+        let nested = ordinary_row_index(&steps, &folds, (1, 52)).unwrap();
+        let mut selected = Selection::default();
+        assert!(select_row(&mut selected, &ids, nested, RowSelectionInput::Context));
+        assert_eq!(selected.primary, Some(52));
+        assert!(else_insertion_target(&steps, &[selected.primary.unwrap()]).is_ok());
+        let disclosure = folds.project(1, &steps, false).remove(1).block.unwrap();
+        assert!(folds.toggle(1, &steps, &disclosure));
+        assert_eq!(ordinary_row_index(&steps, &folds, (1, 52)), None);
+        assert_eq!(ordinary_row_index(&steps, &folds, (1, 19)), Some(4));
+        assert_eq!(ordinary_row_index(&steps[..3], &folds, (1, 81)), None);
+        steps[4].id = 81;
+        assert_eq!(ordinary_row_index(&steps, &folds, (1, 81)), None);
+    }
+
+    #[test]
+    fn mkmacro_ordinary_structured_menu_limits_commands_and_rejects_stale_edits() {
+        use super::{Arc, RowCommand::*, RowMenuEpoch, ordinary_command_allowed, step_clipboard};
+        let epoch = RowMenuEpoch { revision: Arc::new(()), selection: Arc::new(()) };
+        assert!(epoch.current(&epoch.revision, &epoch.selection));
+        assert!(!epoch.current(&Arc::new(()), &epoch.selection));
+        assert!(!epoch.current(&epoch.revision, &Arc::new(())));
+        for command in [Edit, ToggleEnabled, ToggleBreakpoint] {
+            assert!(ordinary_command_allowed(false, command));
+        }
+        for command in [InsertAbove, InsertBelow, Duplicate, Delete, MoveUp, MoveDown,
+            Clipboard(step_clipboard::Command::Copy), Clipboard(step_clipboard::Command::Cut),
+            Clipboard(step_clipboard::Command::Paste)] {
+            assert!(!ordinary_command_allowed(false, command));
+            assert!(ordinary_command_allowed(true, command));
+        }
+    }
+
+    #[test]
+    fn mkmacro_ordinary_nested_toggle_preserves_exact_annotations_and_neighbors() {
+        use super::{toggle_breakpoint_by_id, toggle_selected_steps};
+        let mut steps = [row(41), row(7), row(9)];
+        steps[0].action = MkAction::RepeatStart { count: 2 };
+        steps[2].action = MkAction::RepeatEnd;
+        steps[1].metadata.label = "é label".into();
+        steps[1].metadata.comment = "line one\n  line two ".into();
+        steps[1].metadata.bookmarked = true;
+        let mut expected = steps.clone();
+        expected[1].enabled = !expected[1].enabled;
+        expected[1].breakpoint = !expected[1].breakpoint;
+        toggle_selected_steps(&mut steps, &[7].into(), 7).unwrap();
+        assert!(toggle_breakpoint_by_id(&mut steps, 7));
+        assert_eq!(steps, expected);
+    }
+
+    #[test]
     fn mkmacro_single_step_scope_rejects_structure_duplicate_ids_and_stale_receipts() {
         use super::{Arc, RowReceipt, flat_step_rows, utility_mount::MountOwner};
         assert!(flat_step_rows(&[row(1), row(2)]));
@@ -2260,6 +2332,22 @@ mod tests {
         assert!(!receipt.matches(Some(4), &Arc::new(()), &mount));
         let rehost = owner.attach();
         assert!(!receipt.matches(Some(4), &epoch, &rehost));
+    }
+
+    #[test]
+    fn mkmacro_step_table_consumes_shortcuts_during_drag_but_leaves_escape_to_cancel() {
+        use super::{Modifiers, consume_drag_shortcut};
+        let plain = Modifiers::default();
+        let control = Modifiers { control: true, ..plain };
+        for key in ["x", "c", "v", "d"] {
+            assert!(consume_drag_shortcut(key, control, true));
+            assert!(!consume_drag_shortcut(key, control, false));
+        }
+        for key in ["up", "down", "delete", "enter"] {
+            assert!(consume_drag_shortcut(key, plain, true));
+        }
+        assert!(!consume_drag_shortcut("escape", plain, true));
+        assert!(!consume_drag_shortcut("x", plain, true));
     }
 
     #[test]
