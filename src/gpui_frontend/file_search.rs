@@ -3141,13 +3141,20 @@ impl Render for FileSearchView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_result_shortcut(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_result_arrow(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
                 if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::default()
-                    && !event.is_held && !this.rehosting {
+                    && !event.is_held && !this.row_menu.is_open() && !window.has_active_prompt()
+                    && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                    && this.form_gesture_current(&this.mount_receipt, window, cx) {
                     let focused = this.visible_rows().map(|position| this.refinement.original_index(position))
                         .find(|&index| {
                             let focus = match this.kind {
@@ -3157,8 +3164,7 @@ impl Render for FileSearchView {
                             };
                             focus.is_some_and(|focus| focus.is_focused(window))
                         });
-                    if let Some(index) = focused {
-                        this.select_row(index, cx);
+                    if focused.is_some_and(|index| this.selected == Some(index)) {
                         if let Some(receipt) = this.selected_receipt(cx.entity_id()) {
                             window.prevent_default(); cx.stop_propagation();
                             this.open_default_result(receipt, window, cx); return;

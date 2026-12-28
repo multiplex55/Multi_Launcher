@@ -101,6 +101,29 @@ fn picker_delivery_current(
 }
 
 impl FileSearchView {
+    pub(super) fn directory_input_state(&self, window: &Window, cx: &App) -> (bool, bool) {
+        if self.form.scope != RootScope::Directory {
+            return (false, false);
+        }
+        let focused = self.form.roots.iter().any(|row| row.input.focus_handle(cx).is_focused(window));
+        let composing = self.form.roots.iter().any(|row| row.input.read(cx).has_active_composition());
+        (focused, composing)
+    }
+
+    pub(super) fn focus_directory_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.scope != RootScope::Directory {
+            return;
+        }
+        if self.form.roots.is_empty() {
+            self.push_directory_row(String::new(), window, cx);
+            self.queue_directory_check(cx);
+            cx.notify();
+        }
+        if let Some(row) = self.form.roots.first() {
+            row.input.focus_handle(cx).focus(window, cx);
+        }
+    }
+
     #[inline(never)]
     pub(super) fn render_match_options(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let options = self.form.match_options;

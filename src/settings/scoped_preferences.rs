@@ -172,6 +172,7 @@ pub enum ScopedSetting {
     ToastDuration,
     ShowInlineErrors,
     ShowErrorToasts,
+    DebugLogging,
     QueryAutocomplete,
     FuzzyWeight,
     UsageWeight,
@@ -402,6 +403,7 @@ impl ScopedSetting {
             Self::ToastDuration => ("toast_duration", None),
             Self::ShowInlineErrors => ("show_inline_errors", None),
             Self::ShowErrorToasts => ("show_error_toasts", None),
+            Self::DebugLogging => ("debug_logging", None),
             Self::QueryAutocomplete => ("query_autocomplete", None),
             Self::FuzzyWeight => ("fuzzy_weight", None),
             Self::UsageWeight => ("usage_weight", None),
@@ -488,6 +490,7 @@ impl ScopedSetting {
             Self::ToastDuration => Float(settings.toast_duration),
             Self::ShowInlineErrors => Bool(settings.show_inline_errors),
             Self::ShowErrorToasts => Bool(settings.show_error_toasts),
+            Self::DebugLogging => Bool(settings.debug_logging),
             Self::QueryAutocomplete => Bool(settings.query_autocomplete),
             Self::FuzzyWeight => Float(settings.fuzzy_weight),
             Self::UsageWeight => Float(settings.usage_weight),
@@ -611,6 +614,7 @@ impl ScopedSetting {
                 | Self::EnableToasts
                 | Self::ShowInlineErrors
                 | Self::ShowErrorToasts
+                | Self::DebugLogging
                 | Self::QueryAutocomplete
                 | Self::MatchExact
                 | Self::GridEnabled
@@ -1578,7 +1582,8 @@ impl Settings {
         let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
-            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive);
+            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive)
+            || seen.contains(&ScopedSetting::DebugLogging);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
         } else if let Some(field) = specialized_field {
@@ -1611,6 +1616,8 @@ impl Settings {
             ScopedSetting::CalculationPadRememberSource
         } else if let Some(field) = timer_field {
             field
+        } else if seen.contains(&ScopedSetting::DebugLogging) {
+            ScopedSetting::DebugLogging
         } else {
             ScopedSetting::RequireConfirmDestructive
         };
@@ -1650,7 +1657,8 @@ impl Settings {
             .map(|(values, fields)| positional_settings_object(values, fields));
         if (launcher_field.is_some() || dashboard_field.is_some() || paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
-            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive))
+            || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive)
+            || seen.contains(&ScopedSetting::DebugLogging))
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
             let root = if let Some(root) = &positional_root { root.clone() } else {
@@ -2960,6 +2968,70 @@ mod tests {
             Err(ScopedSettingsError::Conflict(Field::ToastDuration))
         );
         assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn debug_logging_sparse_roundtrip_preserves_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"preserve_command":false,"opaque":{"wide":123456789012345678901}}"#;
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(Field::DebugLogging.value(&Settings::read_current(&path).unwrap()), Value::Bool(false));
+
+        let enable = change(Field::DebugLogging, Value::Bool(false), Value::Bool(true));
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&enable)).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::DebugLogging, Value::Bool(true))]);
+        assert!(Settings::read_current(&path).unwrap().debug_logging);
+        let saved = std::fs::read(&path).unwrap();
+        let root: RawSettingsObject = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(root.len(), 3);
+        assert_eq!(root["preserve_command"].get(), "false");
+        assert_eq!(root["opaque"].get(), r#"{"wide":123456789012345678901}"#);
+        let repeated = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        let disable = change(Field::DebugLogging, Value::Bool(true), Value::Bool(false));
+        assert!(Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap().persisted);
+        assert!(!Settings::read_current(&path).unwrap().debug_logging);
+    }
+
+    #[test]
+    fn debug_logging_rejects_invalid_sources_and_conflicting_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let enable = change(Field::DebugLogging, Value::Bool(false), Value::Bool(true));
+        for original in [
+            r#"{"debug_logging":"false"}"#,
+            r#"{"debug_logging":false,"debug_logging":true}"#,
+            r#"{"debug_logging":false,"opaque":1,"opaque":2}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&enable)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let original = r#"{"debug_logging":false,"toast_duration":2.0}"#;
+        std::fs::write(&path, original).unwrap();
+        let conflict = change(Field::ToastDuration, Value::Float(1.0), Value::Float(3.0));
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[enable, conflict]),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let stale = change(Field::DebugLogging, Value::Bool(true), Value::Bool(true));
+        // An untouched draft must leave a concurrent edit alone.
+        let ack = Settings::save_scoped_preferences_checked(&path, &[stale]).unwrap();
+        assert!(!ack.persisted);
+        assert!(ack.values.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let invalid = change(Field::DebugLogging, Value::Bool(false), Value::Count(1));
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[invalid]),
+            Err(ScopedSettingsError::Invalid(Field::DebugLogging))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
     #[test]
     fn nested_and_top_level_patches_keep_opaque_siblings_and_ack_without_rewrite() {

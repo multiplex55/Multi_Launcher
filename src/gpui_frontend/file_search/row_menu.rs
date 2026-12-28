@@ -332,6 +332,42 @@ enum Choice {
 }
 
 impl FileSearchView {
+    pub(super) fn run_keyboard_row_shortcut(
+        &mut self,
+        shortcut: result_navigation::Shortcut,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use result_navigation::Shortcut;
+        let choice = match shortcut {
+            Shortcut::Editor => Choice::Editor,
+            Shortcut::Reveal => Choice::Explorer,
+            Shortcut::CopyPath => Choice::Copy(CopyField::FullPath),
+            Shortcut::CopyLine => Choice::Copy(CopyField::MatchingLine),
+            Shortcut::FocusSearch | Shortcut::FocusRoot => return false,
+        };
+        let Some(row) = self.selected_receipt(cx.entity_id()) else { return false; };
+        if matches!(shortcut, Shortcut::CopyLine) && row.content_key.is_none() { return false; }
+        self.retire_explorer();
+        self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
+        let receipt = RowMenuReceipt {
+            serial: self.row_menu.serial,
+            mount: self.mount_receipt.clone(),
+            projection: self.page_revision(),
+            row,
+            settings: Arc::new(self.settings.clone()),
+        };
+        if !self.row_menu_current(&receipt, cx.entity_id())
+            || !focus.is_focused(window)
+            || !self.form_gesture_current(&receipt.mount, window, cx)
+        {
+            return false;
+        }
+        self.run_row_menu_choice(choice, receipt, focus, window, cx);
+        true
+    }
+
     pub(super) fn row_menu_current(&self, receipt: &RowMenuReceipt, owner: EntityId) -> bool {
         receipt.is_current(
             self.row_menu.serial,

@@ -1451,7 +1451,6 @@ impl SearchSettings {
         let prefix = if placement { "launcher-placement" } else { "search-setting" };
         let weak = cx.weak_entity();
         let mount = self.mount.clone();
-        let palette = appearance::current(cx).palette;
         Checkbox::new(SharedString::from(format!("{prefix}-{field:?}")))
             .checked(checked)
             .when_some(self.checkbox_focus.get(&field), |checkbox, focus| checkbox.track_focus(focus))
@@ -1486,14 +1485,7 @@ impl SearchSettings {
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(checked).size(px(16.0)).rounded(px(3.0))
-                    .border_1().border_color(appearance::to_hsla(palette.control_border))
-                    .bg(appearance::to_hsla(palette.control_fill))
-                    .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
-                        .text_color(appearance::to_hsla(palette.primary_text)))
-                    .items_center().justify_center().child(if checked { "✓" } else { "" }))
-                .child(Label::new(label)))
+            .child(settings_editor::checkbox_content(label, checked, cx))
     }
 }
 

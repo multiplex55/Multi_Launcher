@@ -6,6 +6,46 @@ pub(super) enum Direction {
     Next,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shortcut {
+    FocusSearch,
+    FocusRoot,
+    Editor,
+    Reveal,
+    CopyPath,
+    CopyLine,
+}
+
+fn shortcut(key: &str, modifiers: Modifiers) -> Option<Shortcut> {
+    let control = Modifiers { control: true, ..Modifiers::default() };
+    let control_shift = Modifiers { control: true, shift: true, ..Modifiers::default() };
+    let alt = Modifiers { alt: true, ..Modifiers::default() };
+    match (key, modifiers) {
+        ("f", m) if m == control => Some(Shortcut::FocusSearch),
+        ("l", m) if m == control => Some(Shortcut::FocusRoot),
+        ("enter", m) if m == control => Some(Shortcut::Editor),
+        ("enter", m) if m == alt => Some(Shortcut::Reveal),
+        ("c", m) if m == control => Some(Shortcut::CopyPath),
+        ("c", m) if m == control_shift => Some(Shortcut::CopyLine),
+        _ => None,
+    }
+}
+
+fn shortcut_allowed(
+    shortcut: Shortcut,
+    text_focused: bool,
+    focused_row: Option<usize>,
+    selected_row: Option<usize>,
+) -> bool {
+    match shortcut {
+        Shortcut::FocusSearch | Shortcut::FocusRoot => true,
+        Shortcut::Editor | Shortcut::Reveal => {
+            !text_focused && focused_row.is_some() && focused_row == selected_row
+        }
+        Shortcut::CopyPath | Shortcut::CopyLine => !text_focused,
+    }
+}
+
 fn adjacent_position(direction: Direction, selected: Option<usize>, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
     let selected = selected.filter(|&position| position <= last);
@@ -28,6 +68,50 @@ fn vertical_reveal_delta(clip: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> P
 }
 
 impl FileSearchView {
+    fn focused_result_index(&self, window: &Window) -> Option<usize> {
+        self.visible_rows().map(|position| self.refinement.original_index(position))
+            .find(|&index| self.result_row_focus(index).is_some_and(|focus| focus.is_focused(window)))
+    }
+
+    pub(super) fn handle_result_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(shortcut) = shortcut(&event.keystroke.key, event.keystroke.modifiers) else { return false; };
+        if !self.focus.contains_focused(window, cx) || self.row_menu.is_open()
+            || window.has_active_prompt() || !self.form_gesture_current(&self.mount_receipt, window, cx)
+            || self.root.upgrade().is_none_or(|root| root.read(cx).root_menu_or_dialog_open(&window.context_stack()))
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
+        let (root_focused, root_composing) = self.directory_input_state(window, cx);
+        let (filter_focused, filter_composing) = self.request_filter_input_state(window, cx);
+        let text_focused = root_focused || filter_focused || self.term.focus_handle(cx).is_focused(window)
+            || self.filter.focus_handle(cx).is_focused(window);
+        if root_composing || filter_composing || self.term.read(cx).has_active_composition()
+            || self.filter.read(cx).has_active_composition()
+        {
+            return false;
+        }
+        let row = self.focused_result_index(window);
+        if !shortcut_allowed(shortcut, text_focused, row, self.selected) {
+            return false;
+        }
+        if event.is_held { return true; }
+        match shortcut {
+            Shortcut::FocusSearch => self.term.focus_handle(cx).focus(window, cx),
+            Shortcut::FocusRoot => self.focus_directory_field(window, cx),
+            Shortcut::Editor | Shortcut::Reveal | Shortcut::CopyPath | Shortcut::CopyLine => {
+                let Some(focus) = window.focused(cx) else { return false; };
+                return self.run_keyboard_row_shortcut(shortcut, focus, window, cx);
+            }
+        }
+        true
+    }
+
     pub(super) fn handle_result_arrow(
         &mut self,
         event: &KeyDownEvent,
@@ -146,8 +230,42 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, adjacent_position, vertical_reveal_delta};
+    use super::{Direction, Modifiers, Shortcut, adjacent_position, shortcut, shortcut_allowed, vertical_reveal_delta};
     use super::gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn file_search_result_shortcuts_respect_modifiers_and_text_focus() {
+        let control = Modifiers { control: true, ..Modifiers::default() };
+        let shifted = Modifiers { shift: true, ..control };
+        let alt = Modifiers { alt: true, ..Modifiers::default() };
+        assert_eq!(shortcut("f", control), Some(Shortcut::FocusSearch));
+        assert_eq!(shortcut("l", control), Some(Shortcut::FocusRoot));
+        assert_eq!(shortcut("enter", control), Some(Shortcut::Editor));
+        assert_eq!(shortcut("enter", alt), Some(Shortcut::Reveal));
+        assert_eq!(shortcut("c", control), Some(Shortcut::CopyPath));
+        assert_eq!(shortcut("c", shifted), Some(Shortcut::CopyLine));
+        assert_eq!(shortcut("c", Modifiers { alt: true, ..control }), None);
+        assert_eq!(shortcut("enter", Modifiers::default()), None);
+        for command in [Shortcut::CopyPath, Shortcut::CopyLine, Shortcut::Editor, Shortcut::Reveal] {
+            assert!(!shortcut_allowed(command, true, None, Some(1)));
+        }
+        assert!(shortcut_allowed(Shortcut::FocusSearch, true, None, None));
+        assert!(shortcut_allowed(Shortcut::FocusRoot, true, None, None));
+        assert!(!shortcut_allowed(Shortcut::Editor, false, None, None));
+        assert!(!shortcut_allowed(Shortcut::Reveal, false, None, None));
+        assert!(shortcut_allowed(Shortcut::Editor, false, Some(1), Some(1)));
+        assert!(shortcut_allowed(Shortcut::CopyPath, false, None, Some(1)));
+    }
+
+    #[test]
+    fn file_search_shortcuts_preserve_selection_when_another_row_has_focus() {
+        for command in [Shortcut::Editor, Shortcut::Reveal] {
+            assert!(!shortcut_allowed(command, false, Some(2), Some(1)));
+        }
+        for command in [Shortcut::CopyPath, Shortcut::CopyLine] {
+            assert!(shortcut_allowed(command, false, Some(2), Some(1)));
+        }
+    }
 
     #[test]
     fn file_search_arrow_outer_reveal_only_moves_clipped_rows() {

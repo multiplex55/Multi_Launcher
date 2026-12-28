@@ -737,6 +737,7 @@ impl Render for Section {
                     let owner = cx.weak_entity();
                     panel = panel.child(
                         Checkbox::new("vd-rule-enabled")
+                            .accessibility_label("Enabled")
                             .checked(rule.enabled)
                             .disabled(!enabled)
                             .track_focus(&self.enabled_focus)
@@ -758,7 +759,7 @@ impl Render for Section {
                                     cx.notify();
                                 });
                             })
-                            .child(Label::new("Enabled")),
+                            .child(settings_editor::checkbox_content("Enabled", rule.enabled, cx)),
                     );
                     for (i, label) in [
                         (1, "Application/process"),

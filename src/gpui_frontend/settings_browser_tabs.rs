@@ -373,6 +373,7 @@ impl Render for BrowserTabsSettings {
             .gap_2()
             .child(
                 Checkbox::new("browser-tabs-recalculate")
+                    .accessibility_label("Recalculate each query")
                     .checked(checked)
                     .disabled(!enabled)
                     .track_focus(&self.focus)
@@ -381,7 +382,7 @@ impl Render for BrowserTabsSettings {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
-                    .child(Label::new("Recalculate each query")),
+                    .child(settings_editor::checkbox_content("Recalculate each query", checked, cx)),
             )
             .child(Label::new(
                 "Refresh browser tab results for each query. Simulated clicks may activate browser tabs.",

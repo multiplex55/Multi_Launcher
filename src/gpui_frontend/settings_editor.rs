@@ -1,6 +1,18 @@
 //! Attached presentation for the retained, typed Settings editor.
 use super::*;
 
+pub(super) fn checkbox_content(label: &'static str, checked: bool, cx: &App) -> Div {
+    let palette = appearance::current(cx).palette;
+    div().flex().items_center().gap_2()
+        .child(CheckboxIndicator::new().checked(checked).size(px(16.0)).rounded(px(3.0))
+            .border_1().border_color(appearance::to_hsla(palette.control_border))
+            .bg(appearance::to_hsla(palette.control_fill))
+            .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                .text_color(appearance::to_hsla(palette.primary_text)))
+            .items_center().justify_center().child(if checked { "✓" } else { "" }))
+        .child(Label::new(label))
+}
+
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::Settings;
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -1574,7 +1586,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.network.map(IntoElement::into_any_element),
             Some(div().flex().flex_col().gap_2()
                 .when_some(self.dashboard, |panel, view| panel.child(view))
-                .child(dashboard_button).into_any_element()),
+                .child(div().flex().child(dashboard_button)).into_any_element()),
         ];
         use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
         let mut bodies_by_section: Vec<Option<AnyElement>> =
@@ -1601,14 +1613,15 @@ impl RenderOnce for SettingsEditorPanel {
             let measured = disclosure.section_bounds.clone();
             let revision = disclosure.revision;
             let presence = self.section_presence;
-            let heading = div().on_children_prepainted(move |bounds, window, _| {
+            let heading = div().flex().on_children_prepainted(move |bounds, window, _| {
                 if let Some(bounds) = bounds.into_iter().reduce(|a, b| a.union(&b)) {
                     measured.borrow_mut()[section.index()] = Some(SectionBounds {
                         window: window.window_handle().window_id(), revision, presence, bounds,
                     });
                 }
             }).child(
-                Button::new(("settings-section-heading", section.index())).small().ghost()
+                Button::new(("settings-section-heading", section.index())).ghost()
+                    .when(section.is_plugin(), |button| button.small())
                     .label(format!("{} {label}", if expanded { "▾" } else { "▸" }))
                     .accessibility_label(format!("{label}, {}", if expanded { "expanded" } else { "collapsed" }))
                     .track_focus(&focus)
@@ -1652,7 +1665,7 @@ impl RenderOnce for SettingsEditorPanel {
                         .map(|body| render_section(section, body)))
                     .collect();
                 let group = div().id("settings-plugin-sections").flex().flex_col()
-                    .child(Button::new("settings-plugins-heading").small().ghost()
+                    .child(div().flex().child(Button::new("settings-plugins-heading").ghost()
                         .label(format!("{} {}", if open { "▾" } else { "▸" }, top.title()))
                         .accessibility_label(format!("{}, {}", top.title(), if open { "expanded" } else { "collapsed" }))
                         .track_focus(&focus)
@@ -1666,10 +1679,10 @@ impl RenderOnce for SettingsEditorPanel {
                                 window.refresh();
                                 cx.notify();
                             });
-                        }))
+                        })))
                     .when(open, |panel| panel
                         .child(Label::new(top.description()).text_sm())
-                        .child(Button::new("settings-toggle-plugin-sections").small()
+                        .child(div().flex().child(Button::new("settings-toggle-plugin-sections").small()
                             .label(if expanded { "Collapse plugin sections" } else { "Expand plugin sections" })
                             .on_click(move |_, window, app| {
                                 let _ = toggle_root.update(app, |root, cx| {
@@ -1682,7 +1695,7 @@ impl RenderOnce for SettingsEditorPanel {
                                     window.refresh();
                                     cx.notify();
                                 });
-                            }))
+                            })))
                         .children(children));
                 sections.push((None, group.into_any_element()));
             } else if let Some(section) = MainSection::ORDER.into_iter().find(|s| s.top_level() == Some(top))
@@ -1820,7 +1833,7 @@ impl RenderOnce for SettingsEditorPanel {
                 .when_some(playback_save, |row, save| row.child(save))
                 .child(
                     Button::new("settings-restart-in-egui")
-                        .label("Restart in egui")
+                        .label("Restart in egui…")
                         .small()
                         .on_click(move |_, window, app| {
                             let _ = restart_root.update(app, |root, cx| {

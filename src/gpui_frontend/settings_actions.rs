@@ -3,6 +3,8 @@ use super::*;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
+use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::{plugins::note::NoteExternalOpen, settings::NoteViewMode};
 use multi_launcher::clipboard_modify::{
@@ -84,6 +86,7 @@ struct Values {
     paste_cancel_chord: Option<String>,
     toasts: bool,
     duration: f32,
+    debug_logging: bool,
     disable_timer_updates: bool,
     timer_refresh: f32,
     inline: bool,
@@ -136,6 +139,27 @@ fn note_external_open_choices() -> Vec<ExternalOpenChoice> {
 struct NoteExternalOpenControl {
     window: WindowId,
     select: Entity<SelectState<Vec<ExternalOpenChoice>>>,
+    _subscription: Subscription,
+}
+
+#[derive(Clone)]
+struct DebugLoggingChoice(bool);
+
+impl SelectItem for DebugLoggingChoice {
+    type Value = bool;
+    fn value(&self) -> &bool { &self.0 }
+    fn title(&self) -> SharedString { if self.0 { "Enabled" } else { "Disabled" }.into() }
+}
+
+struct DebugLoggingControl {
+    window: WindowId,
+    select: Entity<SelectState<Vec<DebugLoggingChoice>>>,
+    _subscription: Subscription,
+}
+
+struct DurationSlider {
+    window: WindowId,
+    state: Entity<SliderState>,
     _subscription: Subscription,
 }
 
@@ -220,6 +244,7 @@ impl Values {
             paste_cancel_chord: settings.paste_sequence.cancel_hotkey.clone(),
             toasts: settings.enable_toasts,
             duration: settings.toast_duration,
+            debug_logging: settings.debug_logging,
             disable_timer_updates: settings.disable_timer_updates,
             timer_refresh: settings.timer_refresh,
             inline: settings.show_inline_errors,
@@ -283,6 +308,7 @@ impl Values {
                 Value::Float(self.duration),
                 Value::Float(desired.duration),
             ),
+            (Field::DebugLogging, Value::Bool(self.debug_logging), Value::Bool(desired.debug_logging)),
             (
                 Field::ShowInlineErrors,
                 Value::Bool(self.inline),
@@ -531,6 +557,9 @@ pub(super) struct ActionsSettings {
     checkbox_focus: HashMap<Field, FocusHandle>,
     note_view_mode_control: Option<NoteViewModeControl>,
     note_external_open_control: Option<NoteExternalOpenControl>,
+    debug_logging_control: Option<DebugLoggingControl>,
+    duration_slider: Option<DurationSlider>,
+    duration_slider_focus: FocusHandle,
     outline_depth_control: Option<OutlineDepthControl>,
     note_number_controls: std::collections::HashMap<usize, NoteNumberControl>,
     note_rows: MeasuredRows,
@@ -627,6 +656,9 @@ impl ActionsSettings {
             checkbox_focus,
             note_view_mode_control: None,
             note_external_open_control: None,
+            debug_logging_control: None,
+            duration_slider: None,
+            duration_slider_focus: cx.focus_handle(),
             outline_depth_control: None,
             note_number_controls: Default::default(),
             note_rows: Default::default(),
@@ -658,6 +690,72 @@ impl ActionsSettings {
             .map(|(slot, input)| settings_host::InputControl {
                 slot, input: input.clone(), readonly: input.read(cx).presentation().is_readonly(),
             })
+    }
+
+    fn sync_duration_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|draft| draft.toasts) else {
+            self.duration_slider = None;
+            return;
+        };
+        let window_id = window.window_handle().window_id();
+        let value = self.duration.read(cx).value().as_str().trim().parse::<f32>().ok()
+            .filter(|value| (0.1..=5.0).contains(value));
+        if let Some(slider) = self.duration_slider.as_ref().filter(|slider| slider.window == window_id) {
+            if let Some(value) = value
+                && !matches!(slider.state.read(cx).value(), SliderValue::Single(old) if old == value)
+            {
+                slider.state.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            return;
+        }
+        // The slider is presentation only until the user moves it. Preserve any
+        // stored out-of-range value in the numeric editor until then.
+        let state = cx.new(|_| SliderState::new().min(0.1).max(5.0).step(0.01)
+            .default_value(value.unwrap_or(draft.duration.clamp(0.1, 5.0))));
+        let mount = self.mount.clone();
+        let subscription = cx.subscribe_in(&state, window, move |view, source, event: &SliderEvent, window, cx| {
+            let SliderEvent::Change(SliderValue::Single(value)) = event else { return; };
+            if !value.is_finite() || !view.control_current(&mount, window, cx) || window.has_active_prompt()
+                || !view.draft.as_ref().is_some_and(|draft| draft.toasts)
+                || !view.duration_slider.as_ref().is_some_and(|slider| slider.window == window.window_handle().window_id() && slider.state == *source)
+                || view.duration.read(cx).presentation().is_readonly()
+            { return; }
+            let text = ((*value * 100.0).round() / 100.0).clamp(0.1, 5.0).to_string();
+            view.duration.update(cx, |input, cx| input.set_value(text, window, cx));
+            view.status = None;
+            cx.notify();
+        });
+        self.duration_slider = Some(DurationSlider { window: window_id, state, _subscription: subscription });
+    }
+
+    fn debug_logging_select(&mut self, selected: bool, window: &mut Window, cx: &mut Context<Self>)
+        -> Entity<SelectState<Vec<DebugLoggingChoice>>>
+    {
+        let window_id = window.window_handle().window_id();
+        if let Some(control) = self.debug_logging_control.as_ref().filter(|control| control.window == window_id) {
+            let select = control.select.clone();
+            if select.read(cx).selected_value() != Some(&selected) {
+                select.update(cx, |state, cx| state.set_selected_value(&selected, window, cx));
+            }
+            return select;
+        }
+        let choices = vec![DebugLoggingChoice(false), DebugLoggingChoice(true)];
+        let index = Some(IndexPath::new(if selected { 1 } else { 0 }));
+        let select = cx.new(|cx| SelectState::new(choices, index, window, cx));
+        let mount = self.mount.clone();
+        let subscription = cx.subscribe_in(&select, window, move |view, source, event: &SelectEvent<Vec<DebugLoggingChoice>>, window, cx| {
+            let SelectEvent::Confirm(Some(selected)) = event else { return; };
+            if !view.control_current(&mount, window, cx) || window.has_active_prompt()
+                || !view.debug_logging_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id() && control.select == *source)
+            { return; }
+            if let Some(draft) = &mut view.draft {
+                draft.debug_logging = *selected;
+                view.status = None;
+                cx.notify();
+            }
+        });
+        self.debug_logging_control = Some(DebugLoggingControl { window: window_id, select: select.clone(), _subscription: subscription });
+        select
     }
 
     #[inline(never)]
@@ -894,6 +992,7 @@ impl ActionsSettings {
     ) {
         self.duration = duration;
         self.timer_rate = rate;
+        self.duration_slider = None;
         [self._duration_sub, self._timer_sub] = [&self.duration, &self.timer_rate].map(|input| {
             cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) { cx.notify(); }
@@ -917,7 +1016,8 @@ impl ActionsSettings {
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             NoteExternalOpen => draft.note_external_open.is_some(),
             ClipboardWidth | ClipboardHeight | ClipboardNavigationWidth | ClipboardSplitRatio => true,
-            Duration => draft.toasts,
+            Duration | DurationValue => draft.toasts,
+            DebugLogging => true,
             DisableTimerUpdates | TimerRefresh => true,
             _ => false,
         }
@@ -937,6 +1037,10 @@ impl ActionsSettings {
                 && control.input.focus_handle(cx).is_focused(window))
             || self.note_external_open_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
+            || self.debug_logging_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
+                && control.select.focus_handle(cx).contains_focused(window, cx))
+            || (self.duration_slider.as_ref().is_some_and(|slider| slider.window == window.window_handle().window_id())
+                && self.duration_slider_focus.is_focused(window))
             || self.duration.focus_handle(cx).is_focused(window)
             || self.timer_rate.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
@@ -1044,7 +1148,13 @@ impl ActionsSettings {
                 .map(|control| control.select.focus_handle(cx))),
             TimerRefresh => (10, Some(self.timer_rate.focus_handle(cx))),
             DisableTimerUpdates => (9, self.checkbox_focus.get(&Field::DisableTimerUpdates).cloned()),
-            Duration => (12, Some(self.duration.focus_handle(cx))),
+            Duration => (12, self.duration_slider.as_ref()
+                .filter(|slider| slider.window == window.window_handle().window_id())
+                .map(|_| self.duration_slider_focus.clone())),
+            DurationValue => (12, Some(self.duration.focus_handle(cx))),
+            DebugLogging => (13, self.debug_logging_control.as_ref()
+                .filter(|control| control.window == window.window_handle().window_id())
+                .map(|control| control.select.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
@@ -1842,7 +1952,11 @@ impl ActionsSettings {
                             }
                             view.pending_duration_sync = Some((receipt.clone(), desired.duration.to_string(),
                                 Some(desired.timer_refresh.to_string())));
-                            view.status = Some(recovery_error.unwrap_or_else(|| "Actions and Feedback settings saved.".into()));
+                            let mut status = recovery_error.unwrap_or_else(|| "Actions and Feedback settings saved.".into());
+                            if changes.iter().any(|change| change.field == Field::DebugLogging) {
+                                status.push_str(" Restart to apply debug logging.");
+                            }
+                            view.status = Some(status);
                         }
                         acknowledged = Some(ack.clone());
                     }
@@ -2240,6 +2354,9 @@ fn reveal_action_row(viewport: Bounds<Pixels>, mut row: Bounds<Pixels>, offset: 
 impl Render for ActionsSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_control(window, cx);
+        self.sync_duration_slider(window, cx);
+        let debug_logging = self.draft.as_ref().map(|draft| draft.debug_logging)
+            .map(|selected| self.debug_logging_select(selected, window, cx));
         self.action_rows = Default::default();
         let busy = self.busy();
         let scroll = self.scroll.clone();
@@ -2293,7 +2410,6 @@ impl Render for ActionsSettings {
                 ),
                 (Field::ShowInlineErrors, "Show inline errors", draft.inline),
                 (Field::ShowErrorToasts, "Show error toasts", draft.errors),
-                (Field::DisableTimerUpdates, "Disable timer auto refresh", draft.disable_timer_updates),
             ] {
                 let weak = cx.entity().downgrade();
                 let mount = self.mount.clone();
@@ -2355,16 +2471,46 @@ impl Render for ActionsSettings {
                 };
             }
             let clipboard_layout = draft.clipboard_layout.clone();
+            if draft.toasts {
+                if let Some(slider) = &self.duration_slider {
+                    let state = &slider.state;
+                    let progress = gpui::relative(state.read(cx).percentage().end);
+                    let palette = appearance::current(cx).palette;
+                    let fill = appearance::to_hsla(palette.control_fill);
+                    let outline = appearance::to_hsla(palette.primary_text);
+                    let slider = Slider::new(state).track_focus(&self.duration_slider_focus)
+                        .accessibility_label("Toast duration").disabled(busy)
+                        .w(px(150.0)).h(px(24.0)).flex().items_center()
+                        .child(SliderTrack::new(state).disabled(busy).w_full().h(px(24.0)).flex().items_center()
+                            .child(SliderIndicator::new(state).relative().w_full().h(px(8.0)).bg(fill).rounded(px(4.0))
+                                .child(SliderThumb::new(state).disabled(busy).absolute().left(progress).top(px(-7.0)).ml(px(-8.0))
+                                    .w(px(16.0)).h(px(22.0)).rounded(px(4.0)).border_1().border_color(outline).bg(fill))));
+                    let numeric = Self::measure_row(self.action_rows.clone(), self.duration.focus_handle(cx), div())
+                        .id("toast-duration-numeric-editor").w(px(72.0))
+                        .child(Input::new(&self.duration).small().readonly(busy).aria_label("Toast duration value"));
+                    panel = panel.child(Self::measure_row(self.action_rows.clone(), self.duration_slider_focus.clone(), div())
+                        .id("settings-toast-duration-row").flex().flex_wrap().items_center().gap_2().flex_shrink_0()
+                        .child(Label::new("Toast duration (s)")).child(slider).child(numeric));
+                }
+            }
+            panel = panel.child(Label::new("Diagnostics and refresh"));
+            if let Some(select) = &debug_logging {
+                panel = panel.child(Self::measure_row(self.action_rows.clone(), select.focus_handle(cx), div())
+                    .flex().items_center().gap_2().flex_shrink_0()
+                    .child(Label::new("Debug logging"))
+                    .child(Select::new(select).id("settings-debug-logging").accessibility_label("Debug logging")
+                        .w(px(120.0)).disabled(busy)));
+                panel = panel.child(Label::new("Debug logging changes take effect after restart.").text_sm());
+            }
+            let timer_focus = self.checkbox_focus[&Field::DisableTimerUpdates].clone();
+            panel = panel.child(Self::measure_row(self.action_rows.clone(), timer_focus, div())
+                .child(section_checkbox(self, Field::DisableTimerUpdates, "settings-disable-timer-updates",
+                    "Disable timer auto refresh", draft.disable_timer_updates, cx)));
             panel = panel.child(Self::measure_row(self.action_rows.clone(), self.timer_rate.focus_handle(cx), div())
                 .flex().items_center().gap_2().flex_shrink_0()
                 .child(Label::new("Timer refresh rate (s)"))
                 .child(div().w(px(110.0)).child(Input::new(&self.timer_rate)
                     .aria_label("Timer refresh rate (s)").disabled(draft.disable_timer_updates).readonly(busy))));
-            if draft.toasts {
-                panel = panel
-                    .child(Label::new("Toast duration (seconds)"))
-                    .child(Input::new(&self.duration).aria_label("Toast duration in seconds"));
-            }
             panel = panel.child(Label::new("Clipboard Modify layout"));
             for (index, label) in [
                 "Dialog width (320–2400)",
@@ -2624,6 +2770,7 @@ fn section_checkbox(
                         Field::NoteCalloutsEnabled => draft.note_callouts = value,
                         Field::NoteOutlineSidebarEnabled => draft.note_outline_enabled = value,
                         Field::NoteOutlineSidebarDefaultOpen if draft.note_outline_enabled => draft.note_outline_default_open = value,
+                        Field::DisableTimerUpdates => draft.disable_timer_updates = value,
                         _ => return,
                     }
                     view.status = None;
@@ -2930,6 +3077,47 @@ mod tests {
         for section in [SaveSection::Playback, SaveSection::Notes] {
             assert_eq!(actions_footer_status(section, Some("No changes to save.")), None);
         }
+    }
+
+    #[test]
+    fn debug_logging_is_an_actions_draft_and_requires_the_requested_acknowledgement() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut draft = baseline.clone();
+        draft.debug_logging = !baseline.debug_logging;
+        let changes = baseline.changes(&draft);
+        assert_eq!(changes, vec![Change {
+            field: Field::DebugLogging,
+            baseline: Value::Bool(baseline.debug_logging),
+            desired: Value::Bool(draft.debug_logging),
+        }]);
+        assert!(!super::is_note_field(changes[0].field));
+        assert!(!super::is_playback_field(changes[0].field));
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(Field::DebugLogging, Value::Bool(baseline.debug_logging))], persisted: true,
+        };
+        assert!(!ack_matches(&changes, &ack));
+        ack.values[0].1 = Value::Bool(draft.debug_logging);
+        assert!(ack_matches(&changes, &ack));
+        let restart = super::RestartDraft {
+            baseline: Some(baseline.clone()), draft: Some(draft),
+            duration_text: baseline.duration.to_string(), timer_text: baseline.timer_refresh.to_string(), busy: false,
+        };
+        assert!(restart.dirty());
+    }
+
+    #[test]
+    fn toast_duration_edit_is_separate_from_debug_logging() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut draft = baseline.clone();
+        draft.duration = 3.25;
+        let changes = baseline.changes(&draft);
+        assert_eq!(changes, vec![Change {
+            field: Field::ToastDuration,
+            baseline: Value::Float(baseline.duration),
+            desired: Value::Float(3.25),
+        }]);
+        assert_eq!(resolve_duration("3.25", baseline.duration, true), Ok(3.25));
+        assert!(resolve_duration("5.01", baseline.duration, true).is_err());
     }
 
     #[test]

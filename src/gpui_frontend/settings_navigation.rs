@@ -49,8 +49,10 @@ pub(super) enum Target {
     ClipboardSplitRatio,
     Toasts,
     Duration,
+    DurationValue,
     Inline,
     ErrorToasts,
+    DebugLogging,
     DisableTimerUpdates,
     TimerRefresh,
     JumpMode,
@@ -175,9 +177,11 @@ impl Target {
             "plugin.clipboard_modify.navigation_width" => Self::ClipboardNavigationWidth,
             "plugin.clipboard_modify.source_preview_split" => Self::ClipboardSplitRatio,
             ids::FEEDBACK_TOASTS => Self::Toasts,
-            ids::FEEDBACK_TOAST_DURATION | ids::FEEDBACK_TOAST_DURATION_VALUE => Self::Duration,
+            ids::FEEDBACK_TOAST_DURATION => Self::Duration,
+            ids::FEEDBACK_TOAST_DURATION_VALUE => Self::DurationValue,
             ids::FEEDBACK_INLINE_ERRORS => Self::Inline,
             ids::FEEDBACK_ERROR_TOASTS => Self::ErrorToasts,
+            ids::FEEDBACK_DEBUG_LOGGING => Self::DebugLogging,
             ids::FEEDBACK_DISABLE_TIMER_UPDATES => Self::DisableTimerUpdates,
             "feedback.timer_refresh" => Self::TimerRefresh,
             "launcher.experimental_jump_mode" => Self::JumpMode,
@@ -1791,6 +1795,21 @@ mod tests {
     }
 
     #[test]
+    fn feedback_duration_and_debug_catalog_route_to_distinct_actions_controls() {
+        let catalog = SettingsCatalog::default();
+        for (query, id, target) in [
+            ("Toast duration", ids::FEEDBACK_TOAST_DURATION, Target::Duration),
+            ("Toast duration value", ids::FEEDBACK_TOAST_DURATION_VALUE, Target::DurationValue),
+            ("Debug logging", ids::FEEDBACK_DEBUG_LOGGING, Target::DebugLogging),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id)
+                .expect("Feedback control is searchable");
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::ActionsFeedback));
+        }
+    }
+
+    #[test]
     fn calculation_pad_recovery_routes_to_actions_and_feedback() {
         let catalog = super::SettingsCatalog::default();
         for query in ["Remember last Calculation Pad source", "calculator recovery"] {
@@ -1873,8 +1892,11 @@ mod tests {
         );
         assert_eq!(
             Target::from_id("feedback.toast_duration/value"),
-            Some(Target::Duration)
+            Some(Target::DurationValue)
         );
+        assert_eq!(Target::from_id(ids::FEEDBACK_TOAST_DURATION), Some(Target::Duration));
+        assert_eq!(Target::from_id(ids::FEEDBACK_DEBUG_LOGGING), Some(Target::DebugLogging));
+        assert_eq!(Target::DebugLogging.main_section(), Some(MainSection::ActionsFeedback));
         assert_eq!(Target::from_id("search.grid_rows"), Some(Target::Rows));
         assert_eq!(Target::from_id("search.plugin_opt_out"), Some(Target::PluginOptOut));
         assert_eq!(Target::from_id("plugins.toggle_sections"), None);

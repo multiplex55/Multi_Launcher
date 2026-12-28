@@ -327,6 +327,7 @@ impl Render for CalculatorSettings {
             .gap_2()
             .child(
                 Checkbox::new("calculator-save-on-enter")
+                    .accessibility_label("Save on Enter")
                     .checked(checked)
                     .disabled(!enabled)
                     .track_focus(&self.focus)
@@ -335,7 +336,7 @@ impl Render for CalculatorSettings {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
-                    .child(Label::new("Save on Enter")),
+                    .child(settings_editor::checkbox_content("Save on Enter", checked, cx)),
             )
             .child(Label::new(
                 "Record an inline calculation in Calculator history when Enter runs it.",

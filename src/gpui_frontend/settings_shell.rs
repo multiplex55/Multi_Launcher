@@ -343,6 +343,7 @@ impl Render for ShellSettings {
             .gap_2()
             .child(
                 Checkbox::new("shell-open-in-wezterm")
+                    .accessibility_label("Open shell commands in WezTerm")
                     .checked(checked)
                     .disabled(!enabled)
                     .track_focus(&self.focus)
@@ -351,7 +352,7 @@ impl Render for ShellSettings {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
-                    .child(Label::new("Open shell commands in WezTerm")),
+                    .child(settings_editor::checkbox_content("Open shell commands in WezTerm", checked, cx)),
             )
             .child(
                 Button::new("shell-settings-save")

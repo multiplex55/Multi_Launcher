@@ -419,12 +419,14 @@ impl DashboardSettingsView {
 impl Render for DashboardSettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
-        let mut panel = div().id("settings-dashboard").flex().flex_col().gap_2();
+        let mut panel = div().id("settings-dashboard").flex().flex_col().items_start().gap_2();
         for (index, (_, label)) in FIELDS.iter().enumerate() {
             let owner = cx.weak_entity();
+            let checked = self.draft.is_some_and(|draft| draft[index]);
             panel = panel.child(
                 Checkbox::new(("dashboard-setting", index))
-                    .checked(self.draft.is_some_and(|draft| draft[index]))
+                    .checked(checked)
+                    .accessibility_label(*label)
                     .disabled(!enabled)
                     .track_focus(&self.focus[index])
                     .on_change(move |state, _, window, app| {
@@ -432,7 +434,7 @@ impl Render for DashboardSettingsView {
                             view.preview(index, state == CheckboxState::Checked, window, cx)
                         });
                     })
-                    .child(Label::new(*label)),
+                    .child(settings_editor::checkbox_content(label, checked, cx)),
             );
         }
         panel = panel.child(

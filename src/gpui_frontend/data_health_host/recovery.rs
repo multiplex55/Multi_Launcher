@@ -379,6 +379,7 @@ pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyEleme
             .entry(store)
             .or_insert_with(|| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)))
             .clone();
+        let path = row.store.path.display().to_string();
         let mut line = div()
             .id(("data-recovery-row", store as usize))
             .flex()
@@ -386,7 +387,15 @@ pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyEleme
             .items_center()
             .gap_2()
             .py_1()
-            .child(Label::new(row.label).id(("data-recovery-name", store as usize)));
+            .child(
+                div()
+                    .id(("data-recovery-path", store as usize))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(path.clone()))
+                            .into()
+                    })
+                    .child(Label::new(row.label).id(("data-recovery-name", store as usize))),
+            );
         for (focus, (id, label, intent, accessible)) in controls.into_iter().zip([
             (
                 "data-recovery-restore",

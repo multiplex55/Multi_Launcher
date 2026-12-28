@@ -295,6 +295,13 @@ fn reconcile(
 }
 
 impl FileSearchView {
+    pub(super) fn request_filter_input_state(&self, window: &Window, cx: &App) -> (bool, bool) {
+        let Some(inputs) = &self.request_filters.inputs else { return (false, false); };
+        let focused = inputs.fields().any(|(_, input)| input.focus_handle(cx).is_focused(window));
+        let composing = inputs.fields().any(|(_, input)| input.read(cx).has_active_composition());
+        (focused, composing)
+    }
+
     pub(super) fn initialize_request_filters(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         cx.spawn(async move |owner, cx| {
