@@ -42,3 +42,32 @@ The same locked launcher (SHA-256 `A95881D15B72FADEFFC9B84124ECD0EAC17E6785A101E
 ## Paired native local schema validation
 
 Both frontends used artifact `39110FAC5049B807C79892373E7CB58AE3E7484890670B53162BAD3F7C1B55B6` at 1122 × 792. The owned picker and explicit Validate accepted a synthetic relative include and reported the same missing include error. Cancel retained the current schema. Clear disabled Validate and preserved the GPUI source draft. Stock and GPUI differ in failure color and vertical density. [Stock valid](egui/p111-schema-egui-valid.jpg) · [GPUI valid](gpui/p111-schema-gpui-valid.jpg) · [Stock diagnostic](egui/p111-schema-egui-missing.jpg) · [GPUI diagnostic](gpui/p111-schema-gpui-missing.jpg)
+
+## Local import replay
+
+Paired captures show a local schema import, instance rejection after an import edit, malformed import diagnostics, restored validity and equivalent outcomes after Dock. The initial GPUI UI Automation tree omitted some visible text. [Replay](../../../VALIDATION_LOG.md#g14-p111-xml-local-import-replay)
+
+| Step | Stock egui | GPUI |
+| --- | --- | --- |
+| source | [egui](egui/import-source.jpg) | [GPUI](gpui/import-source.jpg) |
+| load | [egui](egui/import-load.jpg) | [GPUI](gpui/import-load.jpg) |
+| valid | [egui](egui/import-valid.jpg) | [GPUI](gpui/import-valid.jpg) |
+| invalid | [egui](egui/import-invalid.jpg) | [GPUI](gpui/import-invalid.jpg) |
+| broken | [egui](egui/import-broken.jpg) | [GPUI](gpui/import-broken.jpg) |
+| restored | [egui](egui/import-restored.jpg) | [GPUI](gpui/import-restored.jpg) |
+| dock | [egui](egui/import-dock.jpg) | [GPUI](gpui/import-dock.jpg) |
+| dockerror | [egui](egui/import-dockerror.jpg) | [GPUI](gpui/import-dockerror.jpg) |
+| dockvalid | [egui](egui/import-dockvalid.jpg) | [GPUI](gpui/import-dockvalid.jpg) |
+
+## Parse and schema accessibility
+
+The first GPUI correction exposed schema status while the Parse view still needed work. The final correction preserves parse diagnostics across Dock and restores valid feedback after repair. [First correction](gpui/parse-before.jpg) · [Replay](../../../VALIDATION_LOG.md#g14-p111-xml-local-import-replay)
+
+| Step | Stock egui | GPUI |
+| --- | --- | --- |
+| empty | [egui](egui/parse-empty.jpg) | [GPUI](gpui/parse-empty.jpg) |
+| error | [egui](egui/parse-error.jpg) | [GPUI](gpui/parse-error.jpg) |
+| dock | [egui](egui/parse-dock.jpg) | [GPUI](gpui/parse-dock.jpg) |
+| repaired | [egui](egui/parse-repaired.jpg) | [GPUI](gpui/parse-repaired.jpg) |
+
+Additional GPUI captures show [Source Jump](gpui/parse-jump.jpg), [malformed import](gpui/parse-broken.jpg), [attached schema error](gpui/parse-dockerror.jpg) and [restored validity](gpui/parse-dockvalid.jpg).

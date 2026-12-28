@@ -44,12 +44,23 @@ fn status_style(tone: SchemaStatusTone, primary: Hsla, error: Hsla) -> (Role, Hs
     }
 }
 
+fn path_text(path: Option<&std::path::Path>) -> SharedString {
+    match path {
+        Some(path) => format!("Selected XSD: {}", multi_launcher::xml_schema_view::bounded_path(path)).into(),
+        None => "No local XSD selected.".into(),
+    }
+}
+
 pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) -> AnyElement {
     let theme = appearance::current(cx);
     let palette = theme.palette;
     let metrics = theme.metrics;
-    let wrapped_text = |color: Hsla| {
+    let wrapped_text = |id: &'static str, role: Role, color: Hsla, text: SharedString| {
         div()
+            .id(id)
+            .role(role)
+            .aria_label(text.clone())
+            .when(role == Role::Label, |row| row.aria_value(text.clone()))
             .w_full()
             .min_w(px(0.))
             .flex_shrink_0()
@@ -57,6 +68,7 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height))
             .text_color(color)
+            .child(text)
     };
     let primary = appearance::to_hsla(palette.primary_text);
     let error = appearance::to_hsla(palette.error);
@@ -150,32 +162,21 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
                 .map(|path| path.as_path())
         })
         .or_else(|| view.schema_path_draft());
-    let (path_label, color) = match path {
-        Some(path) => (
-            format!("Selected XSD: {}", multi_launcher::xml_schema_view::bounded_path(path)),
-            primary,
-        ),
-        None => ("No local XSD selected.".to_owned(), weak),
-    };
+    let color = if path.is_some() { primary } else { weak };
     panel = panel
-        .child(wrapped_text(color).id("xml-schema-path").child(path_label))
-        .child(wrapped_text(weak).id("xml-schema-policy").child(
-            "Resolution stays under the selected XSD folder and accepts relative xs:include and xs:import paths. Imports need an explicit schemaLocation; imports inside included files are unsupported. xsi:schemaLocation is ignored, and network or absolute references are never fetched.",
+        .child(wrapped_text("xml-schema-path", Role::Label, color, path_text(path)))
+        .child(wrapped_text("xml-schema-policy", Role::Label, weak,
+            "Resolution stays under the selected XSD folder and accepts relative xs:include and xs:import paths. Imports need an explicit schemaLocation; imports inside included files are unsupported. xsi:schemaLocation is ignored, and network or absolute references are never fetched.".into(),
         ));
     if let Some((message, tone)) = snapshot
         .as_ref()
         .and_then(|snapshot| multi_launcher::xml_schema_view::status_message(snapshot))
     {
         let (role, color) = status_style(tone, primary, error);
-        panel = panel.child(
-            wrapped_text(color)
-                .id("xml-schema-status")
-                .role(role)
-                .child(message),
-        );
+        panel = panel.child(wrapped_text("xml-schema-status", role, color, message.into()));
     }
     if view.schema_picker_pending() {
-        panel = panel.child(wrapped_text(weak).child("Choosing file…"));
+        panel = panel.child(wrapped_text("xml-schema-picker-pending", Role::Status, weak, "Choosing file…".into()));
     }
     panel.into_any_element()
 }
@@ -187,6 +188,16 @@ mod tests {
         file_effect_pending, loaded_source_may_focus, pane_close_blocked, picker_launch_current,
         picker_receipt_current,
     };
+    #[test]
+    fn xml_schema_path_uses_the_same_bounded_text_for_display_and_accessibility() {
+        assert_eq!(super::path_text(None).as_str(), "No local XSD selected.");
+        let path = std::path::PathBuf::from(format!("{}private-tail.xsd", "é".repeat(600)));
+        let text = super::path_text(Some(&path));
+        let expected = format!("Selected XSD: {}", multi_launcher::xml_schema_view::bounded_path(&path));
+        assert_eq!(text.as_str(), expected);
+        assert!(!text.contains("private-tail"));
+    }
+
     #[test]
     fn xml_schema_feedback_pairs_stock_tones_with_accessible_roles() {
         use super::{Role, SchemaStatusTone, status_style};

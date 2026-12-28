@@ -51,3 +51,7 @@ Paired Windows now covers a local relative include, a missing include, the owned
 ## Compact schema validation
 
 Paired Windows replay verified the wrapped local schema path, explicit Validate, retirement of Valid after content edit, and both error lines visible at 642 × 480. Clear disabled Validate and retained the source. Protected clipboard, broader import cases and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-compact-schema-validation)
+
+## Local import and parse accessibility
+
+Paired Windows verified a local import, validation failures after editing the imported file, malformed-import diagnostics and recovered validity through Dock. Both source layouts filled the default pane and retained an unclosed-root error across hosts. The corrected GPUI exposes named parse and schema status and full alerts in UI Automation. Source Jump left the text unchanged, with focus readback inconclusive. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-local-import-replay)

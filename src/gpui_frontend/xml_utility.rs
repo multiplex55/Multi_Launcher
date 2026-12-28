@@ -2661,27 +2661,14 @@ impl XmlWorkspace {
                 .disabled(self.rehosting)
                 .aria_label("XML Source")
                 .tab_index(0);
-            return if self.popout {
-                let editor = self
-                    .host
-                    .jump
-                    .wrap_source_editor(editor.h_full(), jump_draft, cx);
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(editor)
-                    .into_any_element()
-            } else {
-                let editor = self.host.jump.wrap(
-                    editor.h_full(),
-                    super::xml_jump::Role::Source,
-                    jump_draft,
-                    cx,
-                );
-                div().flex_1().min_h(px(100.)).child(editor).into_any_element()
-            };
+            let editor = self.host.jump.wrap_source_editor(editor.h_full(), jump_draft, cx);
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(if self.popout { 0. } else { 100. }))
+                .child(editor)
+                .into_any_element();
         }
         let output_text = match snapshot.map(|snapshot| &snapshot.output) {
             Some(XmlOutputStatus::Pending(XmlFormatMode::Pretty)) => {
@@ -2751,6 +2738,19 @@ impl XmlWorkspace {
     }
 }
 
+fn parse_feedback(parse: &XmlParseStatus, primary: Hsla, error: Hsla) -> (SharedString, Role, Hsla) {
+    match parse {
+        XmlParseStatus::Empty => ("No XML source is loaded.".into(), Role::Status, primary.opacity(0.65)),
+        XmlParseStatus::Pending => ("Parsing the current XML source…".into(), Role::Status, primary.opacity(0.65)),
+        XmlParseStatus::Ready => ("XML is well formed.".into(), Role::Status, primary),
+        XmlParseStatus::Failed(reason) => (
+            format!("XML parse error: {}", multi_launcher::xml_source::xml_error_message(reason)).into(),
+            Role::Alert,
+            error,
+        ),
+    }
+}
+
 impl Render for XmlWorkspace {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2780,27 +2780,21 @@ impl Render for XmlWorkspace {
                     && !(self.review_presentation.owns_review(*id) && window.has_active_dialog(cx))
             })
             .map(|(id, _)| self.render_save_review(*id, cx));
-        let status = match &self.engine {
-            Engine::Starting { .. } => "Starting XML session…".to_owned(),
-            Engine::Closing(_) => "Stopping XML session…".to_owned(),
-            Engine::Idle => "XML session unavailable".to_owned(),
+        let palette = appearance::current(cx).palette;
+        let primary = appearance::to_hsla(palette.primary_text);
+        let (status, role, color) = match &self.engine {
+            Engine::Starting { .. } => ("Starting XML session…".into(), Role::Status, primary),
+            Engine::Closing(_) => ("Stopping XML session…".into(), Role::Status, primary),
+            Engine::Idle => ("XML session unavailable".into(), Role::Status, primary),
             Engine::Active(session)
                 if !current_source_revision(
                     self.accepted_revision,
                     session.snapshot().revision,
                 ) =>
             {
-                "XML source could not be submitted".into()
+                ("XML source could not be submitted".into(), Role::Status, primary)
             }
-            Engine::Active(session) => match &session.snapshot().parse {
-                XmlParseStatus::Empty => "Enter XML source".into(),
-                XmlParseStatus::Pending => "Parsing XML…".into(),
-                XmlParseStatus::Ready => "XML parsed".into(),
-                XmlParseStatus::Failed(error) => format!(
-                    "XML parse error: {}",
-                    multi_launcher::xml_source::xml_error_message(error)
-                ),
-            },
+            Engine::Active(session) => parse_feedback(&session.snapshot().parse, primary, appearance::to_hsla(palette.error)),
         };
         div()
             .id("xml-workspace")
@@ -2858,7 +2852,7 @@ impl Render for XmlWorkspace {
             .child(host_controls)
             .child(actions)
             .child(
-                div().id("xml-status").role(Role::Status)
+                div().id("xml-status").role(role).aria_label(status.clone()).text_color(color)
                     .when(self.schema_tab, |row| row.flex_shrink_0().min_w(px(0.)).whitespace_normal())
                     .child(status),
             )
@@ -3105,6 +3099,26 @@ mod tests {
     };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
+
+    #[test]
+    fn xml_parse_feedback_matches_stock_messages_and_accessible_tones() {
+        use super::{Role, XmlParseStatus, parse_feedback};
+        use gpui_kit::gpui;
+        use multi_launcher::xml_toolkit_engine::{XmlDiagnostic, XmlEngineError};
+        let primary = gpui::white();
+        let error = gpui::red();
+        let failed = XmlParseStatus::Failed(XmlEngineError::Parse(XmlDiagnostic {
+            line: Some(4), column: Some(2), message: "Unclosed element".into(),
+        }));
+        for (state, message, role, color) in [
+            (XmlParseStatus::Empty, "No XML source is loaded.", Role::Status, primary.opacity(0.65)),
+            (XmlParseStatus::Pending, "Parsing the current XML source…", Role::Status, primary.opacity(0.65)),
+            (XmlParseStatus::Ready, "XML is well formed.", Role::Status, primary),
+            (failed, "XML parse error: line 4, column 2: Unclosed element", Role::Alert, error),
+        ] {
+            assert_eq!(parse_feedback(&state, primary, error), (message.into(), role, color));
+        }
+    }
 
     #[test]
     fn gesture_xml_requires_exact_first_stock_row_and_routed_membership() {

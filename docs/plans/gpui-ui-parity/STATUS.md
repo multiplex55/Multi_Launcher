@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `dac7d8452`. G19/P1.08 normal flat Delay subsets passed 59/59 UI tests. Paired Windows verified all four Run routes, active-state gating, corrected debug pause feedback and unchanged saved bytes. All 5 runtime tests passed. Next P1.11 paired positive and negative local XML imports. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-normal-subset-run-stock-baseline)
+Branch `feat/gpui-ui-parity` after `051deeecd`. G14/P1.11 XML local import and accessibility passed 20/20 final focused tests. Paired Windows verified positive, instance failure and malformed import, default Source layout and Dock retention. Corrected GPUI exposes parse and schema feedback in UI Automation, with Source focus readback inconclusive. Next P1.10 JSON Jump passive pin. [Evidence](VALIDATION_LOG.md#g14-p111-xml-local-import-replay)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
