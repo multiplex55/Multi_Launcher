@@ -105,3 +105,20 @@ Paired Windows captures show checked membership, stock stale results, GPUI busy 
 
 - [Exact detached Todo target](gpui/todo-revealed.jpg) and [Space activation](gpui/todo-space.jpg), 542 × 472
 - [Docked Todo target](gpui/todo-docked.jpg), 1518 × 969
+
+## MultiManager Enabled baseline
+
+Stock Windows captures show typed navigation, focus, disabled membership, detached reenable and cold Search readback. They measure 1518 × 969, except the detached captures at 542 × 472. [Replay](../../../VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
+
+- [Typed route](egui/mm-typed.jpg), [focus](egui/mm-focus.jpg), [off](egui/mm-off.jpg), [disabled Search](egui/mm-disabled.jpg)
+- [Detached](egui/mm-detached.jpg), [enabled](egui/mm-enabled.jpg), [cold](egui/mm-cold.jpg)
+
+### First GPUI MultiManager Enabled replay
+
+- [Typed route](gpui/mm-typed.jpg), [focus](gpui/mm-focus.jpg), [off](gpui/mm-off.jpg), [disabled Search](gpui/mm-disabled.jpg), [live readback](gpui/mm-live.jpg), 1518 × 969
+- [Detached](gpui/mm-detached.jpg), [enabled](gpui/mm-enabled.jpg), [Filter before correction](gpui/mm-filter-before.jpg), 542 × 472
+
+### Corrected remembered MultiManager target
+
+- [Remembered native target](gpui/mm-remembered.jpg), [disabled](gpui/mm-remembered-off.jpg), [enabled](gpui/mm-remembered-on.jpg), 542 × 472
+- [Attached target](gpui/mm-attached.jpg), 1518 × 969

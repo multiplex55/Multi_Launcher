@@ -19,6 +19,7 @@ pub(super) enum FocusTarget {
     Resize,
     Filter,
     Exact,
+    InitialExact,
 }
 
 pub(super) struct Transition {
@@ -249,6 +250,17 @@ impl PluginEditorView {
             return false;
         }
         let focus = self.capture_transfer_focus(window, cx);
+        // The opening receipt is retired as soon as request_rehost returns.
+        // Only this automatic transition may carry an as-yet undelivered target.
+        let focus = if popout && matches!(focus, FocusTarget::Filter)
+            && self.exact_reveal.as_ref().is_some_and(|reveal| can_transfer_initial_reveal(
+                reveal.source, (self.session, self.request), reveal.delivered,
+                root.plugin_editor_initial_entry_pending(self.floating_mount()),
+                reveal.filter_before_reveal.as_str(), self.filter.read(cx).value().as_str(),
+            ))
+        {
+            FocusTarget::InitialExact
+        } else { focus };
         let mount = self.mount.clone();
         self.transition_generation = self.transition_generation.wrapping_add(1).max(1);
         self.transition = Some(Transition {
@@ -309,10 +321,11 @@ impl PluginEditorView {
             .take()
             .or_else(|| self.transition.as_ref().map(|active| active.focus));
         match focus {
-            Some(FocusTarget::Exact) => {
+            Some(FocusTarget::Exact | FocusTarget::InitialExact) => {
                 self.focus_host(window, cx);
                 if let Some(reveal) = &mut self.exact_reveal
-                    && reveal.delivered && reveal.source == (self.session, self.request)
+                    && reveal.delivered == matches!(focus, Some(FocusTarget::Exact))
+                    && reveal.source == (self.session, self.request)
                     && reveal.filter_before_reveal == self.filter.read(cx).value()
                 {
                     // A new handle invalidates source callbacks. The destination's
@@ -588,7 +601,7 @@ impl PluginEditorView {
             cx,
         );
         self.scroll = destination.scroll;
-        if !matches!(focus, FocusTarget::Exact) {
+        if !matches!(focus, FocusTarget::Exact | FocusTarget::InitialExact) {
             self.exact_reveal = None;
         }
         self.transfer_focus = Some(focus);

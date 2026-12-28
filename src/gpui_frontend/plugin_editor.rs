@@ -114,16 +114,36 @@ pub(super) fn exact_target_installed(root: &RootWindow, target: &BuiltinPluginEd
     if !root.plugin_membership_startup_safe || root.plugin_membership_uncertain {
         return false;
     }
-    let mut providers = root.search_catalog.providers.plugins()
-        .filter(|provider| provider.name() == target.name && provider.capabilities().contains(&"search"));
-    let Some(provider) = providers.next() else { return false; };
-    if providers.next().is_some() {
-        return false;
+    editor_target_installed(root.search_catalog.providers.plugins(), &target.name, target.kind)
+}
+
+// Resolve identity before applying the visible filter, so a duplicate can never
+// be made editable by filtering out its sibling's description.
+fn editor_providers<'a>(
+    providers: impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin>,
+) -> impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin> {
+    let mut unique = std::collections::BTreeMap::new();
+    for provider in providers {
+        unique.entry(provider.name()).and_modify(|entry| *entry = None).or_insert(Some(provider));
     }
-    match target.kind {
-        PluginEditorControlKind::Enabled => editable_membership(&target.name).is_some(),
-        PluginEditorControlKind::Capability(leaf) => provider_exposes_capability(provider, leaf),
-    }
+    let mut rows = unique.into_values().flatten().filter(|provider| {
+        multi_launcher::plugin::builtin_plugin_ids().contains(&provider.name())
+            && (editable_membership(provider.name()).is_some()
+                || provider_exposes_capability(*provider, PluginCapabilityLeaf::Search))
+    }).collect::<Vec<_>>();
+    rows.sort_by_cached_key(|provider| provider.name().to_lowercase());
+    rows.into_iter()
+}
+
+fn editor_target_installed<'a>(
+    providers: impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin>,
+    name: &str, kind: PluginEditorControlKind,
+) -> bool {
+    editor_providers(providers.filter(|provider| provider.name() == name))
+        .any(|provider| match kind {
+            PluginEditorControlKind::Enabled => editable_membership(provider.name()).is_some(),
+            PluginEditorControlKind::Capability(leaf) => provider_exposes_capability(provider, leaf),
+        })
 }
 
 fn provider_exposes_capability(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> bool {
@@ -133,8 +153,11 @@ fn provider_exposes_capability(provider: &dyn multi_launcher::plugin::Plugin, le
 
 pub(super) fn exact_target_available(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
     exact_target_installed(root, target)
-        && (target.kind == PluginEditorControlKind::Enabled
-            || root.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(&target.name)))
+        && membership_allows_target(target, root.enabled_plugins.as_ref())
+}
+
+fn membership_allows_target(target: &BuiltinPluginEditorControl, enabled: Option<&HashSet<String>>) -> bool {
+    target.kind == PluginEditorControlKind::Enabled || enabled.is_none_or(|set| set.contains(&target.name))
 }
 
 struct ExactReveal {
@@ -151,6 +174,13 @@ fn can_transfer_reveal(
     original_filter: &str, filter: &str,
 ) -> bool {
     delivered && focused && source == current && original_filter == filter
+}
+
+fn can_transfer_initial_reveal(
+    source: (u64, u64), current: (u64, u64), delivered: bool, initial_entry: bool,
+    original_filter: &str, filter: &str,
+) -> bool {
+    initial_entry && !delivered && source == current && original_filter == filter
 }
 
 pub(super) fn effective_membership(
@@ -762,6 +792,7 @@ impl PluginEditorView {
                 || root.plugin_membership_pending.is_some()
                 || root.external_launch.is_pending()
                 || root.enabled_plugins != baseline.enabled
+                || !editor_target_installed(root.search_catalog.providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled)
             {
                 return Err("Plugin membership changed or another action is pending.".to_owned());
             }
@@ -1469,18 +1500,15 @@ impl Render for PluginEditorView {
         let filter = query.trim();
         let session = self.session;
         let rendered_request = self.request;
-        let mut rows = self
+        let rows = self
             .root
             .upgrade()
             .map(|root| {
                 let root = root.read(cx);
-                root.search_catalog
-                    .providers
-                    .plugins()
+                editor_providers(root.search_catalog.providers.plugins())
                     .filter(|provider| {
-                        provider.capabilities().contains(&"search")
-                            && (provider.name().to_lowercase().contains(filter)
-                                || provider.description().to_lowercase().contains(filter))
+                        provider.name().to_lowercase().contains(filter)
+                            || provider.description().to_lowercase().contains(filter)
                     })
                     .map(|provider| {
                         let name = provider.name();
@@ -1499,7 +1527,6 @@ impl Render for PluginEditorView {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        rows.sort_by(|left, right| left.0.cmp(&right.0));
         if let Some(request) = self.exact_reveal.as_ref()
             && !request.delivered && window.is_window_active()
             && (!query.is_empty() || (!self.pending && (request.needs_snapshot || self.membership.is_some())))
@@ -1638,9 +1665,9 @@ impl Render for PluginEditorView {
                         .when_some(membership_control, |row, control| row.child(control))
                         .when(plugin.is_none(), |row| row.child(Label::new(name.clone()).text_size(px(14.0))))
                         .child(Label::new(description).text_size(px(14.0)).min_w_0().max_w_full().whitespace_normal()))
-                    .child(div().ml(px(9.0)).pl(px(8.0)).border_l_1()
+                    .when(!controls.is_empty(), |row| row.child(div().ml(px(9.0)).pl(px(8.0)).border_l_1()
                         .border_color(appearance::to_hsla(palette.control_border))
-                        .min_h(px(32.0)).flex().flex_col().children(controls))
+                        .min_h(px(32.0)).flex().flex_col().children(controls)))
                     .when(name == "web_search", |row| row.child(
                         Label::new("Explicit g searches remain available when Enabled is off; Search controls them separately.")
                             .w_full()
@@ -1959,6 +1986,53 @@ mod tests {
     use multi_launcher::settings::StatelessPlugin;
     use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
+    #[test]
+    fn plugin_editor_multi_manager_membership_is_independent_of_search() {
+        use super::{editor_providers, editor_target_installed, PluginEditorControlKind::*, PluginMembershipTarget};
+        use multi_launcher::settings_editor::catalog::SettingsCatalog;
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let target = catalog.search("Enable MultiManager plugin").into_iter()
+            .filter_map(SettingsCatalog::plugin_editor_control)
+            .find(|target| target.name == "MultiManager").expect("stock Enabled target");
+        assert_eq!(target.kind, Enabled);
+        let names = editor_providers(providers.plugins()).map(|p| p.name().to_lowercase()).collect::<Vec<_>>();
+        assert!(names.is_sorted());
+        assert!(super::membership_allows_target(&target, None));
+        assert!(super::membership_allows_target(&target, Some(&HashSet::new())));
+        assert!(super::membership_allows_target(&target, Some(&HashSet::from([target.name.clone()]))));
+        assert_eq!(editable_membership(&target.name), Some(PluginMembershipTarget::MultiManager));
+        let rows = editor_providers(providers.plugins()).filter(|p| p.name() == target.name).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        let row = rows[0];
+        assert!(editor_target_installed(providers.plugins(), &target.name, target.kind));
+        for leaf in [PluginCapabilityLeaf::Search, PluginCapabilityLeaf::TimerCompletionDialog] {
+            assert!(!editor_target_installed(providers.plugins(), &target.name, Capability(leaf)));
+        }
+        assert!(!editor_target_installed(providers.plugins(), "multimanager", Enabled));
+        assert!(!editor_target_installed(providers.plugins(), "unknown", Enabled));
+        assert!(!editor_target_installed([row, row].into_iter(), &target.name, Enabled));
+        assert_eq!(editor_providers([row, row].into_iter()).count(), 0);
+        for name in ["hash_generator", "timer"] {
+            assert!(editor_target_installed(providers.plugins(), name, Enabled));
+            assert!(editor_target_installed(providers.plugins(), name, Capability(PluginCapabilityLeaf::Search)));
+        }
+        assert!(editor_target_installed(providers.plugins(), "timer", Capability(PluginCapabilityLeaf::TimerCompletionDialog)));
+    }
+
+    #[test]
+    fn cold_plugin_popout_keeps_only_the_pending_initial_reveal() {
+        let eligible = |source, delivered, initial, filter: &str| {
+            super::can_transfer_initial_reveal(source, (3, 9), delivered, initial, "mm", filter)
+        };
+        assert!(eligible((3, 9), false, true, "mm"));
+        assert!(!eligible((3, 9), true, true, "mm"));
+        assert!(!eligible((3, 9), false, false, "mm"));
+        assert!(!eligible((3, 9), false, true, "todo"));
+        assert!(!eligible((2, 9), false, true, "mm"));
+        assert!(!eligible((3, 8), false, true, "mm"));
+    }
+
     #[test]
     fn only_current_focused_plugin_reveals_follow_a_host_transfer() {
         let current = (4, 9);

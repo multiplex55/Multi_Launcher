@@ -97,3 +97,7 @@ The checked writer controls direct Layout Search and retires prior mounts across
 ## Todo membership and rehost
 
 Settings search reveals the exact Todo membership row through Dock and Pop Out. GPUI refuses a membership change while View Todos is open and refreshes the unchanged query after a successful change. Manual filtering stays intact across hosts. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-p014-todo-membership-baseline)
+
+## MultiManager Enabled
+
+Typed Settings navigation reaches the exact MultiManager checkbox in either host. Paired Windows verified toggling and preserved workspace and binding bytes. GPUI refreshes the unchanged query immediately and retains the target on remembered native reopen. UI Automation still reports Filter rather than the checkbox. [Evidence](../VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)

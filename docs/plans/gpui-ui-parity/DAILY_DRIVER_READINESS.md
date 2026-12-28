@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+P0.14 MultiManager Enabled has paired Windows evidence for typed navigation, membership and exact remembered-host reveal. UI Automation focus readback and the three capability settings remain open. [Replay](VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
+
 P0.14 Hot Folder membership and G19-C Screen Recorder Desktop/Region/MP4 have focused automated evidence. Native paused reenable, full membership transactions, capture and visual replay remain pending. [Verification](VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
 
 P0.14 Todo membership has paired Windows evidence for checked enablement, busy refusal, exact rehost reveal and query refresh. G20 Timer Show has focused automated evidence, with native timing pending. [Todo membership](VALIDATION_LOG.md#g06-p014-todo-membership-baseline) · [Earlier verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
