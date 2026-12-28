@@ -2367,11 +2367,15 @@ mod tests {
         use StatelessPlugin::*;
         let providers = InstalledLauncherProviders::test_without_persisted_providers();
         let utilities = [(JsonUtility, "json"), (XmlToolkit, "xml"), (RegexTester, "regex"),
-            (TableUtility, "table"), (Csv, "csv")];
+            (TableUtility, "table"), (Csv, "csv"), (Help, "help"), (Activity, "activity"),
+            (MarkdownStudio, "markdown studio")];
         let explicit: HashSet<_> = utilities.iter().map(|(plugin, _)| plugin.id().to_owned()).collect();
-        for (plugin, _) in utilities {
+        for (plugin, own_query) in utilities {
             assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
             assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let disabled_search = std::collections::HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!search_routed(providers.plugins(), own_query, Some(&explicit), Some(&disabled_search))
+                .iter().any(|(name, _)| name == plugin.id()));
             for current in [None, Some(&explicit)] {
                 let pending = effective_membership(current, Some(plugin.into())).unwrap();
                 let cache = providers.cached_commands(Some(pending.as_ref()));

@@ -178,3 +178,13 @@ Stock captures show disabling each provider, the empty membership slice, Table t
 ### GPUI document utility membership
 
 [jsonoff](gpui/utility-jsonoff.jpg), [xmloff](gpui/utility-xmloff.jpg), [regexoff](gpui/utility-regexoff.jpg), [tableoff](gpui/utility-tableoff.jpg), [csvoff](gpui/utility-csvoff.jpg), [empty](gpui/utility-empty.jpg), [tableonly](gpui/utility-tableonly.jpg), [restored](gpui/utility-restored.jpg), [cold](gpui/utility-cold.jpg)
+
+## Help, Activity and Markdown Studio membership
+
+Stock captures show exact Settings targets, disabled and restored Search routes, preserved Diagram Studio and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-p014-help-activity-and-markdown-studio-membership-stock-baseline)
+
+[sibling](egui/membership-search-sibling.jpg), [markdownonresult](egui/membership-search-markdownonresult.jpg), [markdownoff](egui/membership-search-markdownoff.jpg), [helponresult](egui/membership-search-helponresult.jpg), [helpoff](egui/membership-search-helpoff.jpg), [coldon](egui/membership-search-coldon.jpg), [coldoff](egui/membership-search-coldoff.jpg), [activityonresult](egui/membership-search-activityonresult.jpg), [activityoff](egui/membership-search-activityoff.jpg)
+
+### GPUI Help, Activity and Markdown Studio membership
+
+[sibling](gpui/membership-search-sibling.jpg), [markdownonresult](gpui/membership-search-markdownonresult.jpg), [markdownoff](gpui/membership-search-markdownoff.jpg), [helponresult](gpui/membership-search-helponresult.jpg), [helpoff](gpui/membership-search-helpoff.jpg), [coldon](gpui/membership-search-coldon.jpg), [coldoff](gpui/membership-search-coldoff.jpg), [activityonresult](gpui/membership-search-activityonresult.jpg), [activityoff](gpui/membership-search-activityoff.jpg)

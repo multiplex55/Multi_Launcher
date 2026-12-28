@@ -1584,6 +1584,20 @@ mod tests {
     }
 
     #[test]
+    fn plugin_editor_search_resolves_help_activity_and_markdown_enabled_controls() {
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
+        for (query, name) in [("help enabled", "help"), ("activity enabled", "activity"),
+            ("markdown enabled", "markdown_studio")] {
+            let target = catalog.search(query).into_iter()
+                .filter_map(SettingsCatalog::plugin_editor_control)
+                .find(|target| target.name == name && target.kind == PluginEditorControlKind::Enabled)
+                .expect("installed plugin Enabled target");
+            assert!(target.id.as_str().ends_with(".enabled"));
+        }
+    }
+
+    #[test]
     fn plugin_editor_search_resolves_distinct_stock_hash_controls() {
         let providers = InstalledLauncherProviders::test_without_persisted_providers();
         let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());

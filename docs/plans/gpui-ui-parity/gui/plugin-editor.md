@@ -113,3 +113,7 @@ Paired Windows verified the exact full-path, file-watch and automation targets a
 ## Document utility membership
 
 Paired Windows verified exact JSON, XML, Regex, Table and CSV membership through Settings and cold reopen. GPUI refreshed the unchanged query immediately. Table and CSV toggled independently. The replay did not execute the openers or exercise open drafts. [Evidence](../VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)
+
+## Help, Activity and Markdown Studio membership
+
+Paired Windows verified the exact Settings targets and disabled and restored membership for all three providers. GPUI refreshed unchanged queries immediately. Cold readback matched disk and preserved Diagram Studio. No opener ran. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-p014-help-activity-and-markdown-studio-membership-stock-baseline)

@@ -26,6 +26,9 @@ pub enum StatelessPlugin {
     RegexTester,
     TableUtility,
     Csv,
+    Help,
+    Activity,
+    MarkdownStudio,
 }
 
 impl StatelessPlugin {
@@ -61,6 +64,9 @@ impl StatelessPlugin {
             Self::RegexTester => <crate::plugins::regex_tester::RegexTesterPlugin as BuiltinIdentity>::ID,
             Self::TableUtility => <crate::plugins::table_utility::TableUtilityPlugin as BuiltinIdentity>::ID,
             Self::Csv => <crate::plugins::csv::CsvPlugin as BuiltinIdentity>::ID,
+            Self::Help => <crate::plugins::help::HelpPlugin as BuiltinIdentity>::ID,
+            Self::Activity => <crate::plugins::activity::ActivityPlugin as BuiltinIdentity>::ID,
+            Self::MarkdownStudio => <crate::plugins::markdown_studio::MarkdownStudioPlugin as BuiltinIdentity>::ID,
         }
     }
 
@@ -68,7 +74,8 @@ impl StatelessPlugin {
         [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::TextCase, Self::Google,
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
          Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio,
-         Self::JsonUtility, Self::XmlToolkit, Self::RegexTester, Self::TableUtility, Self::Csv]
+         Self::JsonUtility, Self::XmlToolkit, Self::RegexTester, Self::TableUtility, Self::Csv,
+         Self::Help, Self::Activity, Self::MarkdownStudio]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -913,7 +920,8 @@ mod tests {
     fn document_utility_membership_preserves_siblings_and_rejects_stale_edits() {
         use StatelessPlugin::*;
         let utilities = [(JsonUtility, "json_utility"), (XmlToolkit, "xml_toolkit"),
-            (RegexTester, "regex_tester"), (TableUtility, "table_utility"), (Csv, "csv")];
+            (RegexTester, "regex_tester"), (TableUtility, "table_utility"), (Csv, "csv"),
+            (Help, "help"), (Activity, "activity"), (MarkdownStudio, "markdown_studio")];
         for (plugin, id) in utilities {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
@@ -923,11 +931,13 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("settings.json");
                 let mut source = serde_json::json!({
-                    "enabled_capabilities": {"csv": [], "table_utility": ["search"]},
-                    "plugin_settings": {"json_utility": {"keep": true}},
+                    "enabled_capabilities": {"csv": [], "table_utility": ["search"],
+                        "help": [], "activity": ["opaque"], "markdown_studio": []},
+                    "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });
                 if !implicit {
-                    source["enabled_plugins"] = serde_json::json!(["custom", "json_utility", "xml_toolkit", "regex_tester", "table_utility", "csv"]);
+                    source["enabled_plugins"] = serde_json::json!(["custom", "json_utility", "xml_toolkit",
+                        "regex_tester", "table_utility", "csv", "help", "activity", "markdown_studio"]);
                 }
                 std::fs::write(&path, source.to_string()).unwrap();
                 let before = Settings::plugin_membership_snapshot(&path).unwrap();

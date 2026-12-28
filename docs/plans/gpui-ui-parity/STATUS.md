@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `2124c1b33`. G16 Table Dock and Source caret passed 15/15 focused tests. Windows verified popup retirement, retained text and correct caret edits after Dock. Immediate post-Dock keyboard targeting differs from stock. Next G06 Help, Activity and Markdown Studio membership. [Evidence](VALIDATION_LOG.md#g16-table-dock-and-caret-baseline)
+Branch `feat/gpui-ui-parity` after `1d1987474`. **Paused by user request after this checkpoint.** G06/P0.14 Help, Activity and Markdown Studio membership passed 104/104 focused tests. Paired Windows verified exact disable and restore controls, immediate GPUI refresh and cold readback, with Diagram Studio preserved. The candidate for resumption is G06 local provider membership for Emoji, ASCII Art, Lorem, Convert and QR. It has not started. [Evidence](VALIDATION_LOG.md#g06-p014-help-activity-and-markdown-studio-membership-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
