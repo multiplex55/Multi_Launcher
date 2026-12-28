@@ -55,3 +55,7 @@ Paired Windows replay verified the wrapped local schema path, explicit Validate,
 ## Local import and parse accessibility
 
 Paired Windows verified a local import, validation failures after editing the imported file, malformed-import diagnostics and recovered validity through Dock. Both source layouts filled the default pane and retained an unclosed-root error across hosts. The corrected GPUI exposes named parse and schema status and full alerts in UI Automation. Source Jump left the text unchanged, with focus readback inconclusive. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-local-import-replay)
+
+## Primary Jump
+
+Paired Windows verified separate activation, malformed XML feedback, exact Format and Minify results, Apply, Tree and Source navigation, rehost and Clear. The GPUI compact Source policy stayed visible. Nested Tree hints, trailing label overlap and accessibility focus readback remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-primary-jump-stock-baseline)

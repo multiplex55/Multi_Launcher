@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `75c12ea5c`. G23 Dashboard layout presence passed 27/27 focused tests. Paired Windows verified silent fresh absence, live creation, last-good retention on removal and warning clearance on recreation. Next G14 XML primary Jump. [Evidence](VALIDATION_LOG.md#g23-dashboard-fresh-profile-and-layout-removal-baseline)
+Branch `feat/gpui-ui-parity` after `e916550e0`. G14/P1.11 XML primary Jump passed 19/19 focused tests. Paired Windows verified exact transform results, focus-before-activation, rehost and Clear. Compact Source policy is visible, with hint overlap and focus readback differences. Next XML Tree Jump. [Evidence](VALIDATION_LOG.md#g14-p111-xml-primary-jump-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

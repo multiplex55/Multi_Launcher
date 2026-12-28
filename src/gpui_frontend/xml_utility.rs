@@ -529,7 +529,7 @@ impl XmlWorkspace {
     pub(super) fn can_rehost(&self) -> bool {
         self.open && !self.rehosting && self.transfer_effects_idle()
     }
-    fn can_offer_rehost(&self) -> bool {
+    pub(super) fn can_offer_rehost(&self) -> bool {
         self.open && !self.rehosting && !self.file_effect_pending() && !self.clipboard_pending
             && !(self.tree_copy_visibility.is_some() && self.tree_service_due)
             && !self.admission.is_fenced()
@@ -2321,6 +2321,8 @@ impl XmlWorkspace {
         cx.notify();
     }
 }
+use super::xml_jump::{Role as JumpRole, Scope as JumpScope};
+
 #[derive(Clone, Copy)]
 enum XmlToolbarAction {
     SaveSource,
@@ -2343,9 +2345,40 @@ enum XmlTab {
     Validation,
 }
 
+impl XmlToolbarAction {
+    fn role(self) -> JumpRole {
+        match self {
+            Self::Open => JumpRole::Open,
+            Self::Paste => JumpRole::Paste,
+            Self::CopySource => JumpRole::CopySource,
+            Self::Clear => JumpRole::Clear,
+            Self::CopyOutput(_) => JumpRole::CopyOutput,
+            Self::Format(XmlFormatMode::Pretty, _) => JumpRole::Format,
+            Self::Format(XmlFormatMode::Minify, _) => JumpRole::Minify,
+            Self::ApplyOutput(_) => JumpRole::Apply,
+            Self::SaveSource => JumpRole::Save,
+            Self::SaveOutput => JumpRole::SaveOutput,
+        }
+    }
+}
+
 impl XmlWorkspace {
+    pub(super) fn jump_revisions(&self) -> (u64, u64) {
+        (self.epoch.load(Ordering::Acquire), self.output_epoch.load(Ordering::Acquire))
+    }
+
+    pub(super) fn jump_button_focus(&self, role: JumpRole) -> &FocusHandle {
+        match role {
+            JumpRole::TreeTab => &self.tree_focus,
+            JumpRole::XPathTab => &self.xpath_focus,
+            JumpRole::ValidationTab => &self.schema_focus,
+            JumpRole::OutputTab => &self.output_focus,
+            _ => self.host.jump.button_focus(role),
+        }
+    }
+
     #[inline(never)]
-    fn render_host_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_host_controls(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         let rehost_mount = self.mount.clone();
         let close_mount = self.mount.clone();
         div()
@@ -2353,7 +2386,8 @@ impl XmlWorkspace {
             .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
             .child(
-                Button::new("xml-rehost")
+                self.host.jump.wrap(Button::new("xml-rehost")
+                    .track_focus(self.jump_button_focus(JumpRole::Host))
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .disabled(!self.can_offer_rehost())
                     .tab_stop(self.can_offer_rehost())
@@ -2361,10 +2395,11 @@ impl XmlWorkspace {
                         if rehost_mount.is_current() {
                             view.request_inline_rehost(!view.popout, window, cx);
                         }
-                    })),
+                    })), JumpRole::Host, draft.clone(), cx),
             )
             .child(
-                Button::new("xml-close")
+                self.host.jump.wrap(Button::new("xml-close")
+                    .track_focus(self.jump_button_focus(JumpRole::Close))
                     .label("Close")
                     .disabled(self.native_close_blocked())
                     .tab_stop(!self.native_close_blocked())
@@ -2372,7 +2407,7 @@ impl XmlWorkspace {
                         if close_mount.is_current() && view.open && !view.admission.is_fenced() {
                             view.close(window, cx);
                         }
-                    })),
+                    })), JumpRole::Close, draft.clone(), cx),
             )
             .into_any_element()
     }
@@ -2380,7 +2415,7 @@ impl XmlWorkspace {
     #[inline(never)]
     fn render_actions(
         &self,
-        snapshot: Option<&XmlSessionSnapshot>,
+        scope: JumpScope,
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2388,70 +2423,25 @@ impl XmlWorkspace {
 
         let source_epoch = self.epoch.load(Ordering::Acquire);
         let output_epoch = self.output_epoch.load(Ordering::Acquire);
-        let can_open_file = self.open
-            && !self.rehosting
-            && self.save_review.is_none()
-            && !self.file_effect_pending()
-            && !self.clipboard_pending
-            && !self.admission.is_fenced()
-            && snapshot.is_some();
-        let can_format = !self.rehosting
-            && snapshot.is_some_and(|snapshot| snapshot.parse == XmlParseStatus::Ready);
-        let output = snapshot.and_then(multi_launcher::xml_source::current_output);
-        let clipboard_available = self.clipboard_available();
-        let can_apply = !self.rehosting
-            && output.is_some_and(|output| {
-                output.text.len() <= multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES
-            });
         let actions = [
-            (Open, "xml-open-file", "Open XML…", can_open_file),
-            (Paste, "xml-paste", "Paste Clipboard", clipboard_available),
-            (CopySource, "xml-copy", "Copy Source", clipboard_available),
-            (Clear, "xml-clear", "Clear Source", !self.rehosting),
-            (
-                CopyOutput(output_epoch),
-                "xml-copy-output",
-                "Copy Output",
-                output.is_some() && clipboard_available,
-            ),
-            (
-                Format(XmlFormatMode::Pretty, source_epoch),
-                "xml-format",
-                "Format",
-                can_format,
-            ),
-            (
-                Format(XmlFormatMode::Minify, source_epoch),
-                "xml-minify",
-                "Minify",
-                can_format,
-            ),
-            (
-                ApplyOutput(output_epoch),
-                "xml-apply-output",
-                "Apply Output to Source",
-                can_apply,
-            ),
-            (
-                SaveSource,
-                "xml-save-source",
-                "Save Source As…",
-                can_open_file,
-            ),
-            (
-                SaveOutput,
-                "xml-save-output",
-                "Save Output As…",
-                can_open_file && output.is_some(),
-            ),
+            (Open, "xml-open-file", "Open XML…"),
+            (Paste, "xml-paste", "Paste Clipboard"),
+            (CopySource, "xml-copy", "Copy Source"),
+            (Clear, "xml-clear", "Clear Source"),
+            (CopyOutput(output_epoch), "xml-copy-output", "Copy Output"),
+            (Format(XmlFormatMode::Pretty, source_epoch), "xml-format", "Format"),
+            (Format(XmlFormatMode::Minify, source_epoch), "xml-minify", "Minify"),
+            (ApplyOutput(output_epoch), "xml-apply-output", "Apply Output to Source"),
+            (SaveSource, "xml-save-source", "Save Source As…"),
+            (SaveOutput, "xml-save-output", "Save Output As…"),
         ];
         div()
             .flex()
             .flex_wrap()
             .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
-            .children(actions.into_iter().map(|(action, id, label, enabled)| {
-                self.render_action_button(action, id, label, enabled, jump_draft.clone(), cx)
+            .children(actions.into_iter().map(|(action, id, label)| {
+                self.render_action_button(action, id, label, action.role().allowed(scope), jump_draft.clone(), cx)
             }))
             .into_any_element()
     }
@@ -2479,15 +2469,8 @@ impl XmlWorkspace {
                     view.run_toolbar_action(action, window, cx);
                 }
             }));
-        if matches!(action, XmlToolbarAction::SaveSource) {
-            return self.host.jump.wrap(
-                button.track_focus(&self.host.jump.save_focus),
-                super::xml_jump::Role::Save,
-                if enabled { jump_draft } else { None },
-                cx,
-            );
-        }
-        button.into_any_element()
+        let role = action.role();
+        self.host.jump.wrap(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
     }
 
     fn run_toolbar_action(
@@ -2496,6 +2479,7 @@ impl XmlWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !action.role().allowed(JumpScope::new(self)) { return; }
         match action {
             XmlToolbarAction::SaveSource => self.save_source_as(window, cx),
             XmlToolbarAction::SaveOutput => self.save_output_as(window, cx),
@@ -2543,39 +2527,14 @@ impl XmlWorkspace {
     ) -> AnyElement {
         use XmlTab::*;
 
-        let source = self.render_tab_button(Source, "xml-tab-source", "Source", None, None, cx);
-        let output = self.render_tab_button(
-            Output,
-            "xml-tab-output",
-            "Output",
-            Some(&self.output_focus),
-            None,
-            cx,
-        );
-        let tree = self.render_tab_button(
-            Tree,
-            "xml-tab-tree",
-            "Tree",
-            Some(&self.tree_focus),
-            None,
-            cx,
-        );
-        let xpath = self.render_tab_button(
-            XPath,
-            "xml-tab-xpath",
-            "XPath",
-            Some(&self.xpath_focus),
-            jump_draft,
-            cx,
-        );
-        let validation = self.render_tab_button(
-            Validation,
-            "xml-tab-validation",
-            "Validation",
-            Some(&self.schema_focus),
-            None,
-            cx,
-        );
+        let tab = |tab, id, label, role, cx: &mut Context<Self>| {
+            self.render_tab_button(tab, id, label, role, jump_draft.clone(), cx)
+        };
+        let source = tab(Source, "xml-tab-source", "Source", JumpRole::SourceTab, cx);
+        let tree = tab(Tree, "xml-tab-tree", "Tree", JumpRole::TreeTab, cx);
+        let xpath = tab(XPath, "xml-tab-xpath", "XPath", JumpRole::XPathTab, cx);
+        let validation = tab(Validation, "xml-tab-validation", "Validation", JumpRole::ValidationTab, cx);
+        let output = tab(Output, "xml-tab-output", "Output", JumpRole::OutputTab, cx);
         div()
             .flex()
             .flex_wrap()
@@ -2591,7 +2550,7 @@ impl XmlWorkspace {
         tab: XmlTab,
         id: &'static str,
         label: &'static str,
-        focus: Option<&FocusHandle>,
+        role: JumpRole,
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2605,17 +2564,7 @@ impl XmlWorkspace {
                     view.select_tab(tab, window, cx);
                 }
             }));
-        let button = match focus {
-            Some(focus) => button.track_focus(focus),
-            None => button,
-        };
-        if tab == XmlTab::XPath {
-            return self
-                .host
-                .jump
-                .wrap(button, super::xml_jump::Role::XPathTab, jump_draft, cx);
-        }
-        button.into_any_element()
+        self.host.jump.wrap(button.track_focus(self.jump_button_focus(role)), role, jump_draft, cx)
     }
 
     fn select_tab(&mut self, tab: XmlTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2768,8 +2717,8 @@ impl Render for XmlWorkspace {
         });
         let escape_mount = self.mount.clone();
         let snapshot = self.current_snapshot();
-        let host_controls = self.render_host_controls(cx);
-        let actions = self.render_actions(snapshot.as_deref(), jump_draft.clone(), cx);
+        let host_controls = self.render_host_controls(jump_draft.clone(), cx);
+        let actions = self.render_actions(scope, jump_draft.clone(), cx);
         let tabs = self.render_tabs(jump_draft.clone(), cx);
         let content = self.render_content(snapshot.as_deref(), jump_draft, cx);
         let save_review = self
@@ -2858,6 +2807,15 @@ impl Render for XmlWorkspace {
             )
             .child(tabs)
             .child(content)
+            .when(source_tab, |body| {
+                let policy = format!(
+                    "Source input is limited to {} UTF-8 bytes. XML is parsed offline with DTD and external entity resolution disabled.",
+                    multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES
+                );
+                body.child(div().id("xml-source-policy").role(Role::Label)
+                    .aria_label(policy.clone()).aria_value(policy.clone())
+                    .flex_shrink_0().min_w(px(0.)).whitespace_normal().text_sm().child(policy))
+            })
             .children(save_review)
             .children(jump_publisher)
             .children(self.feedback.as_ref().map(|text| Label::new(text.clone())))
