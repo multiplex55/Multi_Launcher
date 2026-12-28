@@ -1134,13 +1134,24 @@ impl JsonWorkspace {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if clear_mount.is_current() { view.clear(window, cx); }
                 })), Control::Clear, scope, jump_draft.clone(), cx));
-        div().flex().flex_col().gap_1()
+        let (message, role, color) = source_feedback(
+            self.session.parse_error().map(|error| error.message.as_str()),
+            self.session.worker_error(),
+            self.session.feedback(),
+            self.checking.is_some() || self.session.loading_clipboard(),
+            appearance::to_hsla(appearance::current(cx).palette.primary_text),
+            appearance::to_hsla(appearance::current(cx).palette.error),
+        );
+        div().flex().flex_col().gap_1().flex_shrink_0()
             .child(div().flex().child(self.jump.wrap_control(Button::new("json-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
                 .small()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if rehost_mount.is_current() { view.request_rehost(!view.popout, cx); }
                 })), Control::Host, scope, jump_draft.clone(), cx)))
             .child(actions)
+            .child(div().id("json-source-status").role(role).aria_label(message.clone())
+                .w_full().min_w(px(0.)).whitespace_normal().text_sm().line_height(px(17.))
+                .text_color(color).child(message))
             .child(self.render_view_modes(scope, jump_draft, cx))
             .into_any_element()
     }
@@ -1169,6 +1180,31 @@ impl JsonWorkspace {
     }
 }
 
+fn source_feedback(
+    parse: Option<&str>,
+    worker: Option<&str>,
+    feedback: Option<&Result<String, String>>,
+    checking: bool,
+    primary: Hsla,
+    error: Hsla,
+) -> (SharedString, Role, Hsla) {
+    if let Some(message) = parse.or(worker) {
+        return (message.to_owned().into(), Role::Alert, error);
+    }
+    match feedback {
+        Some(Err(message)) => (message.clone().into(), Role::Alert, error),
+        Some(Ok(message)) => (message.clone().into(), Role::Status, primary),
+        None => {
+            let message = if checking {
+                "Checking clipboard JSON…"
+            } else {
+                "Strict JSON · Copy Result writes only when requested"
+            };
+            (message.into(), Role::Status, primary.opacity(0.65))
+        }
+    }
+}
+
 impl Render for JsonWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_mounted_in(window.window_handle().window_id(), self.popout) {
@@ -1184,14 +1220,6 @@ impl Render for JsonWorkspace {
         let escape_key = mount.clone();
         let escape_release = mount.clone();
         let toolbar = self.render_toolbar(jump_draft.clone(), cx);
-        let error = self
-            .session
-            .parse_error()
-            .map(ToString::to_string)
-            .or_else(|| self.session.worker_error().map(str::to_owned));
-        let feedback = self.session.feedback().map(|result| match result {
-            Ok(message) | Err(message) => message.clone(),
-        });
         let tree_panel = self.tree_mode.then(|| super::json_tree::render(self, jump_draft.clone(), cx));
         div()
             .id("json-utility-pane")
@@ -1237,27 +1265,6 @@ impl Render for JsonWorkspace {
             .when(!self.tree_mode, |body| body.child(self.render_source(jump_draft.clone(), cx)))
             .children(tree_panel)
             .children(jump_publisher)
-            .children(self.checking.is_some().then(|| {
-                div()
-                    .id("json-checking-clipboard")
-                    .role(Role::Status)
-                    .aria_label("Checking clipboard JSON…")
-                    .child("Checking clipboard JSON…")
-            }))
-            .children(error.map(|message| {
-                div()
-                    .id("json-error")
-                    .role(Role::Alert)
-                    .aria_label(message.clone())
-                    .child(message)
-            }))
-            .children(feedback.map(|message| {
-                div()
-                    .id("json-feedback")
-                    .role(Role::Status)
-                    .aria_label(message.clone())
-                    .child(message)
-            }))
             .children(self.presentation_error.as_ref().map(|message| Label::new(message.clone())))
             .children(self.geometry_error.as_ref().map(|message| Label::new(message.clone())))
             .into_any_element()
@@ -1454,6 +1461,43 @@ mod tests {
         assert!(!passive.requires_activation());
         assert!(passive.current(4, 8, false));
         assert!(!passive.current(5, 8, false));
+    }
+
+    #[test]
+    fn json_status_prioritizes_parse_worker_feedback_and_loading() {
+        use super::{Role, source_feedback};
+        use gpui_kit::gpui;
+        let primary = gpui::white();
+        let error = gpui::red();
+        let weak = primary.opacity(0.65);
+        let copied = Ok("Copied".to_owned());
+        let failed = Err("Copy failed".to_owned());
+        for (parse, worker, feedback, checking, message, role, color) in [
+            (Some("Parse"), Some("Worker"), Some(&copied), true, "Parse", Role::Alert, error),
+            (None, Some("Worker"), Some(&failed), true, "Worker", Role::Alert, error),
+            (None, None, Some(&failed), true, "Copy failed", Role::Alert, error),
+            (None, None, Some(&copied), true, "Copied", Role::Status, primary),
+            (None, None, None, true, "Checking clipboard JSON…", Role::Status, weak),
+            (None, None, None, false, "Strict JSON · Copy Result writes only when requested", Role::Status, weak),
+        ] {
+            let actual = source_feedback(parse, worker, feedback, checking, primary, error);
+            assert_eq!(actual, (message.into(), role, color));
+        }
+    }
+
+    #[test]
+    fn json_status_retires_parse_and_clipboard_alerts_on_source_edit() {
+        use super::{ClipboardError, JsonEditorState, Transform};
+        let mut editor = JsonEditorState::default();
+        editor.set_source("{".into());
+        editor.transform(Transform::Format);
+        assert!(editor.parse_error().is_some());
+        editor.set_source("{}".into());
+        assert!(editor.parse_error().is_none());
+        editor.finish_reload(Err(ClipboardError::NonText));
+        assert!(matches!(editor.feedback(), Some(Err(_))));
+        editor.set_source("[]".into());
+        assert!(editor.feedback().is_none());
     }
 
     #[test]

@@ -56,3 +56,17 @@ Corrected GPUI: [start](gpui/badge-start.jpg), [end](gpui/badge-end.jpg), [pick]
 ## Attached grip Jump
 
 GPUI [before](gpui/grip-jump-before.jpg), [keyboard before](gpui/grip-jump-keybefore.jpg), [after](gpui/grip-jump-after.jpg), [keyboard after](gpui/grip-jump-keyafter.jpg), [selected](gpui/grip-jump-selected.jpg), [native](gpui/grip-jump-native.jpg). [Replay](../../../VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jump)
+
+## Passive Unicode repair stock baseline
+
+Stock captures show escaped JSON pointers for a Unicode match, rejected transforms on malformed input, and the repaired match retained through Pop Out. [Replay](../../../VALIDATION_LOG.md#g14-p110-json-passive-unicode-repair-stock-baseline)
+
+[initial](egui/repair-initial.jpg), [match](egui/repair-match.jpg), [bad](egui/repair-bad.jpg), [rejectformat](egui/repair-rejectformat.jpg), [rejectminify](egui/repair-rejectminify.jpg), [rejecttree](egui/repair-rejecttree.jpg), [repair](egui/repair-repair.jpg), [repairedtree](egui/repair-repairedtree.jpg), [format](egui/repair-format.jpg), [minify](egui/repair-minify.jpg), [native](egui/repair-native.jpg)
+
+### First GPUI Unicode repair replay
+
+[initial](gpui/repair-initial.jpg), [match](gpui/repair-match.jpg), [bad](gpui/repair-bad.jpg), [rejectformat](gpui/repair-rejectformat.jpg), [rejectminify](gpui/repair-rejectminify.jpg), [emptybody](gpui/repair-emptybody.jpg), [repair](gpui/repair-repair.jpg), [format](gpui/repair-format.jpg), [minify](gpui/repair-minify.jpg)
+
+### Corrected unavailable JSON Tree state
+
+[rejecttree](gpui/repair-rejecttree.jpg), [disabled](gpui/repair-disabled.jpg), [repairedtree](gpui/repair-repairedtree.jpg), [native](gpui/repair-native.jpg), [clear](gpui/repair-clear.jpg)

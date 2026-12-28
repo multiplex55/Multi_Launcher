@@ -16,6 +16,23 @@ fn tree_viewport_height(count: usize) -> f32 {
     count.clamp(4, 6) as f32 * TREE_ROW_HEIGHT
 }
 
+fn unavailable_details<'a>(
+    checking: bool,
+    parse: Option<&'a str>,
+    worker: Option<&'a str>,
+    empty: bool,
+) -> (&'a str, bool) {
+    if checking {
+        ("Checking clipboard JSON…", false)
+    } else if let Some(message) = parse.or(worker) {
+        (message, true)
+    } else if empty {
+        ("Enter JSON in the Text tab to browse its tree.", false)
+    } else {
+        ("Parsing strict JSON…", false)
+    }
+}
+
 pub(super) fn apply_row(
     view: &mut JsonWorkspace,
     stamp: TreeStamp,
@@ -229,39 +246,43 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
             .child(status),
     );
     let mut controls = div().flex().items_center().flex_wrap().gap_1().w_full();
-    if let Some(stamp) = stamp {
-        for (label, expanded) in [("Expand Branch", true), ("Collapse Branch", false)] {
-            let branch_mount = mount.clone();
-            controls = controls.child(
-                wrap(Button::new(SharedString::from(format!("json-branch-{label}")))
-                    .small()
-                    .label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !branch_mount.is_current() { return; }
-                        if view.open && !view.rehosting && view.tree_mode && !view.admission.is_fenced()
-                            && view.session.tree_stamp() == Some(stamp) {
-                            view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.session.tree_expand_selected(stamp, expanded);
-                            cx.notify();
-                        }
-                    })), if expanded { Control::Expand } else { Control::Collapse }, cx),
-            );
-        }
-        for (label, kind, control) in [
-            ("Copy Value", TreeCopyKind::Value, Control::CopyValue),
-            ("Copy Subtree", TreeCopyKind::Subtree, Control::CopySubtree),
-            ("Copy JSON Pointer", TreeCopyKind::Pointer, Control::CopyPointer),
-        ] {
-            let copy_mount = mount.clone();
-            controls = controls.child(
-                wrap(Button::new(SharedString::from(format!("json-tree-{label}")))
-                    .small()
-                    .label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| { if copy_mount.is_current() { view.copy_tree(stamp, kind, cx); } })), control, cx),
-            );
-        }
+    for (label, expanded) in [("Expand Branch", true), ("Collapse Branch", false)] {
+        let branch_mount = mount.clone();
+        controls = controls.child(
+            wrap(Button::new(SharedString::from(format!("json-branch-{label}")))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let Some(stamp) = stamp else { return };
+                    if !branch_mount.is_current() { return; }
+                    if view.open && !view.rehosting && view.tree_mode && !view.admission.is_fenced()
+                        && view.session.tree_stamp() == Some(stamp) {
+                        view.tree_epoch.fetch_add(1, Ordering::AcqRel);
+                        view.session.tree_expand_selected(stamp, expanded);
+                        cx.notify();
+                    }
+                })), if expanded { Control::Expand } else { Control::Collapse }, cx),
+        );
+    }
+    for (label, kind, control) in [
+        ("Copy Value", TreeCopyKind::Value, Control::CopyValue),
+        ("Copy Subtree", TreeCopyKind::Subtree, Control::CopySubtree),
+        ("Copy JSON Pointer", TreeCopyKind::Pointer, Control::CopyPointer),
+    ] {
+        let copy_mount = mount.clone();
+        controls = controls.child(
+            wrap(Button::new(SharedString::from(format!("json-tree-{label}")))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let Some(stamp) = stamp else { return };
+                    if copy_mount.is_current() { view.copy_tree(stamp, kind, cx); }
+                })), control, cx),
+        );
     }
     let details = view.session.tree_details();
+    let guidance = "Literal and case-sensitive · keys are decoded object names · values are decoded strings and scalar JSON text";
+    let weak = appearance::to_hsla(appearance::current(cx).palette.primary_text).opacity(0.65);
     div()
         .flex()
         .flex_col()
@@ -270,8 +291,11 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
         .gap_1()
         .w_full()
         .child(fields)
+        .child(div().id("json-tree-search-guidance").role(Role::Label)
+            .aria_label(guidance).aria_value(guidance).w_full().min_w(px(0.)).whitespace_normal()
+            .text_sm().line_height(px(17.)).text_color(weak).child(guidance))
         .child(controls)
-        .child(
+        .when(stamp.is_some(), |panel| panel.child(
             div()
                 .id("json-tree-viewport")
                 .w_full()
@@ -280,7 +304,20 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 .flex_shrink_0()
                 .overflow_hidden()
                 .child(rows),
-        )
+        ))
+        .when(stamp.is_none(), |panel| {
+            let (message, failed) = unavailable_details(
+                scope.checking || view.session.loading_clipboard(),
+                view.session.parse_error().map(|error| error.message.as_str()),
+                view.session.worker_error(),
+                view.session.source().is_empty(),
+            );
+            let color = if failed { appearance::to_hsla(appearance::current(cx).palette.error) } else { weak };
+            let message = SharedString::from(message.to_owned());
+            panel.child(div().id("json-tree-unavailable").role(Role::Label)
+                .aria_label(message.clone()).aria_value(message.clone()).text_color(color)
+                .w_full().min_w(px(0.)).whitespace_normal().child(message))
+        })
         .children(details.map(|details| {
             div()
                 .id("json-tree-details")
@@ -303,6 +340,15 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn json_tree_unavailable_details_follow_stock_priority_and_tone() {
+        use super::unavailable_details;
+        assert_eq!(unavailable_details(true, Some("parse"), Some("worker"), true), ("Checking clipboard JSON…", false));
+        assert_eq!(unavailable_details(false, Some("parse"), Some("worker"), false), ("parse", true));
+        assert_eq!(unavailable_details(false, None, Some("worker"), false), ("worker", true));
+        assert_eq!(unavailable_details(false, None, None, true), ("Enter JSON in the Text tab to browse its tree.", false));
+        assert_eq!(unavailable_details(false, None, None, false), ("Parsing strict JSON…", false));
+    }
     use super::{TREE_ROW_HEIGHT, tree_viewport_height};
 
     #[test]

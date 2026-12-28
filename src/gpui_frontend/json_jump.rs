@@ -553,6 +553,10 @@ mod tests {
     fn scope_changes_on_mode_and_availability() {
         let text = TEXT;
         let tree = Scope { tree: true, ..text };
+        for control in [Control::Expand, Control::Collapse, Control::CopyValue, Control::CopySubtree, Control::CopyPointer] {
+            assert!(!control.enabled(tree));
+            assert_eq!(Control::focus_target(control.name(), tree), None);
+        }
         let checking = Scope {
             checking: true,
             ..text

@@ -34,3 +34,7 @@ Paired Windows verified focus-only toolbar hints, separate activation, retained 
 The [label clearance replay](../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility) verified readable tested labels, two-letter hints, compact wrapping and immediate Tree Jump after scrolling a focused row away.
 
 The [grip resize replay](../VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jump) verified immediate Jump after mouse and keyboard resize and /items retained through Pop Out and Dock.
+
+## Passive Unicode repair
+
+Paired Windows verified exact malformed input preservation, retained Unicode search and repaired escaped pointers through Pop Out. An unavailable Tree keeps the query, shows inline guidance and omits hints for disabled branch, Copy and traversal controls. Copy and Paste remained inactive. Wider acceptance stays open. [Evidence](../VALIDATION_LOG.md#g14-p110-json-passive-unicode-repair-stock-baseline)
