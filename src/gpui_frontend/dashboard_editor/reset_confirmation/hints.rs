@@ -454,6 +454,44 @@ mod tests {
     }
 
     #[test]
+    fn reset_blocks_unsettled_input_before_either_policy_path() {
+        use super::super::reset_input_blocker;
+        assert_eq!(reset_input_blocker(false, false), None);
+        assert!(
+            reset_input_blocker(false, true)
+                .unwrap()
+                .contains("Correct")
+        );
+        for pending in [false, true] {
+            assert!(
+                reset_input_blocker(true, pending)
+                    .unwrap()
+                    .contains("Finish composing")
+            );
+        }
+    }
+
+    #[test]
+    fn reset_follows_live_policy_and_remove_always_requires_review() {
+        let draft = duplicate_slots();
+        let token = draft.slots()[0].token;
+        let sibling = draft.slots()[1].token;
+        let reset = SlotReview::Reset(token);
+        let remove = SlotReview::Remove(token);
+        for policy in [false, true] {
+            let review = reset.needs_dialog(policy);
+            assert_eq!(review, policy);
+            assert!(remove.needs_dialog(policy));
+            assert!(reset.reset_is_current(Some(token), review, policy, false));
+            assert!(!reset.reset_is_current(Some(token), review, !policy, false));
+            assert!(!reset.reset_is_current(Some(token), review, policy, true));
+            assert!(!reset.reset_is_current(Some(sibling), review, policy, false));
+            assert!(!reset.reset_is_current(None, review, policy, false));
+            assert!(!remove.reset_is_current(Some(token), review, policy, false));
+        }
+    }
+
+    #[test]
     fn remove_review_owns_a_distinct_context_with_or_without_another_selected_slot() {
         let draft = duplicate_slots();
         let token = draft.slots()[0].token;

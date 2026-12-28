@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `4aec8d589`. G19/P1.08 mixed Set Variable and Delay subsets passed 6/6 library and 60/60 launcher tests. Paired Windows verified exact normal subsets, diagnostics, dirty and unsupported draft guards, and unchanged bytes. Next G23/P1.02 Dashboard Editor reset confirmation preference. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-mixed-variable-and-delay-subsets-stock-baseline)
+Branch `feat/gpui-ui-parity` after `59cd79b46`. G23/P1.02 Dashboard Reset preference passed 9/9 focused tests. Paired Windows verified On and Off paths, separate Remove review, draft-only updates and parsed equality after Save. Live IME and formal acceptance remain open. Next G23/P1.01 Quick Tools auto-submit for XML Toolkit and Regex Tester. [Evidence](VALIDATION_LOG.md#g23-p102-dashboard-reset-confirmation-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

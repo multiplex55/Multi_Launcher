@@ -444,3 +444,13 @@ The [paired replay](../../../VALIDATION_LOG.md#p019-dashboard-editor-pinned-quer
 | GPUI fresh Return reopened current rows | — | [GPUI](gpui/p019-pinned-results-child-stale-fresh-return.jpg) |
 
 Stock's Engine menu showed emoji, folders, Omni and timer. GPUI showed folders and Omni. Both Suggestions menus showed `foldersize`, `folders list` and `folders`. The GPUI watcher retired the focused stale suggestion and preserved the query. Menu placement, tint and accessibility presentation differ. The stock attached Escape closed the editor while GPUI dismissed only the chooser.
+
+## Reset confirmation stock baseline
+
+Stock captures show attached Reset Cancel and Confirm, immediate native Reset with confirmation Off, and both saved defaults after reopen. [Replay](../../../VALIDATION_LOG.md#g23-p102-dashboard-reset-confirmation-stock-baseline)
+
+[onbefore](egui/reset-onbefore.jpg), [onprompt](egui/reset-onprompt.jpg), [oncancel](egui/reset-oncancel.jpg), [ondraft](egui/reset-ondraft.jpg), [onreopen](egui/reset-onreopen.jpg), [offbefore](egui/reset-offbefore.jpg), [offdraft](egui/reset-offdraft.jpg), [offreopen](egui/reset-offreopen.jpg)
+
+### GPUI Reset confirmation
+
+[onbefore](gpui/reset-onbefore.jpg), [onprompt](gpui/reset-onprompt.jpg), [oncancel](gpui/reset-oncancel.jpg), [ondraft](gpui/reset-ondraft.jpg), [onreopen](gpui/reset-onreopen.jpg), [offbefore](gpui/reset-offbefore.jpg), [offdraft](gpui/reset-offdraft.jpg), [offreopen](gpui/reset-offreopen.jpg), [offremove](gpui/reset-offremove.jpg)

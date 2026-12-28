@@ -13,6 +13,22 @@ pub(super) enum SlotReview {
 }
 
 impl SlotReview {
+    fn needs_dialog(self, require_confirm_destructive: bool) -> bool {
+        matches!(self, Self::Remove(_)) || require_confirm_destructive
+    }
+
+    fn reset_is_current(
+        self,
+        selected: Option<SlotToken>,
+        opened_with_dialog: bool,
+        current_policy: bool,
+        pending: bool,
+    ) -> bool {
+        matches!(self, Self::Reset(token) if selected == Some(token))
+            && opened_with_dialog == current_policy
+            && !pending
+    }
+
     fn surface(self) -> &'static str {
         match self {
             Self::Reset(_) => "dashboard-widget-reset",
@@ -73,6 +89,16 @@ impl RemoveTarget {
     }
 }
 
+fn reset_input_blocker(composing: bool, pending: bool) -> Option<&'static str> {
+    if composing {
+        Some("Finish composing the Dashboard property before resetting.")
+    } else if pending {
+        Some("Correct or finish editing the Dashboard property before resetting.")
+    } else {
+        None
+    }
+}
+
 impl Editor {
     pub(super) fn open_widget_reset_confirmation(
         &mut self,
@@ -83,12 +109,60 @@ impl Editor {
         let Some(token) = self.selected else {
             return;
         };
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let Some(authority) = self.host_authority(cx) else {
+            return;
+        };
+        if window.has_active_dialog(cx) || !self.current(window, cx) {
+            return;
+        }
+        if let Some(message) =
+            reset_input_blocker(self.fields_composing(cx), self.pending_fields(cx))
+        {
+            self.status = Some(message.into());
+            cx.notify();
+            return;
+        }
+        let operation = SlotReview::Reset(token);
+        let review = operation.needs_dialog(root.read(cx).require_confirm_destructive);
+        let revision = self.revision;
+        let editor = cx.weak_entity();
+        let checked_accept = move |window: &mut Window, cx: &mut App| {
+            if !review && window.has_active_dialog(cx) {
+                return false;
+            }
+            let current = editor.upgrade().is_some_and(|editor| {
+                let view = editor.read(cx);
+                !view.unverified
+                    && !view.rehosting
+                    && view.review_is_current(&authority, revision, window, cx)
+                    && (review || view.current(window, cx))
+                    && view.root.upgrade().is_some_and(|root| {
+                        operation.reset_is_current(
+                            view.selected,
+                            review,
+                            root.read(cx).require_confirm_destructive,
+                            view.pending_fields(cx) || view.fields_composing(cx),
+                        )
+                    })
+            });
+            current && accept(window, cx)
+        };
+        if !review {
+            // Widget callbacks update this same editor. Release its current borrow first.
+            window.defer(cx, move |window, cx| {
+                checked_accept(window, cx);
+            });
+            return;
+        }
         self.open_slot_confirmation(
-            SlotReview::Reset(token),
+            operation,
             "Confirm destructive action".into(),
             window,
             cx,
-            accept,
+            checked_accept,
         );
     }
 
