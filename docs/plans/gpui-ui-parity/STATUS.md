@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `205a654fc`. G14/P1.11 XPath result Jump passed 42/42 final focused tests. Windows verified visible result hints, focus-only Copy, retained rerun offset, clamping and zero-match explanation. Next attached JSON and XML Jump after grip resize. [Evidence](VALIDATION_LOG.md#g14-p111-xml-xpath-result-jump-stock-baseline)
+Branch `feat/gpui-ui-parity` after `ad5ee2f64`. G14 attached JSON and XML grip Jump passed 64/64 focused tests. Corrected Windows replay verified immediate hints after mouse and keyboard resize, selection retention and rehost. UI Automation focus still differs. Next JSON passive Unicode malformed repair. [Evidence](VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jump)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

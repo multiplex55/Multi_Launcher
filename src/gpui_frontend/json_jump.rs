@@ -379,7 +379,7 @@ impl JsonJump {
                     || view.rehosting
                     || view.admission.is_fenced()
                     || !view.mount_receipt().is_current()
-                    || !view.contains_focus(window, cx)
+                    || !view.owns_focus(window, cx)
                 {
                     if view.mount.jump.controller.retire() {
                         cx.notify();
@@ -417,7 +417,7 @@ impl JsonWorkspace {
             || self.rehosting
             || self.admission.is_fenced()
             || !self.mount_receipt().is_current()
-            || !self.contains_focus(window, cx)
+            || !self.owns_focus(window, cx)
             || window.has_active_dialog(cx)
         {
             self.mount.jump.controller.retire();

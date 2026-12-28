@@ -305,6 +305,7 @@ impl AttachedFrame {
             .cursor(CursorStyle::ResizeUpLeftDownRight)
             .role(Role::Button)
             .aria_label("Resize XML Toolkit")
+            .key_context("XmlUtilityWindow")
             .track_focus(&self.view.read(cx).resize)
             .tab_index(0)
             .child(Label::new("↘").id("xml-toolkit-resize-glyph"))

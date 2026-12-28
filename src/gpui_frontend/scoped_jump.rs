@@ -230,6 +230,15 @@ fn exact_host(
         receipt,
     )
 }
+fn grip_jump_current(
+    workspace: &floating_workspace::FloatingWorkspace,
+    key: floating_workspace::FloatingWindowKey,
+    mount: Option<floating_workspace::MountIdentity>,
+) -> bool {
+    workspace.active_capture().is_none()
+        && mount.is_some_and(|mount| workspace.is_mounted(key, mount))
+}
+
 pub(super) fn dispatch(
     root: &WeakEntity<RootWindow>,
     contexts: &[KeyContext],
@@ -363,6 +372,11 @@ pub(super) fn dispatch(
                 return false;
             };
             let state = view.read(cx);
+            if state.resize_focused(window)
+                && !grip_jump_current(&root.floating_workspace, json_utility::KEY, state.floating_mount())
+            {
+                return false;
+            }
             if !exact_host(
                 root,
                 root.json_popup.as_ref(),
@@ -424,6 +438,11 @@ pub(super) fn dispatch(
                 return false;
             };
             let state = view.read(cx);
+            if state.resize_focused(window)
+                && !grip_jump_current(&root.floating_workspace, xml_utility::KEY, state.floating_mount())
+            {
+                return false;
+            }
             if !exact_host(root, root.xml_popup.as_ref(), state.popout, receipt, window) {
                 return false;
             }
@@ -520,6 +539,28 @@ pub(super) fn host_matches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attached_utility_grip_jump_requires_released_capture_and_exact_live_mount() {
+        use super::{floating_workspace::{FloatingWorkspace, MountIdentity, PointerKind},
+            grip_jump_current, json_utility, xml_utility, AppliedWindowSize, PreferredWindowSize};
+        for (key, foreign) in [(json_utility::KEY, xml_utility::KEY), (xml_utility::KEY, json_utility::KEY)] {
+            let mut workspace = FloatingWorkspace::default();
+            let mount = MountIdentity { session_epoch: 1, generation: 2 };
+            let available = AppliedWindowSize { width: 1024., height: 768. };
+            workspace.set_client_viewport(available);
+            workspace.mount(key, mount);
+            let fitted = workspace.fitted_rect(key, PreferredWindowSize { width: 642., height: 480. }, available).unwrap();
+            let capture = workspace.reserve_capture(key, mount, PointerKind::Resize).unwrap();
+            assert!(workspace.begin_capture(capture, 642., 480., fitted));
+            assert!(!grip_jump_current(&workspace, key, Some(mount)));
+            assert!(workspace.finish_capture(capture));
+            assert!(grip_jump_current(&workspace, key, Some(mount)));
+            assert!(!grip_jump_current(&workspace, foreign, Some(mount)));
+            assert!(!grip_jump_current(&workspace, key, None));
+            workspace.mount(key, MountIdentity { generation: 3, ..mount });
+            assert!(!grip_jump_current(&workspace, key, Some(mount)));
+        }
+    }
     #[test]
     fn reserved_hint_symbols_cover_expansion_boundaries_and_short_alphabets() {
         use super::reserved_symbols;

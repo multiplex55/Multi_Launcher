@@ -130,3 +130,7 @@ Stock captures show attribute and text selection, focus-only Copy, later visible
 ### Corrected GPUI XPath rerun
 
 [fixscroll](gpui/result-jump-fixscroll.jpg), [fixlatehints](gpui/result-jump-fixlatehints.jpg), [textinput](gpui/result-jump-textinput.jpg), [texthints](gpui/result-jump-texthints.jpg), [nodehints](gpui/result-jump-nodehints.jpg), [nodecopy](gpui/result-jump-nodecopy.jpg), [shorterhints](gpui/result-jump-shorterhints.jpg), [emptyhints](gpui/result-jump-emptyhints.jpg)
+
+## Attached grip Jump
+
+GPUI [before](gpui/grip-jump-before.jpg), [click before](gpui/grip-jump-clickbefore.jpg), [after](gpui/grip-jump-after.jpg), [keyboard after](gpui/grip-jump-keyafter.jpg), [click after](gpui/grip-jump-clickafter.jpg), [selected](gpui/grip-jump-selected.jpg), [native](gpui/grip-jump-native.jpg). [Replay](../../../VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jump)

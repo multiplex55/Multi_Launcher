@@ -608,7 +608,7 @@ impl XmlJump {
                 {
                     return;
                 }
-                if !view.contains_focus(window, cx) || !window.is_window_active() {
+                if !view.owns_focus(window, cx) || !window.is_window_active() {
                     view.retire_jump(cx);
                     return;
                 }
@@ -647,7 +647,7 @@ impl XmlWorkspace {
             return false;
         }
         if !self.mount.is_current()
-            || !self.contains_focus(window, cx)
+            || !self.owns_focus(window, cx)
             || !window.is_window_active()
             || window.has_active_dialog(cx)
         {

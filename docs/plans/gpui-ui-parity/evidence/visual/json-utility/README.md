@@ -52,3 +52,7 @@ Stock [start](egui/badge-stock-start.jpg), [scroll](egui/badge-stock-end.jpg), [
 Corrected GPUI: [start](gpui/badge-start.jpg), [end](gpui/badge-end.jpg), [pick](gpui/badge-pick.jpg), [idle](gpui/badge-idle.jpg), [search](gpui/badge-search.jpg), [prefix](gpui/badge-prefix.jpg), [chosen](gpui/badge-chosen.jpg), [compact](gpui/badge-compact.jpg), [native](gpui/badge-native.jpg), [beta](gpui/badge-beta.jpg)
 
 [Replay](../../../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility)
+
+## Attached grip Jump
+
+GPUI [before](gpui/grip-jump-before.jpg), [keyboard before](gpui/grip-jump-keybefore.jpg), [after](gpui/grip-jump-after.jpg), [keyboard after](gpui/grip-jump-keyafter.jpg), [selected](gpui/grip-jump-selected.jpg), [native](gpui/grip-jump-native.jpg). [Replay](../../../VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jump)
