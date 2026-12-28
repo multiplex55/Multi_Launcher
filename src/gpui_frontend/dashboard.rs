@@ -677,7 +677,7 @@ impl Visibility {
 }
 
 pub(super) struct Source {
-    pub(super) default_location: Option<String>,
+    default_location: Mutex<Option<String>>,
     visibility: Arc<Mutex<Visibility>>,
     path: std::path::PathBuf,
     clipboard_path: std::path::PathBuf,
@@ -909,7 +909,7 @@ impl Source {
             })
         };
         Self {
-            default_location: settings.default_location,
+            default_location: Mutex::new(settings.default_location),
             visibility,
             path,
             clipboard_path,
@@ -943,14 +943,24 @@ impl Source {
         self.policy().reduce_work_when_unfocused
     }
 
-    fn set_visibility(&self, enabled: bool, show_when_empty: bool, reduce: bool) -> bool {
+    pub(super) fn default_location(&self) -> Option<String> {
+        self.default_location.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub(super) fn default_location_current(&self, displayed: &str) -> bool {
+        self.default_location.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref() == Some(displayed)
+    }
+
+    fn set_preferences(&self, enabled: bool, show_when_empty: bool, reduce: bool, location: Option<String>) -> bool {
         // Take the same publication lock as worker-side action claims before
         // retiring the old generation, including a rapid off/on round trip.
         let mut published = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut policy = self.visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self.default_location.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.active.load(Ordering::Acquire)
-            || (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
-                == (enabled, show_when_empty, reduce)
+            || (*current == location && (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
+                == (enabled, show_when_empty, reduce))
         {
             return false;
         }
@@ -958,6 +968,8 @@ impl Source {
             policy.revision = policy.revision.wrapping_add(1);
             *published = None;
         }
+        *current = location;
+        drop(current);
         policy.enabled = enabled;
         policy.show_when_empty = show_when_empty;
         policy.reduce_work_when_unfocused = reduce;
@@ -1082,18 +1094,22 @@ impl RenderOnce for DashboardBody {
 }
 
 impl RootWindow {
-    pub(super) fn apply_dashboard_visibility(
+    pub(super) fn apply_dashboard_preferences(
         &mut self,
         enabled: bool,
         show_when_empty: bool,
         reduce: bool,
+        location: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let was_visible = self.dashboard_body_owned(cx);
-        if !self.dashboard_source.set_visibility(enabled, show_when_empty, reduce) {
+        if !self.dashboard_source.set_preferences(enabled, show_when_empty, reduce, location) {
             return;
         }
         self.invalidate_dashboard_actions();
+        if let Some(editor) = &self.dashboard_editor {
+            editor.update(cx, |_, cx| cx.notify());
+        }
         self.refresh_dashboard_timer_recent_limit();
         if was_visible != self.dashboard_body_owned(cx) {
             let query = self.query.read(cx).value().to_string();
@@ -2645,30 +2661,38 @@ mod tests {
         let first = wait_for_publication(None);
         assert_eq!(source.visibility(), (false, true, true));
         assert!(source.current_clipboard_history().is_none());
-        assert!(!source.set_visibility(false, true, true));
-        assert!(source.set_visibility(true, true, true));
+        assert!(!source.set_preferences(false, true, true, Some("fixture".into())));
+        assert!(source.set_preferences(true, true, true, Some("fixture".into())));
         let visible = wait_for_publication(Some(first.generation));
         assert_eq!(source.current_clipboard_history().unwrap().rows_with_version().1[0], "fixture row");
-        assert!(source.set_visibility(true, true, false));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
         assert!(!source.reduce_work_when_unfocused());
         assert!(source.claim(|snapshot| snapshot.generation == visible.generation));
 
-        assert!(source.set_visibility(true, false, false));
+        assert!(source.set_preferences(true, false, false, Some("fixture".into())));
         assert!(source.enabled());
         assert!(!source.policy().shows_dashboard());
         assert!(!source.claim(|snapshot| snapshot.generation == visible.generation));
         let hidden = wait_for_publication(Some(visible.generation));
         assert!(source.current_clipboard_history().is_none());
-        assert!(source.set_visibility(true, true, false));
-        assert!(source.set_visibility(false, true, false));
-        assert!(source.set_visibility(true, true, false));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
+        assert!(source.set_preferences(false, true, false, Some("fixture".into())));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
         let restored = wait_for_publication(Some(hidden.generation));
         assert_ne!(visible.generation, restored.generation);
         assert!(source.current_clipboard_history().is_some());
         assert_eq!(source.path(), path);
-        assert_eq!(source.default_location.as_deref(), Some("fixture"));
+        assert_eq!(source.default_location().as_deref(), Some("fixture"));
+        assert!(source.set_preferences(true, true, false, Some("London".into())));
+        assert_eq!(source.default_location().as_deref(), Some("London"));
+        assert!(!source.default_location_current("fixture"));
+        assert!(source.default_location_current("London"));
+        assert!(source.claim(|snapshot| snapshot.generation == restored.generation));
+        assert!(source.set_preferences(true, true, false, None));
+        assert_eq!(source.default_location(), None);
+        assert!(!source.default_location_current("London"));
         source.shutdown();
-        assert!(!source.set_visibility(false, false, true));
+        assert!(!source.set_preferences(false, false, true, Some("fixture".into())));
         assert_eq!(std::fs::read(path).unwrap(), layout);
     }
 

@@ -896,6 +896,9 @@ impl PluginEditorView {
                     || root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).open() || view.read(cx).busy() || view.read(cx).rehosting()),
                 PluginMembershipTarget::Bookmarks => root.bookmark_authoring.busy()
                     || root.external_launch.auxiliary_effect_pending(),
+                PluginMembershipTarget::Favorites => root.result_favorites.current_mount().is_some()
+                    || root.result_favorites.restart_blocker().is_some()
+                    || root.context_favorite_popup.is_some(),
                 PluginMembershipTarget::Folders => root.folder_authoring.busy() || root.external_drop.blocks_folder_membership_change()
                     || root.app_editor.has_folder_repair_draft()
                     || root.external_launch.auxiliary_effect_pending() || root.external_launch.usage_repair_pending(),
@@ -1133,11 +1136,22 @@ impl PluginEditorView {
                     {
                         refresh();
                     }
-                    (result, publication)
+                    // Starting the file watcher can read disk and register a native
+                    // handle. Prepare it off the UI thread after the exact save
+                    // acknowledgement, and adopt it only for the current owner.
+                    let favorites = (plugin == PluginMembershipTarget::Favorites
+                        && expected_membership.contains(plugin.id())
+                        && matches!(&result, Ok(Ok(_)))
+                        && result.as_ref().ok().and_then(|result| result.as_ref().ok())
+                            .is_some_and(|ack| ack.snapshot.enabled.as_ref() == Some(&expected_membership)
+                                && ack.snapshot.plugin_dirs == expected_dirs))
+                        .then(multi_launcher::plugins::fav::FavPlugin::new);
+                    (result, publication, favorites)
                 });
                 cx.spawn(async move |weak, cx| {
                     let _permit = permit;
-                    let (mut result, (installation, catalog)) = task.await;
+                    let (mut result, (installation, catalog), mut favorites) = task.await;
+                    let mut retired_favorites = None;
                     workers.acknowledge_boolean_preference_save(token.id());
                     let _ = root.update(cx, |root, cx| {
                         if let Some(edit) = macro_edit.take() {
@@ -1220,7 +1234,13 @@ impl PluginEditorView {
                             if plugin == PluginMembershipTarget::Missing { root.missing_search.retire(); }
                             let hotfolder_committed = disposition.is_ok();
                             let hotfolder_uncertain = matches!(&disposition, Err(true));
-                            match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
+                            match disposition { Ok(enabled) => {
+                                if plugin == PluginMembershipTarget::Favorites {
+                                    retired_favorites = root.search_catalog.providers.replace_favorites_watcher(favorites.take());
+                                }
+                                root.enabled_plugins = enabled;
+                                root.plugin_membership_pending = None;
+                            }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             if plugin == PluginMembershipTarget::PasteSequences { root.sync_playback_shortcut_scope(); }
                             if plugin.id() == "virtual_desktop" { root.reconcile_virtual_desktop_rules(cx); }
                             if plugin == PluginMembershipTarget::MouseGestures { root.reconcile_gesture_membership(cx); }
@@ -1237,6 +1257,11 @@ impl PluginEditorView {
                             root.recover_plugin_editor_popup(cx);
                         }
                     });
+                    if favorites.is_some() || retired_favorites.is_some() {
+                        cx.background_executor().spawn(async move {
+                            drop((favorites, retired_favorites));
+                        }).detach();
+                    }
                 }).detach();
             });
         });

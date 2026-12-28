@@ -63,7 +63,7 @@ impl WeatherOrigin {
                 self.generation,
                 &self.slot,
                 &self.config,
-                self.source.default_location.as_deref(),
+                self.source.default_location().as_deref(),
                 &self.projected,
             ) && enter()
         })
@@ -89,7 +89,7 @@ impl RootWindow {
             epoch,
             revision,
             projected: config
-                .widget_action(self.dashboard_source.default_location.as_deref()),
+                .widget_action(self.dashboard_source.default_location().as_deref()),
         };
         let label = origin.projected.action.label.clone();
         div()
@@ -176,6 +176,9 @@ mod tests {
             Some("Paris"),
             &projected
         ));
+        let Widget::Weather(explicit) = &second.widget else { panic!("weather missing") };
+        let fixed = explicit.widget_action(Some("London"));
+        assert!(valid(3, &second.identity, explicit, Some("Berlin"), &fixed));
         let same_projection = WeatherSiteConfig {
             location: Some("London".into()),
             url: None,

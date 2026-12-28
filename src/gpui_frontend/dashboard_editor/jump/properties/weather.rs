@@ -57,8 +57,7 @@ impl Identity {
             .upgrade()?
             .read(cx)
             .dashboard_source
-            .default_location
-            .clone();
+            .default_location();
         Some(Self {
             token: fields.token,
             inputs: fields.inputs.each_ref().map(|input| input.entity_id()),

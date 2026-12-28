@@ -253,8 +253,7 @@ impl Editor {
         let default = root
             .read(cx)
             .dashboard_source
-            .default_location
-            .as_deref();
+            .default_location();
         let result = self
             .draft
             .as_ref()?
@@ -262,7 +261,7 @@ impl Editor {
             .map_err(|_| "Dashboard draft unavailable".to_owned())
             .and_then(|mut draft| {
                 draft
-                    .set_weather_property(token, &expected, default, property)
+                    .set_weather_property(token, &expected, default.as_deref(), property)
                     .map_err(|error| error.to_string())
             });
         let config = match result {
@@ -386,8 +385,7 @@ impl Editor {
             .upgrade()?
             .read(cx)
             .dashboard_source
-            .default_location
-            .clone();
+            .default_location();
         let jump = self.weather_bindings(token, disabled, cx);
         let row = |label: &'static str, index: usize| {
             div()
@@ -423,7 +421,7 @@ impl Editor {
                             .items_center()
                             .gap_2()
                             .child(Label::new("Dashboard default").text_sm())
-                            .child(div().font_family("Consolas").text_sm().child(location))
+                            .child(div().font_family("Consolas").text_sm().child(location.clone()))
                             .child(
                                 jump.weather_default(
                                     Button::new("dashboard-weather-use-default")
@@ -433,6 +431,9 @@ impl Editor {
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             if current(view)
                                                 && view.weather_edit_allowed(window, cx)
+                                                && view.root.upgrade().is_some_and(|root| {
+                                                    root.read(cx).dashboard_source.default_location_current(&location)
+                                                })
                                                 && view.settle_weather_fields(window, cx)
                                                 && let Some(config) = view.set_weather_property(
                                                     token,

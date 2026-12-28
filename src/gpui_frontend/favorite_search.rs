@@ -4,13 +4,22 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::fav::{FavBrowsePlugin, FavPlugin};
 
 pub(super) struct Provider {
-    watched: Option<FavPlugin>,
+    watched: std::sync::Mutex<Option<FavPlugin>>,
 }
 impl Provider {
     pub fn new(watch: bool) -> Self {
         Self {
-            watched: watch.then(FavPlugin::new),
+            watched: std::sync::Mutex::new(watch.then(FavPlugin::new)),
         }
+    }
+
+    /// Swap the watcher after a verified membership change. The caller retires
+    /// the previous watcher off the UI thread.
+    pub(super) fn replace_watcher(&self, watcher: Option<FavPlugin>) -> Option<FavPlugin> {
+        std::mem::replace(
+            &mut *self.watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            watcher,
+        )
     }
 }
 impl Plugin for Provider {
@@ -34,7 +43,8 @@ impl Plugin for Provider {
         commands
     }
     fn search(&self, query: &str) -> Vec<Action> {
-        project(query, self.watched.as_ref().map(|fav| fav as &dyn Plugin))
+        let watched = self.watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        project(query, watched.as_ref().map(|fav| fav as &dyn Plugin))
     }
 }
 fn project(query: &str, watched: Option<&dyn Plugin>) -> Vec<Action> {
@@ -281,6 +291,51 @@ mod tests {
         fn search(&self, _: &str) -> Vec<Action> {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn favorite_watcher_starts_after_cold_enable_and_reloads_on_reenable() {
+        use multi_launcher::plugins::fav::FavPlugin;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fav.json");
+        let path = path.to_str().unwrap();
+        let write = |label: &str| {
+            let data = serde_json::json!([{ "label": label, "action": "https://example.com" }]);
+            std::fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+        };
+        let label = |provider: &Provider| {
+            #[cfg(windows)]
+            {
+                provider.search("fav list").into_iter().next().map(|action| action.label)
+            }
+            #[cfg(not(windows))]
+            {
+                // Non-Windows builds intentionally reject native launch targets.
+                let watcher = provider.watched.lock().unwrap();
+                watcher.as_ref().and_then(|watcher| watcher.search("fav list").into_iter().next())
+                    .map(|action| action.label)
+            }
+        };
+
+        write("First");
+        let provider = Provider::new(false);
+        assert_eq!(label(&provider), None);
+        assert!(provider.replace_watcher(Some(FavPlugin::new_for_path(path))).is_none());
+        assert_eq!(label(&provider).as_deref(), Some("First"));
+        write("Changed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while label(&provider).as_deref() != Some("Changed") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(label(&provider).as_deref(), Some("Changed"));
+        drop(provider.replace_watcher(None));
+        assert_eq!(label(&provider), None);
+        write("While disabled");
+        assert!(provider.replace_watcher(Some(FavPlugin::new_for_path(path))).is_none());
+        assert_eq!(label(&provider).as_deref(), Some("While disabled"));
+        drop(provider.replace_watcher(None));
     }
 
     #[test]

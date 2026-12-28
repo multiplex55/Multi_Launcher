@@ -1719,6 +1719,13 @@ impl InstalledLauncherProviders {
         Some(self.quick_notes.fork_pinned())
     }
 
+    pub(super) fn replace_favorites_watcher(
+        &self,
+        watcher: Option<multi_launcher::plugins::fav::FavPlugin>,
+    ) -> Option<multi_launcher::plugins::fav::FavPlugin> {
+        self.favorites.replace_watcher(watcher)
+    }
+
     pub(super) fn pinned_bookmarks(&self) -> Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>> {
         self.bookmarks.clone()
     }

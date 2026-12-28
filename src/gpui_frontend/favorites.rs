@@ -616,7 +616,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced() || self.result_favorites.unpin_pending() {
+        if self.restart_admission.is_fenced() || self.result_favorites.unpin_pending()
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::Favorites)
+        {
             return;
         }
         if passive {

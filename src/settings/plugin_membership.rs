@@ -166,6 +166,7 @@ pub enum PluginMembershipTarget {
     ClipboardModify,
     MultiManager,
     MouseGestures,
+    Favorites,
     Bookmarks,
     Folders,
     VirtualDesktop,
@@ -207,6 +208,7 @@ impl PluginMembershipTarget {
             Self::Todo => <crate::plugins::todo::TodoPlugin as BuiltinIdentity>::ID,
             Self::ClipboardModify => <crate::plugins::clipboard_modify::ClipboardModifyPlugin as BuiltinIdentity>::ID,
             Self::MouseGestures => <crate::plugins::mouse_gestures::MouseGesturesPlugin as BuiltinIdentity>::ID,
+            Self::Favorites => <crate::plugins::fav::FavPlugin as BuiltinIdentity>::ID,
             Self::Bookmarks => <crate::plugins::bookmarks::BookmarksPlugin as BuiltinIdentity>::ID,
             Self::Folders => <crate::plugins::folders::FoldersPlugin as BuiltinIdentity>::ID,
             Self::VirtualDesktop => <crate::plugins::virtual_desktop::VirtualDesktopPlugin as BuiltinIdentity>::ID,
@@ -243,6 +245,7 @@ impl PluginMembershipTarget {
         else if id == Self::Todo.id() { Some(Self::Todo) }
         else if id == Self::ClipboardModify.id() { Some(Self::ClipboardModify) }
         else if id == Self::MouseGestures.id() { Some(Self::MouseGestures) }
+        else if id == Self::Favorites.id() { Some(Self::Favorites) }
         else if id == Self::Bookmarks.id() { Some(Self::Bookmarks) }
         else if id == Self::Folders.id() { Some(Self::Folders) }
         else if id == Self::VirtualDesktop.id() { Some(Self::VirtualDesktop) }
@@ -931,6 +934,30 @@ mod tests {
         let caps = settings.enabled_capabilities.unwrap();
         assert_eq!(caps.get("network"), Some(&vec!["search".to_owned()]));
         assert_eq!(caps.get("sysinfo"), Some(&Vec::new()));
+    }
+
+    #[test]
+    fn favorites_membership_preserves_siblings_and_rejects_stale_edits() {
+        let plugin = PluginMembershipTarget::Favorites;
+        assert_eq!(plugin.id(), "favorites");
+        assert_eq!(PluginMembershipTarget::from_id("favorites"), Some(plugin));
+        assert!(PluginMembershipTarget::from_id("Favorites").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"enabled_plugins":["favorites","bookmarks","custom"],"enabled_capabilities":{"favorites":["search"]},"opaque":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let baseline = Settings::plugin_membership_snapshot(&path).unwrap();
+        let request = PluginMembershipRequest { plugin, enabled: false, reviewed_all_to_explicit: false };
+        let disabled = Settings::save_plugin_membership_checked(&path, &baseline, request, || true).unwrap();
+        assert_eq!(disabled.snapshot.enabled, Some(HashSet::from(["bookmarks".into(), "custom".into()])));
+        assert_eq!(Settings::save_plugin_membership_checked(&path, &baseline, request, || true),
+            Err(PluginMembershipError::Conflict));
+        let enabled = Settings::save_plugin_membership_checked(&path, &disabled.snapshot,
+            PluginMembershipRequest { enabled: true, ..request }, || true).unwrap();
+        assert!(enabled.snapshot.enabled.unwrap().contains("favorites"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        assert_eq!(Settings::read_current(&path).unwrap().enabled_capabilities.unwrap().get("favorites"),
+            Some(&vec!["search".to_owned()]));
     }
 
     #[test]

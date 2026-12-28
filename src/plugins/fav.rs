@@ -694,7 +694,8 @@ impl FavPlugin {
         Self::new_for_path(FAV_FILE)
     }
 
-    fn new_for_path(path: &str) -> Self {
+    /// Load and watch the Favorites store at the supplied path.
+    pub fn new_for_path(path: &str) -> Self {
         let data = {
             let _transaction = fav_transaction_guard();
             let startup = match load_favs(path) {

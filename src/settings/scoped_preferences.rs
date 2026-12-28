@@ -194,6 +194,7 @@ pub enum ScopedSetting {
     StaticSize,
     DashboardEnabled,
     DashboardShowWhenEmpty,
+    DashboardDefaultLocation,
     ReduceDashboardWorkWhenUnfocused,
     MouseGesturesEnabled,
     MouseGesturesPracticeMode,
@@ -291,6 +292,7 @@ pub enum ScopedSettingValue {
     Float(f32),
     Count(usize),
     Strings(Vec<String>),
+    OptionalText(Option<String>),
     OptionalPair(Option<(i32, i32)>),
     Color([u8; 4]),
     Milliseconds(u64),
@@ -427,6 +429,7 @@ impl ScopedSetting {
             Self::StaticSize => ("static_size", None),
             Self::DashboardEnabled => ("dashboard", Some("enabled")),
             Self::DashboardShowWhenEmpty => ("dashboard", Some("show_when_query_empty")),
+            Self::DashboardDefaultLocation => ("dashboard", Some("default_location")),
             Self::ReduceDashboardWorkWhenUnfocused => ("reduce_dashboard_work_when_unfocused", None),
             Self::ClipboardModifyWidth => ("plugin_settings", Some("dialog_width")),
             Self::ClipboardModifyHeight => ("plugin_settings", Some("dialog_height")),
@@ -514,6 +517,7 @@ impl ScopedSetting {
             Self::StaticSize => OptionalPair(settings.static_size),
             Self::DashboardEnabled => Bool(settings.dashboard.enabled),
             Self::DashboardShowWhenEmpty => Bool(settings.dashboard.show_when_query_empty),
+            Self::DashboardDefaultLocation => OptionalText(settings.dashboard.default_location.clone()),
             Self::ReduceDashboardWorkWhenUnfocused => Bool(settings.reduce_dashboard_work_when_unfocused),
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
@@ -603,6 +607,7 @@ impl ScopedSetting {
                 (1..=100).contains(v)
             }
             (Self::GridPluginOptOut, Strings(_)) => true,
+            (Self::DashboardDefaultLocation, OptionalText(_)) => true,
             (Self::StaticPosition | Self::StaticSize, OptionalPair(_)) => true,
             (
                 Self::PreserveCommand
@@ -703,6 +708,7 @@ impl ScopedSettingValue {
             Self::Float(value) => serde_json::to_string(value),
             Self::Count(value) => serde_json::to_string(value),
             Self::Strings(value) => serde_json::to_string(value),
+            Self::OptionalText(value) => serde_json::to_string(value),
             Self::OptionalPair(value) => serde_json::to_string(value),
             Self::Color(value) => serde_json::to_string(value),
             Self::Milliseconds(value) => serde_json::to_string(value),
@@ -1549,6 +1555,7 @@ impl Settings {
             ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale]
             .into_iter().find(|field| seen.contains(field));
         let dashboard_field = [ScopedSetting::DashboardEnabled, ScopedSetting::DashboardShowWhenEmpty,
+            ScopedSetting::DashboardDefaultLocation,
             ScopedSetting::ReduceDashboardWorkWhenUnfocused]
             .into_iter().find(|field| seen.contains(field));
         let clipboard_group = seen.iter().any(|field| field.clipboard_key().is_some());
@@ -2112,6 +2119,108 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn dashboard_preferences_default_location_roundtrips_and_clears_without_changing_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"dashboard":{"enabled":false,"config_path":"custom.json","default_location":"Paris","future":{"wide":123456789012345678901}},"opaque":7}"#;
+        std::fs::write(&path, original).unwrap();
+        let location = Field::DashboardDefaultLocation;
+        let change = Change {
+            field: location,
+            baseline: Value::OptionalText(Some("Paris".into())),
+            desired: Value::OptionalText(Some("  New York  ".into())),
+        };
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(location, change.desired.clone())]);
+        assert_eq!(location.value(&Settings::read_current(&path).unwrap()), change.desired);
+        let bytes = std::fs::read(&path).unwrap();
+        let root: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let dashboard = super::super::omni_preferences::unique_object(root["dashboard"].get()).unwrap();
+        assert_eq!(dashboard["enabled"].get(), "false");
+        assert_eq!(dashboard["config_path"].get(), r#""custom.json""#);
+        assert_eq!(dashboard["future"].get(), r#"{"wide":123456789012345678901}"#);
+        assert_eq!(root["opaque"].get(), "7");
+        let repeated = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(repeated.values, ack.values);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let clear = Change { field: location, baseline: change.desired, desired: Value::OptionalText(None) };
+        let ack = Settings::save_scoped_preferences_checked(&path, &[clear]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(location, Value::OptionalText(None))]);
+        assert_eq!(location.value(&Settings::read_current(&path).unwrap()), Value::OptionalText(None));
+        let root: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let dashboard = super::super::omni_preferences::unique_object(root["dashboard"].get()).unwrap();
+        assert_eq!(dashboard["default_location"].get(), "null");
+        assert_eq!(dashboard["config_path"].get(), r#""custom.json""#);
+    }
+
+    #[test]
+    fn dashboard_preferences_default_location_rejects_conflicts_and_invalid_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let change = Change {
+            field: Field::DashboardDefaultLocation,
+            baseline: Value::OptionalText(Some("Paris".into())),
+            desired: Value::OptionalText(Some("London".into())),
+        };
+        for original in [
+            r#"{"dashboard":{"default_location":3}}"#,
+            r#"{"dashboard":{"default_location":"Paris","default_location":"Rome"}}"#,
+            r#"{"dashboard":{"default_location":"Paris","future":1,"future":2}}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let original = r#"{"dashboard":{"default_location":"Rome","enabled":true}}"#;
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[change]),
+            Err(ScopedSettingsError::Conflict(Field::DashboardDefaultLocation))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let invalid = Change { field: Field::DashboardDefaultLocation, baseline: Value::OptionalText(Some("Rome".into())), desired: Value::Bool(true) };
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[invalid]),
+            Err(ScopedSettingsError::Invalid(Field::DashboardDefaultLocation))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn dashboard_preferences_default_location_preserves_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let original = super::super::legacy_positional_settings(&defaults);
+        std::fs::write(&path, &original).unwrap();
+        let before: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&original).unwrap();
+        let fields = super::super::omni_preferences::ordered_fields(&defaults).unwrap();
+        let dashboard = fields.iter().position(|(name, _)| name == "dashboard").unwrap();
+        let field = Field::DashboardDefaultLocation;
+        let change = Change {
+            field,
+            baseline: field.value(&defaults),
+            desired: Value::OptionalText(Some("Reykjavík".into())),
+        };
+        let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&change)).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(field, change.desired.clone())]);
+        let after: Vec<Box<serde_json::value::RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after.len(), dashboard + 1);
+        for (index, prior) in before.iter().enumerate() {
+            assert_eq!(prior.get(), after[index].get());
+        }
+        for index in before.len()..dashboard {
+            assert_eq!(after[index].get(), fields[index].1.get());
+        }
+        assert_eq!(field.value(&Settings::read_current(&path).unwrap()), change.desired);
+    }
 
     #[test]
     fn dashboard_preferences_patch_only_requested_leaves_and_preserve_siblings() {
