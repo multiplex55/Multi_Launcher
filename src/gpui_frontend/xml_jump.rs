@@ -7,6 +7,11 @@ use multi_launcher::xml_toolkit_session::{XmlNodeSelection, XmlSourceRevision};
 use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct Scope {
+    xpath_generation: u64,
+    xpath_selection: Option<usize>,
+    xpath_expanded: bool,
+    xpath_results: (bool, bool),
+    schema_revision: Option<multi_launcher::xml_toolkit_session::XmlSchemaRevision>,
     revisions: (u64, u64),
     tree: bool,
     tree_epoch: u64,
@@ -25,6 +30,9 @@ pub(super) struct Scope {
     blocked: bool,
 }
 impl Scope {
+    pub fn current_form(self, view: &XmlWorkspace) -> bool {
+        !self.blocked && (self.xpath || self.validation) && self == Self::new(view)
+    }
     // Busy or clipped controls still own their Kit focus while mounted.
     fn retain_tree_focus(self, rendered: &mut bool) -> bool {
         self.tree && std::mem::take(rendered)
@@ -50,6 +58,21 @@ impl Scope {
                 ) && s.parse == multi_launcher::xml_toolkit_session::XmlParseStatus::Ready
             });
         Self {
+            xpath_generation: view.xpath.generation(),
+            xpath_selection: view.xpath.selected_result(),
+            xpath_expanded: view.xpath_namespaces_open,
+            xpath_results: snapshot.as_ref().filter(|_| view.xpath_tab).map_or(
+                (false, false),
+                |s| {
+                    use multi_launcher::xml_xpath_model::VisibleXPathStatus;
+                    match view.xpath.visible_status(s) {
+                        VisibleXPathStatus::Nodes(nodes) => (!nodes.is_empty(), false),
+                        VisibleXPathStatus::ScalarText(_) => (false, true),
+                        _ => (false, false),
+                    }
+                },
+            ),
+            schema_revision: snapshot.as_ref().map(|s| s.schema.revision),
             revisions: view.jump_revisions(),
             tree: view.tree_tab,
             tree_epoch: if view.tree_tab {
@@ -235,7 +258,89 @@ struct TreeTarget {
 // the 220px viewport including its partial edges, and two detail buttons.
 const MAX_XML_TARGETS: usize = Role::Source as usize + 2 * 8 + 2;
 
+const AFTER_BINDINGS: u64 = 20 + 3 * multi_launcher::xml_xpath_model::MAX_NAMESPACE_ROWS as u64;
+
+#[derive(Clone, Copy)]
+pub(super) enum FormControl {
+    Prefix(u64, usize),
+    Uri(u64, usize),
+    Remove(u64, usize),
+    Add,
+    Toggle,
+    Previous,
+    Next,
+    Scalar,
+    Choose,
+    Clear,
+    Validate,
+}
+impl FormControl {
+    fn spec(self) -> (String, &'static str, TargetKind, u64) {
+        use TargetKind::{Button, TextEntry};
+        match self {
+            Self::Prefix(id, index) => (
+                format!("prefix-{id}"),
+                "Namespace prefix",
+                TextEntry,
+                20 + 3 * index as u64,
+            ),
+            Self::Uri(id, index) => (
+                format!("uri-{id}"),
+                "Namespace URI",
+                TextEntry,
+                21 + 3 * index as u64,
+            ),
+            Self::Remove(id, index) => (
+                format!("remove-{id}"),
+                "Remove namespace mapping",
+                Button,
+                22 + 3 * index as u64,
+            ),
+            Self::Add => (
+                "add-mapping".into(),
+                "Add namespace mapping",
+                Button,
+                AFTER_BINDINGS,
+            ),
+            Self::Toggle => (
+                "namespace-toggle".into(),
+                "XPath namespace mappings",
+                Button,
+                AFTER_BINDINGS + 1,
+            ),
+            Self::Previous => ("previous".into(), "Previous", Button, AFTER_BINDINGS + 3),
+            Self::Next => ("next".into(), "Next", Button, AFTER_BINDINGS + 4),
+            Self::Scalar => (
+                "copy-scalar".into(),
+                "Copy scalar text",
+                Button,
+                AFTER_BINDINGS + 3,
+            ),
+            Self::Choose => (
+                "choose-schema".into(),
+                "Choose local XML schema",
+                Button,
+                20,
+            ),
+            Self::Clear => (
+                "clear-schema".into(),
+                "Clear selected XML schema",
+                Button,
+                21,
+            ),
+            Self::Validate => ("validate".into(), "Validate against XSD", Button, 22),
+        }
+    }
+}
+
+struct FormTarget {
+    focus: FocusHandle,
+    rendered: bool,
+    enabled: bool,
+}
+
 pub(super) struct XmlJump {
+    forms: RefCell<std::collections::HashMap<String, FormTarget>>,
     pub tree_range: RefCell<std::ops::Range<usize>>,
     tree_targets: RefCell<std::collections::HashMap<String, TreeTarget>>,
     pub core: super::scoped_jump::ScopedJump,
@@ -259,6 +364,7 @@ impl XmlJump {
     pub fn new(controller: JumpModeController, cx: &mut Context<XmlWorkspace>) -> Self {
         Self {
             core: super::scoped_jump::ScopedJump::new("xml-toolkit", controller),
+            forms: RefCell::default(),
             tree_range: RefCell::new(0..0),
             tree_targets: RefCell::default(),
             scope: None,
@@ -270,6 +376,9 @@ impl XmlJump {
         &self.buttons[role as usize]
     }
     pub fn begin(&mut self, scope: Scope) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+        self.forms
+            .get_mut()
+            .retain(|_, target| std::mem::take(&mut target.rendered));
         // Keep only the last virtualized range between paints.
         self.tree_targets
             .get_mut()
@@ -285,6 +394,61 @@ impl XmlJump {
             self.core.begin()
         }
     }
+    pub fn form_button(
+        &self,
+        button: Button,
+        control: FormControl,
+        enabled: bool,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let (name, label, kind, order) = control.spec();
+        let mut forms = self.forms.borrow_mut();
+        let target = forms.entry(name.clone()).or_insert_with(|| FormTarget {
+            focus: app.focus_handle(),
+            rendered: true,
+            enabled,
+        });
+        target.rendered = true;
+        target.enabled = enabled;
+        let button = self
+            .core
+            .reserve_button_hint(button, AFTER_BINDINGS as usize + 5, order, app);
+        self.core.wrap(
+            button.track_focus(&target.focus),
+            name,
+            label,
+            kind,
+            order,
+            draft.filter(|_| enabled),
+            app,
+        )
+    }
+    pub fn form_input(
+        &self,
+        input: Input,
+        focus: FocusHandle,
+        control: FormControl,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let (name, label, kind, order) = control.spec();
+        self.forms.borrow_mut().insert(
+            name.clone(),
+            FormTarget {
+                focus,
+                rendered: true,
+                enabled: true,
+            },
+        );
+        self.core.wrap(input, name, label, kind, order, draft, app)
+    }
+    pub fn form_focus(&self, control: FormControl) -> Option<FocusHandle> {
+        self.forms
+            .borrow()
+            .get(&control.spec().0)
+            .map(|target| target.focus.clone())
+    }
     pub fn wrap_tree(
         &self,
         button: Button,
@@ -294,7 +458,9 @@ impl XmlJump {
         app: &App,
     ) -> AnyElement {
         let (id, label, kind, order) = control.spec();
-        let button = self.core.reserve_button_hint(button, MAX_XML_TARGETS, order, app);
+        let button = self
+            .core
+            .reserve_button_hint(button, MAX_XML_TARGETS, order, app);
         let Some(scope) = self.scope.filter(|scope| scope.tree) else {
             return button.into_any_element();
         };
@@ -318,8 +484,24 @@ impl XmlJump {
             app,
         )
     }
-    pub fn wrap_button(&self, button: Button, role: Role, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, app: &App) -> AnyElement {
-        let button = self.core.reserve_button_hint(button, MAX_XML_TARGETS, role.spec().3, app);
+    pub fn wrap_button(
+        &self,
+        button: Button,
+        role: Role,
+        draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        app: &App,
+    ) -> AnyElement {
+        let button = if role == Role::Run {
+            self.core.reserve_button_hint(
+                button,
+                AFTER_BINDINGS as usize + 5,
+                AFTER_BINDINGS + 2,
+                app,
+            )
+        } else {
+            self.core
+                .reserve_button_hint(button, MAX_XML_TARGETS, role.spec().3, app)
+        };
         self.wrap(button, role, draft, app)
     }
 
@@ -331,6 +513,11 @@ impl XmlJump {
         app: &App,
     ) -> AnyElement {
         let (name, label, kind, order) = role.spec();
+        let order = if role == Role::Run {
+            AFTER_BINDINGS + 2
+        } else {
+            order
+        };
         let label = if role == Role::Host && self.scope.is_some_and(|scope| scope.popout) {
             "Dock"
         } else {
@@ -472,6 +659,18 @@ impl XmlWorkspace {
                         Role::Run => self.host.jump.run_focus.focus(window, cx),
                         _ => self.jump_button_focus(role).focus(window, cx),
                     }
+                } else if live.xpath || live.validation {
+                    let focus = self
+                        .host
+                        .jump
+                        .forms
+                        .borrow()
+                        .get(name)
+                        .filter(|target| target.rendered && target.enabled)
+                        .map(|target| target.focus.clone());
+                    if let Some(focus) = focus {
+                        focus.focus(window, cx);
+                    }
                 } else if live.tree && self.tree_live() {
                     let target = self
                         .host
@@ -511,6 +710,75 @@ impl XmlWorkspace {
 #[cfg(test)]
 mod tests {
     use super::{Role, Scope};
+    #[test]
+    fn form_jump_namespace_identity_survives_reorder_and_precedes_run() {
+        use super::{AFTER_BINDINGS, FormControl::*};
+        let last = multi_launcher::xml_xpath_model::MAX_NAMESPACE_ROWS - 1;
+        let rows = [
+            Prefix(42, 0),
+            Uri(42, 0),
+            Remove(42, 0),
+            Prefix(7, last),
+            Uri(7, last),
+            Remove(7, last),
+            Add,
+            Toggle,
+        ];
+        assert!(Role::Expression.spec().3 < rows[0].spec().3);
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].spec().3 < pair[1].spec().3)
+        );
+        assert_eq!(Prefix(42, 0).spec().0, Prefix(42, 1).spec().0);
+        assert_ne!(Remove(42, 0).spec().0, Remove(7, 0).spec().0);
+        assert_ne!(Prefix(42, 0).spec().0, Uri(42, 0).spec().0);
+        let run = AFTER_BINDINGS + 2;
+        assert!(Toggle.spec().3 < run && run < Previous.spec().3);
+        assert!(Previous.spec().3 < Next.spec().3 && run < Scalar.spec().3);
+        assert!(Choose.spec().3 < Clear.spec().3 && Clear.spec().3 < Validate.spec().3);
+    }
+
+    #[test]
+    fn form_jump_invalidates_query_results_expansion_and_navigation() {
+        let live = Scope {
+            xpath: true,
+            xpath_generation: 5,
+            ..Scope::default()
+        };
+        for changed in [
+            Scope {
+                xpath_generation: 6,
+                ..live
+            },
+            Scope {
+                xpath_expanded: true,
+                ..live
+            },
+            Scope {
+                xpath_selection: Some(0),
+                ..live
+            },
+            Scope {
+                xpath_results: (true, false),
+                ..live
+            },
+            Scope {
+                xpath_results: (false, true),
+                ..live
+            },
+            Scope {
+                xpath: false,
+                validation: true,
+                ..live
+            },
+            Scope {
+                blocked: true,
+                ..live
+            },
+        ] {
+            assert_ne!(live, changed);
+        }
+    }
     #[test]
     fn tree_jump_virtualization_only_rehomes_rows_outside_final_range() {
         use super::TreeControl::*;

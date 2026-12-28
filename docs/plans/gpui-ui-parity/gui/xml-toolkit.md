@@ -64,4 +64,8 @@ Paired Windows verified separate activation, malformed XML feedback, exact Forma
 
 Paired Windows verified nested row selection, explicit expansion, focus-only Copy and Details retention when the selected row scrolls away. GPUI transfers the focus of a departing row to the Tree tab, allowing immediate Jump without an extra click. Visible ranges, density and Copy control presentation differ. Native clipboard and busy rejection remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-tree-jump-stock-baseline)
 
-The [label clearance replay](../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility) verified clear tested caption ends, wrapped Save Output and detail hints after scrolling. Jump needed Tree focus after one grip resize. XPath and Validation Jump remain open.
+The [label clearance replay](../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility) verified clear tested caption ends, wrapped Save Output and detail hints after scrolling. Jump needed Tree focus after one grip resize. XPath form and Validation Jump are recorded below.
+
+## XPath form and Validation Jump
+
+Paired Windows verified namespace fields and guarded Run, Next and Previous, scalar result and focus-only Copy, explicit local schema selection, Validate, Clear and Dock. GPUI still lacks stock result-row and detail hints. Its detail Copy controls were below the viewport. Accessibility readback and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-xpath-form-and-validation-jump-stock-baseline)

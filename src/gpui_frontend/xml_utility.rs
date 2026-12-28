@@ -2603,7 +2603,7 @@ impl XmlWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.schema_tab {
-            return super::xml_schema::render(self, cx);
+            return super::xml_schema::render(self, jump_draft, cx);
         }
         if self.xpath_tab {
             return super::xml_xpath::render(self, jump_draft, cx);

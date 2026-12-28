@@ -106,3 +106,13 @@ Stock captures show immediate row selection, explicit expansion, focus-only Copy
 Corrected GPUI: [native](gpui/badge-native.jpg), [top](gpui/badge-top.jpg), [bottom](gpui/badge-bottom.jpg), [scroll](gpui/badge-scroll.jpg), [last](gpui/badge-last.jpg), [compact](gpui/badge-compact.jpg), [foot](gpui/badge-foot.jpg)
 
 [Replay](../../../VALIDATION_LOG.md#g14-json-and-xml-jump-label-visibility)
+
+## XPath form and Validation Jump stock baseline
+
+Stock captures show namespace inputs, guarded Run, XPath result and Copy focus, schema selection, explicit validation, Clear and Dock. [Replay](../../../VALIDATION_LOG.md#g14-p111-xml-xpath-form-and-validation-jump-stock-baseline)
+
+[start](egui/form-jump-start.jpg), [expression](egui/form-jump-expression.jpg), [openhints](egui/form-jump-openhints.jpg), [addhints](egui/form-jump-addhints.jpg), [prefix](egui/form-jump-prefix.jpg), [uri](egui/form-jump-uri.jpg), [runfocus](egui/form-jump-runfocus.jpg), [runhints](egui/form-jump-runhints.jpg), [nexthints](egui/form-jump-nexthints.jpg), [previoushints](egui/form-jump-previoushints.jpg), [count](egui/form-jump-count.jpg), [scalarhints](egui/form-jump-scalarhints.jpg), [copy](egui/form-jump-copy.jpg), [removehints](egui/form-jump-removehints.jpg), [validationhints](egui/form-jump-validationhints.jpg), [choosefocus](egui/form-jump-choosefocus.jpg), [chosen](egui/form-jump-chosen.jpg), [validfocus](egui/form-jump-validfocus.jpg), [validhints](egui/form-jump-validhints.jpg), [clearhints](egui/form-jump-clearhints.jpg), [dock](egui/form-jump-dock.jpg), [rowhints](egui/form-jump-rowhints.jpg), [copytext](egui/form-jump-copytext.jpg), [copyxml](egui/form-jump-copyxml.jpg)
+
+### GPUI XPath form and Validation Jump
+
+[start](gpui/form-jump-start.jpg), [expression](gpui/form-jump-expression.jpg), [openhints](gpui/form-jump-openhints.jpg), [addhints](gpui/form-jump-addhints.jpg), [prefix](gpui/form-jump-prefix.jpg), [uri](gpui/form-jump-uri.jpg), [runfocus](gpui/form-jump-runfocus.jpg), [runhints](gpui/form-jump-runhints.jpg), [nexthints](gpui/form-jump-nexthints.jpg), [previoushints](gpui/form-jump-previoushints.jpg), [count](gpui/form-jump-count.jpg), [scalarhints](gpui/form-jump-scalarhints.jpg), [copy](gpui/form-jump-copy.jpg), [removehints](gpui/form-jump-removehints.jpg), [validationhints](gpui/form-jump-validationhints.jpg), [choosefocus](gpui/form-jump-choosefocus.jpg), [chosen](gpui/form-jump-chosen.jpg), [validfocus](gpui/form-jump-validfocus.jpg), [validhints](gpui/form-jump-validhints.jpg), [clearhints](gpui/form-jump-clearhints.jpg), [dock](gpui/form-jump-dock.jpg)

@@ -1,6 +1,8 @@
 //! Local XSD validation controls and picker authority.
 use super::xml_utility::XmlWorkspace;
 use super::*;
+use super::xml_jump::FormControl;
+use std::{cell::RefCell, rc::Rc};
 use multi_launcher::xml_schema_view::SchemaStatusTone;
 use multi_launcher::xml_toolkit_session::{XmlParseStatus, XmlTreeStatus};
 
@@ -51,7 +53,7 @@ fn path_text(path: Option<&std::path::Path>) -> SharedString {
     }
 }
 
-pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) -> AnyElement {
+pub(super) fn render(view: &mut XmlWorkspace, jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<XmlWorkspace>) -> AnyElement {
     let theme = appearance::current(cx);
     let palette = theme.palette;
     let metrics = theme.metrics;
@@ -74,6 +76,7 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
     let error = appearance::to_hsla(palette.error);
     let (_, weak) = status_style(SchemaStatusTone::Weak, primary, error);
     let mount = view.tree_mount();
+    let scope = super::xml_jump::Scope::new(view);
     let choose_mount = mount.clone();
     let clear_mount = mount.clone();
     let validate_mount = mount.clone();
@@ -115,41 +118,41 @@ pub(super) fn render(view: &mut XmlWorkspace, cx: &mut Context<XmlWorkspace>) ->
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    Button::new("xml-schema-choose")
+                    view.host.jump.form_button(Button::new("xml-schema-choose")
                         .label("Choose local XSD…")
                         .disabled(!can_choose)
                         .tab_stop(can_choose)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if choose_mount.is_current() {
+                            if choose_mount.is_current() && scope.current_form(view) {
                                 view.schema_choose(window, cx);
                             }
-                        })),
+                        })), FormControl::Choose, can_choose, jump_draft.clone(), cx),
                 )
                 .child(
-                    Button::new("xml-schema-clear")
+                    view.host.jump.form_button(Button::new("xml-schema-clear")
                         .label("Clear XSD")
                         .disabled(!can_clear)
                         .tab_stop(can_clear)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if clear_mount.is_current() {
+                            if clear_mount.is_current() && scope.current_form(view) {
                                 if let Some((source, schema)) = stamp {
                                     view.schema_clear(source, schema, cx);
                                 }
                             }
-                        })),
+                        })), FormControl::Clear, can_clear, jump_draft.clone(), cx),
                 )
                 .child(
-                    Button::new("xml-schema-validate")
+                    view.host.jump.form_button(Button::new("xml-schema-validate")
                         .label("Validate against XSD")
                         .disabled(!can_validate)
                         .tab_stop(can_validate)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if validate_mount.is_current() {
+                            if validate_mount.is_current() && scope.current_form(view) {
                                 if let Some((source, schema)) = stamp {
                                     view.schema_validate(source, schema, cx);
                                 }
                             }
-                        })),
+                        })), FormControl::Validate, can_validate, jump_draft.clone(), cx),
                 ),
         );
     let path = snapshot
