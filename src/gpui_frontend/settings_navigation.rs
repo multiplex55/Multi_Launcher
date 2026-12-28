@@ -1599,6 +1599,8 @@ mod tests {
             ("keys enabled", "keys"), ("random enabled", "random"), ("data enabled", "data"),
             ("brightness enabled", "brightness"), ("volume enabled", "volume"),
             ("explorer_tabs enabled", "explorer_tabs"), ("macros enabled", "macros"),
+            ("link enabled", "link"), ("mouse enabled", "mouse"), ("color_picker enabled", "color_picker"),
+            ("stopwatch enabled", "stopwatch"), ("pinboard enabled", "pinboard"),
             #[cfg(windows)] ("zip_extractor enabled", "zip_extractor"),
             #[cfg(windows)] ("file_lock enabled", "file_lock"),
             #[cfg(windows)] ("downloads_triage enabled", "downloads_triage"),

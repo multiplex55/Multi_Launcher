@@ -2,11 +2,13 @@
 
 ## Current continuation
 
-On `feat/gpui-ui-parity` after `f743cb33d`, G06 Settings, Keys, Random, Data, Brightness, Volume, Explorer Tabs and legacy Macros passed focused checks and paired membership replay. Continue remaining G06 installed provider coverage. Live operations, full visual and accessibility acceptance remain open. [Replay](VALIDATION_LOG.md#g06-recovery-and-system-membership)
+Paused by user request after the current G06 batch. After `a68147fa1`, checked Link, Mouse, Color Picker, Stopwatch and Pinboard membership was implemented and statically reviewed. All 153 focused Nextest checks passed. See [the receipt](VALIDATION_LOG.md#g06-pointer-and-session-membership). GPUI has not been rebuilt for this batch. On user resumption, apply the revised execution policies before reconciling HEAD and running `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher`, then paired GPUI replay using the disposable fixture below.
+
+Use `target/fast-dev/multi_launcher.exe --ui=gpui` with working directory `target/gpui-pointer-members-a68147fa1/gpui` and TEMP/TMP set to its temp directory. The unused seed is SHA-256 `8CDA109C8DBCB97A9B80E9D9A520A662A7F8E633F1F971FA9532F3DF36A35EBB` with Paste Sequence Next and Cancel unset. Follow the [exact stock replay sequence](VALIDATION_LOG.md#g06-pointer-and-session-membership) and match the stock [captures](evidence/visual/plugin-editor/README.md#pointer-and-session-membership). GPUI runtime, the separate Search capability-only pending activation race and remaining providers remain open. Candidates include Favorites with watcher cold enablement, Clipboard, Recording, Screenshot and Screen Draw. Live operations and full visual and accessibility acceptance remain open.
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
-All owned replay windows closed and disposable logs were removed. Settings checkbox focus reporting and the prior transient shutdown handle diagnostic remain open. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+All owned replay windows closed. The local Nextest transcript remains at `target/gpui-local-members-aa1ae5a4e/pointer.log`. Settings checkbox focus reporting and the prior transient shutdown handle diagnostic remain open. Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## Historical context
 

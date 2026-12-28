@@ -216,3 +216,7 @@ The local-tool captures show paired membership changes and cold readback. [Repla
 ### Recovery and system membership
 
 The local-recovery and local-system captures show paired membership changes, restart and restoration. [Replay](../../../VALIDATION_LOG.md#g06-recovery-and-system-membership) records Settings search and refresh differences.
+
+### Pointer and session membership
+
+The 14 stock captures under `egui/local-pointer-*.jpg` show the search result, disabled controls and restored membership. GPUI replay remains pending. [Receipt](../../../VALIDATION_LOG.md#g06-pointer-and-session-membership).

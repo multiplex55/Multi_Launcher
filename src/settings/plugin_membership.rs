@@ -50,6 +50,11 @@ pub enum StatelessPlugin {
     Volume,
     ExplorerTabs,
     LegacyMacros,
+    Link,
+    Mouse,
+    ColorPicker,
+    Stopwatch,
+    Pinboard,
     #[cfg(windows)]
     ZipExtractor,
     #[cfg(windows)]
@@ -117,6 +122,11 @@ impl StatelessPlugin {
             Self::Volume => <crate::plugins::volume::VolumePlugin as BuiltinIdentity>::ID,
             Self::ExplorerTabs => <crate::plugins::explorer_tabs::ExplorerTabsPlugin as BuiltinIdentity>::ID,
             Self::LegacyMacros => <crate::plugins::macros::MacrosPlugin as BuiltinIdentity>::ID,
+            Self::Link => <crate::plugins::link::LinkPlugin as BuiltinIdentity>::ID,
+            Self::Mouse => <crate::plugins::mouse::MousePlugin as BuiltinIdentity>::ID,
+            Self::ColorPicker => <crate::plugins::color_picker::ColorPickerPlugin as BuiltinIdentity>::ID,
+            Self::Stopwatch => <crate::plugins::stopwatch::StopwatchPlugin as BuiltinIdentity>::ID,
+            Self::Pinboard => <crate::plugins::pinboard::PinboardPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
             Self::ZipExtractor => <crate::plugins::zip_extractor::ZipExtractorPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
@@ -138,6 +148,7 @@ impl StatelessPlugin {
          Self::BatchRename, Self::SearchReplace, Self::DuplicateFinder,
          Self::ImageCompare, Self::Ocr, Self::DropCalc, Self::SettingsPanel, Self::Keys,
          Self::Random, Self::Data, Self::Brightness, Self::Volume, Self::ExplorerTabs, Self::LegacyMacros,
+         Self::Link, Self::Mouse, Self::ColorPicker, Self::Stopwatch, Self::Pinboard,
          #[cfg(windows)] Self::ZipExtractor, #[cfg(windows)] Self::FileLock,
          #[cfg(windows)] Self::DownloadsTriage, #[cfg(windows)] Self::FileOperations]
             .into_iter().find(|plugin| plugin.id() == id)
@@ -994,6 +1005,8 @@ mod tests {
             (SettingsPanel, "settings"), (Keys, "keys"), (Random, "random"), (Data, "data"),
             (Brightness, "brightness"), (Volume, "volume"), (ExplorerTabs, "explorer_tabs"),
             (LegacyMacros, "macros"),
+            (Link, "link"), (Mouse, "mouse"), (ColorPicker, "color_picker"),
+            (Stopwatch, "stopwatch"), (Pinboard, "pinboard"),
             #[cfg(windows)] (ZipExtractor, "zip_extractor"),
             #[cfg(windows)] (FileLock, "file_lock"),
             #[cfg(windows)] (DownloadsTriage, "downloads_triage"),
@@ -1015,6 +1028,7 @@ mod tests {
                         "image_compare": [], "ocr": ["search"], "dropcalc": [],
                         "settings": [], "keys": ["search"], "random": [], "data": [],
                         "brightness": ["search"], "volume": [], "explorer_tabs": [], "macros": ["search"],
+                        "link": [], "mouse": ["search"], "color_picker": [], "stopwatch": ["search"], "pinboard": [],
                         "downloads_triage": [], "file_operations": []},
                     "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });

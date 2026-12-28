@@ -871,6 +871,10 @@ impl PluginEditorView {
                 PluginMembershipTarget::Layout => root.layout_membership_blocked(),
                 PluginMembershipTarget::Diff => root.diff_membership_blocked(cx),
                 PluginMembershipTarget::Notes => root.notes_membership_blocked(cx),
+                // HUD commands publish through a local worker authority. Wait for
+                // that work before changing Mouse membership. The settings view
+                // and the separate gesture hook remain independently owned.
+                PluginMembershipTarget::Stateless(multi_launcher::settings::StatelessPlugin::Mouse) => root.coordinate_hud_probe_pending,
                 PluginMembershipTarget::OmniSearch => root.omni_reconciliation
                     || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).dirty()),
                 PluginMembershipTarget::Calendar => root.calendar_membership_blocked(cx),
@@ -965,6 +969,13 @@ impl PluginEditorView {
             root.plugin_membership_pending = Some(plugin);
             if plugin == PluginMembershipTarget::from(multi_launcher::settings::StatelessPlugin::LegacyMacros) {
                 root.legacy_macro_run.retire();
+            }
+            match plugin {
+                PluginMembershipTarget::Stateless(multi_launcher::settings::StatelessPlugin::Mouse) => root.coordinate_commands.cancel(),
+                PluginMembershipTarget::Stateless(multi_launcher::settings::StatelessPlugin::ColorPicker) => root.color_pick.cancel(),
+                PluginMembershipTarget::Stateless(multi_launcher::settings::StatelessPlugin::Pinboard) => root.pinboard_host.cancel(),
+                PluginMembershipTarget::Stateless(multi_launcher::settings::StatelessPlugin::Stopwatch) => root.stopwatch_search_refresh.cancel(),
+                _ => {}
             }
             if plugin == PluginMembershipTarget::Missing { root.missing_search.retire(); }
             if plugin == PluginMembershipTarget::PasteSequences { root.sync_playback_shortcut_scope(); }
@@ -1281,6 +1292,9 @@ impl PluginEditorView {
             if self.effect_host(root, window, root_cx, owner_id, false).is_none() {
                 return Err("Plugin Settings is no longer the active window.".to_owned());
             }
+            if name == "mouse" && root.coordinate_hud_probe_pending {
+                return Err("Wait for the current Mouse command to finish.".to_owned());
+            }
             let mut providers = root
                 .search_catalog
                 .providers
@@ -1348,6 +1362,13 @@ impl PluginEditorView {
             }
             if name == "macros" {
                 root.legacy_macro_run.retire();
+            }
+            match name.as_str() {
+                "mouse" => root.coordinate_commands.cancel(),
+                "color_picker" => root.color_pick.cancel(),
+                "pinboard" => root.pinboard_host.cancel(),
+                "stopwatch" => root.stopwatch_search_refresh.cancel(),
+                _ => {}
             }
             if matches!(name.as_str(), "timestamp" | "ip") {
                 root.external_launch.retire_provider_copy();
@@ -1498,6 +1519,18 @@ impl PluginEditorView {
                     }
                     if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "macros") {
                         root.legacy_macro_run.retire();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "mouse") {
+                        root.coordinate_commands.cancel();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "color_picker") {
+                        root.color_pick.cancel();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "pinboard") {
+                        root.pinboard_host.cancel();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "stopwatch") {
+                        root.stopwatch_search_refresh.cancel();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
                     if root.enabled_capabilities != map {
@@ -2606,6 +2639,91 @@ mod tests {
                 assert!(cache.iter().any(|row| row.action == cached), "{query}");
             }
         }
+    }
+
+    #[test]
+    fn pending_link_mouse_color_stopwatch_and_pinboard_keep_exact_routes() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use multi_launcher::actions::Action;
+        use std::collections::HashMap;
+        use StatelessPlugin::*;
+
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        // These queries project only static rows. In particular, Stopwatch Start
+        // does not read or change the global watch store.
+        let cases = [
+            (Link, "link", "query:link ", "query:link "),
+            (Mouse, "mouse settings", "mouse:settings", "mouse:settings"),
+            (ColorPicker, "color pick", "color:pick", "query:color pick"),
+            (Stopwatch, "sw start Example", "stopwatch:start:Example", "query:sw start "),
+            (Pinboard, "pinboard list", "pinboard:list", "query:pinboard"),
+        ];
+        let explicit: HashSet<_> = cases.iter().map(|(plugin, ..)| plugin.id().to_owned())
+            .chain(["mouse_gestures".to_owned(), "notes".to_owned(), "custom".to_owned()]).collect();
+        let routes = |query: &str, members: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            search_routed(providers.plugins().filter(|provider| cases.iter().any(|(plugin, ..)| plugin.id() == provider.name())),
+                query, Some(members), caps)
+        };
+        let current = |plugin: StatelessPlugin, query: &str, row: &Action,
+                       members: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            match plugin {
+                Link => matches!(providers.link.current_row(query, row, Some(members), caps), Some(super::super::link_search::Row::Query)),
+                Mouse => super::super::coordinate_commands::current_provider(query, row, Some(members), caps),
+                ColorPicker => super::super::color_pick::current_provider(&providers.color_picker, query, row, Some(members), caps),
+                Stopwatch => super::super::stopwatch_search::routed_stock_rows(query, &providers.stopwatch, &[], Some(members), caps)
+                    .iter().any(|entry| entry.action == *row && super::super::stopwatch_search::row_is_current(entry, query, &[], Some(members), caps)),
+                Pinboard => super::super::pinboard_list::current_provider(query, row, Some(members), caps),
+                _ => unreachable!(),
+            }
+        };
+        let cached_for = |members: &HashSet<String>| {
+            let only_tested: HashSet<_> = cases.iter().filter(|(plugin, ..)| members.contains(plugin.id()))
+                .map(|(plugin, ..)| plugin.id().to_owned()).collect();
+            providers.cached_commands(Some(&only_tested))
+        };
+        for &(plugin, query, action, cached) in &cases {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let rows = routes(query, &explicit, None);
+            let own: Vec<_> = rows.iter().filter(|(name, _)| name == plugin.id()).map(|(_, row)| row).collect();
+            assert_eq!(own.len(), 1, "{query}");
+            let row = own[0];
+            assert_eq!(row.action, action);
+            assert!(row.args.is_none() && current(plugin, query, row, &explicit, None));
+            let denied = HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!current(plugin, query, row, &explicit, Some(&denied)));
+            assert!(!routes(query, &explicit, Some(&denied)).iter().any(|(name, _)| name == plugin.id()));
+            let mut stale = row.clone();
+            stale.label.push('!');
+            assert!(!current(plugin, query, &stale, &explicit, None));
+            assert!(cached_for(&explicit).iter().any(|row| row.action == cached));
+            for canonical in [None, Some(&explicit)] {
+                let pending = effective_membership(canonical, Some(plugin.into())).unwrap();
+                assert!(!current(plugin, query, row, &pending, None));
+                let cache = cached_for(&pending);
+                for &(sibling, sibling_query, sibling_action, sibling_cached) in &cases {
+                    let rows = routes(sibling_query, &pending, None);
+                    let own: Vec<_> = rows.iter().filter(|(name, _)| name == sibling.id()).map(|(_, row)| row).collect();
+                    assert_eq!(own.len(), usize::from(sibling != plugin), "{sibling_query}");
+                    if let Some(row) = own.first() {
+                        assert_eq!(row.action, sibling_action);
+                        assert!(current(sibling, sibling_query, row, &pending, None));
+                    }
+                    assert_eq!(cache.iter().any(|row| row.action == sibling_cached), sibling != plugin);
+                }
+                assert!(pending.contains("mouse_gestures") && pending.contains("notes"));
+                assert_eq!(pending.contains("custom"), canonical.is_some());
+            }
+        }
+        // Membership changes do not reset the independently owned preview.
+        let mut preview = multi_launcher::plugins::color_picker::ColorPickerPlugin::default();
+        preview.preview_selection(eframe::egui::Color32::from_rgb(12, 34, 56));
+        let preview_row = multi_launcher::plugin::Plugin::search(&preview, "color").remove(0);
+        assert_eq!(preview_row.label, "#0c2238");
+        let disabled = effective_membership(Some(&explicit), Some(ColorPicker.into())).unwrap();
+        assert!(!super::super::color_pick::current_provider(&preview, "color", &preview_row, Some(&disabled), None));
+        assert!(super::super::color_pick::current_provider(&preview, "color", &preview_row, Some(&explicit), None));
     }
 
     #[test]
