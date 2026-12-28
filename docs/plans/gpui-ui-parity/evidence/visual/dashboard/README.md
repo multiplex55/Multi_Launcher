@@ -474,3 +474,11 @@ The [first paired Windows replay](../../../VALIDATION_LOG.md#p103-dashboard-pinn
 | Alpha Run | [Stock](egui/p103-pinned-folder-run-run-alpha.jpg) | [GPUI](gpui/p103-pinned-folder-run-run-alpha.jpg) |
 
 The first run verified the exact saved folder and one History entry in each profile. Stock Search showed the alias after Run while GPUI remained blank. The Search correction passed 19/19 focused tests. Corrected native alias readback remains pending after foreground activation failed. No corrected replay captures were produced.
+
+## Fresh profile and layout removal baseline
+
+Stock starts with eight default cards and no removal diagnostic, updates on file creation, retains the last-good layout on removal and updates after recreation. Initial GPUI showed the removal diagnostic on the fresh profile. Stock's actual removal diagnostic was verified through the disposable log. [Replay](../../../VALIDATION_LOG.md#g23-dashboard-fresh-profile-and-layout-removal-baseline)
+
+- Stock [fresh](egui/layout-fresh.jpg), [created](egui/layout-create.jpg), [removed](egui/layout-removed.jpg), [recreated](egui/layout-recreated.jpg)
+- [GPUI fresh before correction](gpui/layout-before.jpg)
+- Corrected GPUI [fresh](gpui/layout-fresh.jpg), [created](gpui/layout-create.jpg), [removed](gpui/layout-removed.jpg), [recreated](gpui/layout-recreated.jpg)

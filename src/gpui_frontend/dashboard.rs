@@ -632,6 +632,36 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
         .collect()
 }
 
+#[derive(Default)]
+struct LayoutReader {
+    // Keep transient read and watcher errors out of the accepted layout.
+    accepted: Option<DashboardLayout>,
+}
+
+impl LayoutReader {
+    fn read(&mut self, path: &std::path::Path, registry: &WidgetRegistry) -> DashboardLayout {
+        let next = if let Some(previous) = &self.accepted {
+            match DashboardLayout::reload(path, registry) {
+                Ok(next) => next,
+                Err(error) => {
+                    let mut retained = previous.clone();
+                    retained.warnings.insert(0, error.to_string());
+                    return retained;
+                }
+            }
+        } else {
+            let (initial, present) = DashboardLayout::initial_with_presence(path, registry);
+            if !present {
+                return initial;
+            }
+            initial
+        };
+        // A document identical to the fresh defaults still establishes presence.
+        self.accepted = Some(next.clone());
+        next
+    }
+}
+
 pub(super) struct Source {
     pub settings: multi_launcher::settings::DashboardSettings,
     pub reduce_work_when_unfocused: bool,
@@ -749,7 +779,8 @@ impl Source {
                 let mut favorite_revision = 0u64;
                 let mut last_favorites = None;
                 let registry = WidgetRegistry::with_defaults();
-                let mut layout = DashboardLayout::initial(&path, &registry);
+                let mut reader = LayoutReader::default();
+                let mut layout = reader.read(&path, &registry);
                 if let Err(error) = &watcher {
                     layout
                         .warnings
@@ -824,14 +855,7 @@ impl Source {
                     if watcher.is_err() {
                         watcher = install();
                     }
-                    let mut next = match DashboardLayout::reload(&path, &registry) {
-                        Ok(next) => next,
-                        Err(error) => {
-                            let mut retained = layout.clone();
-                            retained.warnings = vec![error.to_string()];
-                            retained
-                        }
-                    };
+                    let mut next = reader.read(&path, &registry);
                     if let Err(error) = &watcher {
                         next.warnings
                             .push(format!("Dashboard watch failed: {error}"));
@@ -2508,6 +2532,49 @@ mod tests {
         assert!(!source.active.load(std::sync::atomic::Ordering::Acquire));
         assert!(source.worker.lock().unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn layout_reader_distinguishes_fresh_wakes_from_removed_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let registry = WidgetRegistry::with_defaults();
+        let mut reader = super::LayoutReader::default();
+        let fresh = reader.read(&path, &registry);
+        assert!(fresh.warnings.is_empty());
+        assert_eq!(reader.read(&path, &registry), fresh);
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"{bad").unwrap();
+        assert!(reader.read(&path, &registry).warnings[0].contains("failed to load"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reader.read(&path, &registry), fresh);
+
+        std::fs::write(&path, b" ").unwrap();
+        assert_eq!(reader.read(&path, &registry), fresh);
+        std::fs::remove_file(&path).unwrap();
+        let removed = reader.read(&path, &registry);
+        assert!(removed.warnings[0].contains("was removed"));
+        assert_eq!(removed.slots, fresh.slots);
+        assert_eq!(reader.read(&path, &registry), removed);
+        assert!(!path.exists());
+
+        let custom = br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#;
+        std::fs::write(&path, custom).unwrap();
+        let recovered = reader.read(&path, &registry);
+        assert!(recovered.warnings.is_empty());
+        assert_eq!(recovered.slots.len(), 1);
+        std::fs::write(&path, b"{bad").unwrap();
+        let invalid = reader.read(&path, &registry);
+        assert!(invalid.warnings[0].contains("failed to load"));
+        assert_eq!(invalid.config, recovered.config);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+        std::fs::remove_file(&path).unwrap();
+        let removed = reader.read(&path, &registry);
+        assert!(removed.warnings[0].contains("was removed"));
+        assert_eq!(removed.slots, recovered.slots);
+        std::fs::write(&path, custom).unwrap();
+        assert_eq!(reader.read(&path, &registry), recovered);
     }
 
     #[test]

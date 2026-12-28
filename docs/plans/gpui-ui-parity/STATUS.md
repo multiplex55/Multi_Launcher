@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `5043a578d`. G14/P1.10 JSON passive pin Jump passed 23/23 final focused tests. Paired Windows verified toolbar and Tree Jump, rehost, Clear and Undo, and compact Tree scrolling. GPUI Undo groups and focus readback differ. Clipboard and visual acceptance remain open. [Evidence](VALIDATION_LOG.md#g14-p110-json-utility-passive-pin-jump-stock-baseline)
+Branch `feat/gpui-ui-parity` after `75c12ea5c`. G23 Dashboard layout presence passed 27/27 focused tests. Paired Windows verified silent fresh absence, live creation, last-good retention on removal and warning clearance on recreation. Next G14 XML primary Jump. [Evidence](VALIDATION_LOG.md#g23-dashboard-fresh-profile-and-layout-removal-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

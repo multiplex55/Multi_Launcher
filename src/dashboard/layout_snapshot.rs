@@ -28,12 +28,22 @@ impl DashboardLayout {
 
     /// Startup falls back to stock defaults when a document is invalid.
     pub fn initial(path: &Path, registry: &WidgetRegistry) -> Self {
-        Self::load(path, registry).unwrap_or_else(|error| {
-            let config = DashboardConfig::default();
-            let (slots, mut warnings) = normalize_slots(&config, registry);
-            warnings.insert(0, format!("failed to load dashboard config: {error}"));
-            Self { config, slots, warnings }
-        })
+        Self::initial_with_presence(path, registry).0
+    }
+
+    /// The flag records a successfully read document, even if it normalized
+    /// to the defaults. Missing and invalid startup fallbacks are not documents.
+    pub fn initial_with_presence(path: &Path, registry: &WidgetRegistry) -> (Self, bool) {
+        match DashboardConfig::load_for_reload(path, registry) {
+            Ok(Some(config)) => (Self::normalize(config, registry), true),
+            Ok(None) => (Self::normalize(DashboardConfig::default(), registry), false),
+            Err(error) => {
+                let config = DashboardConfig::default();
+                let (slots, mut warnings) = normalize_slots(&config, registry);
+                warnings.insert(0, format!("failed to load dashboard config: {error}"));
+                (Self { config, slots, warnings }, false)
+            }
+        }
     }
 
     /// A removed or invalid document must not replace a previously loaded layout.
