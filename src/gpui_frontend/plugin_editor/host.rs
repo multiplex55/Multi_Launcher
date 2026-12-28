@@ -18,6 +18,7 @@ pub(super) enum FocusTarget {
     Panel,
     Resize,
     Filter,
+    Exact,
 }
 
 pub(super) struct Transition {
@@ -291,6 +292,8 @@ impl PluginEditorView {
             FocusTarget::Resize
         } else if self.filter.focus_handle(cx).is_focused(window) {
             FocusTarget::Filter
+        } else if self.exact_reveal_focused(window, cx) {
+            FocusTarget::Exact
         } else {
             FocusTarget::Panel
         }
@@ -306,6 +309,19 @@ impl PluginEditorView {
             .take()
             .or_else(|| self.transition.as_ref().map(|active| active.focus));
         match focus {
+            Some(FocusTarget::Exact) => {
+                self.focus_host(window, cx);
+                if let Some(reveal) = &mut self.exact_reveal
+                    && reveal.delivered && reveal.source == (self.session, self.request)
+                    && reveal.filter_before_reveal == self.filter.read(cx).value()
+                {
+                    // A new handle invalidates source callbacks. The destination's
+                    // render computes its own row and checks host, focus and membership.
+                    reveal.focus = cx.focus_handle();
+                    reveal.delivered = false;
+                    cx.notify();
+                }
+            }
             Some(FocusTarget::Filter) => {
                 let handle = self.filter.focus_handle(cx);
                 handle.focus(window, cx);
@@ -572,6 +588,9 @@ impl PluginEditorView {
             cx,
         );
         self.scroll = destination.scroll;
+        if !matches!(focus, FocusTarget::Exact) {
+            self.exact_reveal = None;
+        }
         self.transfer_focus = Some(focus);
         self.transition = None;
         Ok(())

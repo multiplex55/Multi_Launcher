@@ -93,3 +93,7 @@ The checked writer controls the exact installed Inbox provider. A live view or d
 ## Layout Enabled membership
 
 The checked writer controls direct Layout Search and retires prior mounts across transitions. Dashboard Layouts remains independent. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#layout-membership-and-plugin-home-search)
+
+## Todo membership and rehost
+
+Settings search reveals the exact Todo membership row through Dock and Pop Out. GPUI refuses a membership change while View Todos is open and refreshes the unchanged query after a successful change. Manual filtering stays intact across hosts. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g06-p014-todo-membership-baseline)

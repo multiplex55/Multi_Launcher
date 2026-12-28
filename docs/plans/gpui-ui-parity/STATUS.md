@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `e65332468`. G06 Timer list refresh passed 158/158 focused tests and paired Windows replay. Draft retention, Save, disabled freeze, valid cadence, invalid-value refusal and cold readback were verified. UI Automation focus and stock versus GPUI idle repaint differ. Next Todo membership paired native. [Evidence](VALIDATION_LOG.md#g06-timer-list-refresh-controls-stock-baseline)
+Branch `feat/gpui-ui-parity` after `e1247d6cc`. G06/P0.14 Todo membership Windows replay verified busy refusal, exact target on rehost and immediate refresh of the unchanged query. All 36 focused tests passed. Typed Todo Add remains a separate G23/P2.13 gap. Next MultiManager Enabled navigation and membership for the provider without Search capability. [Evidence](VALIDATION_LOG.md#g06-p014-todo-membership-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

@@ -85,3 +85,23 @@ Windows launcher SHA-256 `930F5A5232EF747FB4E39698B5F1AEAAE90854F910D20A99615DC5
 
 - Fresh exact Enabled [egui](egui/dec10-plugin-final-egui-native.jpg) [GPUI](gpui/dec10-plugin-final-gpui-native.jpg)
 - Same GPUI native window [exact Search](gpui/dec10-plugin-final-gpui-native-search.jpg)
+
+## Todo membership baseline
+
+Paired Windows captures show checked membership, stock stale results, GPUI busy refusal and immediate GPUI refresh after closing View Todos. Captures are 1518 × 969 except detached stock captures at 542 × 472. [Replay](../../../VALIDATION_LOG.md#g06-p014-todo-membership-baseline)
+
+| Stock egui | GPUI |
+| --- | --- |
+| [View](egui/todo-view.jpg), [target](egui/todo-target.jpg) | [View](gpui/todo-view.jpg), [busy refusal](gpui/todo-busy-before.jpg) |
+| [Off](egui/todo-off.jpg), [stale](egui/todo-stale.jpg), [cold](egui/todo-cold.jpg) | [Missing Add result](gpui/todo-add-missing.jpg), [off](gpui/todo-off.jpg) |
+| [Detached](egui/todo-detached.jpg), [enabled](egui/todo-enabled.jpg) | |
+
+### Corrected GPUI checkbox replay
+
+- [Cold disabled](gpui/todo-cold.jpg) and [busy refusal](gpui/todo-busy.jpg), 1518 × 969
+- [Detached reveal lost](gpui/todo-reveal-lost.jpg), [filtered Todo](gpui/todo-filtered.jpg) and [enabled](gpui/todo-enabled.jpg), 542 × 472
+
+### Final rehost reveal
+
+- [Exact detached Todo target](gpui/todo-revealed.jpg) and [Space activation](gpui/todo-space.jpg), 542 × 472
+- [Docked Todo target](gpui/todo-docked.jpg), 1518 × 969

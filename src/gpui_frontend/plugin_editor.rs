@@ -139,10 +139,18 @@ pub(super) fn exact_target_available(root: &RootWindow, target: &BuiltinPluginEd
 
 struct ExactReveal {
     target: BuiltinPluginEditorControl,
+    source: (u64, u64),
     focus: FocusHandle,
     delivered: bool,
     needs_snapshot: bool,
     filter_before_reveal: SharedString,
+}
+
+fn can_transfer_reveal(
+    source: (u64, u64), current: (u64, u64), delivered: bool, focused: bool,
+    original_filter: &str, filter: &str,
+) -> bool {
+    delivered && focused && source == current && original_filter == filter
 }
 
 pub(super) fn effective_membership(
@@ -423,6 +431,7 @@ impl PluginEditorView {
         self.attached_collapsed = false;
         self.exact_reveal = Some(ExactReveal {
             target,
+            source: (self.session, self.request),
             focus: cx.focus_handle(),
             delivered: false,
             needs_snapshot: true,
@@ -431,9 +440,16 @@ impl PluginEditorView {
         cx.notify();
     }
 
+    fn exact_reveal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.exact_reveal.as_ref().is_some_and(|reveal| can_transfer_reveal(
+            reveal.source, (self.session, self.request), reveal.delivered, reveal.focus.is_focused(window),
+            reveal.filter_before_reveal.as_str(), self.filter.read(cx).value().as_str(),
+        ))
+    }
+
     fn deliver_exact_reveal(&mut self, focus: FocusHandle, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.exact_reveal.as_ref() else { return; };
-        if request.delivered || request.focus != focus {
+        if request.delivered || request.focus != focus || request.source != (self.session, self.request) {
             return;
         }
         let owner = cx.entity_id();
@@ -1538,6 +1554,7 @@ impl Render for PluginEditorView {
                                     CheckboxIndicator::new()
                                         .checked(enabled)
                                         .size(px(16.0)).rounded(px(4.0))
+                                        .flex().text_size(px(12.0)).line_height(px(14.0))
                                         .border_1()
                                         .border_color(appearance::to_hsla(palette.control_border))
                                         .items_center().justify_center()
@@ -1597,6 +1614,7 @@ impl Render for PluginEditorView {
                                 CheckboxIndicator::new()
                                     .checked(checked)
                                     .size(px(16.0))
+                                    .flex().text_size(px(12.0)).line_height(px(14.0))
                                     .rounded(px(3.0))
                                     .border_1()
                                     .border_color(appearance::to_hsla(palette.control_border))
@@ -1656,7 +1674,13 @@ impl Render for PluginEditorView {
                         }
                     }))
             })
-            .child(div().flex().child(
+            .child(div().flex().self_start()
+                // Preserve the exact row through the button's mouse-down focus transfer.
+                .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left && view.exact_reveal_focused(window, cx) {
+                        window.prevent_default();
+                    }
+                })).child(
                 Button::new(if self.popout { "plugin-editor-dock" } else { "plugin-editor-popout" })
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .small().h(px(28.0))
@@ -1935,6 +1959,19 @@ mod tests {
     use multi_launcher::settings::StatelessPlugin;
     use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
+    #[test]
+    fn only_current_focused_plugin_reveals_follow_a_host_transfer() {
+        let current = (4, 9);
+        let eligible = |source, delivered, focused, filter: &str| {
+            super::can_transfer_reveal(source, current, delivered, focused, "todo", filter)
+        };
+        assert!(eligible(current, true, true, "todo"));
+        assert!(!eligible(current, true, false, "todo"));
+        assert!(!eligible(current, false, true, "todo"));
+        assert!(!eligible(current, true, true, ""));
+        assert!(!eligible((3, 9), true, true, "todo"));
+        assert!(!eligible((4, 8), true, true, "todo"));
+    }
     #[test]
     fn pending_messages_follow_the_actual_operation() {
         assert_eq!(PendingKind::MembershipRead.message(), "Wait for the plugin membership read.");

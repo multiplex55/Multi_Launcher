@@ -2,7 +2,7 @@
 
 P0.14 Hot Folder membership and G19-C Screen Recorder Desktop/Region/MP4 have focused automated evidence. Native paused reenable, full membership transactions, capture and visual replay remain pending. [Verification](VALIDATION_LOG.md#hot-folder-membership-and-screen-recorder-desktopregionmp4)
 
-P0.14 Todo membership and G20 Timer Show have focused automated evidence. Native selection, focus and timing remain pending. [Verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
+P0.14 Todo membership has paired Windows evidence for checked enablement, busy refusal, exact rehost reveal and query refresh. G20 Timer Show has focused automated evidence, with native timing pending. [Todo membership](VALIDATION_LOG.md#g06-p014-todo-membership-baseline) · [Earlier verification](VALIDATION_LOG.md#todo-membership-and-timer-show)
 
 
 P0.14 Snippets and Clipboard Modify membership and P0.07 Clipboard Modify layout preferences have focused automated evidence. Native clipboard and visual replay remain open. [Verification](VALIDATION_LOG.md#clipboard-modify-preferences-and-plugin-membership)
