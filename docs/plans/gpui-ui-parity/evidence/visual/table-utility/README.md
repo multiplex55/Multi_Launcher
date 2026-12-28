@@ -24,3 +24,18 @@ Both Table profiles accepted the uneven fixture as three rows by three columns a
 | Uneven-row diagnostic | [Capture](egui/p3-table-egui-paired-table-diagnostic.jpg) | [Capture](gpui/p3-table-gpui-paired-table-diagnostic.jpg) |
 
 [Typed draft before Parse](gpui/p3-table-gpui-paired-csv-unparsed.jpg) · [Deselected row](gpui/p3-table-gpui-paired-csv-deselected.jpg) · [Deselected column](gpui/p3-table-gpui-paired-table-columns.jpg)
+
+## Dock and caret baseline
+
+Stock and GPUI Dock captures show native Pop Out, retained attached source and a second direct transfer. Stock ordinary typing preserved caret progression. GPUI's first correction exposed reversed insertion after Dock. [Replay](../../../VALIDATION_LOG.md#g16-table-dock-and-caret-baseline)
+
+| Step | Stock egui | GPUI |
+| --- | --- | --- |
+| Pop Out | [Stock](egui/dock-pop.jpg) | [GPUI](gpui/dock-pop.jpg) |
+| Dock | [Stock](egui/dock-docked.jpg) | [GPUI](gpui/dock-docked.jpg) |
+| Direct transfer | [Stock](egui/dock-direct.jpg) | [GPUI](gpui/dock-direct.jpg) |
+| Caret | [Stock typing](egui/dock-typed.jpg) | [GPUI reverse input](gpui/dock-reverse.jpg) |
+
+### Corrected GPUI caret after Dock
+
+[Matched typing](gpui/dock-typed.jpg) and [middle insertion and Backspace](gpui/dock-mid.jpg).

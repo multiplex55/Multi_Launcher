@@ -1539,6 +1539,11 @@ impl TableUtilityView {
     }
 }
 
+fn source_display_replacement(editor: &str, source: &str, editable: bool) -> Option<String> {
+    let display = if editable { source } else { "" };
+    (editor != display).then(|| display.to_owned())
+}
+
 impl Render for TableUtilityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_file_intents();
@@ -1546,8 +1551,16 @@ impl Render for TableUtilityView {
         if let Some(e) = &mut self.editors {
             if e.display_revision != display_revision {
                 e.display_revision = display_revision;
-                let source = if self.session.snapshot().source_is_editable() { self.session.source().to_owned() } else { String::new() };
-                e.source.update(cx, |editor, cx| editor.set_value(source, window, cx));
+                // Accepted inline edits advance the display revision too. Replacing
+                // identical text would reset the editor's caret on every keystroke.
+                let replacement = source_display_replacement(
+                    e.source.read(cx).value().as_str(),
+                    self.session.source(),
+                    self.session.snapshot().source_is_editable(),
+                );
+                if let Some(source) = replacement {
+                    e.source.update(cx, |editor, cx| editor.set_value(source, window, cx));
+                }
                 let delimiter = Setting::Delimiter(self.session.parse_options().delimiter);
                 e.delimiter.update(cx, |editor, cx| editor.set_selected_value(&delimiter, window, cx));
             }
@@ -1944,7 +1957,44 @@ impl utility_host::HostedUtility for TableUtilityView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+fn dock_focus_allowed(rehosting: bool, prompt: bool) -> bool {
+    rehosting && !prompt
+}
+
+fn dock_destination_matches(
+    requested: &MountReceipt,
+    mounted: &MountReceipt,
+    host: WindowId,
+    destination: WindowId,
+    popout: bool,
+) -> bool {
+    !popout && host == destination && requested.matches(mounted) && requested.is_current()
+}
+
 impl TableUtilityView {
+    pub(super) fn focus_dock_anchor(
+        &self,
+        receipt: &MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !dock_focus_allowed(self.rehosting, window.has_active_prompt())
+            || !self.editors.as_ref().is_some_and(|e| dock_destination_matches(
+                receipt, &e.receipt, e.host, window.window_handle().window_id(), self.popout,
+            ))
+        {
+            return false;
+        }
+        // The source popup remains installed until acknowledgement, and the
+        // attached editor descendants may not have painted yet.
+        self.focus.focus(window, cx);
+        self.dock_anchor_is_focused(window)
+    }
+
+    pub(super) fn dock_anchor_is_focused(&self, window: &Window) -> bool {
+        dock_focus_allowed(self.rehosting, window.has_active_prompt()) && self.focus.is_focused(window)
+    }
+
     pub(super) fn receipt(&self) -> MountReceipt {
         self.editors.as_ref().expect("hosted table has a mount").receipt.clone()
     }
@@ -2310,6 +2360,36 @@ mod tests {
     };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn table_display_revision_preserves_inline_echo_and_applies_session_replacements() {
+        use super::source_display_replacement;
+        let typed = "789name,count";
+        assert_eq!(source_display_replacement(typed, typed, true), None);
+        assert_eq!(source_display_replacement(typed, "new,file", true).as_deref(), Some("new,file"));
+        assert_eq!(source_display_replacement(typed, "large file", false).as_deref(), Some(""));
+        assert_eq!(source_display_replacement("", "large file", false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn table_dock_anchor_requires_exact_live_attached_destination() {
+        use super::{WindowId, dock_destination_matches, dock_focus_allowed};
+        assert!(dock_focus_allowed(true, false));
+        assert!(!dock_focus_allowed(false, false));
+        assert!(!dock_focus_allowed(true, true));
+        assert!(!dock_focus_allowed(false, true));
+        let host = WindowId::from(1);
+        let owner = MountOwner::default();
+        let staged = owner.attach();
+        let other = MountOwner::default().attach();
+        assert!(dock_destination_matches(&staged, &staged, host, host, false));
+        assert!(!dock_destination_matches(&other, &staged, host, host, false));
+        assert!(!dock_destination_matches(&staged, &staged, host, WindowId::from(2), false));
+        assert!(!dock_destination_matches(&staged, &staged, host, host, true));
+        let replacement = owner.attach();
+        assert!(!dock_destination_matches(&staged, &staged, host, host, false));
+        assert!(!dock_destination_matches(&staged, &replacement, host, host, false));
+    }
 
     #[::core::prelude::v1::test]
     fn table_search_reveal_requires_the_issued_publication_and_current_provider() {

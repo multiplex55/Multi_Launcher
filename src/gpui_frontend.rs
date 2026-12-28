@@ -27123,10 +27123,12 @@ pub(crate) fn run_foundation_window(
                                     if root.utility_destination_current(utility_mount::UtilityKind::TableUtility, &receipt, host, cx)
                                         && let Some(mount) = root.sync_table_utility_mount(cx)
                                         && root.floating_workspace.raise(table_utility::FLOATING_KEY)
+                                        && let Some(view) = root.table_utility_view.clone()
                                     {
-                                        root.focus_table_utility(window, cx);
-                                        utility_focus_delivered = root.table_utility_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
-                                            && receipt.is_current() && root.floating_workspace.is_mounted(table_utility::FLOATING_KEY, mount);
+                                        utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_anchor(&receipt, window, cx))
+                                            && root.floating_workspace.is_mounted(table_utility::FLOATING_KEY, mount)
+                                            && root.floating_workspace.focused_window() == Some(table_utility::FLOATING_KEY)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::TableUtility, &receipt, host, cx);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = calendar_child_receipt {
@@ -27670,6 +27672,10 @@ pub(crate) fn run_foundation_window(
                                         && (*kind != utility_mount::UtilityKind::Xml
                                             || root.xml_view.as_ref().is_some_and(|view| {
                                                 view.read(app).transfer_anchor_is_focused(window)
+                                            }))
+                                        && (*kind != utility_mount::UtilityKind::TableUtility
+                                            || root.table_utility_view.as_ref().is_some_and(|view| {
+                                                view.read(app).dock_anchor_is_focused(window)
                                             }))
                                 }).unwrap_or(false)
                             }

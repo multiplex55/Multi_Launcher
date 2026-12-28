@@ -22,3 +22,7 @@ Explicit Paste Text updates the source. Copy Selected supports CSV, TSV and JSON
 Scoped Jump checks Basis, mount, source and page with stale geometry and held-repeat retirement. Native keyboard acceptance remains pending. [Verification](../VALIDATION_LOG.md#clipboard-history-and-table-utility-jump)
 
 Pop Out and Dock retain session state through checked utility hosting. [Verification](../VALIDATION_LOG.md#table-utility-docking-and-gesture-token-exchange)
+
+## Dock and Source caret
+
+Windows verified that Dock retires the exact popup and retains unparsed text. GPUI selects Source for immediate post-Dock typing, while stock's immediate keystroke did not change Search or Source in the replay. GPUI keeps the caret through ordinary inline echo and applies genuine text replacement. UI Automation focus readback remains open. [Evidence](../VALIDATION_LOG.md#g16-table-dock-and-caret-baseline)
