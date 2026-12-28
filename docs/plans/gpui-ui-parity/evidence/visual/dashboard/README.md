@@ -482,3 +482,15 @@ Stock starts with eight default cards and no removal diagnostic, updates on file
 - Stock [fresh](egui/layout-fresh.jpg), [created](egui/layout-create.jpg), [removed](egui/layout-removed.jpg), [recreated](egui/layout-recreated.jpg)
 - [GPUI fresh before correction](gpui/layout-before.jpg)
 - Corrected GPUI [fresh](gpui/layout-fresh.jpg), [created](gpui/layout-create.jpg), [removed](gpui/layout-removed.jpg), [recreated](gpui/layout-recreated.jpg)
+
+## Quick Tools XML and Regex stock baseline
+
+Stock captures show manual query fill, focus-only Jump and fresh automatic activation, plus disabled-provider refusal. [Replay](../../../VALIDATION_LOG.md#g23-p101-quick-tools-xml-and-regex-stock-baseline)
+
+[manualxml](egui/utility-manualxml.jpg), [manualregex](egui/utility-manualregex.jpg), [hints](egui/utility-hints.jpg), [focus](egui/utility-focus.jpg), [xml](egui/utility-xml.jpg), [regex](egui/utility-regex.jpg), [disabledxml](egui/utility-disabledxml.jpg), [disabledregex](egui/utility-disabledregex.jpg)
+
+### GPUI Quick Tools XML and Regex
+
+[manualxml](gpui/utility-manualxml.jpg), [manualregex](gpui/utility-manualregex.jpg), [hints](gpui/utility-hints.jpg), [focus](gpui/utility-focus.jpg), [xml](gpui/utility-xml.jpg), [regex](gpui/utility-regex.jpg), [disabledxml](gpui/utility-disabledxml.jpg), [disabledregex](gpui/utility-disabledregex.jpg)
+
+Corrected GPUI [keyboard focus](gpui/utility-keyfocus.jpg), [first keyboard activation](gpui/utility-firstkey.jpg) and [first pointer activation](gpui/utility-firstclick.jpg).

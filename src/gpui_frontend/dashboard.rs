@@ -2045,13 +2045,13 @@ impl RootWindow {
                             let button = Button::new(SharedString::from(format!(
                                         "dashboard-tool-{slot_index}-{index}-{occurrence}"
                                     )))
-                                    .accessibility_label(label.clone())
                                     .map(|button| if auto {
-                                        button.tooltip(format!("{label} ↵\nAuto submit enabled"))
+                                        button.accessibility_label(format!("{label} — Auto submit enabled"))
+                                            .tooltip(format!("{label} ↵\nAuto submit enabled"))
                                             .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(label))
                                             .child("↵")
                                     } else {
-                                        button.label(label.clone()).tooltip(label)
+                                        button.accessibility_label(label.clone()).label(label.clone()).tooltip(label)
                                     })
                                     .track_focus(&focus)
                                     .small()

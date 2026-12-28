@@ -14,3 +14,7 @@ Select `registry_defaults_are_deterministic_and_include_expected_widgets`, `meta
 ## Layout presence and removal
 
 A fresh profile without dashboard.json opens the default layout without a removal warning. After accepting a layout, removing the file retains that layout and displays a diagnostic. Recreating a valid layout updates the Dashboard and clears the warning. The watcher does not write the layout. Paired Windows verified these transitions. [Evidence](../VALIDATION_LOG.md#g23-dashboard-fresh-profile-and-layout-removal-baseline)
+
+## Quick Tools XML and Regex
+
+Paired Windows verified manual query fill and fresh automatic activation for XML and Regex. Disabled providers leave the query visible without opening a utility. Corrected GPUI distinguishes automatic buttons in UI Automation and opens the exact utility on the first cold keyboard or pointer activation. This replay covers the two exact routes. [Evidence](../VALIDATION_LOG.md#g23-p101-quick-tools-xml-and-regex-stock-baseline)

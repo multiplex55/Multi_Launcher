@@ -164,6 +164,26 @@ pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     file_settings: Option<multi_launcher::file_search::settings::FileSearchSettings>,
 }
 
+// Hiding Dashboard wakes the source worker. Its unchanged publication has
+// a fresh allocation, while any layout change (even a revert) advances generation.
+fn claim_submitted_tool(
+    source: &Arc<Source>,
+    issued: &Arc<Source>,
+    painted: &Snapshot,
+    slot: &SlotIdentity,
+    index: usize,
+    occurrence: usize,
+    action: &Action,
+) -> bool {
+    Arc::ptr_eq(source, issued) && source.claim(|snapshot| {
+        matching_tool(snapshot, painted.generation, slot, index, occurrence, action)
+            && (std::ptr::eq(snapshot, painted)
+                || (snapshot.layout == painted.layout
+                    && snapshot.pinned_favorites_stamp == painted.pinned_favorites_stamp
+                    && snapshot.pinned_favorites == painted.pinned_favorites))
+    })
+}
+
 impl<Owner: PartialEq> PendingSearch<Owner> {
     fn configuration_current(&self, root: &RootWindow) -> bool {
         self.basis.current(root)
@@ -189,9 +209,8 @@ impl<Owner: PartialEq> PendingSearch<Owner> {
             && self.submission.dashboard_epoch == root.dashboard_epoch && self.submission.command_epoch == root.search_command_epoch
             && self.configuration_current(root) && self.focus_live.load(Ordering::Acquire) && self.focus.is_focused(window)
             && root.quick_tool_host_current(self.native, self.revision, window, cx)
-            && Arc::ptr_eq(&root.dashboard_source, &self.source)
-            && root.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, self.painted.as_ref())
-                && matching_tool(snapshot, self.painted.generation, &self.slot, self.index, self.occurrence, &self.action))
+            && claim_submitted_tool(&root.dashboard_source, &self.source, &self.painted,
+                &self.slot, self.index, self.occurrence, &self.action)
             && root.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
     }
 }
@@ -213,9 +232,29 @@ enum FirstResult {
     SearchRow,
 }
 
+fn offline_tool_current(
+    row: &LauncherSearchResult,
+    query: &str,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let LauncherResultOrigin::Provider(name) = &row.origin else { return false; };
+    if row.action.args.is_some() { return false; }
+    match (name.as_str(), parse_action(&row.action)) {
+        ("xml_toolkit", Ok(Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open))) =>
+            xml_utility::provider_is_current(query, &row.action, enabled, caps),
+        ("regex_tester", Ok(Command::Dialog(DialogCommand::RegexTester))) =>
+            regex_tester::provider_is_current(query, &row.action, enabled, caps),
+        _ => false,
+    }
+}
+
 // Only routes with an existing checked activation owner are eligible. The owner
 // revalidates its source when the published row is dispatched.
-fn supported_search_row(row: &LauncherSearchResult) -> bool {
+fn supported_search_row(row: &LauncherSearchResult, query: &str) -> bool {
+    if matches!(row.action.action.as_str(), "xml:open" | "regex:open") {
+        return offline_tool_current(row, query, None, None);
+    }
     match &row.origin {
         LauncherResultOrigin::Saved => {
             #[cfg(windows)]
@@ -282,11 +321,13 @@ impl Submission {
                 Err("The first result doesn't support auto submit. Choose a result in Search.")
             };
         }
-        if supported_search_row(row) {
+        if supported_search_row(row, &self.query) {
             return Ok(Some(FirstResult::SearchRow));
         }
         if matches!(row.origin, LauncherResultOrigin::Saved | LauncherResultOrigin::CachedCommand
             | LauncherResultOrigin::Provider(_))
+            && !matches!(&row.origin, LauncherResultOrigin::Provider(name)
+                if matches!(name.as_str(), "xml_toolkit" | "regex_tester"))
             && let Ok(installed) = parse_installed_search_invocation(
                 row.action.clone(), ActivationSource::Dashboard,
             )
@@ -335,6 +376,10 @@ impl RootWindow {
 
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
         match &row.origin {
+            LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "xml_toolkit" | "regex_tester") => {
+                !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name.as_str())
+                    && offline_tool_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            }
             LauncherResultOrigin::Saved => self.search_catalog.saved_actions().contains(&row.action)
                 && (saved_folder::candidate(&row.action).is_none()
                     || self.search_catalog.verified_folders.contains(&row.action)),
@@ -521,9 +566,8 @@ impl RootWindow {
             || self.query.read(cx).value().as_str() != actual
             || !request.focus_live.load(Ordering::Acquire) || !request.focus.is_focused(window)
             || !self.quick_tool_host_current(request.native, request.revision, window, cx)
-            || !Arc::ptr_eq(&self.dashboard_source, &request.source)
-            || !self.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, request.painted.as_ref())
-                && matching_tool(snapshot, request.painted.generation, &request.slot, request.index, request.occurrence, &request.action))
+            || !claim_submitted_tool(&self.dashboard_source, &request.source, &request.painted,
+                &request.slot, request.index, request.occurrence, &request.action)
             || !self.omni_search.authority(request.owner_generation).is_some_and(|current| Arc::ptr_eq(&current, &request.authority))
             || self.quick_tool_omni_basis().as_ref() != Some(&expected)
             || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
@@ -560,9 +604,8 @@ impl RootWindow {
         if !request.focus_live.load(Ordering::Acquire) || !request.focus.is_focused(window)
             || self.query.read(cx).value().as_str() != request.submission.query
             || !self.quick_tool_host_current(request.native, request.revision, window, cx)
-            || !Arc::ptr_eq(&self.dashboard_source, &request.source)
-            || !self.dashboard_source.claim(|snapshot| std::ptr::eq(snapshot, request.painted.as_ref())
-                && matching_tool(snapshot, request.painted.generation, &request.slot, request.index, request.occurrence, &request.action))
+            || !claim_submitted_tool(&self.dashboard_source, &request.source, &request.painted,
+                &request.slot, request.index, request.occurrence, &request.action)
             || self.search_catalog.calculator_settings != request.settings
             || self.enabled_plugins != request.enabled || self.enabled_capabilities != request.capabilities
             || self.search_catalog.canonical_revision != request.canonical_revision
@@ -624,6 +667,7 @@ impl RootWindow {
         {
             return;
         }
+        let issued = self.dashboard_source.clone();
         let Some(outcome) = execute_outcome(action) else {
             self.launcher_search_error = Some("Auto submit needs a single-line query.".into());
             cx.notify();
@@ -650,7 +694,7 @@ impl RootWindow {
         if actual != submission.query
             || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
             || !self.quick_tool_host_current(native, revision, window, cx)
-            || !self.dashboard_source.claim(still_painted)
+            || !claim_submitted_tool(&self.dashboard_source, &issued, painted, slot, index, occurrence, action)
         {
             return;
         }
@@ -960,6 +1004,115 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_accepts_only_unchanged_republication_from_same_live_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(&path, br#"{"slots":[{"widget":"quick_tools","row":0,"col":0,"settings":{"queries":[{"query":"regex","auto_submit":true}]}}]}"#).unwrap();
+        let start = || {
+            let mut settings = multi_launcher::settings::DashboardSettings::default();
+            settings.config_path = Some(path.to_string_lossy().into_owned());
+            Arc::new(Source::start(settings, true, dir.path().join("clipboard_history.json"),
+                Arc::new(HashWakeSignal::default())))
+        };
+        let source = start();
+        let wait = |prior: Option<&Arc<Snapshot>>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot()
+                    && prior.is_none_or(|old| !Arc::ptr_eq(old, &snapshot))
+                {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline, "Dashboard worker did not publish");
+                std::thread::yield_now();
+            }
+        };
+        let painted = wait(None);
+        let slot = &painted.slots[0].identity;
+        let Widget::QuickTools { actions, .. } = &painted.slots[0].widget else { panic!("expected tools"); };
+        let action = &actions[0].action.action;
+        let current = |snapshot: &Snapshot| claim_submitted_tool(&source, &source, snapshot, slot, 0, 0, action);
+        assert!(current(&painted));
+        let _ = source.sender.try_send(());
+        let fresh = wait(Some(&painted));
+        assert_eq!(fresh.generation, painted.generation);
+        assert!(current(&painted));
+        let mut changed = (*painted).clone();
+        changed.generation += 2; // Identical layout following a change and revert.
+        assert!(!current(&changed));
+        changed.generation = painted.generation;
+        changed.layout.warnings.push("changed".into());
+        assert!(!current(&changed));
+        changed.layout = painted.layout.clone();
+        changed.pinned_favorites_stamp = Some((1, 1));
+        assert!(!current(&changed));
+        assert!(!claim_submitted_tool(&source, &source, &painted, slot, 1, 0, action));
+        assert!(!claim_submitted_tool(&source, &source, &painted, slot, 0, 1, action));
+        let mut other = action.clone();
+        other.args = Some("unexpected".into());
+        assert!(!claim_submitted_tool(&source, &source, &painted, slot, 0, 0, &other));
+        let replacement = start();
+        assert!(!claim_submitted_tool(&source, &replacement, &painted, slot, 0, 0, action));
+        replacement.shutdown();
+        source.shutdown();
+        assert!(!current(&painted));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_offline_tools_require_exact_current_provider_first() {
+        use multi_launcher::plugin::Plugin;
+        let xml = multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
+        let regex = multi_launcher::plugins::regex_tester::RegexTesterPlugin;
+        for (query, plugin) in [("xml", &xml as &dyn Plugin), ("regex", &regex as &dyn Plugin)] {
+            let name = plugin.name().to_owned();
+            let row = LauncherSearchResult {
+                action: plugin.search(query).pop().unwrap(),
+                origin: LauncherResultOrigin::Provider(name.clone()),
+                display_label: None,
+                hide_description: false,
+            };
+            let mut results = LauncherSearchResults::default();
+            let submit = |generation| Submission::new(query.into(), generation, 7, 9);
+            let before = results.generation;
+            results.replace(query.into(), vec![row.clone()], Default::default(), 10);
+            assert!(matches!(submit(before).first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+            assert!(submit(before).first(&results, false, 8, 9).is_err());
+            assert!(submit(before).first(&results, true, 8, 10).unwrap().is_none());
+            assert!(!offline_tool_current(&row, query, Some(&HashSet::new()), None));
+            let caps = HashMap::from([(name, Vec::new())]);
+            assert!(!offline_tool_current(&row, query, None, Some(&caps)));
+            assert!(!offline_tool_current(&row, "other", None, None));
+
+            let mut rejected = Vec::new();
+            for origin in [LauncherResultOrigin::Saved, LauncherResultOrigin::CachedCommand,
+                LauncherResultOrigin::Provider("json_utility".into())] {
+                rejected.push(LauncherSearchResult { origin, ..row.clone() });
+            }
+            let mut changed = row.clone();
+            changed.action.label.push('!');
+            rejected.push(changed);
+            let mut args = row.clone();
+            args.action.args = Some(String::new());
+            rejected.push(args);
+            for command in ["hash:open", "json:open", "clipboard:open"] {
+                rejected.push(LauncherSearchResult { action: action(command), ..row.clone() });
+            }
+            for invalid in rejected {
+                let next = submit(results.generation);
+                results.replace(query.into(), vec![invalid, row.clone()], Default::default(), 10);
+                assert!(next.first(&results, true, 8, 9).is_err());
+                assert!(submit(before).first(&results, true, 8, 9).unwrap().is_none());
+            }
+            let entry = multi_launcher::dashboard::QuickToolEntry {
+                query: query.into(), auto_submit: false,
+            };
+            let manual = QuickToolsWidget::action_for(&entry).unwrap();
+            assert!(execute_outcome(&manual.action).is_none());
+            assert_eq!(query_set_outcome_text(&manual_outcome(&manual.action).unwrap()), Some(query));
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn dashboard_quick_tool_auto_selects_only_the_current_supported_first_row() {
         let mut results = LauncherSearchResults::default();
         let previous = results.generation;
@@ -970,7 +1123,7 @@ mod tests {
             hide_description: false,
         };
         // A provider name alone cannot authorize an unrelated command.
-        assert!(!supported_search_row(&folder));
+        assert!(!supported_search_row(&folder, "query"));
         folder.origin = LauncherResultOrigin::Provider("unknown".into());
         results.replace("query".into(), vec![folder], Default::default(), 10);
         assert!(Submission::new("query".into(), previous, 7, 9)
