@@ -1,7 +1,7 @@
 //! Retained XPath controls and virtual results for the XML workspace.
+use super::xml_jump::FormControl;
 use super::xml_utility::XmlWorkspace;
 use super::*;
-use super::xml_jump::FormControl;
 type Draft = Option<Rc<RefCell<JumpGeometryDraft>>>;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::Sizable as _;
@@ -50,7 +50,9 @@ pub(super) fn render(
             ))
             .into_any_element(),
         VisibleXPathStatus::ScalarText(text) => render_scalar(panel, view, text, jump_draft, cx),
-        VisibleXPathStatus::Nodes(nodes) => render_nodes(panel, view, &snapshot, nodes, jump_draft, cx),
+        VisibleXPathStatus::Nodes(nodes) => {
+            render_nodes(panel, view, &snapshot, nodes, jump_draft, cx)
+        }
     }
 }
 
@@ -80,15 +82,26 @@ fn render_header(
             ),
         )
         .child(
-            view.host.jump.form_button(Button::new("xpath-namespaces-toggle")
-                .label("Namespace prefix mappings")
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if toggle_mount.is_current() && scope.current_form(view) && view.xpath_live() {
-                        if let Some(focus) = view.host.jump.form_focus(FormControl::Toggle) { focus.focus(window, cx); }
-                        view.xpath_namespaces_open = !view.xpath_namespaces_open;
-                        cx.notify();
-                    }
-                })), FormControl::Toggle, true, jump_draft.clone(), cx),
+            view.host.jump.form_button(
+                Button::new("xpath-namespaces-toggle")
+                    .label("Namespace prefix mappings")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if toggle_mount.is_current()
+                            && scope.current_form(view)
+                            && view.xpath_live()
+                        {
+                            if let Some(focus) = view.host.jump.form_focus(FormControl::Toggle) {
+                                focus.focus(window, cx);
+                            }
+                            view.xpath_namespaces_open = !view.xpath_namespaces_open;
+                            cx.notify();
+                        }
+                    })),
+                FormControl::Toggle,
+                true,
+                jump_draft.clone(),
+                cx,
+            ),
         );
     if view.xpath.expression_was_clipped() {
         panel = panel.child(format!(
@@ -106,7 +119,11 @@ fn render_header(
 }
 
 #[inline(never)]
-fn render_namespaces(view: &XmlWorkspace, jump_draft: Draft, cx: &mut Context<XmlWorkspace>) -> AnyElement {
+fn render_namespaces(
+    view: &XmlWorkspace,
+    jump_draft: Draft,
+    cx: &mut Context<XmlWorkspace>,
+) -> AnyElement {
     let scope = super::xml_jump::Scope::new(view);
     let mount = view.tree_mount();
     let add_mount = mount.clone();
@@ -126,40 +143,86 @@ fn render_namespaces(view: &XmlWorkspace, jump_draft: Draft, cx: &mut Context<Xm
                 .flex()
                 .gap_1()
                 .child(
-                    div().flex_1().min_w(px(0.)).child(view.host.jump.form_input(Input::new(&binding.prefix)
-                        .disabled(view.rehosting)
-                        .aria_label("Namespace prefix"), binding.prefix.focus_handle(cx), FormControl::Prefix(id, index), jump_draft.clone(), cx)),
+                    div().flex_1().min_w(px(0.)).child(
+                        view.host.jump.form_input(
+                            Input::new(&binding.prefix)
+                                .disabled(view.rehosting)
+                                .aria_label("Namespace prefix"),
+                            binding.prefix.focus_handle(cx),
+                            FormControl::Prefix(id, index),
+                            jump_draft.clone(),
+                            cx,
+                        ),
+                    ),
                 )
                 .child(
-                    div().flex_1().min_w(px(0.)).child(view.host.jump.form_input(Input::new(&binding.uri)
-                        .disabled(view.rehosting)
-                        .aria_label("Namespace URI"), binding.uri.focus_handle(cx), FormControl::Uri(id, index), jump_draft.clone(), cx)),
+                    div().flex_1().min_w(px(0.)).child(
+                        view.host.jump.form_input(
+                            Input::new(&binding.uri)
+                                .disabled(view.rehosting)
+                                .aria_label("Namespace URI"),
+                            binding.uri.focus_handle(cx),
+                            FormControl::Uri(id, index),
+                            jump_draft.clone(),
+                            cx,
+                        ),
+                    ),
                 )
                 .child(
-                    view.host.jump.form_button(Button::new(SharedString::from(format!("xpath-remove-{id}")))
-                        .label("Remove")
-                        .small()
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if receipt.is_current() && scope.current_form(view) && view.xpath_live() && view.xpath_namespaces_open && view.xpath_bindings.iter().any(|row| row.id == id) {
-                                view.xpath_remove_namespace(id, cx);
-                                if let Some(focus) = view.host.jump.form_focus(FormControl::Add).or_else(|| view.host.jump.form_focus(FormControl::Toggle)) { focus.focus(window, cx); }
-                            }
-                        })), FormControl::Remove(id, index), true, jump_draft.clone(), cx),
+                    view.host.jump.form_button(
+                        Button::new(SharedString::from(format!("xpath-remove-{id}")))
+                            .label("Remove")
+                            .small()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if receipt.is_current()
+                                    && scope.current_form(view)
+                                    && view.xpath_live()
+                                    && view.xpath_namespaces_open
+                                    && view.xpath_bindings.iter().any(|row| row.id == id)
+                                {
+                                    view.xpath_remove_namespace(id, cx);
+                                    if let Some(focus) =
+                                        view.host.jump.form_focus(FormControl::Add).or_else(|| {
+                                            view.host.jump.form_focus(FormControl::Toggle)
+                                        })
+                                    {
+                                        focus.focus(window, cx);
+                                    }
+                                }
+                            })),
+                        FormControl::Remove(id, index),
+                        true,
+                        jump_draft.clone(),
+                        cx,
+                    ),
                 ),
         );
     }
     let can_add = view.xpath_bindings.len() < xml_xpath_model::MAX_NAMESPACE_ROWS;
     mappings = mappings.child(
-        view.host.jump.form_button(Button::new("xpath-add-namespace")
-            .label("Add prefix mapping")
-            .disabled(!can_add)
-            .tab_stop(can_add)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if add_mount.is_current() && scope.current_form(view) && view.xpath_live() && view.xpath_namespaces_open && view.xpath_bindings.len() < xml_xpath_model::MAX_NAMESPACE_ROWS {
-                    view.xpath_add_namespace(window, cx);
-                    if let Some(binding) = view.xpath_bindings.last() { binding.prefix.focus_handle(cx).focus(window, cx); }
-                }
-            })), FormControl::Add, can_add, jump_draft.clone(), cx),
+        view.host.jump.form_button(
+            Button::new("xpath-add-namespace")
+                .label("Add prefix mapping")
+                .disabled(!can_add)
+                .tab_stop(can_add)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if add_mount.is_current()
+                        && scope.current_form(view)
+                        && view.xpath_live()
+                        && view.xpath_namespaces_open
+                        && view.xpath_bindings.len() < xml_xpath_model::MAX_NAMESPACE_ROWS
+                    {
+                        view.xpath_add_namespace(window, cx);
+                        if let Some(binding) = view.xpath_bindings.last() {
+                            binding.prefix.focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                })),
+            FormControl::Add,
+            can_add,
+            jump_draft.clone(),
+            cx,
+        ),
     );
     mappings.into_any_element()
 }
@@ -181,7 +244,10 @@ fn render_run(
             .disabled(!can_run)
             .tab_stop(can_run)
             .on_click(cx.listener(move |view, _, _, cx| {
-                if run_mount.is_current() && scope.current_form(view) && view.xpath.generation() == generation {
+                if run_mount.is_current()
+                    && scope.current_form(view)
+                    && view.xpath.generation() == generation
+                {
                     view.xpath_run(cx);
                 }
             })),
@@ -212,15 +278,21 @@ fn render_scalar(
             panel.child("Scalar display is clipped; explicit copy keeps the complete result.")
         })
         .child(
-            view.host.jump.form_button(Button::new("xpath-copy-scalar")
-                .label("Copy scalar text")
-                .disabled(!can_copy)
-                .tab_stop(can_copy)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if receipt.is_current() && scope.current_form(view) {
-                        view.xpath_copy_scalar(generation, cx);
-                    }
-                })), FormControl::Scalar, can_copy, jump_draft.clone(), cx),
+            view.host.jump.form_button(
+                Button::new("xpath-copy-scalar")
+                    .label("Copy scalar text")
+                    .disabled(!can_copy)
+                    .tab_stop(can_copy)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if receipt.is_current() && scope.current_form(view) {
+                            view.xpath_copy_scalar(generation, cx);
+                        }
+                    })),
+                FormControl::Scalar,
+                can_copy,
+                jump_draft.clone(),
+                cx,
+            ),
         )
         .into_any_element()
 }
@@ -240,17 +312,62 @@ fn render_nodes(
     let selected = view.xpath.selected_result();
     panel = panel
         .child(format!("{count} matches"))
-        .child(render_navigation(view, count, selected, jump_draft, cx));
+        .child(render_navigation(
+            view,
+            count,
+            selected,
+            jump_draft.clone(),
+            cx,
+        ));
+    if count == 0 {
+        return panel
+            .child("The query completed with zero matching nodes.")
+            .into_any_element();
+    }
     let owner = cx.entity().downgrade();
     let row_mount = mount.clone();
-    let rows = gpui_kit::uniform_list("xpath-results", count, move |range, _, app| {
+    let draft = jump_draft.clone();
+    let scope = super::xml_jump::Scope::new(view);
+    let rows = gpui_kit::uniform_list("xpath-results", count, move |range, window, app| {
         let Some(entity) = owner.upgrade() else {
             return Vec::<AnyElement>::new();
         };
         let state = entity.read(app);
-        if !state.xpath_live() || state.xpath.generation() != generation {
+        if !row_mount.is_current()
+            || !state.xpath_live()
+            || super::xml_jump::Scope::new(state) != scope
+        {
             return Vec::new();
         }
+        *state.host.jump.result_range.borrow_mut() = range.clone();
+        if let Some(focus) = state.host.jump.departing_result(window) {
+            let owner = owner.clone();
+            let receipt = row_mount.clone();
+            window.defer(app, move |window, app| {
+                if !receipt.is_current()
+                    || !window.is_window_active()
+                    || !focus.is_focused(window)
+                    || window.has_active_dialog(app)
+                    || window.has_active_prompt()
+                {
+                    return;
+                }
+                let Some(owner) = owner.upgrade() else {
+                    return;
+                };
+                let view = owner.read(app);
+                if !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                    || !view.xpath_live()
+                    || !scope.current_form(view)
+                    || view.host.jump.departing_result(window).as_ref() != Some(&focus)
+                {
+                    return;
+                }
+                let tab = view.host.xpath_focus.clone();
+                tab.focus(window, app);
+            });
+        }
+        let state = entity.read(app);
         let Some(snapshot) = state.current_snapshot() else {
             return Vec::new();
         };
@@ -271,21 +388,37 @@ fn render_nodes(
                         .h(px(32.0))
                         .w_full()
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "xpath-result-{generation}-{index}-{:?}",
-                                node.id
-                            )))
-                            .label(xml_xpath_model::result_label(index, node))
-                            .small()
-                            .tab_stop(true)
-                            .selected(state.xpath.selected_result() == Some(index))
-                            .on_click(move |_, _, app| {
-                                if receipt.is_current() {
-                                    let _ = target.update(app, |view, cx| {
-                                        view.xpath_navigate(index, generation, cx)
-                                    });
-                                }
-                            }),
+                            state.host.jump.form_button(
+                                Button::new(SharedString::from(format!(
+                                    "xpath-result-{generation}-{index}-{:?}",
+                                    node.id
+                                )))
+                                .label(xml_xpath_model::result_label(index, node))
+                                .small()
+                                .tab_stop(true)
+                                .selected(state.xpath.selected_result() == Some(index))
+                                .on_click(move |_, _, app| {
+                                    if receipt.is_current() {
+                                        let _ = target.update(app, |view, cx| {
+                                            if !scope.current_form(view)
+                                                || !view
+                                                    .host
+                                                    .jump
+                                                    .result_range
+                                                    .borrow()
+                                                    .contains(&index)
+                                            {
+                                                return;
+                                            }
+                                            view.xpath_navigate(index, generation, cx)
+                                        });
+                                    }
+                                }),
+                                FormControl::Result(snapshot.revision, generation, index, node.id),
+                                true,
+                                draft.clone(),
+                                app,
+                            ),
                         )
                         .into_any_element(),
                 )
@@ -293,7 +426,8 @@ fn render_nodes(
             .collect()
     })
     .track_scroll(&view.xpath_scroll)
-    .h(px(220.0))
+    .h(px(result_height(count)))
+    .flex_shrink_0()
     .w_full();
     panel = panel.child(rows);
     if let Some(status) = view.xpath_copy_status(snapshot) {
@@ -302,7 +436,7 @@ fn render_nodes(
     if let Some((index, node)) =
         selected.and_then(|index| nodes.get(index).map(|node| (index, node)))
     {
-        panel = render_selected_node(panel, view, snapshot, index, node, cx);
+        panel = render_selected_node(panel, view, snapshot, index, node, jump_draft, cx);
     }
     panel.into_any_element()
 }
@@ -326,30 +460,42 @@ fn render_navigation(
         .flex()
         .gap_2()
         .child(
-            view.host.jump.form_button(Button::new("xpath-previous")
-                .label("Previous")
-                .disabled(prev.is_none())
-                .tab_stop(prev.is_some())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if a.is_current() && scope.current_form(view) {
-                        if let Some(index) = prev {
-                            view.xpath_navigate(index, generation, cx);
+            view.host.jump.form_button(
+                Button::new("xpath-previous")
+                    .label("Previous")
+                    .disabled(prev.is_none())
+                    .tab_stop(prev.is_some())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if a.is_current() && scope.current_form(view) {
+                            if let Some(index) = prev {
+                                view.xpath_navigate(index, generation, cx);
+                            }
                         }
-                    }
-                })), FormControl::Previous, prev.is_some(), jump_draft.clone(), cx),
+                    })),
+                FormControl::Previous,
+                prev.is_some(),
+                jump_draft.clone(),
+                cx,
+            ),
         )
         .child(
-            view.host.jump.form_button(Button::new("xpath-next")
-                .label("Next")
-                .disabled(next.is_none())
-                .tab_stop(next.is_some())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if b.is_current() && scope.current_form(view) {
-                        if let Some(index) = next {
-                            view.xpath_navigate(index, generation, cx);
+            view.host.jump.form_button(
+                Button::new("xpath-next")
+                    .label("Next")
+                    .disabled(next.is_none())
+                    .tab_stop(next.is_some())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if b.is_current() && scope.current_form(view) {
+                            if let Some(index) = next {
+                                view.xpath_navigate(index, generation, cx);
+                            }
                         }
-                    }
-                })), FormControl::Next, next.is_some(), jump_draft.clone(), cx),
+                    })),
+                FormControl::Next,
+                next.is_some(),
+                jump_draft.clone(),
+                cx,
+            ),
         )
         .into_any_element()
 }
@@ -361,6 +507,7 @@ fn render_selected_node(
     snapshot: &XmlSessionSnapshot,
     index: usize,
     node: &XmlNodeSnapshot,
+    draft: Draft,
     cx: &mut Context<XmlWorkspace>,
 ) -> Stateful<Div> {
     let mount = view.tree_mount();
@@ -418,18 +565,70 @@ fn render_selected_node(
             }
             _ => Vec::new(),
         };
+        let mut copies = div().flex().flex_wrap().gap_1();
+        let scope = super::xml_jump::Scope::new(view);
+        let enabled = scope.current_form(view);
         for (label, kind) in kinds {
             let receipt = mount.clone();
-            panel = panel.child(
-                Button::new(SharedString::from(format!("xpath-copy-{kind:?}")))
-                    .label(label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if receipt.is_current() {
-                            view.xpath_copy_node(index, kind, generation, cx);
-                        }
-                    })),
+            copies = copies.child(
+                view.host.jump.form_button(
+                    Button::new(SharedString::from(format!("xpath-copy-{kind:?}")))
+                        .label(label)
+                        .disabled(!enabled)
+                        .tab_stop(enabled)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if receipt.is_current() && scope.current_form(view) {
+                                view.xpath_copy_node(index, kind, generation, cx);
+                            }
+                        })),
+                    FormControl::CopyNode(generation, node_id, kind),
+                    enabled,
+                    draft.clone(),
+                    cx,
+                ),
             );
         }
+        panel = panel.child(copies);
     }
     panel
+}
+
+fn result_height(count: usize) -> f32 {
+    (count.min(7) as f32 * 32.).min(220.)
+}
+
+pub(super) fn invalidate_result_scroll(scroll: &gpui_kit::UniformListScrollHandle) {
+    // Keep the viewport, but never replay a previous query's pending navigation.
+    // UniformList clamps the pixel offset to the next nonempty result count.
+    scroll.0.borrow_mut().deferred_scroll_to_item = None;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xpath_rerun_retains_offset_without_replaying_selection_scroll() {
+        use gpui_kit::{ScrollStrategy, UniformListScrollHandle, point, px};
+        let scroll = UniformListScrollHandle::default();
+        let offset = point(px(0.), px(-704.));
+        scroll.0.borrow().base_handle.set_offset(offset);
+        scroll.scroll_to_item(31, ScrollStrategy::Nearest);
+        super::invalidate_result_scroll(&scroll);
+        let state = scroll.0.borrow();
+        assert_eq!(state.base_handle.offset(), offset);
+        assert!(state.deferred_scroll_to_item.is_none());
+    }
+
+    #[test]
+    fn xpath_result_height_fits_short_lists_and_caps_long_lists() {
+        for (count, expected) in [
+            (0, 0.),
+            (1, 32.),
+            (2, 64.),
+            (6, 192.),
+            (7, 220.),
+            (usize::MAX, 220.),
+        ] {
+            assert_eq!(super::result_height(count), expected);
+        }
+    }
 }

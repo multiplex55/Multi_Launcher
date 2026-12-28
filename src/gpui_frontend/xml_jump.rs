@@ -259,9 +259,16 @@ struct TreeTarget {
 const MAX_XML_TARGETS: usize = Role::Source as usize + 2 * 8 + 2;
 
 const AFTER_BINDINGS: u64 = 20 + 3 * multi_launcher::xml_xpath_model::MAX_NAMESPACE_ROWS as u64;
+const MAX_FORM_TARGETS: usize = AFTER_BINDINGS as usize + 5 + 8 + 2;
 
 #[derive(Clone, Copy)]
 pub(super) enum FormControl {
+    Result(Option<XmlSourceRevision>, u64, usize, XmlNodeId),
+    CopyNode(
+        u64,
+        XmlNodeId,
+        multi_launcher::xml_toolkit_engine::XmlNodeDetailKind,
+    ),
     Prefix(u64, usize),
     Uri(u64, usize),
     Remove(u64, usize),
@@ -278,6 +285,27 @@ impl FormControl {
     fn spec(self) -> (String, &'static str, TargetKind, u64) {
         use TargetKind::{Button, TextEntry};
         match self {
+            Self::Result(revision, generation, index, node) => (
+                format!("xpath-result-{revision:?}-{generation}-{index}-{node:?}"),
+                "XPath result",
+                TargetKind::Action,
+                AFTER_BINDINGS + 5 + index as u64,
+            ),
+            Self::CopyNode(generation, node, detail) => {
+                use multi_launcher::xml_toolkit_engine::XmlNodeDetailKind::*;
+                let (label, order) = match detail {
+                    ElementText => ("Copy text content", u64::MAX - 1),
+                    XmlFragment => ("Copy XML fragment", u64::MAX),
+                    AttributeValue => ("Copy attribute value", u64::MAX),
+                    _ => ("Copy node value", u64::MAX),
+                };
+                (
+                    format!("xpath-copy-{generation}-{node:?}-{detail:?}"),
+                    label,
+                    Button,
+                    order,
+                )
+            }
             Self::Prefix(id, index) => (
                 format!("prefix-{id}"),
                 "Namespace prefix",
@@ -334,12 +362,14 @@ impl FormControl {
 }
 
 struct FormTarget {
+    control: FormControl,
     focus: FocusHandle,
     rendered: bool,
     enabled: bool,
 }
 
 pub(super) struct XmlJump {
+    pub result_range: RefCell<std::ops::Range<usize>>,
     forms: RefCell<std::collections::HashMap<String, FormTarget>>,
     pub tree_range: RefCell<std::ops::Range<usize>>,
     tree_targets: RefCell<std::collections::HashMap<String, TreeTarget>>,
@@ -349,6 +379,16 @@ pub(super) struct XmlJump {
     pub run_focus: FocusHandle,
 }
 impl XmlJump {
+    pub fn departing_result(&self, window: &Window) -> Option<FocusHandle> {
+        let range = self.result_range.borrow();
+        self.forms.borrow().values().find_map(|target| {
+            let FormControl::Result(_, _, index, _) = target.control else {
+                return None;
+            };
+            (!range.contains(&index) && target.focus.is_focused(window))
+                .then(|| target.focus.clone())
+        })
+    }
     pub fn departing_row(
         &self,
         range: &std::ops::Range<usize>,
@@ -365,6 +405,7 @@ impl XmlJump {
         Self {
             core: super::scoped_jump::ScopedJump::new("xml-toolkit", controller),
             forms: RefCell::default(),
+            result_range: RefCell::new(0..0),
             tree_range: RefCell::new(0..0),
             tree_targets: RefCell::default(),
             scope: None,
@@ -405,6 +446,7 @@ impl XmlJump {
         let (name, label, kind, order) = control.spec();
         let mut forms = self.forms.borrow_mut();
         let target = forms.entry(name.clone()).or_insert_with(|| FormTarget {
+            control,
             focus: app.focus_handle(),
             rendered: true,
             enabled,
@@ -413,7 +455,7 @@ impl XmlJump {
         target.enabled = enabled;
         let button = self
             .core
-            .reserve_button_hint(button, AFTER_BINDINGS as usize + 5, order, app);
+            .reserve_button_hint(button, MAX_FORM_TARGETS, order, app);
         self.core.wrap(
             button.track_focus(&target.focus),
             name,
@@ -436,6 +478,7 @@ impl XmlJump {
         self.forms.borrow_mut().insert(
             name.clone(),
             FormTarget {
+                control,
                 focus,
                 rendered: true,
                 enabled: true,
@@ -492,12 +535,8 @@ impl XmlJump {
         app: &App,
     ) -> AnyElement {
         let button = if role == Role::Run {
-            self.core.reserve_button_hint(
-                button,
-                AFTER_BINDINGS as usize + 5,
-                AFTER_BINDINGS + 2,
-                app,
-            )
+            self.core
+                .reserve_button_hint(button, MAX_FORM_TARGETS, AFTER_BINDINGS + 2, app)
         } else {
             self.core
                 .reserve_button_hint(button, MAX_XML_TARGETS, role.spec().3, app)
@@ -667,9 +706,20 @@ impl XmlWorkspace {
                         .borrow()
                         .get(name)
                         .filter(|target| target.rendered && target.enabled)
-                        .map(|target| target.focus.clone());
-                    if let Some(focus) = focus {
-                        focus.focus(window, cx);
+                        .map(|target| (target.control, target.focus.clone()));
+                    if let Some((control, focus)) = focus {
+                        let current = match control {
+                            FormControl::Result(revision, generation, index, node) => {
+                                let visible = self.host.jump.result_range.borrow().contains(&index);
+                                visible
+                                    && revision == live.revision
+                                    && self.xpath_focus_result(index, node, generation, cx)
+                            }
+                            _ => true,
+                        };
+                        if current {
+                            focus.focus(window, cx);
+                        }
                     }
                 } else if live.tree && self.tree_live() {
                     let target = self

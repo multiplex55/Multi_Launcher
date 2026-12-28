@@ -576,14 +576,8 @@ impl XmlToolkitXPathViewState {
                 }
             }
             if let Some(index) = focus_selected_row
-                && let VisibleXPathStatus::Nodes(nodes) = self.visible_status(snapshot)
-                && let Some(node) = nodes.get(index)
-                && let Some(selection) = tree.select_node(node.id)
+                && let Some(selection) = self.focus_result(index, snapshot, tree)
             {
-                // Jump Select is a focus/selection handoff only: it doesn't
-                // reveal ancestors, request detail computation, or copy.
-                self.selected_result = Some(index);
-                self.pending_result_scroll_to = Some(index);
                 intents.tree.selection = Some(selection);
             } else if let Some(index) = selected_row
                 && let VisibleXPathStatus::Nodes(nodes) = self.visible_status(snapshot)
@@ -917,6 +911,17 @@ mod tests {
         tree.sync(&snapshot);
 
         assert_ne!(first, second);
+        let before_scroll = tree.pending_scroll_for_test();
+        let before_group = tree.is_expanded_for_test(group);
+        let before_owner = tree.is_expanded_for_test(second);
+        assert!(view.focus_result(1, &snapshot, &mut tree).is_none());
+        assert_eq!(view.focus_result(0, &snapshot, &mut tree).unwrap().node, attribute);
+        assert_eq!(view.selected_result(), Some(0));
+        assert_eq!(view.pending_result_scroll_to, Some(0));
+        assert_eq!(tree.selected().unwrap().node, attribute);
+        assert_eq!(tree.pending_scroll_for_test(), before_scroll);
+        assert_eq!(tree.is_expanded_for_test(group), before_group);
+        assert_eq!(tree.is_expanded_for_test(second), before_owner);
         let intents = view
             .navigate_to_result(0, std::slice::from_ref(&queried_attribute), &mut tree)
             .expect("the projected attribute can be revealed");

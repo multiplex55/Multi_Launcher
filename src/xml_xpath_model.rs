@@ -160,6 +160,22 @@ impl XmlToolkitXPathViewState {
         tree.revoke_copy_authority();
     }
 
+    /// Jump selects without revealing ancestors or preparing node details.
+    pub fn focus_result(
+        &mut self,
+        index: usize,
+        snapshot: &XmlSessionSnapshot,
+        tree: &mut XmlToolkitTreeViewState,
+    ) -> Option<crate::xml_toolkit_session::XmlNodeSelection> {
+        let VisibleXPathStatus::Nodes(nodes) = self.visible_status(snapshot) else {
+            return None;
+        };
+        let selection = tree.select_node(nodes.get(index)?.id)?;
+        self.selected_result = Some(index);
+        self.pending_result_scroll_to = Some(index);
+        Some(selection)
+    }
+
     pub fn navigate_to_result(
         &mut self,
         index: usize,

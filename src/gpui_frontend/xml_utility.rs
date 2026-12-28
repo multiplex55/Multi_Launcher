@@ -984,7 +984,7 @@ impl XmlWorkspace {
                 self.feedback = Some(format!("Could not invalidate XPath: {error:?}"));
             }
         }
-        self.xpath_scroll = gpui_kit::UniformListScrollHandle::default();
+        super::xml_xpath::invalidate_result_scroll(&self.xpath_scroll);
         cx.notify();
     }
     fn mount_xpath_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1167,6 +1167,42 @@ impl XmlWorkspace {
         self.pump(cx);
         cx.notify();
     }
+    pub(super) fn xpath_focus_result(
+        &mut self,
+        index: usize,
+        node: XmlNodeId,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.xpath_live() || self.xpath.generation() != generation {
+            return false;
+        }
+        let Some(snapshot) = self.current_snapshot() else {
+            return false;
+        };
+        let VisibleXPathStatus::Nodes(nodes) = self.xpath.visible_status(&snapshot) else {
+            return false;
+        };
+        // XPath may include a current row beyond the bounded tree projection.
+        // Its button still owns focus, while tree selection requires a projection.
+        match result_focus(nodes.get(index).map(|result| result.id), node, || {
+            self.xpath
+                .focus_result(index, &snapshot, &mut self.tree)
+                .is_some()
+        }) {
+            ResultFocus::Stale => return false,
+            ResultFocus::RowOnly => return true,
+            ResultFocus::Selected => {}
+        }
+        self.tree_epoch.fetch_add(1, Ordering::AcqRel);
+        self.tree_copy_visibility = None;
+        self.tree_copy_request = None;
+        self.xpath_scroll
+            .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+        cx.notify();
+        true
+    }
+
     pub(super) fn xpath_navigate(&mut self, index: usize, generation: u64, cx: &mut Context<Self>) {
         if !self.xpath_live() || self.xpath.generation() != generation {
             return;
@@ -2329,6 +2365,27 @@ impl XmlWorkspace {
 }
 use super::xml_jump::{Role as JumpRole, Scope as JumpScope};
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResultFocus {
+    Stale,
+    RowOnly,
+    Selected,
+}
+
+fn result_focus<T: Eq>(
+    current: Option<T>,
+    expected: T,
+    select: impl FnOnce() -> bool,
+) -> ResultFocus {
+    if current != Some(expected) {
+        ResultFocus::Stale
+    } else if select() {
+        ResultFocus::Selected
+    } else {
+        ResultFocus::RowOnly
+    }
+}
+
 #[derive(Clone, Copy)]
 enum XmlToolbarAction {
     SaveSource,
@@ -3063,6 +3120,19 @@ mod tests {
     };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
+
+    #[test]
+    fn xpath_focus_accepts_unprojected_current_rows_without_selecting_stale_results() {
+        use super::{ResultFocus, result_focus};
+        assert_eq!(result_focus(Some(7), 7, || false), ResultFocus::RowOnly);
+        assert_eq!(result_focus(Some(7), 7, || true), ResultFocus::Selected);
+        for stale in [None, Some(8)] {
+            assert_eq!(
+                result_focus(stale, 7, || panic!("stale selection")),
+                ResultFocus::Stale
+            );
+        }
+    }
 
     #[test]
     fn xml_parse_feedback_matches_stock_messages_and_accessible_tones() {

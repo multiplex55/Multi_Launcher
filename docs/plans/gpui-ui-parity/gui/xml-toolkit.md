@@ -68,4 +68,8 @@ The [label clearance replay](../VALIDATION_LOG.md#g14-json-and-xml-jump-label-vi
 
 ## XPath form and Validation Jump
 
-Paired Windows verified namespace fields and guarded Run, Next and Previous, scalar result and focus-only Copy, explicit local schema selection, Validate, Clear and Dock. GPUI still lacks stock result-row and detail hints. Its detail Copy controls were below the viewport. Accessibility readback and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-xpath-form-and-validation-jump-stock-baseline)
+Paired Windows verified namespace fields and guarded Run, Next and Previous, scalar result and focus-only Copy, explicit local schema selection, Validate, Clear and Dock. The later XPath result replay below covers visible result-row and detail hints. Accessibility readback and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-xpath-form-and-validation-jump-stock-baseline)
+
+## XPath result Jump
+
+Paired Windows verified element, attribute and text selections and focus-only detail Copy. GPUI retains offset across reruns, clears the selection, clamps shorter results and removes result hints on zero matches while showing the stock explanation. Wheel ranges and accessibility focus readback differ. Real clipboard delivery remains open. [Evidence](../VALIDATION_LOG.md#g14-p111-xml-xpath-result-jump-stock-baseline)

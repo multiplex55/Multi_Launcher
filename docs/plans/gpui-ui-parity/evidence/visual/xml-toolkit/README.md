@@ -116,3 +116,17 @@ Stock captures show namespace inputs, guarded Run, XPath result and Copy focus, 
 ### GPUI XPath form and Validation Jump
 
 [start](gpui/form-jump-start.jpg), [expression](gpui/form-jump-expression.jpg), [openhints](gpui/form-jump-openhints.jpg), [addhints](gpui/form-jump-addhints.jpg), [prefix](gpui/form-jump-prefix.jpg), [uri](gpui/form-jump-uri.jpg), [runfocus](gpui/form-jump-runfocus.jpg), [runhints](gpui/form-jump-runhints.jpg), [nexthints](gpui/form-jump-nexthints.jpg), [previoushints](gpui/form-jump-previoushints.jpg), [count](gpui/form-jump-count.jpg), [scalarhints](gpui/form-jump-scalarhints.jpg), [copy](gpui/form-jump-copy.jpg), [removehints](gpui/form-jump-removehints.jpg), [validationhints](gpui/form-jump-validationhints.jpg), [choosefocus](gpui/form-jump-choosefocus.jpg), [chosen](gpui/form-jump-chosen.jpg), [validfocus](gpui/form-jump-validfocus.jpg), [validhints](gpui/form-jump-validhints.jpg), [clearhints](gpui/form-jump-clearhints.jpg), [dock](gpui/form-jump-dock.jpg)
+
+## XPath result Jump stock baseline
+
+Stock captures show attribute and text selection, focus-only Copy, later visible rows and zero-match hint removal. [Replay](../../../VALIDATION_LOG.md#g14-p111-xml-xpath-result-jump-stock-baseline)
+
+[attrhints](egui/result-jump-attrhints.jpg), [attr3hints](egui/result-jump-attr3hints.jpg), [attrcopy](egui/result-jump-attrcopy.jpg), [scroll](egui/result-jump-scroll.jpg), [latehints](egui/result-jump-latehints.jpg), [textinput](egui/result-jump-textinput.jpg), [texthints](egui/result-jump-texthints.jpg), [nodehints](egui/result-jump-nodehints.jpg), [nodecopy](egui/result-jump-nodecopy.jpg), [emptyhints](egui/result-jump-emptyhints.jpg)
+
+### First GPUI XPath result Jump replay
+
+[small](gpui/result-jump-small.jpg), [previous](gpui/result-jump-previous.jpg), [rowhints](gpui/result-jump-rowhints.jpg), [copytext](gpui/result-jump-copytext.jpg), [copyxml](gpui/result-jump-copyxml.jpg), [reset](gpui/result-jump-reset.jpg), [emptybefore](gpui/result-jump-emptybefore.jpg), [attr3hints](gpui/result-jump-attr3hints.jpg), [attrcopy](gpui/result-jump-attrcopy.jpg), [attrhints](gpui/result-jump-attrhints.jpg), [scroll](gpui/result-jump-scroll.jpg), [backhints](gpui/result-jump-backhints.jpg), [latehints](gpui/result-jump-latehints.jpg)
+
+### Corrected GPUI XPath rerun
+
+[fixscroll](gpui/result-jump-fixscroll.jpg), [fixlatehints](gpui/result-jump-fixlatehints.jpg), [textinput](gpui/result-jump-textinput.jpg), [texthints](gpui/result-jump-texthints.jpg), [nodehints](gpui/result-jump-nodehints.jpg), [nodecopy](gpui/result-jump-nodecopy.jpg), [shorterhints](gpui/result-jump-shorterhints.jpg), [emptyhints](gpui/result-jump-emptyhints.jpg)
