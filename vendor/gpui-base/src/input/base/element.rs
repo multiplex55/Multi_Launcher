@@ -875,12 +875,8 @@ impl<M: InputModeKind> TextElement<M> {
                     return;
                 }
 
-                // Stop auto-scroll when mouse up, and also stop selecting.
-                state.update(cx, |state, _| {
-                    state.auto_scroll.stop();
-                    state.selecting = false;
-                    state.column_select_start = None;
-                });
+                // Release outside the input also ends the sticky selection.
+                state.update(cx, |state, cx| state.cancel_mouse_gesture(cx));
             }
         });
     }

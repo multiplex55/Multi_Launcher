@@ -48,3 +48,7 @@ The shared Positioner adds opt-in pointer-menu placement matching egui's
 zero-size pointer anchor, BottomStart preference, symmetry and menu-alignment
 search, and preferred-placement viewport clamp fallback. Existing side and
 corner placement behavior is unchanged.
+
+Single-line inputs retain the entire triple-clicked line during pointer
+movement until release or gesture cancellation. Multi-line selection and
+the existing word selection path keep their behavior.

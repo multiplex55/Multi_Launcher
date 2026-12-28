@@ -50,7 +50,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(range.start, range.end);
-        self.selected_word_range = None;
+        // A single-line field has no other line to drag into. Keep the
+        // selected range intact until release, just as for a double-click.
+        self.selected_word_range = self.is_single_line().then(|| *self.active_selection());
         cx.notify()
     }
 }

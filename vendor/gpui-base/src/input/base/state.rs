@@ -494,7 +494,7 @@ pub struct InputBaseState<M: InputModeKind> {
     ///
     /// Always contains at least one selection where index 0 is the active cursor.
     pub(super) selections: Selections,
-    /// Range for save the selected word, use to keep word range when drag move.
+    /// Initial word or single-line range kept selected during a pointer drag.
     pub(super) selected_word_range: Option<CursorSelection>,
     /// The marked range is the temporary insert text on IME typing.
     pub(super) ime_marked_range: Option<CursorSelection>,
@@ -4443,6 +4443,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub(super) fn cancel_mouse_gesture(&mut self, cx: &mut Context<Self>) {
         let was_dragging = self.selecting || self.column_select_start.is_some();
         self.selecting = false;
+        self.selected_word_range = None;
         self.column_select_start = None;
         self.auto_scroll.stop();
         if was_dragging {
@@ -7387,6 +7388,73 @@ mod tests {
                 f(crate::input::InputState::new(window, cx))
             })
         }
+    }
+
+    #[gpui::test]
+    fn single_line_triple_click_keeps_the_value_selected_until_release(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| state.set_value("folder_size", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (press, moved) = view.input.read_with(&cx, |state, _| {
+            (
+                state.range_to_bounds(&(3..4)).unwrap().center(),
+                state.range_to_bounds(&(9..10)).unwrap().center(),
+            )
+        });
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: press,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_move(moved, MouseButton::Left, Default::default());
+        view.input.read_with(&cx, |state, _| {
+            assert_eq!(state.selected_range(), 0.."folder_size".len());
+        });
+        cx.simulate_mouse_up(moved, MouseButton::Left, Default::default());
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                assert!(state.selected_word_range.is_none());
+                state.replace_text_in_range(None, "replacement", window, cx);
+                assert_eq!(state.value().as_ref(), "replacement");
+                state.set_value("folder_size", window, cx);
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: press,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        view.input.read_with(&cx, |state, _| {
+            assert!(state.selected_word_range.is_some());
+        });
+        // A release outside the input ends the sticky range before any
+        // unpressed movement can cancel the gesture.
+        cx.simulate_mouse_up(point(px(-100.), px(-100.)), MouseButton::Left, Default::default());
+        view.input.read_with(&cx, |state, _| {
+            assert!(!state.selecting);
+            assert!(state.selected_word_range.is_none());
+        });
+        cx.simulate_mouse_move(press, None, Default::default());
+        cx.update(|_, cx| {
+            view.input.update(cx, |state, cx| {
+                state.select_to(4, cx);
+                assert_ne!(state.selected_range(), 0.."folder_size".len());
+            });
+        });
     }
 
     #[gpui::test]

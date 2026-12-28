@@ -204,3 +204,7 @@ ASCII Art, Emoji, Lorem and QR captures show disabled, restarted and restored co
 ## File dialog membership
 
 The paired local-dialog captures show Settings navigation and checked membership changes. [Replay](../../../VALIDATION_LOG.md#g06-file-dialog-membership) records the exact coverage and the filter selection discrepancy. Cold restart and full visual acceptance remain open.
+
+### GPUI filter selection correction
+
+[Triple-click replacement](gpui/local-dialog-filter-triple-after.jpg) pairs with the earlier filter discrepancy. [Selection evidence](../../../VALIDATION_LOG.md#single-line-triple-click-selection) records the native replay and focused tests.

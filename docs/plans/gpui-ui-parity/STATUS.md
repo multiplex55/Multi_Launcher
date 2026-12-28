@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-On `feat/gpui-ui-parity` after `aa1ae5a4e`, G06/P0.14 Emoji, ASCII Art, Lorem, Convert Panel and QR membership passed focused checks. Paired Windows verified Convert Panel. Paired Windows verified disabling, cold readback and restoration for ASCII Art, Emoji, Lorem and QR without the previous warning. Seven file dialog memberships passed focused checks and paired Windows toggles. Continue investigating GPUI filter text selection after triple click, which retained a trailing character. Cold restarts, tool invocation and full visual acceptance remain open. [Dialog evidence](VALIDATION_LOG.md#g06-file-dialog-membership) [Evidence](VALIDATION_LOG.md#g06-local-utility-membership)
+On `feat/gpui-ui-parity` after `da494cf6f`, G06 file dialog membership passed focused and paired toggle checks. Shared single-line triple-click selection was corrected and verified in GPUI Plugin Settings across seven filters. Continue P0.14 installed provider coverage. File dialog cold restarts, tool invocation and full visual acceptance remain open. [Selection evidence](VALIDATION_LOG.md#single-line-triple-click-selection) [Dialog evidence](VALIDATION_LOG.md#g06-file-dialog-membership)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
