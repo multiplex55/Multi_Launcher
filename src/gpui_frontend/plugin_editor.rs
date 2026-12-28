@@ -2421,6 +2421,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_dialog_membership_fences_only_its_routes_and_cache() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use multi_launcher::actions::Action;
+        use StatelessPlugin::*;
+        use std::collections::HashMap;
+
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let utilities: &[(StatelessPlugin, &str, &[&str], Option<&str>)] = &[
+            (Crop, "crop", &["crop:screenshot", "crop:image"], None),
+            (FolderSize, "foldersize", &["foldersize:open"], Some("query:foldersize")),
+            (BatchRename, "rename", &["rename:open"], Some("query:rename")),
+            (SearchReplace, "replace", &["replace:open"], Some("query:replace")),
+            (DuplicateFinder, "dff", &["dff:open"], Some("query:dff")),
+            #[cfg(windows)]
+            (ZipExtractor, "zip", &["zip:open"], Some("query:zip")),
+            #[cfg(windows)]
+            (FileLock, "filelock", &["filelock:open"], Some("query:filelock")),
+        ];
+        let explicit: HashSet<_> = utilities.iter().map(|(plugin, ..)| plugin.id().to_owned()).collect();
+        let current = |plugin: StatelessPlugin, query: &str, action: &Action,
+                       enabled: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            use super::super::{batch_rename, duplicate_finder, folder_size, search_replace};
+            match plugin {
+                Crop => super::super::is_supported_launcher_search_action(action)
+                    && search_routed(providers.plugins(), query, Some(enabled), caps)
+                        .iter().any(|(name, row)| name == "crop" && row == action),
+                FolderSize => folder_size::current_provider(query, action, Some(enabled), caps),
+                BatchRename => batch_rename::provider_is_current(query, action, Some(enabled), caps),
+                SearchReplace => search_replace::provider_is_current(query, action, Some(enabled), caps),
+                DuplicateFinder => duplicate_finder::current_provider(query, action, Some(enabled), caps),
+                #[cfg(windows)]
+                ZipExtractor => super::super::zip_extractor::current_provider(query, action, Some(enabled), caps),
+                #[cfg(windows)]
+                FileLock => super::super::file_lock::current_provider(query, action, Some(enabled), caps),
+                _ => unreachable!(),
+            }
+        };
+        for &(plugin, query, expected_actions, _) in utilities {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let rows = search_routed(providers.plugins(), query, Some(&explicit), None);
+            let own: Vec<_> = rows.iter().filter(|(name, _)| name == plugin.id()).map(|(_, action)| action).collect();
+            assert_eq!(own.iter().map(|action| action.action.as_str()).collect::<Vec<_>>(), expected_actions);
+            let disabled = HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!search_routed(providers.plugins(), query, Some(&explicit), Some(&disabled))
+                .iter().any(|(name, _)| name == plugin.id()));
+            for action in own {
+                assert!(current(plugin, query, action, &explicit, None));
+                assert!(!current(plugin, query, action, &explicit, Some(&disabled)));
+                for pending in [None, Some(&explicit)] {
+                    let members = effective_membership(pending, Some(plugin.into())).unwrap();
+                    assert!(!current(plugin, query, action, &members, None));
+                }
+            }
+        }
+        for &(pending, _, _, _) in utilities {
+            for canonical in [None, Some(&explicit)] {
+                let members = effective_membership(canonical, Some(pending.into())).unwrap();
+                let cache = providers.cached_commands(Some(&members));
+                for &(sibling, query, actions, cached) in utilities {
+                    let rows = search_routed(providers.plugins(), query, Some(&members), None);
+                    let actual: Vec<_> = rows.iter().filter(|(name, _)| name == sibling.id())
+                        .map(|(_, action)| action.action.as_str()).collect();
+                    assert_eq!(actual, if sibling == pending { &[] } else { actions }, "{query}");
+                    if let Some(cached) = cached {
+                        assert_eq!(cache.iter().any(|action| action.action == cached), sibling != pending, "{query}");
+                    } else {
+                        let only_crop = HashSet::from([Crop.id().to_owned()]);
+                        assert!(providers.cached_commands(Some(&only_crop)).is_empty());
+                    }
+                }
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn pending_diagram_studio_membership_fences_search_and_keeps_sibling_installed() {
         use super::super::search_providers::{InstalledLauncherProviders, search_routed};

@@ -34,6 +34,15 @@ pub enum StatelessPlugin {
     Lorem,
     ConvertPanel,
     Qr,
+    Crop,
+    FolderSize,
+    BatchRename,
+    SearchReplace,
+    DuplicateFinder,
+    #[cfg(windows)]
+    ZipExtractor,
+    #[cfg(windows)]
+    FileLock,
 }
 
 impl StatelessPlugin {
@@ -77,6 +86,15 @@ impl StatelessPlugin {
             Self::Lorem => <crate::plugins::lorem::LoremPlugin as BuiltinIdentity>::ID,
             Self::ConvertPanel => <crate::plugins::convert_panel::ConvertPanelPlugin as BuiltinIdentity>::ID,
             Self::Qr => <crate::plugins::qr::QrPlugin as BuiltinIdentity>::ID,
+            Self::Crop => <crate::plugins::crop::CropPlugin as BuiltinIdentity>::ID,
+            Self::FolderSize => <crate::plugins::folder_size::FolderSizePlugin as BuiltinIdentity>::ID,
+            Self::BatchRename => <crate::plugins::batch_rename::BatchRenamePlugin as BuiltinIdentity>::ID,
+            Self::SearchReplace => <crate::plugins::search_replace::SearchReplacePlugin as BuiltinIdentity>::ID,
+            Self::DuplicateFinder => <crate::plugins::duplicate_finder::DuplicateFinderPlugin as BuiltinIdentity>::ID,
+            #[cfg(windows)]
+            Self::ZipExtractor => <crate::plugins::zip_extractor::ZipExtractorPlugin as BuiltinIdentity>::ID,
+            #[cfg(windows)]
+            Self::FileLock => <crate::plugins::file_lock::FileLockPlugin as BuiltinIdentity>::ID,
         }
     }
 
@@ -86,7 +104,9 @@ impl StatelessPlugin {
          Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio,
          Self::JsonUtility, Self::XmlToolkit, Self::RegexTester, Self::TableUtility, Self::Csv,
          Self::Help, Self::Activity, Self::MarkdownStudio, Self::Emoji, Self::AsciiArt,
-         Self::Lorem, Self::ConvertPanel, Self::Qr]
+         Self::Lorem, Self::ConvertPanel, Self::Qr, Self::Crop, Self::FolderSize,
+         Self::BatchRename, Self::SearchReplace, Self::DuplicateFinder,
+         #[cfg(windows)] Self::ZipExtractor, #[cfg(windows)] Self::FileLock]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -934,7 +954,11 @@ mod tests {
             (RegexTester, "regex_tester"), (TableUtility, "table_utility"), (Csv, "csv"),
             (Help, "help"), (Activity, "activity"), (MarkdownStudio, "markdown_studio"),
             (Emoji, "emoji"), (AsciiArt, "asciiart"), (Lorem, "lorem"),
-            (ConvertPanel, "convert_panel"), (Qr, "qr")];
+            (ConvertPanel, "convert_panel"), (Qr, "qr"), (Crop, "crop"),
+            (FolderSize, "folder_size"), (BatchRename, "batch_rename"),
+            (SearchReplace, "search_replace"), (DuplicateFinder, "duplicate_finder"),
+            #[cfg(windows)] (ZipExtractor, "zip_extractor"),
+            #[cfg(windows)] (FileLock, "file_lock")];
         for (plugin, id) in utilities {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
@@ -946,13 +970,15 @@ mod tests {
                 let mut source = serde_json::json!({
                     "enabled_capabilities": {"csv": [], "table_utility": ["search"],
                         "help": [], "activity": ["opaque"], "markdown_studio": [],
-                        "emoji": [], "asciiart": ["search"], "lorem": [], "convert_panel": [], "qr": []},
+                        "emoji": [], "asciiart": ["search"], "lorem": [], "convert_panel": [], "qr": [],
+                        "crop": [], "folder_size": ["search"], "batch_rename": [],
+                        "search_replace": [], "duplicate_finder": [], "zip_extractor": [], "file_lock": []},
                     "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });
                 if !implicit {
-                    source["enabled_plugins"] = serde_json::json!(["custom", "json_utility", "xml_toolkit",
-                        "regex_tester", "table_utility", "csv", "help", "activity", "markdown_studio",
-                        "emoji", "asciiart", "lorem", "convert_panel", "qr"]);
+                    let mut members = vec!["custom"];
+                    members.extend(utilities.iter().map(|(_, id)| *id));
+                    source["enabled_plugins"] = serde_json::json!(members);
                 }
                 std::fs::write(&path, source.to_string()).unwrap();
                 let before = Settings::plugin_membership_snapshot(&path).unwrap();

@@ -1590,7 +1590,12 @@ mod tests {
         for (query, name) in [("help enabled", "help"), ("activity enabled", "activity"),
             ("markdown enabled", "markdown_studio"), ("emoji enabled", "emoji"),
             ("asciiart enabled", "asciiart"), ("lorem enabled", "lorem"),
-            ("convert_panel enabled", "convert_panel"), ("qr enabled", "qr")] {
+            ("convert_panel enabled", "convert_panel"), ("qr enabled", "qr"),
+            ("crop enabled", "crop"), ("folder_size enabled", "folder_size"),
+            ("batch_rename enabled", "batch_rename"), ("search_replace enabled", "search_replace"),
+            ("duplicate_finder enabled", "duplicate_finder"),
+            #[cfg(windows)] ("zip_extractor enabled", "zip_extractor"),
+            #[cfg(windows)] ("file_lock enabled", "file_lock")] {
             let target = catalog.search(query).into_iter()
                 .filter_map(SettingsCatalog::plugin_editor_control)
                 .find(|target| target.name == name && target.kind == PluginEditorControlKind::Enabled)

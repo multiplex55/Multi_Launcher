@@ -200,3 +200,7 @@ Both show the same target between Color Picker and Crop. GPUI adds a reload butt
 ASCII Art, Emoji, Lorem and QR captures show disabled, restarted and restored controls in both frontends. Files follow `local-<id>-<off,cold,on>.jpg` in each directory. [Replay](../../../VALIDATION_LOG.md#local-utility-membership-paired-replay).
 
 [egui](egui/) · [GPUI](gpui/)
+
+## File dialog membership
+
+The paired local-dialog captures show Settings navigation and checked membership changes. [Replay](../../../VALIDATION_LOG.md#g06-file-dialog-membership) records the exact coverage and the filter selection discrepancy. Cold restart and full visual acceptance remain open.
