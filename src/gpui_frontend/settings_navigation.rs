@@ -1584,11 +1584,13 @@ mod tests {
     }
 
     #[test]
-    fn plugin_editor_search_resolves_help_activity_and_markdown_enabled_controls() {
+    fn plugin_editor_search_resolves_stateless_utility_enabled_controls() {
         let providers = InstalledLauncherProviders::test_without_persisted_providers();
         let catalog = SettingsCatalog::for_installed_builtins(providers.plugins());
         for (query, name) in [("help enabled", "help"), ("activity enabled", "activity"),
-            ("markdown enabled", "markdown_studio")] {
+            ("markdown enabled", "markdown_studio"), ("emoji enabled", "emoji"),
+            ("asciiart enabled", "asciiart"), ("lorem enabled", "lorem"),
+            ("convert_panel enabled", "convert_panel"), ("qr enabled", "qr")] {
             let target = catalog.search(query).into_iter()
                 .filter_map(SettingsCatalog::plugin_editor_control)
                 .find(|target| target.name == name && target.kind == PluginEditorControlKind::Enabled)

@@ -2390,6 +2390,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_local_utility_membership_fences_only_its_queries_and_cache() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use StatelessPlugin::*;
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let utilities = [(Emoji, "emoji thumbs", "query:emoji "), (AsciiArt, "ascii hello", "query:ascii "),
+            (Lorem, "lorem w 2", "query:lorem w "), (ConvertPanel, "conv", "query:conv "),
+            (Qr, "qr", "query:qr")];
+        let explicit: HashSet<_> = utilities.iter().map(|(plugin, _, _)| plugin.id().to_owned()).collect();
+        for (plugin, _, _) in utilities {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            for current in [None, Some(&explicit)] {
+                let pending = effective_membership(current, Some(plugin.into())).unwrap();
+                let cache = providers.cached_commands(Some(pending.as_ref()));
+                for (sibling, query, cached_action) in utilities {
+                    let expected = sibling != plugin;
+                    let actions = search_routed(providers.plugins(), query, Some(pending.as_ref()), None);
+                    assert_eq!(actions.iter().any(|(name, _)| name == sibling.id()), expected, "{query}");
+                    // Unit and Base Convert also advertise the conv shortcut.
+                    let cached = cache.iter().any(|row| {
+                        row.action == cached_action && (sibling != ConvertPanel || row.desc == "Convert")
+                    });
+                    assert_eq!(cached, expected, "{query}");
+                }
+                assert!(explicit.contains(plugin.id()));
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn pending_diagram_studio_membership_fences_search_and_keeps_sibling_installed() {
         use super::super::search_providers::{InstalledLauncherProviders, search_routed};

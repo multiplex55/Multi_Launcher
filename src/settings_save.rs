@@ -456,7 +456,7 @@ impl SettingsSaveIntent {
                 {
                     continue;
                 }
-                if latest_value.get(field) != committed_value.get(field) {
+                if Self::owned_field_changed(field, latest, committed, &latest_value, &committed_value) {
                     changed.push((*field).to_owned());
                 }
             }
@@ -470,6 +470,20 @@ impl SettingsSaveIntent {
         }
         append_invocation_route_changes(&mut changed, latest, committed);
         changed
+    }
+
+    fn owned_field_changed(
+        field: &str,
+        latest: &Settings,
+        committed: &Settings,
+        latest_value: &serde_json::Value,
+        committed_value: &serde_json::Value,
+    ) -> bool {
+        if field == "enabled_plugins" {
+            // HashSet serialization has no stable order.
+            return latest.enabled_plugins != committed.enabled_plugins;
+        }
+        latest_value.get(field) != committed_value.get(field)
     }
 
     fn rollback_owned(
@@ -498,7 +512,13 @@ impl SettingsSaveIntent {
                 }
             }
             SaveOwnership::PluginSelection => {
-                rollback_field!(latest, before, written, enabled_plugins, conflicts);
+                if before.enabled_plugins != written.enabled_plugins {
+                    if latest.enabled_plugins == written.enabled_plugins {
+                        latest.enabled_plugins = before.enabled_plugins.clone();
+                    } else {
+                        conflicts.push("enabled_plugins".to_owned());
+                    }
+                }
                 rollback_field!(latest, before, written, enabled_capabilities, conflicts);
             }
             SaveOwnership::CalculationPadRecovery => {
@@ -4724,6 +4744,59 @@ mod tests {
             serde_json::json!({"v": 3})
         );
         assert_eq!(conflicts, ["plugin_settings.screen_draw"]);
+    }
+
+    #[test]
+    fn plugin_selection_rollback_compares_reloaded_membership_and_preserves_later_writes() {
+        let before = Settings::default();
+        let mut written = before.clone();
+        written.enabled_plugins = Some(HashSet::from(["emoji".into(), "qr".into()]));
+        written.enabled_capabilities = Some(HashMap::from([("emoji".into(), vec!["search".into()])]));
+        let intent = SettingsSaveIntent::plugin_selection(None, None);
+
+        let mut serialized = serde_json::to_value(&written).unwrap();
+        serialized["enabled_plugins"].as_array_mut().unwrap().reverse();
+        let mut reloaded: Settings = serde_json::from_value(serialized).unwrap();
+        reloaded.enabled_capabilities = Some(HashMap::from([("qr".into(), vec!["search".into()])]));
+        assert_eq!(intent.rollback_owned(&mut reloaded, &before, &written), ["enabled_capabilities"]);
+        assert_eq!(reloaded.enabled_plugins, before.enabled_plugins);
+        assert_eq!(reloaded.enabled_capabilities.as_ref().unwrap()["qr"], ["search"]);
+
+        let mut later = written.clone();
+        later.enabled_plugins = Some(HashSet::from(["qr".into()]));
+        assert_eq!(intent.rollback_owned(&mut later, &before, &written), ["enabled_plugins"]);
+        assert_eq!(later.enabled_plugins, Some(HashSet::from(["qr".into()])));
+        assert_eq!(later.enabled_capabilities, before.enabled_capabilities);
+
+        let mut unchanged = written.clone();
+        unchanged.enabled_plugins = None;
+        assert!(intent.rollback_owned(&mut unchanged, &written, &written).is_empty());
+        assert_eq!(unchanged.enabled_plugins, None);
+    }
+
+    #[test]
+    fn plugin_selection_compares_membership_without_serialization_order() {
+        let mut committed = Settings::default();
+        committed.enabled_plugins = Some(HashSet::from(["emoji".into(), "qr".into()]));
+        let mut latest = committed.clone();
+        let intent = SettingsSaveIntent::plugin_selection(None, None);
+        let latest_value = serde_json::to_value(&latest).unwrap();
+        let mut committed_value = latest_value.clone();
+        committed_value["enabled_plugins"].as_array_mut().unwrap().reverse();
+        assert_ne!(latest_value["enabled_plugins"], committed_value["enabled_plugins"]);
+        assert!(!SettingsSaveIntent::owned_field_changed(
+            "enabled_plugins", &latest, &committed, &latest_value, &committed_value
+        ));
+        assert!(intent.changed_owned_fields(&latest, &committed).is_empty());
+
+        latest.enabled_plugins = Some(HashSet::from(["emoji".into()]));
+        assert_eq!(intent.changed_owned_fields(&latest, &committed), ["enabled_plugins"]);
+        latest.enabled_plugins = Some(HashSet::new());
+        committed.enabled_plugins = None;
+        assert_eq!(intent.changed_owned_fields(&latest, &committed), ["enabled_plugins"]);
+        latest.enabled_plugins = None;
+        latest.enabled_capabilities = Some(HashMap::from([("emoji".into(), vec!["search".into()])]));
+        assert_eq!(intent.changed_owned_fields(&latest, &committed), ["enabled_capabilities"]);
     }
 
     #[test]

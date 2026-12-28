@@ -188,3 +188,9 @@ Stock captures show exact Settings targets, disabled and restored Search routes,
 ### GPUI Help, Activity and Markdown Studio membership
 
 [sibling](gpui/membership-search-sibling.jpg), [markdownonresult](gpui/membership-search-markdownonresult.jpg), [markdownoff](gpui/membership-search-markdownoff.jpg), [helponresult](gpui/membership-search-helponresult.jpg), [helpoff](gpui/membership-search-helpoff.jpg), [coldon](gpui/membership-search-coldon.jpg), [coldoff](gpui/membership-search-coldoff.jpg), [activityonresult](gpui/membership-search-activityonresult.jpg), [activityoff](gpui/membership-search-activityoff.jpg)
+
+## Local Convert Panel
+
+[egui off](egui/local-convert-off.jpg) · [egui on](egui/local-convert-on.jpg) · [GPUI off](gpui/local-convert-off.jpg) · [GPUI on](gpui/local-convert-on.jpg)
+
+Both show the same target between Color Picker and Crop. GPUI adds a reload button and save feedback. Neighboring membership boxes are absent in GPUI. [Replay](../../../VALIDATION_LOG.md#g06-local-utility-membership)

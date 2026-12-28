@@ -29,6 +29,11 @@ pub enum StatelessPlugin {
     Help,
     Activity,
     MarkdownStudio,
+    Emoji,
+    AsciiArt,
+    Lorem,
+    ConvertPanel,
+    Qr,
 }
 
 impl StatelessPlugin {
@@ -67,6 +72,11 @@ impl StatelessPlugin {
             Self::Help => <crate::plugins::help::HelpPlugin as BuiltinIdentity>::ID,
             Self::Activity => <crate::plugins::activity::ActivityPlugin as BuiltinIdentity>::ID,
             Self::MarkdownStudio => <crate::plugins::markdown_studio::MarkdownStudioPlugin as BuiltinIdentity>::ID,
+            Self::Emoji => <crate::plugins::emoji::EmojiPlugin as BuiltinIdentity>::ID,
+            Self::AsciiArt => <crate::plugins::asciiart::AsciiArtPlugin as BuiltinIdentity>::ID,
+            Self::Lorem => <crate::plugins::lorem::LoremPlugin as BuiltinIdentity>::ID,
+            Self::ConvertPanel => <crate::plugins::convert_panel::ConvertPanelPlugin as BuiltinIdentity>::ID,
+            Self::Qr => <crate::plugins::qr::QrPlugin as BuiltinIdentity>::ID,
         }
     }
 
@@ -75,7 +85,8 @@ impl StatelessPlugin {
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
          Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio,
          Self::JsonUtility, Self::XmlToolkit, Self::RegexTester, Self::TableUtility, Self::Csv,
-         Self::Help, Self::Activity, Self::MarkdownStudio]
+         Self::Help, Self::Activity, Self::MarkdownStudio, Self::Emoji, Self::AsciiArt,
+         Self::Lorem, Self::ConvertPanel, Self::Qr]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -917,11 +928,13 @@ mod tests {
     }
 
     #[test]
-    fn document_utility_membership_preserves_siblings_and_rejects_stale_edits() {
+    fn stateless_utility_membership_preserves_siblings_and_rejects_stale_edits() {
         use StatelessPlugin::*;
         let utilities = [(JsonUtility, "json_utility"), (XmlToolkit, "xml_toolkit"),
             (RegexTester, "regex_tester"), (TableUtility, "table_utility"), (Csv, "csv"),
-            (Help, "help"), (Activity, "activity"), (MarkdownStudio, "markdown_studio")];
+            (Help, "help"), (Activity, "activity"), (MarkdownStudio, "markdown_studio"),
+            (Emoji, "emoji"), (AsciiArt, "asciiart"), (Lorem, "lorem"),
+            (ConvertPanel, "convert_panel"), (Qr, "qr")];
         for (plugin, id) in utilities {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
@@ -932,12 +945,14 @@ mod tests {
                 let path = dir.path().join("settings.json");
                 let mut source = serde_json::json!({
                     "enabled_capabilities": {"csv": [], "table_utility": ["search"],
-                        "help": [], "activity": ["opaque"], "markdown_studio": []},
+                        "help": [], "activity": ["opaque"], "markdown_studio": [],
+                        "emoji": [], "asciiart": ["search"], "lorem": [], "convert_panel": [], "qr": []},
                     "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });
                 if !implicit {
                     source["enabled_plugins"] = serde_json::json!(["custom", "json_utility", "xml_toolkit",
-                        "regex_tester", "table_utility", "csv", "help", "activity", "markdown_studio"]);
+                        "regex_tester", "table_utility", "csv", "help", "activity", "markdown_studio",
+                        "emoji", "asciiart", "lorem", "convert_panel", "qr"]);
                 }
                 std::fs::write(&path, source.to_string()).unwrap();
                 let before = Settings::plugin_membership_snapshot(&path).unwrap();
