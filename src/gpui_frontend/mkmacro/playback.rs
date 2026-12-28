@@ -574,7 +574,8 @@ impl NormalSubsets {
         if dirty || id == 0 || ids.is_empty() { return Self::default(); }
         let Some(item) = document.macros.iter().find(|item| item.id == id) else { return Self::default() };
         if !item.enabled || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
-            || !item.steps.iter().all(|step| matches!(step.action, MkAction::Delay(_)))
+            || !item.steps.iter().all(|step| matches!(step.action,
+                MkAction::Delay(_) | MkAction::SetVariable { .. }))
             || !step_fields::flat_step_rows(&item.steps)
             || !matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput))
         { return Self::default(); }
@@ -1942,6 +1943,38 @@ mod marker_preflight_tests {
         document.macros[0].steps[2] = step(50, MkAction::Delay(Default::default()));
         let ambiguous = NormalSubsets::checked(&document, id, &ids, false);
         assert!(ambiguous.selected.is_none() && ambiguous.from.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_normal_subsets_allow_mixed_local_steps_only_on_clean_flat_macros() {
+        use multi_launcher::mkmacro::{MkMacroOutput, MkSignatureId, MkValue, MkValueType};
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let variable = || MkAction::SetVariable { name: "score".into(), value: MkValue::Number(42.) };
+        document.macros[0].steps = vec![
+            step(41, variable()), step(8, MkAction::Delay(Default::default())),
+            step(30, variable()), step(2, variable()),
+        ];
+        document.macros[0].steps[2].enabled = false;
+        let ids = [41, 8].into();
+        let accepted = NormalSubsets::checked(&document, id, &ids, false);
+        assert_eq!(accepted.selected, Some(MkInvocationSubset::Selected(vec![41, 8])));
+        assert_eq!(accepted.from, Some(MkInvocationSubset::From(8)));
+        let refused = |result: NormalSubsets| assert!(result.selected.is_none() && result.from.is_none());
+        refused(NormalSubsets::checked(&document, id, &ids, true));
+        let disabled = NormalSubsets::checked(&document, id, &[30].into(), false);
+        assert!(disabled.selected.is_none());
+        assert_eq!(disabled.from, Some(MkInvocationSubset::From(30)));
+        document.macros[0].signature.outputs.push(MkMacroOutput {
+            id: MkSignatureId(1), name: "answer".into(), value_type: MkValueType::Number,
+            description: String::new(),
+        });
+        refused(NormalSubsets::checked(&document, id, &ids, false));
+        document.macros[0].signature.outputs.clear();
+        for action in [MkAction::EndIf, MkAction::UnsetVariable { name: "score".into() }] {
+            document.macros[0].steps[2].action = action;
+            refused(NormalSubsets::checked(&document, id, &ids, false));
+        }
     }
 
     #[::core::prelude::v1::test]

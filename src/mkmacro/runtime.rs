@@ -8432,6 +8432,51 @@ mod run_mode_tests {
     }
 
     #[test]
+    fn explicit_normal_subsets_mix_local_variables_and_delays_without_external_effects() {
+        let variable = |value| MkAction::SetVariable {
+            name: "score".into(),
+            value: MkValue::Number(value),
+        };
+        let mut steps = vec![
+            step(41, variable(1.)),
+            step(8, MkAction::Delay(MkDelayPayload { fixed_ms: 0, ..Default::default() })),
+            step(30, variable(2.)),
+            step(2, variable(3.)),
+        ];
+        steps[2].enabled = false;
+        steps[3].breakpoint = true;
+        let (dir, runtime, _guard, backend) = runtime_with_effects(vec![test_macro(701, true, steps)]);
+        let runtime = Arc::new(runtime);
+        let path = dir.path().join(crate::mkmacro::MKMACROS_FILE);
+        let original = std::fs::read(&path).unwrap();
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        for (subset, expected) in [
+            (MkInvocationSubset::Selected(vec![8, 41]), vec![41, 8]),
+            (MkInvocationSubset::From(8), vec![8, 2]),
+        ] {
+            let prepared = PreparedExplicitRun::compile_with_arguments(
+                &baseline, 701, false, &subset, MkInvocationValues::new(),
+            ).unwrap();
+            let run = runtime.start_explicit(prepared, None, || true).unwrap();
+            let id = run.id();
+            assert_eq!(run.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+            assert_eq!(wait_for_run_summary(&runtime, id), SummaryOutcome::Completed);
+            wait_for_admission_release(&runtime);
+            runtime.with_run_summaries(|_, summaries| {
+                let summary = summaries.iter().find(|row| row.run_id == id).unwrap();
+                assert_eq!(summary.mode, RuntimeRunMode::Normal);
+                assert_eq!(summary.visits.started, expected.len() as u64);
+                assert_eq!(summary.visits.succeeded, summary.visits.started);
+                let visited = summary.step_aggregates.iter().filter(|row| row.visits_started > 0)
+                    .map(|row| row.step_id).collect::<Vec<_>>();
+                assert_eq!(visited, expected);
+            });
+            assert!(backend.events().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn explicit_targeted_debug_runs_only_the_compiled_root_subset() {
         let target = test_macro(
             701,

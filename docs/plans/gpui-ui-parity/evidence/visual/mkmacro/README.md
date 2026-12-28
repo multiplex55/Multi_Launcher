@@ -727,3 +727,13 @@ Stock attached captures show toolbar and context Run subsets proceeding without 
 ### GPUI normal subset Run
 
 [initial](gpui/run-row-initial.jpg), [selected](gpui/run-row-selected.jpg), [single](gpui/run-row-single.jpg), [success](gpui/run-row-success.jpg), [from](gpui/run-row-from.jpg), [finish](gpui/run-row-finish.jpg), [menu](gpui/run-row-menu.jpg), [this](gpui/run-row-this.jpg), [suffix](gpui/run-row-suffix.jpg), [second](gpui/run-row-second.jpg), [pause](gpui/run-row-pause.jpg), [pause2](gpui/run-row-pause2.jpg), [done](gpui/run-row-done.jpg)
+
+## Mixed variable and Delay subsets stock baseline
+
+Stock attached captures show a selected Set Variable, the full three-step suffix and two-step Delay suffix, and the two unread-variable diagnostics. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-mixed-variable-and-delay-subsets-stock-baseline)
+
+[start](egui/variables-start.jpg), [selected](egui/variables-selected.jpg), [from](egui/variables-from.jpg), [done](egui/variables-done.jpg), [suffix](egui/variables-suffix.jpg), [finish](egui/variables-finish.jpg), [diagnostics](egui/variables-diagnostics.jpg)
+
+### GPUI mixed variable and Delay subsets
+
+[start](gpui/variables-start.jpg), [selected](gpui/variables-selected.jpg), [from](gpui/variables-from.jpg), [done](gpui/variables-done.jpg), [suffix](gpui/variables-suffix.jpg), [finish](gpui/variables-finish.jpg), [diagnostics](gpui/variables-diagnostics.jpg), [dirty](gpui/variables-dirty.jpg), [negative](gpui/variables-negative.jpg)

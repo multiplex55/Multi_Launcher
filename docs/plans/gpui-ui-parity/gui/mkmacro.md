@@ -44,3 +44,7 @@ Paired Windows verified Debug This Step and Debug From Here on flat Delay rows, 
 ## Normal subset Run
 
 Paired Windows verified Run Selected, Run From Here and both ordinary row equivalents for clean, saved, flat Delay drafts. Normal Run proceeded without breakpoint pauses. Debug retained both pauses and now shows counters and row status. Broader playback and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-normal-subset-run-stock-baseline)
+
+## Mixed normal subset Run
+
+Paired Windows verified Set Variable and Delay in clean, flat, saved NoInput subsets, including exact completion marks and unread-variable diagnostics. Dirty drafts and a macro containing unsupported Unset Variable kept both subset controls disabled. Broader playback remains open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-mixed-variable-and-delay-subsets-stock-baseline)
