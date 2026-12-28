@@ -705,3 +705,15 @@ Stock captures show full captions, warning and structural marker rows at the def
 ### GPUI structured step width
 
 - [Attached](gpui/width-attached.jpg), [Pop Out](gpui/width-pop.jpg), [fold](gpui/width-fold.jpg), [restored](gpui/width-restored.jpg), [Dock](gpui/width-dock.jpg)
+
+## Ordinary Delay debug stock baseline
+
+Stock attached captures show the ordinary row menu, This Step pause and completion, and From Here at both breakpoints and completion. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)
+
+- [Menu](egui/debug-row-menu.jpg), [This Step pause](egui/debug-row-one.jpg), [This Step completion](egui/debug-row-done.jpg)
+- [From Here pause](egui/debug-row-from.jpg), [next breakpoint](egui/debug-row-next.jpg), [completion](egui/debug-row-finish.jpg)
+
+### GPUI ordinary Delay debug
+
+- [Menu](gpui/debug-row-menu.jpg), [This Step pause](gpui/debug-row-one.jpg), [This Step completion](gpui/debug-row-done.jpg)
+- [From Here pause](gpui/debug-row-from.jpg), [next breakpoint](gpui/debug-row-next.jpg), [completion](gpui/debug-row-finish.jpg)

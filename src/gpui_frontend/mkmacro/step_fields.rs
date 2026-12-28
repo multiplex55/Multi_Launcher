@@ -354,6 +354,32 @@ fn ordinary_row_index(steps: &[MkStep], folds: &step_folding::Folds, key: RowId)
     folds.project(key.0, steps, false).iter().any(|row| row.source_index == index).then_some(index)
 }
 
+#[derive(Clone, Copy)]
+enum RowDebug {
+    ThisStep,
+    FromHere,
+}
+
+impl RowDebug {
+    const MENU: [(Self, &'static str); 2] = [
+        (Self::ThisStep, "Debug This Step"),
+        (Self::FromHere, "Debug From Here"),
+    ];
+
+    fn subset(self, steps: &[MkStep], selection: &Selection, clicked: u64) -> Option<MkInvocationSubset> {
+        if !selection.ids.contains(&clicked) || !flat_step_rows(steps)
+            || !steps.iter().any(|step| step.id == clicked)
+        {
+            return None;
+        }
+        // Scope the invocation directly, without replacing the table selection.
+        Some(match self {
+            Self::ThisStep => MkInvocationSubset::Selected(vec![clicked]),
+            Self::FromHere => MkInvocationSubset::From(clicked),
+        })
+    }
+}
+
 #[derive(Clone)]
 struct RowMenuEpoch {
     revision: Arc<()>,
@@ -1017,6 +1043,21 @@ Normal Run and macro hotkeys ignore breakpoints."
         self.sync_step_rows(window, cx);
     }
 
+    fn debug_row_subset(&self, command: RowDebug, key: RowId, cx: &App) -> Option<MkInvocationSubset> {
+        use multi_launcher::mkmacro::runtime::PreparedExplicitRun;
+        let item = self.selected()?;
+        if item.id != key.0 || !item.enabled || self.baseline.is_none() || self.active_run(cx).is_some() {
+            return None;
+        }
+        let subset = command.subset(&item.steps, &self.step_selection, key.1)?;
+        if self.dirty(cx) {
+            PreparedExplicitRun::classify_debug_subset_draft(&self.draft, key.0, &subset).ok()?;
+        } else {
+            PreparedExplicitRun::required_debug_kind_for_subset(&self.draft, key.0, &subset).ok()?;
+        }
+        Some(subset)
+    }
+
     #[inline(never)]
     fn step_row_context_menu(
         &self,
@@ -1041,20 +1082,10 @@ Normal Run and macro hotkeys ignore breakpoints."
                     let steps = &view.selected()?.steps;
                     let selected = &view.step_selection.ids;
                     let flat = flat_step_rows(steps);
-                    let debug_from = flat && view.baseline.is_some()
-                        && view.active_run(cx).is_none() && view.selected().is_some_and(|item| item.enabled)
-                        && {
-                            let debug_subset = MkInvocationSubset::From(receipt.key.1);
-                            if view.dirty(cx) {
-                                multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
-                                    &view.draft, receipt.key.0, &debug_subset,
-                                ).is_ok()
-                            } else {
-                                multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
-                                    &view.draft, receipt.key.0, &debug_subset,
-                                ).is_ok()
-                            }
-                        };
+                    let debug_items = RowDebug::MENU.map(|(command, label)| {
+                        let enabled = flat && view.debug_row_subset(command, receipt.key, cx).is_some();
+                        (command, label, enabled)
+                    });
                     Some((
                         flat,
                         RowMenuEpoch {
@@ -1073,12 +1104,12 @@ Normal Run and macro hotkeys ignore breakpoints."
                         command_availability(RowCommand::MoveDown, steps, index, selected),
                         command_availability(RowCommand::Clipboard(step_clipboard::Command::Copy), steps, index, selected),
                         view.step_clipboard.epoch.clone(),
-                        debug_from,
+                        debug_items,
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((flat, epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, copy_cut, clipboard_epoch, debug_from)) = admitted else {
+            let Some((flat, epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, copy_cut, clipboard_epoch, debug_items)) = admitted else {
                 return menu;
             };
             for (label, command, enabled, separator_before) in [
@@ -1127,35 +1158,29 @@ Normal Run and macro hotkeys ignore breakpoints."
                     },
                 ));
                 if flat && label == "Edit" {
-                    menu = menu.item(PopupMenuItem::new("Debug From Here")
-                        .disabled(!debug_from)
-                        .on_click(move |_, window, app| {
-                            let _ = debug_owner.update(app, |view, cx| {
-                                let subset = MkInvocationSubset::From(debug_receipt.key.1);
-                                let debug_support = if view.dirty(cx) {
-                                    multi_launcher::mkmacro::runtime::PreparedExplicitRun::classify_debug_subset_draft(
-                                        &view.draft, debug_receipt.key.0, &subset,
-                                    )
-                                } else {
-                                    multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind_for_subset(
-                                        &view.draft, debug_receipt.key.0, &subset,
-                                    )
-                                };
-                                let current = window.is_window_active()
-                                    && (view.step_table_focus.is_focused(window)
-                                        || debug_popup_focus.contains_focused(window, cx))
-                                    && debug_epoch.current(view.draft.revision(), &view.step_selection_epoch)
-                                    && view.admitted_row(&debug_receipt, window, cx).is_some()
-                                    && view.baseline.is_some()
-                                    && view.active_run(cx).is_none()
-                                    && view.selected().is_some_and(|item| item.enabled)
-                                    && debug_support.is_ok();
-                                if current {
-                                    view.start_debug_run_subset(subset, window, cx);
-                                }
-                                current
-                            });
-                        }));
+                    for (debug_command, title, enabled) in debug_items {
+                        let owner = debug_owner.clone();
+                        let receipt = debug_receipt.clone();
+                        let popup_focus = debug_popup_focus.clone();
+                        let epoch = debug_epoch.clone();
+                        menu = menu.item(PopupMenuItem::new(title).disabled(!enabled).on_click(
+                            move |_, window, app| {
+                                let _ = owner.update(app, |view, cx| {
+                                    if !enabled || !window.is_window_active()
+                                        || !(view.step_table_focus.is_focused(window)
+                                            || popup_focus.contains_focused(window, cx))
+                                        || !epoch.current(view.draft.revision(), &view.step_selection_epoch)
+                                        || view.admitted_row(&receipt, window, cx).is_none()
+                                    {
+                                        return;
+                                    }
+                                    if let Some(subset) = view.debug_row_subset(debug_command, receipt.key, cx) {
+                                        view.start_debug_run_subset(subset, window, cx);
+                                    }
+                                });
+                            },
+                        ));
+                    }
                 }
             }
             menu
@@ -2305,6 +2330,38 @@ mod tests {
         assert_eq!(ordinary_row_index(&steps[..3], &folds, (1, 81)), None);
         steps[4].id = 81;
         assert_eq!(ordinary_row_index(&steps, &folds, (1, 81)), None);
+    }
+
+    #[test]
+    fn mkmacro_row_debug_scopes_clicked_step_without_changing_multi_selection() {
+        use super::{MkInvocationSubset, RowDebug, Selection};
+        let steps = [row(82), row(9), row(51)];
+        let mut selection = Selection::default();
+        selection.replace([82, 9, 51]);
+        selection.anchor = Some(51);
+        assert_eq!(RowDebug::MENU.map(|(_, label)| label), ["Debug This Step", "Debug From Here"]);
+        assert_eq!(RowDebug::ThisStep.subset(&steps, &selection, 9), Some(MkInvocationSubset::Selected(vec![9])));
+        assert_eq!(RowDebug::FromHere.subset(&steps, &selection, 9), Some(MkInvocationSubset::From(9)));
+        assert_eq!(selection.ids, [82, 9, 51].into());
+        assert_eq!((selection.primary, selection.anchor), (Some(82), Some(51)));
+    }
+
+    #[test]
+    fn mkmacro_row_debug_rejects_unselected_stale_ambiguous_and_structured_rows() {
+        use super::{RowDebug, Selection};
+        let mut selection = Selection::default();
+        selection.replace([9]);
+        let structured = [
+            MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(1) },
+            row(9),
+            MkStep { action: MkAction::RepeatEnd, ..row(3) },
+        ];
+        for (command, _) in RowDebug::MENU {
+            assert!(command.subset(&[row(9), row(11)], &selection, 11).is_none());
+            assert!(command.subset(&[row(11)], &selection, 9).is_none());
+            assert!(command.subset(&[row(9), row(9)], &selection, 9).is_none());
+            assert!(command.subset(&structured, &selection, 9).is_none());
+        }
     }
 
     #[test]

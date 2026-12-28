@@ -36,3 +36,7 @@ Paired Windows verified exact ordinary row inserts, moves, internal clipboard, d
 ## Structured step width
 
 Paired Windows replay verified the full annotated Delay details, warning row and End Repeat at default attached and native sizes. Fold, unfold and Dock kept the rows and left the saved file unchanged. Narrower layouts and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-width-stock-baseline)
+
+## Ordinary Delay debug
+
+Paired Windows verified Debug This Step and Debug From Here on flat Delay rows, exact breakpoint progression, retained selection and unchanged saved bytes. GPUI omits the pause counters, and the pause glyph and tooltip remain difficult to read with the menu open. Multi-selection has automated evidence only. Structured runtime and visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)

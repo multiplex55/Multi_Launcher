@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `c7c8c10dd`. G19/P1.08 structured step width passed 36/36 focused tests. Paired Windows verified full captions at default widths with fold, unfold and Dock. Next paired Debug This Step and Debug From Here on ordinary Delay-only rows. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-width-stock-baseline)
+Branch `feat/gpui-ui-parity` after `b9d062bb3`. G19/P1.08 ordinary flat Delay debug passed 57/57 focused tests. Paired Windows verified Debug This Step and Debug From Here with retained selection, exact pauses and unchanged saved bytes. GPUI pause counters, glyph and tooltip differ. Next normal subset Run. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-ordinary-delay-debug-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
