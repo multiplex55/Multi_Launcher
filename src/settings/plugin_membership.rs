@@ -42,6 +42,14 @@ pub enum StatelessPlugin {
     ImageCompare,
     Ocr,
     DropCalc,
+    SettingsPanel,
+    Keys,
+    Random,
+    Data,
+    Brightness,
+    Volume,
+    ExplorerTabs,
+    LegacyMacros,
     #[cfg(windows)]
     ZipExtractor,
     #[cfg(windows)]
@@ -101,6 +109,14 @@ impl StatelessPlugin {
             Self::ImageCompare => <crate::plugins::image_compare::ImageComparePlugin as BuiltinIdentity>::ID,
             Self::Ocr => <crate::plugins::ocr::OcrPlugin as BuiltinIdentity>::ID,
             Self::DropCalc => <crate::plugins::dropcalc::DropCalcPlugin as BuiltinIdentity>::ID,
+            Self::SettingsPanel => <crate::plugins::settings::SettingsPlugin as BuiltinIdentity>::ID,
+            Self::Keys => <crate::plugins::keys::KeysPlugin as BuiltinIdentity>::ID,
+            Self::Random => <crate::plugins::random::RandomPlugin as BuiltinIdentity>::ID,
+            Self::Data => <crate::plugins::data::DataPlugin as BuiltinIdentity>::ID,
+            Self::Brightness => <crate::plugins::brightness::BrightnessPlugin as BuiltinIdentity>::ID,
+            Self::Volume => <crate::plugins::volume::VolumePlugin as BuiltinIdentity>::ID,
+            Self::ExplorerTabs => <crate::plugins::explorer_tabs::ExplorerTabsPlugin as BuiltinIdentity>::ID,
+            Self::LegacyMacros => <crate::plugins::macros::MacrosPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
             Self::ZipExtractor => <crate::plugins::zip_extractor::ZipExtractorPlugin as BuiltinIdentity>::ID,
             #[cfg(windows)]
@@ -120,7 +136,8 @@ impl StatelessPlugin {
          Self::Help, Self::Activity, Self::MarkdownStudio, Self::Emoji, Self::AsciiArt,
          Self::Lorem, Self::ConvertPanel, Self::Qr, Self::Crop, Self::FolderSize,
          Self::BatchRename, Self::SearchReplace, Self::DuplicateFinder,
-         Self::ImageCompare, Self::Ocr, Self::DropCalc,
+         Self::ImageCompare, Self::Ocr, Self::DropCalc, Self::SettingsPanel, Self::Keys,
+         Self::Random, Self::Data, Self::Brightness, Self::Volume, Self::ExplorerTabs, Self::LegacyMacros,
          #[cfg(windows)] Self::ZipExtractor, #[cfg(windows)] Self::FileLock,
          #[cfg(windows)] Self::DownloadsTriage, #[cfg(windows)] Self::FileOperations]
             .into_iter().find(|plugin| plugin.id() == id)
@@ -974,6 +991,9 @@ mod tests {
             (FolderSize, "folder_size"), (BatchRename, "batch_rename"),
             (SearchReplace, "search_replace"), (DuplicateFinder, "duplicate_finder"),
             (ImageCompare, "image_compare"), (Ocr, "ocr"), (DropCalc, "dropcalc"),
+            (SettingsPanel, "settings"), (Keys, "keys"), (Random, "random"), (Data, "data"),
+            (Brightness, "brightness"), (Volume, "volume"), (ExplorerTabs, "explorer_tabs"),
+            (LegacyMacros, "macros"),
             #[cfg(windows)] (ZipExtractor, "zip_extractor"),
             #[cfg(windows)] (FileLock, "file_lock"),
             #[cfg(windows)] (DownloadsTriage, "downloads_triage"),
@@ -993,6 +1013,8 @@ mod tests {
                         "crop": [], "folder_size": ["search"], "batch_rename": [],
                         "search_replace": [], "duplicate_finder": [], "zip_extractor": [], "file_lock": [],
                         "image_compare": [], "ocr": ["search"], "dropcalc": [],
+                        "settings": [], "keys": ["search"], "random": [], "data": [],
+                        "brightness": ["search"], "volume": [], "explorer_tabs": [], "macros": ["search"],
                         "downloads_triage": [], "file_operations": []},
                     "plugin_settings": {"json_utility": {"keep": true}, "markdown_studio": {"opaque": 42}},
                 });
@@ -1024,6 +1046,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_and_data_membership_can_be_restored_without_enabling_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = serde_json::json!({
+            "enabled_plugins": ["settings", "data", "keys", "random", "custom"],
+            "enabled_capabilities": {"data": ["search"], "settings": ["search"]},
+            "plugin_settings": {"data": {"opaque": 42}}
+        });
+        std::fs::write(&path, source.to_string()).unwrap();
+        let mut snapshot = Settings::plugin_membership_snapshot(&path).unwrap();
+        for (plugin, enabled) in [
+            (StatelessPlugin::SettingsPanel, false),
+            (StatelessPlugin::Data, false),
+            (StatelessPlugin::Data, true),
+            (StatelessPlugin::SettingsPanel, true),
+        ] {
+            snapshot = Settings::save_plugin_membership_checked(
+                &path, &snapshot, PluginMembershipRequest {
+                    plugin: plugin.into(), enabled, reviewed_all_to_explicit: false,
+                }, || true,
+            ).unwrap().snapshot;
+            let members = snapshot.enabled.as_ref().unwrap();
+            assert_eq!(members.contains(plugin.id()), enabled);
+            assert!(members.contains("keys") && members.contains("random") && members.contains("custom"));
+            if plugin == StatelessPlugin::Data {
+                assert!(!members.contains("settings"));
+            }
+        }
+        let persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["enabled_capabilities"], source["enabled_capabilities"]);
+        assert_eq!(persisted["plugin_settings"], source["plugin_settings"]);
     }
 
     #[test]

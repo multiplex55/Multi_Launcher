@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-On `feat/gpui-ui-parity` after `4860ad66f`, G06 file dialog membership has paired cold readback and filter selection evidence. Image Compare, OCR, Downloads Triage, File Operations and DropCalc passed focused checks and paired membership replay. Continue remaining G06 installed provider coverage. Live capture, operations and full visual acceptance remain open. [Tool membership evidence](VALIDATION_LOG.md#g06-image-and-tool-membership) [Selection evidence](VALIDATION_LOG.md#single-line-triple-click-selection)
+On `feat/gpui-ui-parity` after `f743cb33d`, G06 Settings, Keys, Random, Data, Brightness, Volume, Explorer Tabs and legacy Macros passed focused checks and paired membership replay. Continue remaining G06 installed provider coverage. Live operations, full visual and accessibility acceptance remain open. [Replay](VALIDATION_LOG.md#g06-recovery-and-system-membership)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

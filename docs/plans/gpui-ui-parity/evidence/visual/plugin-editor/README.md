@@ -212,3 +212,7 @@ The paired local-dialog captures show Settings navigation and checked membership
 ### Image and tool membership
 
 The local-tool captures show paired membership changes and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-image-and-tool-membership) covers the DropCalc search result and refresh timing.
+
+### Recovery and system membership
+
+The local-recovery and local-system captures show paired membership changes, restart and restoration. [Replay](../../../VALIDATION_LOG.md#g06-recovery-and-system-membership) records Settings search and refresh differences.

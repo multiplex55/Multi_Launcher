@@ -42,9 +42,10 @@ impl NamedRun {
         )
     }
 
-    fn retire(&mut self) {
+    pub(in crate::gpui_frontend) fn retire(&mut self) {
         self.active = None;
         self.effect_lease = None;
+        self.status = None;
     }
 
     fn owns(&self, token: &Arc<()>) -> bool {
@@ -609,6 +610,31 @@ mod tests {
     };
     use multi_launcher::plugins::macros::MacroStep;
     use std::time::Duration;
+
+    #[test]
+    fn retiring_a_named_run_revokes_its_token_and_unclaimed_effect() {
+        use super::{AtomicBool, Arc, EffectLease, NamedRun, Ordering, Subscription, external_launch};
+
+        let token = Arc::new(());
+        let gate = Arc::new(external_launch::EffectGate::default());
+        let live = Arc::new(AtomicBool::new(true));
+        let mut run = NamedRun {
+            active: Some(token.clone()),
+            effect_lease: Some(EffectLease {
+                gate: gate.clone(), live: live.clone(),
+                _blur: Subscription::new(|| {}), _query_change: Subscription::new(|| {}),
+            }),
+            status: Some((1, "macro list".into(), "Macro running".into())),
+        };
+        assert!(run.owns(&token));
+        run.retire();
+        assert!(!run.owns(&token));
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!gate.claim(|| true));
+        assert!(run.status.is_none());
+        run.active = Some(Arc::new(()));
+        assert!(!run.owns(&token));
+    }
 
     #[test]
     fn legacy_macro_status_uses_the_total_for_step_count() {

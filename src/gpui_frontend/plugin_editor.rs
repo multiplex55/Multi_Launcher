@@ -963,6 +963,9 @@ impl PluginEditorView {
             }
             root.radial_runtime.invalidate_query_configuration();
             root.plugin_membership_pending = Some(plugin);
+            if plugin == PluginMembershipTarget::from(multi_launcher::settings::StatelessPlugin::LegacyMacros) {
+                root.legacy_macro_run.retire();
+            }
             if plugin == PluginMembershipTarget::Missing { root.missing_search.retire(); }
             if plugin == PluginMembershipTarget::PasteSequences { root.sync_playback_shortcut_scope(); }
             if plugin == PluginMembershipTarget::VirtualDesktop { root.fence_virtual_desktop_rules(cx); }
@@ -1343,6 +1346,9 @@ impl PluginEditorView {
             if name == "volume" {
                 root.volume.revoke_session_effects();
             }
+            if name == "macros" {
+                root.legacy_macro_run.retire();
+            }
             if matches!(name.as_str(), "timestamp" | "ip") {
                 root.external_launch.retire_provider_copy();
             }
@@ -1489,6 +1495,9 @@ impl PluginEditorView {
                         root.revoke_data_folder();
                         root.volume.revoke_session_effects();
                         root.external_launch.retire_provider_copy();
+                    }
+                    if !multi_launcher::settings::provider_search_capability_enabled(map.as_ref(), "macros") {
+                        root.legacy_macro_run.retire();
                     }
                     if root.enabled_capabilities != map { root.radial_runtime.invalidate_query_configuration(); }
                     if root.enabled_capabilities != map {
@@ -2597,6 +2606,184 @@ mod tests {
                 assert!(cache.iter().any(|row| row.action == cached), "{query}");
             }
         }
+    }
+
+    #[test]
+    fn pending_device_and_legacy_membership_keeps_exact_independent_routes() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use multi_launcher::actions::Action;
+        use std::collections::HashMap;
+        use StatelessPlugin::*;
+
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let cases: &[(StatelessPlugin, &str, &[&str], Option<&str>)] = &[
+            (Brightness, "bright", &["brightness:dialog", "query:bright "], Some("query:bright ")),
+            (Volume, "vol", &["volume:dialog"], Some("query:vol ")),
+            (ExplorerTabs, "explorertabs", &["explorertabs:open"], None),
+            (LegacyMacros, "macro", &["macro:dialog"], None),
+        ];
+        let explicit = HashSet::from(["brightness", "volume", "explorer_tabs", "macros", "mkmacro", "custom"].map(str::to_owned));
+        // Limit projection and cache inspection to these passive providers. No
+        // device, store, editor, or macro execution is needed for their openers.
+        let route = |query: &str, enabled: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            search_routed(providers.plugins().filter(|provider| cases.iter().any(|(plugin, ..)| provider.name() == plugin.id())),
+                query, Some(enabled), caps)
+        };
+        let current = |plugin: StatelessPlugin, query: &str, row: &Action,
+                       enabled: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            match plugin {
+                Brightness => super::super::brightness::current_row(query, row, Some(enabled), caps),
+                Volume => super::super::volume_host::current_row(query, row, Some(enabled), caps),
+                ExplorerTabs => super::super::explorer_tabs::provider_is_current(query, row, Some(enabled), caps),
+                LegacyMacros => super::super::legacy_macros::current_provider(query, row, Some(enabled), caps),
+                _ => unreachable!(),
+            }
+        };
+        let cached_for = |enabled: &HashSet<String>| {
+            let only_tested: HashSet<_> = cases.iter().filter(|(plugin, ..)| enabled.contains(plugin.id()))
+                .map(|(plugin, ..)| plugin.id().to_owned()).collect();
+            providers.cached_commands(Some(&only_tested))
+        };
+        for &(plugin, query, expected, _) in cases {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let rows = route(query, &explicit, None);
+            let own: Vec<_> = rows.iter().filter(|(name, _)| name == plugin.id()).map(|(_, row)| row).collect();
+            assert_eq!(own.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(), expected, "{query}");
+            let denied = HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!route(query, &explicit, Some(&denied)).iter().any(|(name, _)| name == plugin.id()));
+            for row in own {
+                assert!(current(plugin, query, row, &explicit, None));
+                assert!(!current(plugin, query, row, &explicit, Some(&denied)));
+                let mut stale = row.clone();
+                stale.label.push('!');
+                assert!(!current(plugin, query, &stale, &explicit, None));
+                for canonical in [None, Some(&explicit)] {
+                    let pending = effective_membership(canonical, Some(plugin.into())).unwrap();
+                    assert!(!current(plugin, query, row, &pending, None));
+                }
+            }
+        }
+        for &(pending_plugin, ..) in cases {
+            for canonical in [None, Some(&explicit)] {
+                let pending = effective_membership(canonical, Some(pending_plugin.into())).unwrap();
+                let cache = cached_for(&pending);
+                for &(sibling, query, expected, cached) in cases {
+                    let rows = route(query, &pending, None);
+                    let own: Vec<_> = rows.iter().filter(|(name, _)| name == sibling.id()).map(|(_, row)| row).collect();
+                    assert_eq!(own.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(),
+                        if sibling == pending_plugin { &[] } else { expected }, "{query}");
+                    assert!(own.iter().all(|row| current(sibling, query, row, &pending, None)));
+                    if let Some(cached) = cached {
+                        assert_eq!(cache.iter().any(|row| row.action == cached), sibling != pending_plugin, "{cached}");
+                    }
+                }
+                assert!(pending.contains("mkmacro"));
+                assert_eq!(pending.contains("custom"), canonical.is_some());
+            }
+        }
+        for plugin in [ExplorerTabs, LegacyMacros] {
+            let only = HashSet::from([plugin.id().to_owned()]);
+            assert!(cached_for(&only).is_empty());
+        }
+        let without_mkmacro = effective_membership(Some(&explicit), Some(super::PluginMembershipTarget::MkMacro)).unwrap();
+        assert!(without_mkmacro.contains("macros") && !without_mkmacro.contains("mkmacro"));
+    }
+
+    #[test]
+    fn pending_settings_keys_random_and_data_membership_fences_only_their_routes() {
+        use super::super::search_providers::{InstalledLauncherProviders, search_routed};
+        use super::{PluginEditorControlKind, editor_target_installed};
+        use multi_launcher::{actions::Action, commands::{Command, DataCommand, DialogCommand, parse_action}};
+        use std::collections::HashMap;
+        use StatelessPlugin::*;
+
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let cases: &[(StatelessPlugin, &str, &[&str])] = &[
+            (SettingsPanel, "settings", &["settings:dialog"]),
+            (SettingsPanel, "settings launcher", &["settings:search"]),
+            (SettingsPanel, "dashboard", &["dashboard:settings"]),
+            (SettingsPanel, "theme", &["theme:dialog"]),
+            (Keys, "keys", &["query:keys "]),
+            (Keys, "keys Ctrl+Shift+X", &["keys:Ctrl+Shift+X"]),
+            (Random, "password", &["password:generator"]),
+            (Data, "data", &["data:dialog", "data:health", "data:backup", "data:folder"]),
+        ];
+        let explicit = HashSet::from(["settings", "keys", "random", "data", "custom"].map(str::to_owned));
+        let current = |plugin: StatelessPlugin, query: &str, action: &Action,
+                       enabled: &HashSet<String>, caps: Option<&HashMap<String, Vec<String>>>| {
+            let routed = || search_routed(providers.plugins(), query, Some(enabled), caps)
+                .iter().any(|(name, row)| name == plugin.id() && row == action);
+            match plugin {
+                SettingsPanel => match action.action.as_str() {
+                    "settings:search" => super::super::settings_navigation::current_provider(query, action, Some(enabled), caps).is_some(),
+                    "dashboard:settings" => super::super::dashboard_editor::current_provider(query, action, Some(enabled), caps),
+                    "theme:dialog" => super::super::theme_provider_row_is_current(query, action, Some(enabled), caps),
+                    "settings:dialog" => matches!(parse_action(action), Ok(Command::Dialog(DialogCommand::Settings))) && routed(),
+                    _ => false,
+                },
+                Keys if query == "keys" => action.action == "query:keys " && routed(),
+                Keys => super::super::keys_search::provider_is_current(query, action, Some(enabled), caps),
+                Random => matches!(parse_action(action), Ok(Command::Dialog(DialogCommand::PasswordGenerator))) && routed(),
+                Data => super::super::data_health_host::current_row(query, action, Some(enabled), caps),
+                _ => unreachable!(),
+            }
+        };
+        for &(plugin, query, expected) in cases {
+            assert_eq!(editable_membership(plugin.id()), Some(plugin.into()));
+            assert!(editor_target_installed(providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled));
+            let rows = search_routed(providers.plugins(), query, Some(&explicit), None);
+            let own: Vec<_> = rows.iter().filter(|(name, _)| name == plugin.id()).map(|(_, row)| row).collect();
+            assert_eq!(own.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(), expected, "{query}");
+            let denied = HashMap::from([(plugin.id().to_owned(), Vec::new())]);
+            assert!(!search_routed(providers.plugins(), query, Some(&explicit), Some(&denied))
+                .iter().any(|(name, _)| name == plugin.id()));
+            for row in own {
+                assert!(current(plugin, query, row, &explicit, None), "{query}");
+                assert!(!current(plugin, query, row, &explicit, Some(&denied)), "{query}");
+                for pending in [None, Some(&explicit)] {
+                    let members = effective_membership(pending, Some(plugin.into())).unwrap();
+                    assert!(!current(plugin, query, row, &members, None), "{query}");
+                }
+                if plugin == Data {
+                    assert!(matches!(parse_action(row), Ok(Command::Data(
+                        DataCommand::Dialog | DataCommand::Health | DataCommand::Backup | DataCommand::OpenFolder
+                    ))));
+                }
+            }
+        }
+        for pending in [SettingsPanel, Keys, Random, Data] {
+            for canonical in [None, Some(&explicit)] {
+                let members = effective_membership(canonical, Some(pending.into())).unwrap();
+                let cache = providers.cached_commands(Some(&members));
+                for &(sibling, query, expected) in cases {
+                    let rows = search_routed(providers.plugins(), query, Some(&members), None);
+                    let actual: Vec<_> = rows.iter().filter(|(name, _)| name == sibling.id())
+                        .map(|(_, row)| row.action.as_str()).collect();
+                    assert_eq!(actual, if sibling == pending { &[] } else { expected }, "{query}");
+                }
+                for (plugin, cached) in [(SettingsPanel, "settings:dialog"), (Keys, "query:keys "), (Random, "query:password")] {
+                    assert_eq!(cache.iter().any(|row| row.action == cached), pending != plugin, "{cached}");
+                }
+                assert_eq!(members.contains("custom"), canonical.is_some());
+            }
+        }
+        // The direct Data actions use their checked live route, and Random's
+        // installed provider exposes only the password opener to Search.
+        let only_data = HashSet::from(["data".to_owned()]);
+        assert!(providers.cached_commands(Some(&only_data)).is_empty());
+        let only_random = HashSet::from(["random".to_owned()]);
+        let cache = providers.cached_commands(Some(&only_random));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].action, "query:password");
+        // An explicit profile can already omit Settings. Editing Data leaves it omitted.
+        let no_settings = HashSet::from(["data", "keys", "random", "custom"].map(str::to_owned));
+        let members = effective_membership(Some(&no_settings), Some(Data.into())).unwrap();
+        assert!(!members.contains("settings") && !members.contains("data"));
+        assert!(!search_routed(providers.plugins(), "settings", Some(&members), None)
+            .iter().any(|(name, _)| name == "settings"));
+        assert!(editor_target_installed(providers.plugins(), "settings", PluginEditorControlKind::Enabled));
     }
 
     #[::core::prelude::v1::test]
