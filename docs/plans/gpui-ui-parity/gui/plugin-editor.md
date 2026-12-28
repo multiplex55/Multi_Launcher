@@ -109,3 +109,7 @@ Paired Windows verified exact workspace_manager, window_manager and hotkeys sett
 ## Folders and Hot Folder capabilities
 
 Paired Windows verified the exact full-path, file-watch and automation targets and rehost retention. Folders updates path visibility on the unchanged query. Disabled membership makes capability controls inert. Hot Folder retains inherited Search with both visible capabilities off. Paired Windows also verified that explicit Pause survives disabling and reenabling Hot Folder with zero rules. Reopening showed Resume in each frontend. Stock required a query edit to refresh the opener. Resume and rule activity remain open. [Paused replay](../VALIDATION_LOG.md#g06-p014-hot-folder-paused-membership-replay) [Evidence](../VALIDATION_LOG.md#g06-p014-folders-and-hot-folder-capabilities-stock-baseline)
+
+## Document utility membership
+
+Paired Windows verified exact JSON, XML, Regex, Table and CSV membership through Settings and cold reopen. GPUI refreshed the unchanged query immediately. Table and CSV toggled independently. The replay did not execute the openers or exercise open drafts. [Evidence](../VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)

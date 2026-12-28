@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+P0.14 JSON, XML, Regex, Table and CSV membership have paired Windows evidence for exact Settings changes and cold readback. Open-draft transitions remain untested. [Replay](VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)
+
 P0.14 MultiManager Enabled has paired Windows evidence for typed navigation, membership and exact remembered-host reveal. The [three capability settings](VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline) now have paired Windows evidence. UI Automation focus readback and runtime effects remain open. [Replay](VALIDATION_LOG.md#g06-p014-multimanager-enabled-baseline)
 
 P0.14 Folders path visibility and Hot Folder capability toggles have paired Windows evidence. [Paused membership replay](VALIDATION_LOG.md#g06-p014-hot-folder-paused-membership-replay) verified retention with zero rules. Resume and rule activity remain open. [Replay](VALIDATION_LOG.md#g06-p014-folders-and-hot-folder-capabilities-stock-baseline)

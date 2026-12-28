@@ -168,3 +168,13 @@ Paired Windows captures show explicit Pause, disabled membership, query refresh 
 | refresh | [egui](egui/paused-refresh.jpg) | [GPUI](gpui/paused-refresh.jpg) |
 | on | [egui](egui/paused-on.jpg) | [GPUI](gpui/paused-on.jpg) |
 | reopen | [egui](egui/paused-reopen.jpg) | [GPUI](gpui/paused-reopen.jpg) |
+
+## Document utility membership
+
+Stock captures show disabling each provider, the empty membership slice, Table temporarily enabled independently of CSV, and full restoration on cold reopen. [Replay](../../../VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)
+
+[jsonoff](egui/utility-jsonoff.jpg), [xmloff](egui/utility-xmloff.jpg), [regexoff](egui/utility-regexoff.jpg), [tableoff](egui/utility-tableoff.jpg), [csvoff](egui/utility-csvoff.jpg), [empty](egui/utility-empty.jpg), [tableonly](egui/utility-tableonly.jpg), [restored](egui/utility-restored.jpg), [cold](egui/utility-cold.jpg)
+
+### GPUI document utility membership
+
+[jsonoff](gpui/utility-jsonoff.jpg), [xmloff](gpui/utility-xmloff.jpg), [regexoff](gpui/utility-regexoff.jpg), [tableoff](gpui/utility-tableoff.jpg), [csvoff](gpui/utility-csvoff.jpg), [empty](gpui/utility-empty.jpg), [tableonly](gpui/utility-tableonly.jpg), [restored](gpui/utility-restored.jpg), [cold](gpui/utility-cold.jpg)

@@ -21,6 +21,11 @@ pub enum StatelessPlugin {
     Timer,
     HashGenerator,
     DiagramStudio,
+    JsonUtility,
+    XmlToolkit,
+    RegexTester,
+    TableUtility,
+    Csv,
 }
 
 impl StatelessPlugin {
@@ -51,13 +56,19 @@ impl StatelessPlugin {
             Self::DiagramStudio => {
                 <crate::plugins::diagram_studio::DiagramStudioPlugin as BuiltinIdentity>::ID
             }
+            Self::JsonUtility => <crate::plugins::json_utility::JsonUtilityPlugin as BuiltinIdentity>::ID,
+            Self::XmlToolkit => <crate::plugins::xml_toolkit::XmlToolkitPlugin as BuiltinIdentity>::ID,
+            Self::RegexTester => <crate::plugins::regex_tester::RegexTesterPlugin as BuiltinIdentity>::ID,
+            Self::TableUtility => <crate::plugins::table_utility::TableUtilityPlugin as BuiltinIdentity>::ID,
+            Self::Csv => <crate::plugins::csv::CsvPlugin as BuiltinIdentity>::ID,
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::TextCase, Self::Google,
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
-         Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio]
+         Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator, Self::DiagramStudio,
+         Self::JsonUtility, Self::XmlToolkit, Self::RegexTester, Self::TableUtility, Self::Csv]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -895,6 +906,51 @@ mod tests {
             assert!(saved.contains("123456789012345678901"));
             let settings = Settings::read_current(&path).unwrap();
             assert_eq!(settings.enabled_capabilities.unwrap().get(id), Some(&vec!["search".to_owned()]));
+        }
+    }
+
+    #[test]
+    fn document_utility_membership_preserves_siblings_and_rejects_stale_edits() {
+        use StatelessPlugin::*;
+        let utilities = [(JsonUtility, "json_utility"), (XmlToolkit, "xml_toolkit"),
+            (RegexTester, "regex_tester"), (TableUtility, "table_utility"), (Csv, "csv")];
+        for (plugin, id) in utilities {
+            assert_eq!(plugin.id(), id);
+            assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
+            assert_eq!(PluginMembershipTarget::from_id(id), Some(plugin.into()));
+            assert_eq!(StatelessPlugin::from_id(&id.to_uppercase()), None);
+            for implicit in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("settings.json");
+                let mut source = serde_json::json!({
+                    "enabled_capabilities": {"csv": [], "table_utility": ["search"]},
+                    "plugin_settings": {"json_utility": {"keep": true}},
+                });
+                if !implicit {
+                    source["enabled_plugins"] = serde_json::json!(["custom", "json_utility", "xml_toolkit", "regex_tester", "table_utility", "csv"]);
+                }
+                std::fs::write(&path, source.to_string()).unwrap();
+                let before = Settings::plugin_membership_snapshot(&path).unwrap();
+                if implicit {
+                    assert_eq!(before.propose(disable(plugin, false)), Err(PluginMembershipError::ReviewRequired));
+                }
+                let request = disable(plugin, implicit);
+                let saved = Settings::save_plugin_membership_checked(&path, &before, request, || true).unwrap();
+                let members = saved.snapshot.enabled.as_ref().unwrap();
+                for (_, sibling) in utilities {
+                    assert_eq!(members.contains(sibling), sibling != id);
+                }
+                assert_eq!(members.contains("custom"), !implicit);
+                assert_eq!(Settings::save_plugin_membership_checked(&path, &before, request, || true), Err(PluginMembershipError::Conflict));
+                let restored = Settings::save_plugin_membership_checked(&path, &saved.snapshot, PluginMembershipRequest {
+                    plugin: plugin.into(), enabled: true, reviewed_all_to_explicit: false,
+                }, || true).unwrap();
+                assert!(restored.snapshot.enabled.unwrap().contains(id));
+                let persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                for key in ["enabled_capabilities", "plugin_settings"] {
+                    assert_eq!(persisted[key], source[key]);
+                }
+            }
         }
     }
 
