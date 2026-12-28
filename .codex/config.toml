@@ -3,7 +3,7 @@
 # model_reasoning_effort = "low"
 # Med
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "low"
 service_tier = "default"
 # Keep explicit Plan mode economical; delegate deeper planning when justified.
 plan_mode_reasoning_effort = "low"
@@ -28,5 +28,5 @@ automatically or use expensive specialists merely because work is lengthy.
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 4
-default_subagent_model = "gpt-6.2-sol"
-default_subagent_reasoning_effort = "low"
+default_subagent_model = "gpt-6-luna"
+default_subagent_reasoning_effort = "high"
