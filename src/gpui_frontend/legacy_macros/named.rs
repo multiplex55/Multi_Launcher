@@ -10,6 +10,11 @@ use std::time::Duration;
 
 const PROVIDER: &str = "macros";
 
+fn step_count(total: usize) -> String {
+    let unit = if total == 1 { "step" } else { "steps" };
+    format!("{total} {unit}")
+}
+
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct NamedRun {
     active: Option<Arc<()>>,
@@ -76,6 +81,7 @@ fn named_entry<'a>(query: &str, row: &Action, entries: &'a [MacroEntry]) -> Opti
 enum Step {
     MissingScanComplete,
     Folder(external_launch::GuardedFolder),
+    AppDirectory(external_launch::GuardedSavedFile),
     SavedFile(external_launch::GuardedSavedFile),
 }
 
@@ -108,6 +114,16 @@ impl Plan {
                 && action.action == "missing:status:complete" && action.args.is_none()
             {
                 Step::MissingScanComplete
+            } else if let Some(catalog) = saved_files
+                && index + 1 == entry.steps.len()
+                && step.command == action.action && step.args.is_none() && action.args.is_none()
+                && catalog.rows.iter().any(|row| row.label == action.label && row.action == action.action && row.args.is_none())
+                && crate::gpui_frontend::saved_folder::candidate(&action).is_some()
+            {
+                anyhow::ensure!(entry.steps[..index].iter().all(|step| step.args.is_none() && step.command.trim() == step.command),
+                    "Saved directory macros require literal prefixes without arguments.");
+                Step::AppDirectory(external_launch::GuardedSavedFile::prepare_directory(catalog, &action, folder_store)
+                    .map_err(|error| anyhow::anyhow!("Step {} could not open the saved App directory. The macro did not run: {error}", index + 1))?)
             } else if let Some(saved_files) = saved_files
                 && index + 1 == entry.steps.len()
                 && step.command == action.action && step.args == action.args
@@ -125,7 +141,7 @@ impl Plan {
                 && step.command == action.action && step.args.is_none() && action.args.is_none()
             {
                 let row = Action { desc: action.action.clone(), ..action };
-                Step::Folder(external_launch::GuardedFolder::prepare(store, row)
+                Step::Folder(external_launch::GuardedFolder::prepare_named(store, row, saved_files)
                     .map_err(|error| anyhow::anyhow!("Step {} could not open the saved Folder. The macro did not run: {error}", index + 1))?)
             } else {
                 anyhow::bail!("Step {} is unavailable in GPUI. The macro did not run.", index + 1);
@@ -236,7 +252,7 @@ impl RootWindow {
     fn legacy_effect_source_current(&self, step: &Step) -> bool {
         match step {
             Step::Folder(_) => self.legacy_macro_provider_enabled("folders"),
-            Step::SavedFile(saved) => saved.projection_current(),
+            Step::SavedFile(saved) | Step::AppDirectory(saved) => saved.projection_current(),
             Step::MissingScanComplete => false,
         }
     }
@@ -502,14 +518,18 @@ impl RootWindow {
                                 Step::Folder(folder) => folder.run(&authority.guard,
                                     || authority.saved_sources_are_current(&document, requires_missing, true),
                                     || authority.epoch_current()),
-                                Step::SavedFile(saved) => saved.run(&authority.guard,
+                                Step::SavedFile(saved) | Step::AppDirectory(saved) => saved.run(&authority.guard,
                                     || authority.saved_sources_are_current(&document, requires_missing, false),
                                     || authority.epoch_current()),
                                 Step::MissingScanComplete => unreachable!(),
                             }
                         }).await;
                         if let Err(error) = result {
-                            let kind = if matches!(step, Step::Folder(_)) { "Folder" } else { "file" };
+                            let kind = match step {
+                                Step::Folder(_) => "Folder",
+                                Step::AppDirectory(_) => "App directory",
+                                _ => "file",
+                            };
                             failure = Some(format!("Could not open the saved {kind}: {error}"));
                             break;
                         }
@@ -521,7 +541,7 @@ impl RootWindow {
                         completed += 1;
                         tracing::info!(step = completed, total = plan.steps.len(), "Legacy macro step completed");
                         root.legacy_macro_run.status = Some((epoch, query.clone(), format!(
-                            "Macro running · {completed}/{} steps", plan.steps.len()
+                            "Macro running · {completed}/{}", step_count(plan.steps.len())
                         ).into()));
                         cx.notify();
                         true
@@ -561,9 +581,9 @@ impl RootWindow {
                         epoch,
                         query.clone(),
                         if completed == plan.steps.len() {
-                            format!("Macro completed · {completed} steps")
+                            format!("Macro completed · {}", step_count(completed))
                         } else {
-                            format!("Macro interrupted · {completed}/{} steps", plan.steps.len())
+                            format!("Macro interrupted · {completed}/{}", step_count(plan.steps.len()))
                         }
                         .into(),
                     ));
@@ -589,6 +609,12 @@ mod tests {
     };
     use multi_launcher::plugins::macros::MacroStep;
     use std::time::Duration;
+
+    #[test]
+    fn legacy_macro_status_uses_the_total_for_step_count() {
+        assert_eq!(super::step_count(1), "1 step");
+        assert_eq!(super::step_count(2), "2 steps");
+    }
 
     fn entry(label: &str, commands: &[&str]) -> MacroEntry {
         MacroEntry {
@@ -778,6 +804,61 @@ mod tests {
         std::fs::write(&folders, serde_json::json!([{ "label": "Tool", "path": literal }]).to_string()).unwrap();
         assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_err());
         assert!(matches!(Plan::prepare(&program, false, folders.to_str(), Some(&catalog)).unwrap().effect(), Some(Step::Folder(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_macro_named_app_directory_is_exact_final_and_independent_of_folders() {
+        use super::external_launch::SavedFileCatalog;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Local Reports");
+        let literal = path.to_str().unwrap();
+        let row = Action { label: "Reports".into(), action: literal.into(), desc: "App".into(), args: None };
+        let mut catalog = SavedFileCatalog {
+            path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
+            revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        let write = |catalog: &SavedFileCatalog| {
+            std::fs::write(&catalog.path, serde_json::to_vec(catalog.rows.as_ref()).unwrap()).unwrap();
+        };
+        let mut program = entry("Macro", &["missing:status:complete", literal]);
+        program.steps[1].label = row.label.clone();
+        let prepare = |entry: &MacroEntry, catalog: &SavedFileCatalog| Plan::prepare(entry, true, None, Some(catalog));
+        write(&catalog);
+        assert!(prepare(&program, &catalog).is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(prepare(&program, &catalog).unwrap().steps.as_slice(),
+            [(Step::MissingScanComplete, Some(_)), (Step::AppDirectory(_), None)]));
+        let mut only = program.clone();
+        only.steps.remove(0);
+        assert!(matches!(Plan::prepare(&only, false, None, Some(&catalog)).unwrap().effect(), Some(Step::AppDirectory(_))));
+        let mut changed = program.clone();
+        changed.steps[1].label = "Other".into();
+        assert!(prepare(&changed, &catalog).is_err());
+        for args in ["", "  ", "--test"] {
+            let mut changed = program.clone();
+            changed.steps[1].args = Some(args.into());
+            assert!(prepare(&changed, &catalog).is_err());
+        }
+        for command in [format!("query:{literal}"), format!(" {literal}"), format!("{literal} ")] {
+            let mut changed = program.clone();
+            changed.steps[1].command = command;
+            assert!(prepare(&changed, &catalog).is_err());
+        }
+        let mut changed = program.clone();
+        changed.steps.swap(0, 1);
+        assert!(prepare(&changed, &catalog).is_err());
+        let mut changed = program.clone();
+        changed.steps[0].command.push(' ');
+        assert!(prepare(&changed, &catalog).is_err());
+        let store = dir.path().join("folders.json");
+        std::fs::write(&store, serde_json::json!([{ "label": "Reports", "path": literal }]).to_string()).unwrap();
+        assert!(Plan::prepare(&program, true, store.to_str(), Some(&catalog)).is_err());
+        std::fs::remove_file(&catalog.path).unwrap();
+        assert!(prepare(&program, &catalog).is_err());
+        catalog.rows = vec![row.clone(), Action { desc: "Duplicate".into(), ..row }].into();
+        write(&catalog);
+        assert!(prepare(&program, &catalog).is_err());
     }
 
     #[test]

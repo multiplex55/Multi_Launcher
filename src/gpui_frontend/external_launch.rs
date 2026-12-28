@@ -779,10 +779,11 @@ pub(super) struct SavedFileCatalog {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SavedFileKind { Document, Application }
+enum SavedFileKind { Document, Application, Directory }
 
 #[derive(Clone, Debug)]
 pub(super) struct GuardedSavedFile {
+    competing_folder_store: Option<String>,
     catalog: SavedFileCatalog,
     row: Action,
     kind: SavedFileKind,
@@ -792,6 +793,14 @@ pub(super) struct GuardedSavedFile {
 
 impl GuardedSavedFile {
     pub(super) fn prepare(catalog: &SavedFileCatalog, step: &Action) -> anyhow::Result<Self> {
+        Self::prepare_target(catalog, step, false, None)
+    }
+
+    pub(super) fn prepare_directory(catalog: &SavedFileCatalog, step: &Action, folder_store: Option<&str>) -> anyhow::Result<Self> {
+        Self::prepare_target(catalog, step, true, folder_store)
+    }
+
+    fn prepare_target(catalog: &SavedFileCatalog, step: &Action, directory: bool, folder_store: Option<&str>) -> anyhow::Result<Self> {
         anyhow::ensure!(step.args.as_ref().is_none_or(|args| !args.trim().is_empty() && !args.contains('\0')),
             "Invalid saved file arguments");
         let mut candidates = catalog.rows.iter().filter(|row| {
@@ -801,7 +810,12 @@ impl GuardedSavedFile {
             anyhow::anyhow!("No saved action matches this step’s label, path and arguments.")
         })?;
         anyhow::ensure!(candidates.next().is_none(), "Saved file is ambiguous");
-        let (kind, command) = if let Some(command) = saved_local_application(row) {
+        let (kind, command) = if directory {
+            anyhow::ensure!(row.args.is_none(), "Saved directories cannot have arguments");
+            let command = super::saved_folder::candidate(row)
+                .ok_or_else(|| anyhow::anyhow!("Invalid saved directory"))?;
+            (SavedFileKind::Directory, command)
+        } else if let Some(command) = saved_local_application(row) {
             (SavedFileKind::Application, command)
         } else if row.args.is_none() && let Some(command) = saved_document(row) {
             (SavedFileKind::Document, command)
@@ -811,15 +825,44 @@ impl GuardedSavedFile {
         anyhow::ensure!(catalog.epoch.load(Ordering::Acquire) == catalog.revision
             && saved_catalog_matches(&catalog.path, &catalog.rows, row), "Saved files changed");
         let original = Arc::new(Self::open_local(row, kind, &command)?);
-        Ok(Self { catalog: catalog.clone(), row: row.clone(), kind, command, original })
+        let receipt = Self { catalog: catalog.clone(), row: row.clone(), kind, command, original,
+            competing_folder_store: folder_store.map(str::to_owned) };
+        receipt.check_assignment()?;
+        Ok(receipt)
+    }
+
+    fn check_assignment(&self) -> anyhow::Result<()> {
+        if let Some(store) = &self.competing_folder_store {
+            let folder = Action { desc: self.row.action.clone(), ..self.row.clone() };
+            anyhow::ensure!(!multi_launcher::plugins::folders::folder_search_result_is_current(store, &folder)?,
+                "The directory is assigned to both Apps and Folders");
+        }
+        Ok(())
     }
 
     fn open_local(row: &Action, kind: SavedFileKind, command: &ExternalCommand) -> anyhow::Result<std::fs::File> {
         let path = std::path::Path::new(&command.target);
         anyhow::ensure!(path.is_absolute() && !command.target.starts_with("//"), "Expected a local file");
+        if kind == SavedFileKind::Directory {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+                super::saved_folder::checked_association_with(row, command, |_| Ok(()))?;
+                let handle = std::fs::OpenOptions::new().read(true)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                    .open(path)?;
+                anyhow::ensure!(handle.metadata()?.is_dir(), "Saved directory changed");
+                multi_launcher::actions::exec::checked_local_directory(path)?;
+                return Ok(handle);
+            }
+            #[cfg(not(windows))]
+            anyhow::bail!("Saved directories require Windows");
+        }
         #[cfg(windows)]
         multi_launcher::actions::exec::checked_local_file(path)?;
         match kind {
+            SavedFileKind::Directory => unreachable!(),
             SavedFileKind::Document => checked_document_association_with(row, command, |_| Ok(()))?,
             SavedFileKind::Application => anyhow::ensure!(saved_local_application(row).as_ref() == Some(command)
                 && multi_launcher::actions::exec::launch_uses_process(&command.target, command.args.as_deref()),
@@ -850,6 +893,9 @@ impl GuardedSavedFile {
         self.run_with(|| guard.current() && live(), canonical,
             || guard.effect_current_while(|| live() && self.projection_current()),
             |kind, command, verify| match kind {
+                SavedFileKind::Directory => super::saved_folder::checked_association_with(&self.row, command, |target| {
+                    multi_launcher::actions::exec::launch_association_if_current(target, verify)
+                }),
                 SavedFileKind::Document => launch_saved_document_if_current(&command.target, None, verify),
                 SavedFileKind::Application => multi_launcher::actions::exec::launch_with_identity_if_current(
                     &command.target, command.args.as_deref(), verify,
@@ -869,6 +915,7 @@ impl GuardedSavedFile {
             accepted = current() && self.projection_current()
                 && canonical()
                 && saved_catalog_matches(&self.catalog.path, &self.catalog.rows, &self.row)
+                && self.check_assignment().is_ok()
                 && self.same_file().unwrap_or(false)
                 && self.projection_current() && current() && claim();
             accepted
@@ -885,6 +932,7 @@ pub(super) struct GuardedFolder {
     row: Action,
     command: ExternalCommand,
     store_path: String,
+    competing_apps: Option<std::path::PathBuf>,
 }
 
 impl GuardedFolder {
@@ -895,13 +943,42 @@ impl GuardedFolder {
         checked_association_with(
             AssociationKind::Folder, &row, &command, store_path, "", |_| Ok(()),
         )?;
-        Ok(Self { row, command, store_path: store_path.to_owned() })
+        Ok(Self { row, command, store_path: store_path.to_owned(), competing_apps: None })
+    }
+
+    pub(super) fn prepare_named(
+        store_path: &str,
+        row: Action,
+        catalog: Option<&SavedFileCatalog>,
+    ) -> anyhow::Result<Self> {
+        let mut folder = Self::prepare(store_path, row)?;
+        // An ordinary directory can be assigned in either picker. File-shaped
+        // names excluded by the App directory picker keep their Folder owner.
+        if super::saved_folder::candidate(&folder.row).is_some() {
+            folder.competing_apps = Some(catalog.map(|catalog| catalog.path.clone())
+                .unwrap_or_else(|| std::path::Path::new(store_path).with_file_name(super::add_action::ACTIONS_FILE)));
+            anyhow::ensure!(folder.assignment_current(), "The saved Folder's App assignment is ambiguous or unavailable");
+        }
+        Ok(folder)
+    }
+
+    fn assignment_current(&self) -> bool {
+        use multi_launcher::common::persistence::LoadState;
+        let Some(path) = &self.competing_apps else { return true; };
+        match multi_launcher::actions::load_actions_typed(path) {
+            Ok(LoadState::Missing | LoadState::Empty) => true,
+            Ok(LoadState::Loaded(rows)) => !rows.iter().any(|row| {
+                row.label == self.row.label && row.action == self.row.action && row.args.is_none()
+            }),
+            Err(_) => false,
+        }
     }
 
     pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool, live: impl Fn() -> bool) -> anyhow::Result<()> {
         checked_folder_effect_with(
             &self.row, &self.command, &self.store_path,
-            || guard.current() && live(), canonical, || guard.effect_current_while(&live),
+            || guard.current() && live(), canonical,
+            || self.assignment_current() && guard.effect_current_while(&live),
             |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
         )
     }
@@ -9824,23 +9901,68 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn guarded_app_directory_rechecks_catalog_identity_and_single_claim() {
+        guarded_file_fixture("Local Reports", None, super::SavedFileKind::Directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_app_directory_denies_remote_shortcut_and_reparse_targets() {
+        use super::{GuardedSavedFile, SavedFileCatalog};
+        let dir = tempfile::tempdir().unwrap();
+        let check = |target: &str| {
+            let row = Action { label: "Reports".into(), desc: "App".into(), action: target.into(), args: None };
+            let catalog = SavedFileCatalog {
+                path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
+                revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            };
+            std::fs::write(&catalog.path, serde_json::to_vec(catalog.rows.as_ref()).unwrap()).unwrap();
+            assert!(GuardedSavedFile::prepare_directory(&catalog, &row, None).is_err());
+        };
+        check(r"\\invalid.example\share\directory");
+        let shortcut = dir.path().join("shortcut.lnk");
+        std::fs::write(&shortcut, "inert").unwrap();
+        check(shortcut.to_str().unwrap());
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let link = dir.path().join("link");
+        if std::os::windows::fs::symlink_dir(folder, &link).is_ok() {
+            check(link.to_str().unwrap());
+        }
+    }
+
     fn guarded_file_fixture(filename: &str, args: Option<&str>, expected: super::SavedFileKind) {
         use super::{SavedFileCatalog, EffectGate, GuardedSavedFile};
         use std::cell::Cell;
-        for change in ["row", "label", "args", "epoch", "late_epoch", "late_projection", "missing", "replace", "lease", "macro", "claim", "platform", "success"] {
+        let directory = expected == super::SavedFileKind::Directory;
+        let additional = directory.then_some(["replace_directory", "competing_folder"]).into_iter().flatten();
+        for change in ["row", "label", "args", "epoch", "late_epoch", "late_projection", "missing", "replace", "lease", "macro", "claim", "platform", "success"].into_iter().chain(additional) {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join(filename);
-            std::fs::write(&file, "original").unwrap();
+            let store = dir.path().join("folders.json");
+            if directory {
+                std::fs::create_dir(&file).unwrap();
+                std::fs::write(&store, "[]").unwrap();
+            } else {
+                std::fs::write(&file, "original").unwrap();
+            }
             let row = Action { label: "Report".into(), desc: "Retained".into(), action: file.to_str().unwrap().into(), args: args.map(str::to_owned) };
             let catalog = SavedFileCatalog {
                 path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
                 revision: 4, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(4)),
             };
             std::fs::write(&catalog.path, serde_json::to_vec(&[row.clone()]).unwrap()).unwrap();
-            let receipt = GuardedSavedFile::prepare(&catalog, &Action { desc: String::new(), ..row.clone() }).unwrap();
+            let prepare = |step: &Action| if directory {
+                GuardedSavedFile::prepare_directory(&catalog, step, store.to_str())
+            } else {
+                GuardedSavedFile::prepare(&catalog, step)
+            };
+            let receipt = prepare(&Action { desc: String::new(), ..row.clone() }).unwrap();
             assert_eq!(receipt.row.desc, "Retained");
             let mismatch = Action { args: Some("--different".into()), ..row.clone() };
-            assert!(GuardedSavedFile::prepare(&catalog, &mismatch).unwrap_err()
+            assert!(prepare(&mismatch).unwrap_err()
                 .to_string().contains("label, path and arguments"));
             let live = Cell::new(true);
             let canonical = Cell::new(true);
@@ -9859,6 +9981,12 @@ mod tests {
                     "args" => std::fs::write(&catalog.path, serde_json::to_vec(&[Action { args: Some("--other".into()), ..row.clone() }]).unwrap()).unwrap(),
                     "epoch" => catalog.epoch.store(5, std::sync::atomic::Ordering::Release),
                     "missing" => std::fs::rename(&file, dir.path().join("moved.txt")).unwrap(),
+                    "replace_directory" => {
+                        std::fs::rename(&file, dir.path().join("old")).unwrap();
+                        std::fs::create_dir(&file).unwrap();
+                    }
+                    "competing_folder" => std::fs::write(&store,
+                        serde_json::json!([{ "label": row.label, "path": row.action }]).to_string()).unwrap(),
                     "replace" => {
                         std::fs::rename(&file, dir.path().join("old.txt")).unwrap();
                         std::fs::write(&file, "original").unwrap();
@@ -9905,6 +10033,44 @@ mod tests {
         }
         let link = dir.path().join("alias.exe");
         if std::os::windows::fs::symlink_file(&exe, &link).is_ok() { check(&link, None); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_folder_named_rechecks_disk_for_a_competing_app_before_claim() {
+        use super::{EffectGate, GuardedFolder, SavedFileCatalog, checked_folder_effect_with};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("folders.json");
+        let target = dir.path().join("Reports");
+        std::fs::create_dir(&target).unwrap();
+        let literal = target.to_str().unwrap();
+        let row = Action { label: "Reports".into(), desc: literal.into(), action: literal.into(), args: None };
+        std::fs::write(&store, serde_json::json!([{ "label": row.label, "path": literal }]).to_string()).unwrap();
+        let catalog = SavedFileCatalog {
+            path: dir.path().join("actions.json"), rows: Vec::new().into(),
+            revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        let prepare = || GuardedFolder::prepare_named(store.to_str().unwrap(), row.clone(), Some(&catalog));
+        let receipt = prepare().unwrap();
+        let gate = EffectGate::default();
+        let result = checked_folder_effect_with(
+            &receipt.row, &receipt.command, &receipt.store_path, || true, || true,
+            || receipt.assignment_current() && gate.claim(|| true),
+            |_, verify| {
+                let app = Action { desc: "Saved App".into(), ..row.clone() };
+                std::fs::write(&catalog.path, serde_json::to_vec(&[app])?)?;
+                assert!(!verify());
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!gate.is_entered());
+        assert!(prepare().is_err());
+        assert!(GuardedFolder::prepare(store.to_str().unwrap(), row.clone()).is_ok());
+        std::fs::write(&catalog.path, "{").unwrap();
+        assert!(prepare().is_err());
+        std::fs::write(&catalog.path, "[]").unwrap();
+        assert!(prepare().is_ok());
     }
 
     #[test]

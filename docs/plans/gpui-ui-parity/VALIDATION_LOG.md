@@ -8502,3 +8502,29 @@ GPUI PID 60136 replayed the matched seed and route. Precise error feedback, the 
 The same focused command passed 31/31 with 12759 skipped and exit 0 in run `1e823001-0829-4710-801d-d8c3db8db000`, build 2m 23s with 21 warnings and tests 1.922s. Unavailable details and Jump scope tests passed. The stable build exited 0 in 2m 06s with 29 warnings, SHA-256 `A7567BB0FAD9B07F26C2289818675295134C2F04B0E240D216C7512915038C9A`.
 
 GPUI PID 35400 under `target/gpui-json-repair-fix-0cd069209/gpui` repeated the matched route and failed transforms. Invalid Tree showed the exact stock inline message and a single toolbar Alert. The retained query showed 0 matches and no pointer. All five branch and Copy controls plus Previous and Next were disabled visually and in UI Automation, with no Jump badges. Escape and source repair cleared the alert and restored /a~1b~0c/0. Format, Minify and native Tree Pop Out retained the result. Clear showed “Enter JSON in the Text tab to browse its tree” with retained search, zero matches, disabled controls and no pointer. Copy and Paste stayed inactive. The owned launcher closed without logs. [Final captures](evidence/visual/json-utility/README.md#corrected-unavailable-json-tree-state).
+
+## G19 P1.08 Legacy Macro saved App directory stock baseline
+
+After `f48378613`, stock PID 46516 used SHA-256 `A7567BB0FAD9B07F26C2289818675295134C2F04B0E240D216C7512915038C9A`. Disposable `target/gpui-legacy-dir-f48378613/{egui,gpui,negative}` reused the [saved document settings and safeguards](#g19-p108-legacy-macro-final-saved-document). Only Macros and Missing were enabled. Folders was disabled. Only actions.json registered the empty G19Folder-f48378613 under the fixture root.
+
+In `macro` → edit macros → Add Macro, stock named G19Witness and entered Disposable directory replay. Category filter app and app selected Owned App directory / Fixture folder. Add, Save and Close published the macro. Clicking the exact `macro list G19Witness` row recorded Step 1 in named.log at 09:57:28.814587Z with the exact absolute directory, no arguments and delay 0. Both toasts appeared. The new Explorer tab showed 0 items. Ctrl+L exposed the exact target. Only that owned tab was closed and verified absent.
+
+Actions SHA-256 `2340B6E625359E2DD61DC11C2864279E4D3C483BD29FE9E30464C709F8CD834C` and macros SHA-256 `AA54C4E6A105D695EA1BDAD6359E59D4153463E52228BFE0132461A1F45277B3` stayed unchanged through execution. Owned windows closed and disposable logs were removed. No Explorer imagery was retained. [Stock captures](evidence/visual/legacy-macros/README.md#saved-app-directory-stock-baseline). GPUI replay remains pending.
+
+### Interim GPUI saved App directory replay
+
+With isolated TEMP and TMP, `cargo nextest run --locked --build-jobs 1 --cargo-profile fast-dev --bin multi_launcher --no-fail-fast -E 'test(legacy_macros) | test(guarded_) | test(dashboard_pinned_saved_folder) | test(saved_folder)'` passed 26/26 in run `809f20e8-f836-43ca-a5cf-3dd1b37ce70b`. After a symmetric assignment correction rejected a late competing App during a Folder launch, run `38837120-70e5-4f0d-93a2-541cf827d5df` passed 27/27. Both skipped 3044. `cargo build --locked --jobs 1 --profile fast-dev --bin multi_launcher` took 2m 34s with 29 warnings, SHA-256 `94CE6BC8004872C1FB6B502516988FF6F70F86293EBB8FEA81599591DE466BC0`.
+
+Negative GPUI PID 41520 used exact stock macros with empty actions and reported “Step 1 is unavailable in GPUI. The macro did not run.” No running macro step or new Explorer appeared. In GPUI PID 55968, the same authoring sequence exposed Automatic delay checked by default, adding auto_delay_ms 1000 where stock used manual delay. Both owned launchers closed and disposable logs were removed. The corrected draft replay follows.
+
+### Corrected Legacy Macro App-directory draft
+
+The same focused command passed 28/28 with 3044 skipped in run `72a8115f-11ea-49e0-9269-fbbbfbfebc11`. The stable launcher build exited 0 in 2m 19s with 29 warnings, SHA-256 `5D6E657B7A9E1E3F9112FFFC39004BFC2EA3455C33E77609117F960208F70044`.
+
+GPUI PID 60356 repeated the stock authoring route. Automatic delay started unchecked and the selected step had delay 0. The saved macro was byte-identical to stock and its exact Actions file stayed unchanged before and after execution. One step completed at 10:17:35.537277Z. The new Explorer tab showed the exact empty directory, confirmed via Ctrl+L and UI Automation. Only the owned tab was closed and verified absent. The launcher exited and named.log was removed.
+
+The compact identity, steps, picker and footer were comparable. GPUI shows only enabled categories plus app and omits the stock action description. UI Automation reports Search while editing. The singular result initially said “1 steps.” The corrected replay follows. [GPUI captures](evidence/visual/legacy-macros/README.md#saved-app-directory-stock-baseline).
+
+### Corrected singular completion
+
+The same filter passed 29/29 with 3044 skipped and exit 0 in run `85382798-5d2a-4f65-9b21-456cf3b86cd2`, build 2m 16s and tests 1.957s. The stable build exited 0 in 1m 55s with 29 warnings, SHA-256 `27FC61DEE63A877C4CA065A678950692BDBD0B8664053FB10BE0885493361D54`. Fresh PID 12496 reopened the corrected profile and repeated the named run. Step 1 completed at 10:23:55.339647Z and opened a new owned empty Explorer tab. Ctrl+L showed the exact directory. The tab was closed and verified absent. “Macro completed · 1 step” was visible and exposed in UI Automation. Both source hashes stayed unchanged, the launcher closed and the disposable log was removed. All seven 1518 × 969 captures decoded.

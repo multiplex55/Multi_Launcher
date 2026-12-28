@@ -60,3 +60,11 @@ The stock captures show the exact named Macro result and the sole owned child's 
 - [GPUI child witness](gpui/named-application-child.jpg)
 - [GPUI completed](gpui/named-application-completed.jpg)
 - [GPUI mismatched arguments refused](gpui/named-application-refused.jpg)
+
+## Saved App directory stock baseline
+
+The stock captures show selection from the App catalog and explicit Save. Explorer delivery was verified by the exact address in the owned tab. [Picker](egui/directory-picker.jpg) · [Save](egui/directory-save.jpg) · [Replay](../../../VALIDATION_LOG.md#g19-p108-legacy-macro-saved-app-directory-stock-baseline)
+
+GPUI [draft](gpui/directory-draft.jpg), [picker](gpui/directory-picker.jpg), [Save](gpui/directory-save.jpg) and [unavailable target](gpui/directory-negative.jpg).
+
+The [corrected GPUI result](gpui/directory-run.jpg) shows “Macro completed · 1 step.” All seven captures measure 1518 × 969.

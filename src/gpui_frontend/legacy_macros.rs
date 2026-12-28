@@ -26,6 +26,10 @@ fn show_seconds(ms: u64) -> String {
         .to_owned()
 }
 
+fn draft_automatic_delay(saved: Option<u64>) -> (bool, String) {
+    (saved.is_some(), show_seconds(saved.unwrap_or(1_000)))
+}
+
 fn parse_seconds(value: &str) -> Option<u64> {
     let (whole, fraction) = value.trim().split_once('.').unwrap_or((value.trim(), ""));
     let whole = if whole.is_empty() && !fraction.is_empty() {
@@ -479,15 +483,16 @@ impl LegacyMacrosView {
             return;
         }
         self.provider_candidate = None;
+        let (automatic_delay, seconds) = draft_automatic_delay(None);
         self.draft = Some(MacroDraft {
             target: None,
             label: cx.new(|cx| InputState::new(window, cx).placeholder("Label")),
             description: cx.new(|cx| InputState::new(window, cx).placeholder("Description")),
-            automatic_delay: true,
+            automatic_delay,
             automatic_delay_seconds: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("1")
-                    .default_value("1")
+                    .default_value(seconds)
             }),
             steps: Vec::new(),
         });
@@ -506,6 +511,7 @@ impl LegacyMacrosView {
             return;
         }
         self.provider_candidate = None;
+        let (automatic_delay, seconds) = draft_automatic_delay(expected.auto_delay_ms);
         self.draft = Some(MacroDraft {
             target: Some((index, expected.clone())),
             label: cx.new(|cx| {
@@ -518,11 +524,11 @@ impl LegacyMacrosView {
                     .placeholder("Description")
                     .default_value(expected.desc.clone())
             }),
-            automatic_delay: expected.auto_delay_ms.is_some(),
+            automatic_delay,
             automatic_delay_seconds: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("1")
-                    .default_value(show_seconds(expected.auto_delay_ms.unwrap_or(1_000)))
+                    .default_value(seconds)
             }),
             steps: expected
                 .steps
@@ -1220,6 +1226,16 @@ mod tests {
         let mut replacement = row;
         replacement.args = Some("stale".into());
         assert!(!current_provider("macro", &replacement, None, None));
+    }
+
+    #[test]
+    fn legacy_macro_new_draft_defaults_to_manual_and_preserves_saved_automatic_delays() {
+        assert_eq!(super::draft_automatic_delay(None), (false, "1".into()));
+        for milliseconds in [0, 1, 300, 1_000, 59_999, 60_000] {
+            let (checked, seconds) = super::draft_automatic_delay(Some(milliseconds));
+            assert!(checked);
+            assert_eq!(parse_seconds(&seconds), Some(milliseconds));
+        }
     }
 
     #[test]

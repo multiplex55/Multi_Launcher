@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `0cd069209`. G14/P1.10 JSON passive Unicode repair passed 31/31 final focused tests. Paired Windows verified exact invalid input, repaired pointer and retained host. The corrected unavailable Tree shows inline feedback and disables its controls and hints. Next G19 Legacy Macros saved App directory. [Evidence](VALIDATION_LOG.md#g14-p110-json-passive-unicode-repair-stock-baseline)
+Branch `feat/gpui-ui-parity` after `f48378613`. G19/P1.08 Legacy Macro saved App-directory passed 29/29 final focused tests. Paired authoring and execution verified identical saved bytes and the exact owned Explorer directory, with unavailable-target refusal. Combined Legacy Macro evidence supports provider Stage 3. The corrected singular feedback was verified visually and in UI Automation. Next MkMacro mixed Set Variable and Delay normal subsets. [Evidence](VALIDATION_LOG.md#g19-p108-legacy-macro-saved-app-directory-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
