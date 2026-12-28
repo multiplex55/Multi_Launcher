@@ -32,3 +32,7 @@ Paired attached Windows replay verified full Action Editor annotations, retained
 ## Structured ordinary row mutations
 
 Paired Windows verified exact ordinary row inserts, moves, internal clipboard, duplicate and delete within a Repeat draft. Fold and unfold preserved the expected steps and Save matched stock bytes. Duplicate and Paste reveal through folded ancestors have focused evidence. Runtime mixed modifier and folded selection remain untested. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-row-mutations-stock-baseline)
+
+## Structured step width
+
+Paired Windows replay verified the full annotated Delay details, warning row and End Repeat at default attached and native sizes. Fold, unfold and Dock kept the rows and left the saved file unchanged. Narrower layouts and full visual acceptance remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-width-stock-baseline)

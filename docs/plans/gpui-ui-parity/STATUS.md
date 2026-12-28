@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `229452564`. G19/P1.08 structured ordinary row mutations passed 40/40 final focused tests. Paired Windows verified the editing sequence, fold/unfold and byte-identical Save. Mixed modifier and folded selection have no runtime evidence. Next improve clipped End Repeat, warning Delay and long Details captions. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-structured-row-mutations-stock-baseline)
+Branch `feat/gpui-ui-parity` after `c7c8c10dd`. G19/P1.08 structured step width passed 36/36 focused tests. Paired Windows verified full captions at default widths with fold, unfold and Dock. Next paired Debug This Step and Debug From Here on ordinary Delay-only rows. [Evidence](VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-width-stock-baseline)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 

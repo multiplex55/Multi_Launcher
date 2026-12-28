@@ -14,6 +14,8 @@ pub(super) mod reorder;
 
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
 pub(super) const STEP_EDIT_GAP: f32 = 8.;
+pub(super) const MACRO_LIST_SHARE: f32 = 0.206;
+pub(super) const PANE_GAP: f32 = 8.;
 
 pub(super) fn breakpoint_outline(color: impl Into<gpui::Hsla>) -> Div {
     let color: gpui::Hsla = color.into();
@@ -49,6 +51,10 @@ impl StepColumn {
     ];
 
     pub(super) const GAP: f32 = 4.;
+    const ACTION_GROW: f32 = 3.;
+    const ACTION_CAP: f32 = 106.;
+    const DETAIL_GROW: f32 = 8.;
+    const STATUS_GROW: f32 = 0.5;
 
     fn minimum(self) -> f32 {
         match self {
@@ -76,9 +82,9 @@ impl StepColumn {
         // Details takes all remaining space once Action and Status reach their caps.
         let cell = cell.flex_basis(width).min_w(width);
         match self {
-            Self::Action => cell.flex_grow(2.).max_w(px(94.)),
-            Self::Detail => cell.flex_grow(9.),
-            Self::Status => cell.flex_grow(1.).max_w(px(74.)),
+            Self::Action => cell.flex_grow(Self::ACTION_GROW).max_w(px(Self::ACTION_CAP)),
+            Self::Detail => cell.flex_grow(Self::DETAIL_GROW),
+            Self::Status => cell.flex_grow(Self::STATUS_GROW).max_w(px(74.)),
             _ => cell.w(width).flex_shrink_0(),
         }
     }
@@ -1280,7 +1286,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                     .min_w(px(caption_min))
                     // Give the caption room before the badge takes its preferred width.
                     // The badge already paints its compact marker when its label no longer fits.
-                    .when(shares_disclosure_and_badge, |caption| {
+                    .when(diagnostic.is_some(), |caption| {
                         caption.flex_basis(px(44.)).flex_shrink(0.2)
                     })
                     .child(div().w(px((projection.depth.min(7) * 4) as f32)))
@@ -1744,6 +1750,23 @@ mod tests {
     #[test]
     fn mkmacro_step_table_preserves_compact_width_with_edit_and_grip() {
         assert_eq!(super::StepColumn::table_minimum(), 424.);
+    }
+
+    #[test]
+    fn mkmacro_step_table_default_allows_nested_caption_warning_and_delay_details() {
+        use super::{MACRO_LIST_SHARE, PANE_GAP, StepColumn as Column};
+        // 920px attached shell, 9px insets and the closed 30px Outline rail.
+        let body = 920.0_f32 - 18.;
+        let list = (body * MACRO_LIST_SHARE).ceil();
+        assert!(list >= 182.); // New Macro and New Folder on the same line.
+        let table = body - list - 30. - 2. * PANE_GAP;
+        let unit = (table - Column::table_minimum())
+            / (Column::ACTION_GROW + Column::DETAIL_GROW + Column::STATUS_GROW);
+        let action = (Column::Action.minimum() + unit * Column::ACTION_GROW).min(Column::ACTION_CAP);
+        let detail = Column::Detail.minimum() + unit * Column::DETAIL_GROW;
+        // One level of indentation, Delay, the inner gap and the full Warning button.
+        assert!(action.floor() >= 4. + 44. + 2. + 52.);
+        assert!(detail.floor() >= 202.);
     }
 
     #[test]

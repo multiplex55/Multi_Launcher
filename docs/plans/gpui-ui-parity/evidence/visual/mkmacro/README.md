@@ -695,3 +695,13 @@ Stock attached captures show exact ordinary-row inserts, moves, internal step cl
 ### GPUI structured row mutations
 
 [menu](gpui/mutate-menu.jpg), [above](gpui/mutate-above.jpg), [below](gpui/mutate-below.jpg), [up](gpui/mutate-up.jpg), [down](gpui/mutate-down.jpg), [copy](gpui/mutate-copy.jpg), [paste](gpui/mutate-paste.jpg), [cut](gpui/mutate-cut.jpg), [reinsert](gpui/mutate-reinsert.jpg), [duplicate](gpui/mutate-duplicate.jpg), [delete](gpui/mutate-delete.jpg), [fold](gpui/mutate-fold.jpg), [unfold](gpui/mutate-unfold.jpg), [saved](gpui/mutate-saved.jpg)
+
+## Structured step width stock baseline
+
+Stock captures show full captions, warning and structural marker rows at the default attached and native sizes, with fold, restore and Dock. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-width-stock-baseline)
+
+- [Attached](egui/width-attached.jpg), [Pop Out](egui/width-pop.jpg), [fold](egui/width-fold.jpg), [restored](egui/width-restored.jpg), [Dock](egui/width-dock.jpg)
+
+### GPUI structured step width
+
+- [Attached](gpui/width-attached.jpg), [Pop Out](gpui/width-pop.jpg), [fold](gpui/width-fold.jpg), [restored](gpui/width-restored.jpg), [Dock](gpui/width-dock.jpg)

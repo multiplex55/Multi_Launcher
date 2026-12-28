@@ -2292,6 +2292,7 @@ impl Manager {
         }
         div()
             .w(px(220.))
+            .max_w(gpui::relative(step_fields::MACRO_LIST_SHARE))
             .min_w(px(if self.outline.open { 104. } else { 178. }))
             .flex_shrink(2.)
             .flex()
@@ -3054,7 +3055,7 @@ impl Manager {
             .flex()
             .flex_1()
             .min_h(px(0.))
-            .gap_3()
+            .gap(px(step_fields::PANE_GAP))
             .child(list)
             .child(
                 div()
