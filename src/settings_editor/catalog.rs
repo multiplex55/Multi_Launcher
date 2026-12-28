@@ -308,14 +308,23 @@ impl SettingsCatalog {
             return None;
         }
         let stem = format!("plugin_editor.builtin.{name}.{epoch}");
+        use crate::settings::PluginCapabilityLeaf as Leaf;
         let kind = match entry.id.as_str().strip_prefix(&stem)? {
             ".enabled" => PluginEditorControlKind::Enabled,
-            ".capability.search" => PluginEditorControlKind::Capability(crate::settings::PluginCapabilityLeaf::Search),
+            ".capability.search" => PluginEditorControlKind::Capability(Leaf::Search),
             ".capability.completion_dialog" if name == "timer" => {
-                PluginEditorControlKind::Capability(crate::settings::PluginCapabilityLeaf::TimerCompletionDialog)
+                PluginEditorControlKind::Capability(Leaf::TimerCompletionDialog)
+            }
+            ".capability.show_full_path" if name == "folders" => {
+                PluginEditorControlKind::Capability(Leaf::FoldersShowFullPath)
+            }
+            ".capability.file_watch" if name == "hotfolder" => {
+                PluginEditorControlKind::Capability(Leaf::HotFolderFileWatch)
+            }
+            ".capability.automation" if name == "hotfolder" => {
+                PluginEditorControlKind::Capability(Leaf::HotFolderAutomation)
             }
             suffix if name == "MultiManager" => {
-                use crate::settings::PluginCapabilityLeaf as Leaf;
                 PluginEditorControlKind::Capability(match suffix {
                     ".capability.workspace_manager" => Leaf::MultiManagerWorkspaceManager,
                     ".capability.window_manager" => Leaf::MultiManagerWindowManager,
@@ -2634,6 +2643,30 @@ mod tests {
         plugins: Vec<crate::plugin::PluginCatalogEntry>,
     ) -> PluginCatalogSnapshot {
         PluginCatalogSnapshot { revision, plugins }
+    }
+
+    #[test]
+    fn settings_search_catalog_folder_capability_routes_require_exact_builtin_owner() {
+        use crate::settings::PluginCapabilityLeaf as Leaf;
+        let ids = ["show_full_path", "file_watch", "automation"];
+        for (name, origin, prefix) in [
+            ("folders", PluginCatalogOrigin::Builtin, "builtin"),
+            ("hotfolder", PluginCatalogOrigin::Builtin, "builtin"),
+            ("HotFolder", PluginCatalogOrigin::Builtin, "builtin"),
+            ("folders", PluginCatalogOrigin::Registered, "registered"),
+            ("hotfolder", PluginCatalogOrigin::DynamicLibrary, "dynamic"),
+        ] {
+            let catalog = SettingsCatalog::from_plugin_snapshot(&snapshot(1, vec![
+                plugin(name, origin, 9, false, true, &ids),
+            ]));
+            for (provider, leaf) in [("folders", Leaf::FoldersShowFullPath),
+                ("hotfolder", Leaf::HotFolderFileWatch), ("hotfolder", Leaf::HotFolderAutomation)] {
+                let id = format!("plugin_editor.{prefix}.{name}.9.capability.{}", leaf.id());
+                let target = SettingsCatalog::plugin_editor_control(catalog.entry(&id).unwrap());
+                let supported = name == provider && origin == PluginCatalogOrigin::Builtin;
+                assert_eq!(target.map(|target| target.kind), supported.then_some(PluginEditorControlKind::Capability(leaf)));
+            }
+        }
     }
 
     #[test]

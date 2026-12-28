@@ -105,3 +105,7 @@ Typed Settings navigation reaches the exact MultiManager checkbox in either host
 ## MultiManager capabilities
 
 Paired Windows verified exact workspace_manager, window_manager and hotkeys settings targets. All three can be off while inherited Search remains and offers the same commands. Disabled membership makes the capability controls inert and reveals the required Enabled setting. Runtime effects and accessibility focus readback remain open. [Evidence](../VALIDATION_LOG.md#g06-p014-multimanager-capabilities-stock-baseline)
+
+## Folders and Hot Folder capabilities
+
+Paired Windows verified the exact full-path, file-watch and automation targets and rehost retention. Folders updates path visibility on the unchanged query. Disabled membership makes capability controls inert. Hot Folder retains inherited Search with both visible capabilities off. Explicit paused membership runtime remains open. [Evidence](../VALIDATION_LOG.md#g06-p014-folders-and-hot-folder-capabilities-stock-baseline)

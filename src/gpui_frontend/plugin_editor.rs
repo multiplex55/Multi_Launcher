@@ -154,13 +154,19 @@ fn editor_capabilities(name: &str) -> &'static [PluginCapabilityLeaf] {
     use PluginCapabilityLeaf::*;
     match name {
         "MultiManager" => &[MultiManagerWorkspaceManager, MultiManagerWindowManager, MultiManagerHotkeys],
+        "folders" => &[Search, FoldersShowFullPath],
+        "hotfolder" => &[HotFolderFileWatch, HotFolderAutomation],
         "timer" => &[Search, TimerCompletionDialog],
         _ => &[Search],
     }
 }
 
-fn capability_editable(leaf: PluginCapabilityLeaf, member: bool) -> bool {
-    member || leaf == PluginCapabilityLeaf::Search
+fn capability_editable(member: bool, pending: bool) -> bool {
+    member && !pending
+}
+
+fn capability_caption(leaf: PluginCapabilityLeaf) -> &'static str {
+    if leaf == PluginCapabilityLeaf::FoldersShowFullPath { leaf.label() } else { leaf.id() }
 }
 
 fn inherited_siblings(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> Vec<String> {
@@ -237,6 +243,9 @@ impl PendingKind {
             Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerWorkspaceManager) => "Wait for the MultiManager workspace_manager capability save.",
             Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerWindowManager) => "Wait for the MultiManager window_manager capability save.",
             Self::CapabilitySave(PluginCapabilityLeaf::MultiManagerHotkeys) => "Wait for the MultiManager hotkeys capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::FoldersShowFullPath) => "Wait for the folders show full path always capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::HotFolderFileWatch) => "Wait for the hotfolder file_watch capability save.",
+            Self::CapabilitySave(PluginCapabilityLeaf::HotFolderAutomation) => "Wait for the hotfolder automation capability save.",
         }
     }
 }
@@ -1255,9 +1264,8 @@ impl PluginEditorView {
         cx: &mut Context<Self>,
     ) {
         if !self.open
-            || self.pending
+            || !capability_editable(rendered_member, self.pending)
             || baseline == desired
-            || !capability_editable(leaf, rendered_member)
             || self.session != rendered_session
             || self.request != rendered_request
             || self.filter.read(cx).value().to_lowercase() != rendered_filter
@@ -1567,7 +1575,7 @@ impl Render for PluginEditorView {
                     let id = SharedString::from(format!("plugin-editor-{}-{name}", leaf.id()));
                     Checkbox::new(id)
                         .checked(enabled)
-                        .disabled(self.pending || !capability_editable(leaf, member))
+                        .disabled(!capability_editable(member, self.pending))
                         .accessibility_label(format!("{name} {}", leaf.label()))
                         .self_start()
                         .when_some(self.exact_reveal.as_ref().filter(|request| {
@@ -1605,7 +1613,7 @@ impl Render for PluginEditorView {
                                         .items_center().justify_center()
                                         .child(if enabled { "✓" } else { "" }),
                                 )
-                                .child(Label::new(leaf.id()).text_size(px(14.0))),
+                                .child(Label::new(capability_caption(leaf)).text_size(px(14.0))),
                         )
                 }).map(|control| div().min_h(px(32.0)).flex().items_center().child(control))
                     .collect::<Vec<_>>();
@@ -2039,6 +2047,75 @@ mod tests {
     }
 
     #[test]
+    fn folder_capabilities_match_stock_order_identity_and_membership() {
+        use super::{PluginEditorControlKind::Capability, editor_capabilities, editor_target_installed};
+        use multi_launcher::settings_editor::catalog::SettingsCatalog;
+        use multi_launcher::plugin::Plugin;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("folders.json");
+        std::fs::write(&path, "[]").unwrap();
+        let folders = multi_launcher::plugins::folders::FoldersPlugin::new_for_path_with_wake(path.to_str().unwrap(), None);
+        let hotfolder = multi_launcher::plugins::hotfolder::HotFolderPlugin;
+        let installed: [&dyn Plugin; 2] = [&folders, &hotfolder];
+        let catalog = SettingsCatalog::for_installed_builtins(installed);
+        for (provider, labels) in installed.into_iter().zip([
+            ["search", "show full path always"], ["file_watch", "automation"],
+        ]) {
+            let leaves = editor_capabilities(provider.name());
+            assert_eq!(leaves.iter().copied().map(super::capability_caption).collect::<Vec<_>>(), labels);
+            assert_eq!(leaves.iter().map(|leaf| leaf.id()).collect::<Vec<_>>(), provider.capabilities());
+            for &leaf in leaves {
+                let target = catalog.search(leaf.id()).into_iter()
+                    .filter_map(SettingsCatalog::plugin_editor_control)
+                    .find(|target| target.name == provider.name() && target.kind == Capability(leaf)).unwrap();
+                assert!(editor_target_installed(installed.into_iter(), provider.name(), target.kind));
+                assert!(!super::membership_allows_target(&target, Some(&HashSet::new())));
+                assert!(super::membership_allows_target(&target, None));
+            }
+        }
+        assert!(!editor_target_installed(installed.into_iter(), "hotfolder", Capability(PluginCapabilityLeaf::Search)));
+        assert!(!super::capability_editable(false, false));
+        assert!(!super::capability_editable(true, true));
+        assert!(super::capability_editable(true, false));
+        assert_eq!(super::inherited_siblings(&folders, PluginCapabilityLeaf::FoldersShowFullPath), ["search"]);
+        assert!(super::inherited_siblings(&folders, PluginCapabilityLeaf::Search).is_empty());
+        assert_eq!(super::inherited_siblings(&hotfolder, PluginCapabilityLeaf::HotFolderFileWatch), ["automation", "search"]);
+        assert_eq!(super::inherited_siblings(&hotfolder, PluginCapabilityLeaf::HotFolderAutomation), ["file_watch", "search"]);
+    }
+
+    #[test]
+    fn folder_capabilities_follow_acknowledged_map_for_same_alias_and_grid() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult, decorate_folder_descriptions};
+        use multi_launcher::settings::{PluginCapabilitySaveRequest, Settings};
+        use std::collections::HashMap;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let aliases = HashMap::from([("C:/owned".to_string(), HashSet::from(["Alias".to_string()]))]);
+        let mut rows = [LauncherSearchResult {
+            action: multi_launcher::actions::Action {
+                label: "Alias".into(), desc: "C:/owned".into(), action: "C:/owned".into(), args: None,
+            },
+            origin: LauncherResultOrigin::Provider("folders".into()), display_label: None, hide_description: true,
+        }];
+        let leaf = PluginCapabilityLeaf::FoldersShowFullPath;
+        for desired in [true, false] {
+            let ack = Settings::save_plugin_capability_checked(&path, PluginCapabilitySaveRequest {
+                provider: "folders".into(), leaf, expected_baseline: !desired, desired,
+                inherited_enabled_siblings: vec!["search".into()],
+            }).unwrap();
+            let caps = ack.snapshot.capabilities.as_ref();
+            assert!(super::provider_capability_enabled(caps, "folders", "search"));
+            let show = super::provider_capability_enabled(caps, "folders", leaf.id());
+            assert_eq!(show, desired);
+            decorate_folder_descriptions(&mut rows, false, show, &aliases);
+            assert_eq!(rows[0].hide_description, !desired);
+            decorate_folder_descriptions(&mut rows, true, show, &aliases);
+            assert!(!rows[0].hide_description);
+        }
+    }
+
+    #[test]
     fn multi_manager_capabilities_use_advertised_order_and_require_membership() {
         use super::{PluginEditorControlKind::Capability, editor_capabilities, editor_target_installed};
         use multi_launcher::settings_editor::catalog::SettingsCatalog;
@@ -2057,8 +2134,8 @@ mod tests {
             assert!(!editor_target_installed(providers.plugins(), "timer", target.kind));
             assert!(super::membership_allows_target(&target, None));
             assert!(!super::membership_allows_target(&target, Some(&HashSet::new())));
-            assert!(!super::capability_editable(leaf, false));
-            assert!(super::capability_editable(leaf, true));
+            assert!(!super::capability_editable(false, false));
+            assert!(super::capability_editable(true, false));
             assert!(PendingKind::CapabilitySave(leaf).message().contains(leaf.id()));
         }
     }

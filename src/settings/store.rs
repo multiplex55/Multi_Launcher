@@ -309,6 +309,9 @@ impl std::error::Error for SettingsBooleanSaveError {}
 pub enum PluginCapabilityLeaf {
     Search,
     TimerCompletionDialog,
+    FoldersShowFullPath,
+    HotFolderFileWatch,
+    HotFolderAutomation,
     MultiManagerWorkspaceManager,
     MultiManagerWindowManager,
     MultiManagerHotkeys,
@@ -319,6 +322,9 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search => "search",
             Self::TimerCompletionDialog => "completion_dialog",
+            Self::FoldersShowFullPath => "show_full_path",
+            Self::HotFolderFileWatch => "file_watch",
+            Self::HotFolderAutomation => "automation",
             Self::MultiManagerWorkspaceManager => "workspace_manager",
             Self::MultiManagerWindowManager => "window_manager",
             Self::MultiManagerHotkeys => "hotkeys",
@@ -329,6 +335,8 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search => "Search",
             Self::TimerCompletionDialog => "Completion dialog",
+            Self::FoldersShowFullPath => "show full path always",
+            Self::HotFolderFileWatch | Self::HotFolderAutomation => self.id(),
             Self::MultiManagerWorkspaceManager | Self::MultiManagerWindowManager
             | Self::MultiManagerHotkeys => self.id(),
         }
@@ -338,6 +346,8 @@ impl PluginCapabilityLeaf {
         match self {
             Self::Search if !provider.is_empty() && provider.trim() == provider => Ok(()),
             Self::TimerCompletionDialog if provider == "timer" => Ok(()),
+            Self::FoldersShowFullPath if provider == "folders" => Ok(()),
+            Self::HotFolderFileWatch | Self::HotFolderAutomation if provider == "hotfolder" => Ok(()),
             Self::MultiManagerWorkspaceManager | Self::MultiManagerWindowManager
             | Self::MultiManagerHotkeys if provider == "MultiManager" => Ok(()),
             _ => Err(PluginCapabilityError::Store(format!(
@@ -1895,6 +1905,54 @@ mod tests {
                 .is_err()
             );
             assert_eq!(std::fs::read(&path).unwrap(), malformed.as_bytes());
+        }
+    }
+
+    #[test]
+    fn folder_capability_edits_use_exact_providers_and_preserve_explicit_siblings() {
+        use super::{PluginCapabilityError, PluginCapabilityLeaf as Leaf, PluginCapabilitySaveRequest};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let hotfolder = &["file_watch", "automation", "search"][..];
+        for (provider, leaf, inherited, enabled, expected) in [
+            ("folders", Leaf::FoldersShowFullPath, &["search"][..], false, ["search", "show_full_path"]),
+            ("hotfolder", Leaf::HotFolderFileWatch, hotfolder, true, ["automation", "search"]),
+            ("hotfolder", Leaf::HotFolderAutomation, hotfolder, true, ["file_watch", "search"]),
+        ] {
+            let update = |name: &str, expected_baseline, desired| Settings::save_plugin_capability_checked(
+                &path, PluginCapabilitySaveRequest {
+                    provider: name.into(), leaf, expected_baseline, desired,
+                    inherited_enabled_siblings: inherited.iter().map(|id| (*id).to_owned()).collect(),
+                },
+            );
+            let source = br#"{"enabled_capabilities":{"other":["keep"]},"opaque":{"value": 1}}"#;
+            std::fs::write(&path, source).unwrap();
+            for wrong in [provider.to_uppercase(), format!("{provider} "), "timer".into()] {
+                assert!(Settings::read_plugin_capability(&path, &wrong, leaf).is_err());
+                assert!(update(&wrong, enabled, !enabled).is_err());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            assert_eq!(Settings::read_plugin_capability(&path, provider, leaf).unwrap().capability_enabled, enabled);
+            let saved = update(provider, enabled, !enabled).unwrap();
+            let map = saved.snapshot.capabilities.unwrap();
+            assert_eq!(map[provider], expected);
+            assert_eq!(map["other"], ["keep"]);
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            let root: super::RawSettingsObject = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(root["opaque"].get(), r#"{"value": 1}"#);
+            assert!(matches!(update(provider, enabled, !enabled), Err(PluginCapabilityError::Conflict { .. })));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+
+            for explicit in [vec![], vec!["unknown"], vec!["unknown", "search"]] {
+                let initial = serde_json::json!({"enabled_capabilities":{(provider): explicit}});
+                std::fs::write(&path, initial.to_string()).unwrap();
+                let saved = update(provider, false, true).unwrap();
+                let mut expected = explicit.clone();
+                expected.push(leaf.id());
+                assert_eq!(saved.snapshot.capabilities.unwrap()[provider], expected);
+                let restored = update(provider, true, false).unwrap();
+                assert_eq!(restored.snapshot.capabilities.unwrap()[provider], explicit);
+            }
         }
     }
 

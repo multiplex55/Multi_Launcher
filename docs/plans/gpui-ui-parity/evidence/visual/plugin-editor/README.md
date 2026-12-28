@@ -136,3 +136,21 @@ Stock 1518 × 969 captures show exact capability navigation, the visible toggles
 - [All visible capabilities off](gpui/caps-all-off.jpg), [Search commands](gpui/caps-commands.jpg), [disabled membership](gpui/caps-disabled.jpg), [cold](gpui/caps-cold.jpg)
 - [Enabled prerequisite](gpui/caps-prerequisite.jpg), 1518 × 969
 - [Detached focus](gpui/caps-detached.jpg), 542 × 472
+
+## Folders and Hot Folder capabilities
+
+Stock 1518 × 969 captures show alias-only and full-path rows, exact Settings targets, disabled membership and cold readback. [Replay](../../../VALIDATION_LOG.md#g06-p014-folders-and-hot-folder-capabilities-stock-baseline)
+
+- [alias](egui/folder-alias.jpg)
+- [focus](egui/folder-focus.jpg)
+- [show](egui/folder-show.jpg)
+- [inert](egui/folder-inert.jpg)
+- [watch](egui/folder-watch.jpg)
+- [auto](egui/folder-auto.jpg)
+- [off](egui/folder-off.jpg)
+- [hot](egui/folder-hot.jpg)
+- [cold](egui/folder-cold.jpg)
+
+### GPUI Folders and Hot Folder capabilities
+
+[alias](gpui/folder-alias.jpg), [focus](gpui/folder-focus.jpg), [show](gpui/folder-show.jpg), [inert](gpui/folder-inert.jpg), [watch](gpui/folder-watch.jpg), [auto](gpui/folder-auto.jpg), [off](gpui/folder-off.jpg), [hot](gpui/folder-hot.jpg), [cold](gpui/folder-cold.jpg), [attached](gpui/folder-attached.jpg)
