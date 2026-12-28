@@ -771,47 +771,65 @@ fn checked_association_with(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct DocumentCatalog {
+pub(super) struct SavedFileCatalog {
     pub path: std::path::PathBuf,
     pub rows: Arc<[Action]>,
     pub revision: u64,
     pub epoch: Arc<AtomicU64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SavedFileKind { Document, Application }
+
 #[derive(Clone, Debug)]
-pub(super) struct GuardedDocument {
-    catalog: DocumentCatalog,
+pub(super) struct GuardedSavedFile {
+    catalog: SavedFileCatalog,
     row: Action,
+    kind: SavedFileKind,
     command: ExternalCommand,
     original: Arc<std::fs::File>,
 }
 
-impl GuardedDocument {
-    pub(super) fn prepare(catalog: &DocumentCatalog, step: &Action) -> anyhow::Result<Self> {
-        anyhow::ensure!(step.args.is_none(), "Document arguments are not supported");
+impl GuardedSavedFile {
+    pub(super) fn prepare(catalog: &SavedFileCatalog, step: &Action) -> anyhow::Result<Self> {
+        anyhow::ensure!(step.args.as_ref().is_none_or(|args| !args.trim().is_empty() && !args.contains('\0')),
+            "Invalid saved file arguments");
         let mut candidates = catalog.rows.iter().filter(|row| {
-            row.label == step.label && row.action == step.action && row.args.is_none()
+            row.label == step.label && row.action == step.action && row.args == step.args
         });
-        let row = candidates.next().ok_or_else(|| anyhow::anyhow!("Saved document not found"))?;
-        anyhow::ensure!(candidates.next().is_none(), "Saved document is ambiguous");
-        let command = saved_document(row).ok_or_else(|| anyhow::anyhow!("Invalid saved document"))?;
+        let row = candidates.next().ok_or_else(|| {
+            anyhow::anyhow!("No saved action matches this step’s label, path and arguments.")
+        })?;
+        anyhow::ensure!(candidates.next().is_none(), "Saved file is ambiguous");
+        let (kind, command) = if let Some(command) = saved_local_application(row) {
+            (SavedFileKind::Application, command)
+        } else if row.args.is_none() && let Some(command) = saved_document(row) {
+            (SavedFileKind::Document, command)
+        } else {
+            anyhow::bail!("Unsupported saved file");
+        };
         anyhow::ensure!(catalog.epoch.load(Ordering::Acquire) == catalog.revision
-            && saved_catalog_matches(&catalog.path, &catalog.rows, row), "Saved documents changed");
-        let original = Arc::new(Self::open_local(row, &command)?);
-        Ok(Self { catalog: catalog.clone(), row: row.clone(), command, original })
+            && saved_catalog_matches(&catalog.path, &catalog.rows, row), "Saved files changed");
+        let original = Arc::new(Self::open_local(row, kind, &command)?);
+        Ok(Self { catalog: catalog.clone(), row: row.clone(), kind, command, original })
     }
 
-    fn open_local(row: &Action, command: &ExternalCommand) -> anyhow::Result<std::fs::File> {
+    fn open_local(row: &Action, kind: SavedFileKind, command: &ExternalCommand) -> anyhow::Result<std::fs::File> {
         let path = std::path::Path::new(&command.target);
-        anyhow::ensure!(path.is_absolute() && !command.target.starts_with("//"), "Expected a local document");
+        anyhow::ensure!(path.is_absolute() && !command.target.starts_with("//"), "Expected a local file");
         #[cfg(windows)]
         multi_launcher::actions::exec::checked_local_file(path)?;
-        checked_document_association_with(row, command, |_| Ok(()))?;
+        match kind {
+            SavedFileKind::Document => checked_document_association_with(row, command, |_| Ok(()))?,
+            SavedFileKind::Application => anyhow::ensure!(saved_local_application(row).as_ref() == Some(command)
+                && multi_launcher::actions::exec::launch_uses_process(&command.target, command.args.as_deref()),
+                "Invalid saved application"),
+        }
         Ok(std::fs::File::open(path)?)
     }
 
     fn same_file(&self) -> anyhow::Result<bool> {
-        let file = Self::open_local(&self.row, &self.command)?;
+        let file = Self::open_local(&self.row, self.kind, &self.command)?;
         #[cfg(windows)]
         { Ok(multi_launcher::file_operations::same_open_file(&self.original, &file)?) }
         #[cfg(unix)]
@@ -831,17 +849,22 @@ impl GuardedDocument {
     pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool, live: impl Fn() -> bool) -> anyhow::Result<()> {
         self.run_with(|| guard.current() && live(), canonical,
             || guard.effect_current_while(|| live() && self.projection_current()),
-            |target, verify| launch_saved_document_if_current(target, None, verify))
+            |kind, command, verify| match kind {
+                SavedFileKind::Document => launch_saved_document_if_current(&command.target, None, verify),
+                SavedFileKind::Application => multi_launcher::actions::exec::launch_with_identity_if_current(
+                    &command.target, command.args.as_deref(), verify,
+                ).map(|_| ()),
+            })
     }
 
     fn run_with(
         &self, current: impl Fn() -> bool, canonical: impl Fn() -> bool, claim: impl Fn() -> bool,
-        launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+        launch: impl FnOnce(SavedFileKind, &ExternalCommand, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(current() && self.projection_current() && self.same_file()?, "Saved document changed");
+        anyhow::ensure!(current() && self.projection_current() && self.same_file()?, "Saved file changed");
         let mut attempted = false;
         let mut accepted = false;
-        let result = launch(&self.command.target, &mut || {
+        let result = launch(self.kind, &self.command, &mut || {
             if std::mem::replace(&mut attempted, true) { return false; }
             accepted = current() && self.projection_current()
                 && canonical()
@@ -851,7 +874,7 @@ impl GuardedDocument {
             accepted
         });
         result?;
-        anyhow::ensure!(accepted, "Saved document launch is no longer current");
+        anyhow::ensure!(accepted, "Saved file launch is no longer current");
         Ok(())
     }
 }
@@ -9790,20 +9813,35 @@ mod tests {
 
     #[test]
     fn guarded_document_rechecks_file_catalog_and_authority_at_single_claim() {
-        use super::{DocumentCatalog, EffectGate, GuardedDocument};
+        guarded_file_fixture("Document.txt", None, super::SavedFileKind::Document);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_application_rechecks_exact_argv_file_catalog_and_single_spawn_claim() {
+        for args in [None, Some(r#"  --title "Café test" --flag  "#)] {
+            guarded_file_fixture("Local Tool.exe", args, super::SavedFileKind::Application);
+        }
+    }
+
+    fn guarded_file_fixture(filename: &str, args: Option<&str>, expected: super::SavedFileKind) {
+        use super::{SavedFileCatalog, EffectGate, GuardedSavedFile};
         use std::cell::Cell;
-        for change in ["row", "epoch", "late_epoch", "late_projection", "missing", "replace", "lease", "macro", "claim", "platform", "success"] {
+        for change in ["row", "label", "args", "epoch", "late_epoch", "late_projection", "missing", "replace", "lease", "macro", "claim", "platform", "success"] {
             let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("Document.txt");
+            let file = dir.path().join(filename);
             std::fs::write(&file, "original").unwrap();
-            let row = Action { label: "Report".into(), desc: "Retained".into(), action: file.to_str().unwrap().into(), args: None };
-            let catalog = DocumentCatalog {
+            let row = Action { label: "Report".into(), desc: "Retained".into(), action: file.to_str().unwrap().into(), args: args.map(str::to_owned) };
+            let catalog = SavedFileCatalog {
                 path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
                 revision: 4, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(4)),
             };
             std::fs::write(&catalog.path, serde_json::to_vec(&[row.clone()]).unwrap()).unwrap();
-            let receipt = GuardedDocument::prepare(&catalog, &Action { desc: String::new(), ..row.clone() }).unwrap();
+            let receipt = GuardedSavedFile::prepare(&catalog, &Action { desc: String::new(), ..row.clone() }).unwrap();
             assert_eq!(receipt.row.desc, "Retained");
+            let mismatch = Action { args: Some("--different".into()), ..row.clone() };
+            assert!(GuardedSavedFile::prepare(&catalog, &mismatch).unwrap_err()
+                .to_string().contains("label, path and arguments"));
             let live = Cell::new(true);
             let canonical = Cell::new(true);
             let gate = EffectGate::default();
@@ -9811,10 +9849,14 @@ mod tests {
                 if change == "late_epoch" { live.set(false); }
                 if change == "late_projection" { catalog.epoch.store(5, std::sync::atomic::Ordering::Release); }
                 canonical.get()
-            }, || gate.claim(|| true), |target, verify| {
-                assert_eq!(target, row.action);
+            }, || gate.claim(|| true), |kind, command, verify| {
+                assert_eq!(kind, expected);
+                assert_eq!(command.target, row.action);
+                assert_eq!(command.args.as_deref(), args);
                 match change {
                     "row" => std::fs::write(&catalog.path, serde_json::to_vec(&[Action { desc: "Changed".into(), ..row.clone() }]).unwrap()).unwrap(),
+                    "label" => std::fs::write(&catalog.path, serde_json::to_vec(&[Action { label: "Other".into(), ..row.clone() }]).unwrap()).unwrap(),
+                    "args" => std::fs::write(&catalog.path, serde_json::to_vec(&[Action { args: Some("--other".into()), ..row.clone() }]).unwrap()).unwrap(),
                     "epoch" => catalog.epoch.store(5, std::sync::atomic::Ordering::Release),
                     "missing" => std::fs::rename(&file, dir.path().join("moved.txt")).unwrap(),
                     "replace" => {
@@ -9830,13 +9872,39 @@ mod tests {
                 live.set(true);
                 canonical.set(true);
                 assert!(!verify());
-                if change == "platform" { anyhow::bail!("fake association failure"); }
+                if change == "platform" { anyhow::bail!("fake launch failure"); }
                 Ok(())
             });
             assert_eq!(gate.is_entered(), matches!(change, "success" | "platform"));
             assert_eq!(result.is_ok(), change == "success");
-            if change == "platform" { assert_eq!(result.unwrap_err().to_string(), "fake association failure"); }
+            if change == "platform" { assert_eq!(result.unwrap_err().to_string(), "fake launch failure"); }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_application_refuses_unsupported_paths_blank_args_and_reparse_points() {
+        use super::{GuardedSavedFile, SavedFileCatalog};
+        let dir = tempfile::tempdir().unwrap();
+        let check = |path: &std::path::Path, args: Option<&str>| {
+            let row = Action { label: "Tool".into(), desc: "Saved".into(), action: path.to_str().unwrap().into(), args: args.map(str::to_owned) };
+            let catalog = SavedFileCatalog {
+                path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
+                revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            };
+            std::fs::write(&catalog.path, serde_json::to_vec(&[row.clone()]).unwrap()).unwrap();
+            assert!(GuardedSavedFile::prepare(&catalog, &row).is_err());
+        };
+        let exe = dir.path().join("fixture.exe");
+        std::fs::write(&exe, "inert fixture").unwrap();
+        for args in ["", "  ", "arg\0invalid"] { check(&exe, Some(args)); }
+        for name in ["fixture.cmd", "fixture.lnk", "fixture.exe.bat", "fixture.ps1"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "inert fixture").unwrap();
+            check(&path, None);
+        }
+        let link = dir.path().join("alias.exe");
+        if std::os::windows::fs::symlink_file(&exe, &link).is_ok() { check(&link, None); }
     }
 
     #[test]

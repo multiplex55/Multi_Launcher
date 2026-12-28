@@ -51,3 +51,12 @@ The stock capture shows the exact named Legacy Macro row before activation. The 
 - [GPUI before activation](gpui/named-document-before.jpg)
 - [GPUI completed](gpui/named-document-completed.jpg)
 - [GPUI missing-target refusal](gpui/named-document-refused.jpg)
+
+## Final saved application stock baseline
+
+The stock captures show the exact named Macro result and the sole owned child's argument and working-directory witness title. [Before activation](egui/named-application-before.jpg) · [Child witness](egui/named-application-child.jpg) · [Replay](../../../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-application-stock-baseline)
+
+- [GPUI before activation](gpui/named-application-before.jpg)
+- [GPUI child witness](gpui/named-application-child.jpg)
+- [GPUI completed](gpui/named-application-completed.jpg)
+- [GPUI mismatched arguments refused](gpui/named-application-refused.jpg)

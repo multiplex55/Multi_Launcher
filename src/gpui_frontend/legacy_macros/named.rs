@@ -76,7 +76,7 @@ fn named_entry<'a>(query: &str, row: &Action, entries: &'a [MacroEntry]) -> Opti
 enum Step {
     MissingScanComplete,
     Folder(external_launch::GuardedFolder),
-    Document(external_launch::GuardedDocument),
+    SavedFile(external_launch::GuardedSavedFile),
 }
 
 #[derive(Debug)]
@@ -84,7 +84,7 @@ struct Plan {
     steps: Vec<(Step, Option<Duration>)>,
 }
 
-// A directory may have a document extension and appear in both stores. Only
+// A directory may have a file extension and appear in both stores. Only
 // disambiguate on a verified local path, before attempting either launch.
 fn local_directory(target: &str) -> bool {
     let path = std::path::Path::new(target);
@@ -99,7 +99,7 @@ impl Plan {
         entry: &MacroEntry,
         missing_enabled: bool,
         folder_store: Option<&str>,
-        documents: Option<&external_launch::DocumentCatalog>,
+        saved_files: Option<&external_launch::SavedFileCatalog>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!entry.steps.is_empty(), "This macro has no steps.");
         let steps = entry.steps.iter().enumerate().map(|(index, step)| {
@@ -108,17 +108,18 @@ impl Plan {
                 && action.action == "missing:status:complete" && action.args.is_none()
             {
                 Step::MissingScanComplete
-            } else if let Some(documents) = documents
+            } else if let Some(saved_files) = saved_files
                 && index + 1 == entry.steps.len()
-                && step.command == action.action && step.args.is_none() && action.args.is_none()
-                && external_launch::saved_document(&action).is_some()
-                && documents.rows.iter().any(|row| row.action == action.action)
+                && step.command == action.action && step.args == action.args
+                && (external_launch::saved_document(&action).is_some()
+                    || external_launch::saved_local_application(&action).is_some())
+                && saved_files.rows.iter().any(|row| row.action == action.action)
                 && !(folder_store.is_some() && local_directory(&action.action))
             {
-                anyhow::ensure!(entry.steps.iter().all(|step| step.args.is_none() && step.command.trim() == step.command),
-                    "Document macros require literal steps without arguments.");
-                Step::Document(external_launch::GuardedDocument::prepare(documents, &action)
-                    .map_err(|error| anyhow::anyhow!("Step {} could not open the saved document. The macro did not run: {error}", index + 1))?)
+                anyhow::ensure!(entry.steps[..index].iter().all(|step| step.args.is_none() && step.command.trim() == step.command),
+                    "Saved file macros require literal prefixes without arguments.");
+                Step::SavedFile(external_launch::GuardedSavedFile::prepare(saved_files, &action)
+                    .map_err(|error| anyhow::anyhow!("Step {} could not open the saved file. The macro did not run: {error}", index + 1))?)
             } else if let Some(store) = folder_store
                 && index + 1 == entry.steps.len()
                 && step.command == action.action && step.args.is_none() && action.args.is_none()
@@ -216,7 +217,7 @@ fn prepare_canonical(
     projected: &[MacroEntry],
     missing_enabled: bool,
     folder_store: Option<&str>,
-    documents: Option<&external_launch::DocumentCatalog>,
+    saved_files: Option<&external_launch::SavedFileCatalog>,
 ) -> anyhow::Result<(LegacyMacroDocument, Plan)> {
     let opened = open_legacy_macro_document(path)?;
     anyhow::ensure!(
@@ -226,7 +227,7 @@ fn prepare_canonical(
     let Some(entry) = named_entry(query, row, opened.entries()) else {
         anyhow::bail!("This saved macro is no longer uniquely available.");
     };
-    let plan = Plan::prepare(entry, missing_enabled, folder_store, documents)?;
+    let plan = Plan::prepare(entry, missing_enabled, folder_store, saved_files)?;
     verify_legacy_macro_document(&opened)?;
     Ok((opened, plan))
 }
@@ -235,7 +236,7 @@ impl RootWindow {
     fn legacy_effect_source_current(&self, step: &Step) -> bool {
         match step {
             Step::Folder(_) => self.legacy_macro_provider_enabled("folders"),
-            Step::Document(saved) => saved.projection_current(),
+            Step::SavedFile(saved) => saved.projection_current(),
             Step::MissingScanComplete => false,
         }
     }
@@ -369,7 +370,7 @@ impl RootWindow {
 
         let focus = window.focused(cx);
         let effect_authority = self.legacy_effect_authority(epoch, focus.as_ref(), window, cx);
-        let documents = effect_authority.as_ref().map(|_| external_launch::DocumentCatalog {
+        let saved_files = effect_authority.as_ref().map(|_| external_launch::SavedFileCatalog {
             path: self.app_data_root.path().join(crate::gpui_frontend::add_action::ACTIONS_FILE),
             rows: self.search_catalog.canonical_saved.clone(),
             revision: self.search_catalog.canonical_revision,
@@ -399,7 +400,7 @@ impl RootWindow {
                         &projected_for_worker,
                         missing_enabled,
                         folder_store.as_deref(),
-                        documents.as_ref(),
+                        saved_files.as_ref(),
                     )?;
                     if let Some(effect) = plan.effect() {
                         anyhow::ensure!(preflight.is_some_and(|authority| authority.guard.current()
@@ -501,14 +502,14 @@ impl RootWindow {
                                 Step::Folder(folder) => folder.run(&authority.guard,
                                     || authority.saved_sources_are_current(&document, requires_missing, true),
                                     || authority.epoch_current()),
-                                Step::Document(saved) => saved.run(&authority.guard,
+                                Step::SavedFile(saved) => saved.run(&authority.guard,
                                     || authority.saved_sources_are_current(&document, requires_missing, false),
                                     || authority.epoch_current()),
                                 Step::MissingScanComplete => unreachable!(),
                             }
                         }).await;
                         if let Err(error) = result {
-                            let kind = if matches!(step, Step::Folder(_)) { "Folder" } else { "document" };
+                            let kind = if matches!(step, Step::Folder(_)) { "Folder" } else { "file" };
                             failure = Some(format!("Could not open the saved {kind}: {error}"));
                             break;
                         }
@@ -666,7 +667,7 @@ mod tests {
         std::fs::write(&file, "test").unwrap();
         let target = file.to_str().unwrap();
         let row = Action { label: "Report".into(), desc: "Original".into(), action: target.into(), args: None };
-        let mut catalog = super::external_launch::DocumentCatalog {
+        let mut catalog = super::external_launch::SavedFileCatalog {
             path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
             revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         };
@@ -674,11 +675,11 @@ mod tests {
         let mut only = entry("Report", &[target]);
         only.steps[0].label = row.label.clone();
         let plan = Plan::prepare(&only, false, None, Some(&catalog)).unwrap();
-        assert!(matches!(plan.steps.as_slice(), [(Step::Document(_), None)]));
+        assert!(matches!(plan.steps.as_slice(), [(Step::SavedFile(_), None)]));
         let mut delayed = entry("Report", &["missing:status:complete", target]);
         delayed.steps[1].label = row.label.clone();
         let plan = Plan::prepare(&delayed, true, None, Some(&catalog)).unwrap();
-        assert!(matches!(plan.steps.as_slice(), [(Step::MissingScanComplete, Some(delay)), (Step::Document(_), None)] if *delay == Duration::from_millis(125)));
+        assert!(matches!(plan.steps.as_slice(), [(Step::MissingScanComplete, Some(delay)), (Step::SavedFile(_), None)] if *delay == Duration::from_millis(125)));
         assert!(Plan::prepare(&delayed, false, None, Some(&catalog)).is_err());
         let macros = dir.path().join("macros.json");
         let settings = dir.path().join("settings.json");
@@ -716,6 +717,69 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn legacy_macro_named_application_requires_exact_literal_and_inert_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Saved Tool.EXE");
+        let literal = file.to_str().unwrap();
+        let mut row = Action {
+            label: "Tool".into(), desc: "Saved app".into(), action: literal.into(),
+            args: Some(r#"  --title "quoted text"  "#.into()),
+        };
+        let mut catalog = super::external_launch::SavedFileCatalog {
+            path: dir.path().join("actions.json"), rows: vec![row.clone()].into(),
+            revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        let write = |catalog: &super::external_launch::SavedFileCatalog| {
+            std::fs::write(&catalog.path, serde_json::to_vec(catalog.rows.as_ref()).unwrap()).unwrap();
+        };
+        write(&catalog);
+        std::fs::write(&file, "inert fixture").unwrap();
+        let mut program = entry("Macro", &["missing:status:complete", literal]);
+        program.steps[1].label = row.label.clone();
+        program.steps[1].args = row.args.clone();
+        let prepare = |program: &MacroEntry| Plan::prepare(program, true, None, Some(&catalog));
+        assert!(matches!(prepare(&program).unwrap().steps.as_slice(),
+            [(Step::MissingScanComplete, Some(_)), (Step::SavedFile(_), None)]));
+        for args in [None, Some("".into()), Some("  ".into()), Some("--title other".into())] {
+            let mut changed = program.clone();
+            changed.steps[1].args = args;
+            assert!(prepare(&changed).is_err());
+        }
+        for command in [format!("query:{literal}"), format!(" {literal}"), format!("{literal} ")] {
+            let mut changed = program.clone();
+            changed.steps[1].command = command;
+            assert!(prepare(&changed).is_err());
+        }
+        let mut changed = program.clone();
+        changed.steps[1].label = "Other".into();
+        assert!(prepare(&changed).is_err());
+        let mut changed = program.clone();
+        changed.steps.swap(0, 1);
+        assert!(prepare(&changed).is_err());
+        for command in ["missing:status:complete ", "query:missing:status:complete", "shell:invalid"] {
+            let mut changed = program.clone();
+            changed.steps[0].command = command.into();
+            assert!(prepare(&changed).is_err());
+        }
+        catalog.rows = vec![row.clone(), Action { desc: "Duplicate".into(), ..row.clone() }].into();
+        write(&catalog);
+        assert!(Plan::prepare(&program, true, None, Some(&catalog)).is_err());
+        row.args = None;
+        catalog.rows = vec![row].into();
+        write(&catalog);
+        program.steps.remove(0);
+        program.steps[0].args = None;
+        assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_ok());
+        std::fs::rename(&file, dir.path().join("old.exe")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let folders = dir.path().join("folders.json");
+        std::fs::write(&folders, serde_json::json!([{ "label": "Tool", "path": literal }]).to_string()).unwrap();
+        assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_err());
+        assert!(matches!(Plan::prepare(&program, false, folders.to_str(), Some(&catalog)).unwrap().effect(), Some(Step::Folder(_))));
+    }
+
     #[test]
     fn legacy_macro_named_folder_with_document_suffix_keeps_its_exact_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -724,7 +788,7 @@ mod tests {
         let literal = target.to_str().unwrap();
         let folders = dir.path().join("folders.json");
         std::fs::write(&folders, serde_json::json!([{ "label": "Reports", "path": literal }]).to_string()).unwrap();
-        let catalog = super::external_launch::DocumentCatalog {
+        let catalog = super::external_launch::SavedFileCatalog {
             path: dir.path().join("actions.json"),
             rows: vec![Action { label: "Reports".into(), action: literal.into(), desc: "Saved".into(), args: None }].into(),
             revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),

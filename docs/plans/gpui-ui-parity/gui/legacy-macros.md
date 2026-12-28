@@ -12,4 +12,8 @@ Select `constrained_legacy_macro_preserves_pinned_draft_and_keeps_long_editor_re
 
 ## Final saved document
 
-Paired Windows verified ordered steps and exact saved local document delivery as the final step. GPUI refused the unavailable target before completing any steps. The checked route requires one unique saved document without arguments. Sequential checks verify the current file identity. Saved application and broader effectful steps remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-document)
+Paired Windows verified ordered steps and exact saved local document delivery as the final step. GPUI refused the unavailable target before completing any steps. The checked route requires one unique saved document without arguments. Sequential checks verify the current file identity. The final saved application route is recorded below. Broader effectful steps remain open. [Evidence](../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-document)
+
+## Final saved application
+
+Paired Windows verified one exact local executable child with the saved quoted arguments and profile working directory. GPUI refused the changed arguments before completing any step. This route covers only the final step and does not certify executable trust or signatures. [Evidence](../VALIDATION_LOG.md#g19-p108-legacy-macro-final-saved-application-stock-baseline)
