@@ -141,9 +141,7 @@ impl ShellSettings {
                         cx.entity_id(),
                         &view.mount,
                         view.attempt,
-                    ) && root
-                        .root_window
-                        .is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                    ) && receipt.shell_receipt().window == window.window_handle().window_id()
                         && root.settings_path == path
                         && root
                             .settings_shell
@@ -196,6 +194,36 @@ impl ShellSettings {
             self.status = None;
             cx.notify();
         });
+    }
+
+    fn retry_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.draft.is_some() || !self.mount.is_current()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let state = root.read(cx);
+        if !state.settings_editor.open
+            || state.restart_admission.is_fenced()
+            || !state.settings_interaction_current(window, cx)
+            || state
+                .settings_shell
+                .as_ref()
+                .is_none_or(|current| current.entity_id() != cx.entity_id())
+        {
+            return;
+        }
+        let Some(permit) = state.restart_admission.admit() else {
+            return;
+        };
+        let path = state.settings_path.clone();
+        let workers = state.settings_save_workers.clone();
+        let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
+        self.read(path, workers, permit, revision, window, cx);
+        cx.notify();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,11 +354,8 @@ impl Render for ShellSettings {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
-                    .child(Label::new("Open commands in WezTerm")),
+                    .child(Label::new("Open shell commands in WezTerm")),
             )
-            .child(Label::new(
-                "Use WezTerm for shell commands when enabled.",
-            ))
             .child(
                 Button::new("shell-settings-save")
                     .label("Save Shell Settings")
@@ -339,6 +364,13 @@ impl Render for ShellSettings {
             );
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));
+        }
+        if !self.busy() && self.draft.is_none() && self.mount.is_current() {
+            panel = panel.child(
+                Button::new("shell-settings-retry-read")
+                    .label("Retry reading Shell Settings")
+                    .on_click(cx.listener(|view, _, window, cx| view.retry_read(window, cx))),
+            );
         }
         panel
     }
@@ -387,7 +419,12 @@ mod tests {
         };
         assert!(acknowledgement_matches(true, &ack));
         assert!(!acknowledgement_matches(false, &ack));
+        // The store can verify an already matching value without writing again.
+        ack.persisted = false;
+        assert!(acknowledgement_matches(true, &ack));
         ack.values.push((Field::CalculatorSaveOnEnter, Value::Bool(true)));
+        assert!(!acknowledgement_matches(true, &ack));
+        ack.values = vec![(Field::CalculatorSaveOnEnter, Value::Bool(true))];
         assert!(!acknowledgement_matches(true, &ack));
     }
 

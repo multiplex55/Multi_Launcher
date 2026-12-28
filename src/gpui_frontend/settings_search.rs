@@ -23,6 +23,7 @@ enum SettingRow {
     CheckboxGroup(&'static [(Target, Field, &'static str)]),
     Number(Target, usize, &'static str),
     NumberGroup(&'static [(Target, usize, &'static str, &'static str)]),
+    GridSize,
 }
 
 impl SettingRow {
@@ -34,6 +35,7 @@ impl SettingRow {
             Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) | Self::Text(row_target, ..) => row_target == target,
             Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
             Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+            Self::GridSize => matches!(target, Target::Rows | Target::Columns),
         }
     }
 
@@ -49,12 +51,17 @@ impl SettingRow {
 
     fn number_input(self, target: Target) -> Option<usize> {
         match self {
-            Self::Scale(index, _, value, ..) if target == value => Some(10 + index),
+            Self::Scale(index, _, value, ..) if target == value => Some(slider_input(index)),
             Self::Text(row_target, input, _) | Self::Number(row_target, input, _) if row_target == target => Some(input),
             Self::NumberGroup(fields) => fields
                 .iter()
                 .find(|(field_target, ..)| *field_target == target)
                 .map(|(_, input, ..)| *input),
+            Self::GridSize => match target {
+                Target::Rows => Some(8),
+                Target::Columns => Some(3),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -72,6 +79,16 @@ const LAUNCHER_BRANDING_FIELDS: &[(Target, Field, &str)] = &[
     (Target::LauncherTitle, Field::LauncherTitle, "Show Launcher Title"),
 ];
 
+// The first two sliders belong to Launcher Window. Search weights share the
+// same numeric editors and save transaction as the rest of Search & Results.
+fn slider_input(index: usize) -> usize {
+    match index {
+        0 | 1 => 10 + index,
+        2 | 3 => index - 2,
+        _ => unreachable!("unknown Settings slider"),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Search,
@@ -79,17 +96,16 @@ pub(super) enum Projection {
 }
 
 fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
-    use SettingRow::{Checkbox, CheckboxGroup, Number, NumberGroup, Text};
+    use SettingRow::{Checkbox, CheckboxGroup, GridSize, Number, NumberGroup, Text};
     let rows: &[SettingRow] = match projection {
         Projection::Search => &[
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
-        Number(Target::Fuzzy, 0, "Fuzzy weight"),
-        Number(Target::Usage, 1, "Usage weight"),
+        SettingRow::Scale(2, Target::Fuzzy, Target::FuzzyValue, "Fuzzy weight", "Fuzzy weight value"),
+        SettingRow::Scale(3, Target::Usage, Target::UsageValue, "Usage weight", "Usage weight value"),
         Checkbox(Target::Exact, Field::MatchExact, "Match exact"),
         Number(Target::Page, 2, "Page jump"),
         Checkbox(Target::Grid, Field::GridEnabled, "Display results in grid layout"),
-        Number(Target::Rows, 8, "Grid rows"),
-        Number(Target::Columns, 3, "Grid columns"),
+        GridSize,
         Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
         Text(Target::PluginOptOut, 9, "Force list for plugins (comma separated)"),
         ],
@@ -108,7 +124,7 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         ],
     };
     rows.iter().copied().filter(move |row| match row {
-        Number(Target::Rows | Target::Columns, ..) | Checkbox(Target::Respect, ..) | Text(Target::PluginOptOut, ..) => grid,
+        GridSize | Checkbox(Target::Respect, ..) | Text(Target::PluginOptOut, ..) => grid,
         NumberGroup(_) => static_geometry,
         _ => true,
     })
@@ -379,8 +395,8 @@ pub(super) struct SearchSettings {
     baseline: Option<Values>,
     draft: Option<Values>,
     inputs: [Entity<InputState>; 14],
-    scales: [Option<ScaleSlider>; 2],
-    scale_focus: [FocusHandle; 2],
+    scales: [Option<ScaleSlider>; 4],
+    scale_focus: [FocusHandle; 4],
     placement_text_baseline: [String; 4],
     _subscriptions: Vec<Subscription>,
     reading: bool,
@@ -605,7 +621,7 @@ impl SearchSettings {
             baseline: None,
             draft: None,
             inputs,
-            scales: [None, None],
+            scales: [None, None, None, None],
             scale_focus: std::array::from_fn(|_| cx.focus_handle()),
             placement_text_baseline: std::array::from_fn(|_| String::new()),
             _subscriptions: subscriptions,
@@ -666,7 +682,7 @@ impl SearchSettings {
         cx: &mut Context<Self>,
     ) {
         self.inputs = inputs;
-        self.scales = [None, None];
+        self.scales = [None, None, None, None];
         self._subscriptions = self
             .inputs
             .iter()
@@ -689,7 +705,7 @@ impl SearchSettings {
             return false;
         };
         match target {
-            Autocomplete | Exact | Fuzzy | Usage | Page | Grid => true,
+            Autocomplete | Exact | Fuzzy | FuzzyValue | Usage | UsageValue | Page | Grid => true,
             Rows | Columns | Respect | PluginOptOut => draft.grid,
             AlwaysOnTop | LauncherIcon | LauncherTitle | FollowMouse
             | QueryScale | QueryScaleValue | ListScale | ListScaleValue => true,
@@ -731,13 +747,13 @@ impl SearchSettings {
             SettingRow::Scale(index, slider, ..) => Some(if target == slider {
                 self.scale_focus[index].clone()
             } else {
-                self.inputs[10 + index].focus_handle(cx)
+                self.inputs[slider_input(index)].focus_handle(cx)
             }),
             SettingRow::JumpToggle => Some(self.jump_focus.clone()),
             SettingRow::JumpReset => Some(self.jump_reset_focus.clone()),
             SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
                 .and_then(|field| self.checkbox_focus.get(&field).cloned()),
-            SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::Text(..) => row
+            SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::GridSize | SettingRow::Text(..) => row
                 .number_input(target)
                 .map(|input| self.inputs[input].focus_handle(cx)),
         };
@@ -1494,9 +1510,13 @@ impl SearchSettings {
         if self.draft.is_none() {
             return;
         }
-        for index in 0..2 {
-            let input = &self.inputs[10 + index];
-            let value = resolve_scale(input.read(cx).value().as_ref()).ok();
+        for index in 0..4 {
+            let input_index = slider_input(index);
+            let input = &self.inputs[input_index];
+            let min = if index < 2 { 0.5 } else { 0.0 };
+            let default = if index < 2 { 1.0 } else { 0.0 };
+            let value = input.read(cx).value().as_str().trim().parse::<f32>()
+                .ok().filter(|value| (min..=5.0).contains(value));
             if let Some(slider) = &self.scales[index] {
                 if let Some(value) = value
                     && !matches!(slider.state.read(cx).value(), SliderValue::Single(old) if old == value)
@@ -1505,20 +1525,20 @@ impl SearchSettings {
                 }
                 continue;
             }
-            let state = cx.new(|_| SliderState::new().min(0.5).max(5.0).step(0.01)
-                .default_value(value.unwrap_or(1.0)));
+            let state = cx.new(|_| SliderState::new().min(min).max(5.0).step(0.01)
+                .default_value(value.unwrap_or(default)));
             let subscription = cx.subscribe_in(&state, window, move |view, state, event: &SliderEvent, window, cx| {
                 let SliderEvent::Change(SliderValue::Single(value)) = event else { return };
                 if !value.is_finite() || view.busy() || !view.mount.is_current() || view.draft.is_none()
                     || view.scales[index].as_ref().is_none_or(|slider| slider.state != *state)
                     || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
                     || !view.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
-                    || view.inputs[10 + index].read(cx).presentation().is_readonly()
+                    || view.inputs[input_index].read(cx).presentation().is_readonly()
                 {
                     return;
                 }
-                let text = ((*value * 100.0).round() / 100.0).clamp(0.5, 5.0).to_string();
-                view.inputs[10 + index].update(cx, |input, cx| input.set_value(text, window, cx));
+                let text = ((*value * 100.0).round() / 100.0).clamp(min, 5.0).to_string();
+                view.inputs[input_index].update(cx, |input, cx| input.set_value(text, window, cx));
                 view.status = None;
                 cx.notify();
             });
@@ -1564,10 +1584,11 @@ impl SearchSettings {
                                     .child(SliderThumb::new(state).disabled(busy).absolute().left(progress).top(px(-7.0)).ml(px(-8.0))
                                         .w(px(16.0)).h(px(22.0)).rounded(px(4.0)).border_1().border_color(outline).bg(fill))));
                         // Scope the slider's fixed track/thumb IDs and the editor to this row.
-                        panel.child(div().id(("settings-launcher-scale-row", index))
+                        let row_id = if index < 2 { "settings-launcher-scale-row" } else { "settings-search-weight-row" };
+                        panel.child(div().id((row_id, index))
                             .flex().flex_wrap().items_center().gap_2().flex_shrink_0()
                             .child(Label::new(label)).child(slider)
-                            .child(div().id("scale-numeric-editor").w(px(72.0)).child(Input::new(&self.inputs[10 + index])
+                            .child(div().id("scale-numeric-editor").w(px(72.0)).child(Input::new(&self.inputs[slider_input(index)])
                                 .with_size(Size::Small).readonly(busy).aria_label(numeric_label))))
                     }
                     SettingRow::JumpToggle => {
@@ -1651,6 +1672,17 @@ impl SearchSettings {
                             .child(div().w(px(76.0)).min_w_0().child(
                                 Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label),
                             )),
+                    ),
+                    SettingRow::GridSize => panel.child(
+                        div().id("settings-grid-size").flex().flex_wrap().items_center().gap_2()
+                            .child(Label::new("Grid size"))
+                            .children([(8, "Rows", "Grid rows"), (3, "Columns", "Grid columns")]
+                                .into_iter().map(|(index, short, label)| {
+                                    div().id(("settings-grid-dimension", index)).flex().items_center().gap_1()
+                                        .child(Label::new(short))
+                                        .child(div().w(px(76.0)).child(Input::new(&self.inputs[index])
+                                            .with_size(Size::Small).readonly(busy).aria_label(label)))
+                                })),
                     ),
                     SettingRow::NumberGroup(fields) => {
                         let snapshot_root = cx.weak_entity();
@@ -1893,9 +1925,7 @@ impl RenderOnce for SettingsProjection {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |owner, cx| {
             owner.sync_pending_controls(window, cx);
-            if matches!(self.projection, Projection::Launcher) {
-                owner.sync_scale_sliders(window, cx);
-            }
+            owner.sync_scale_sliders(window, cx);
             owner.render_projection(self.projection, cx).into_any_element()
         })
     }
@@ -1955,7 +1985,7 @@ mod tests {
         use super::{Projection, SettingRow, Target, rendered_settings_rows};
         use Target::*;
 
-        let basic = [Autocomplete, Fuzzy, Usage, Exact, Page, Grid];
+        let basic = [Autocomplete, Fuzzy, FuzzyValue, Usage, UsageValue, Exact, Page, Grid];
         let window = [AlwaysOnTop, LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
         let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
         for grid in [false, true] {
@@ -1979,12 +2009,33 @@ mod tests {
                             SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) | SettingRow::Text(target, ..) => vec![target],
                             SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
+                            SettingRow::GridSize => vec![Rows, Columns],
                         })
                         .collect();
                     assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn search_weight_and_grid_controls_share_rows_but_keep_distinct_inputs() {
+        use super::{Projection, Target, rendered_settings_rows};
+        use Target::*;
+
+        let rows: Vec<_> = rendered_settings_rows(Projection::Search, true, false).collect();
+        for (slider, numeric, input) in [(Fuzzy, FuzzyValue, 0), (Usage, UsageValue, 1)] {
+            let (index, row) = rows.iter().copied().enumerate()
+                .find(|(_, row)| row.contains(slider)).unwrap();
+            assert!(row.contains(numeric));
+            assert_eq!(row.number_input(slider), None);
+            assert_eq!(row.number_input(numeric), Some(input));
+            assert_eq!(index, if slider == Fuzzy { 1 } else { 2 });
+        }
+        let row = rows.iter().find(|row| row.contains(Rows)).unwrap();
+        assert!(row.contains(Columns));
+        assert_eq!(row.number_input(Rows), Some(8));
+        assert_eq!(row.number_input(Columns), Some(3));
     }
 
     #[test]

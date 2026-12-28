@@ -508,7 +508,9 @@ fn sheet_key_owned(key: &str, modified: bool, nested_popup: bool, navigation_foc
 
 impl RootWindow {
     fn sheet_receipt_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
-        if self.dashboard_body_owned(cx) { return false; }
+        if self.dashboard_body_owned(cx) || self.pending_search_save.blocks_result(&sheet.result) {
+            return false;
+        }
         #[cfg(windows)]
         if !self.native_window.is_some_and(|native| {
             self.root_visibility
@@ -638,6 +640,9 @@ impl RootWindow {
         else {
             return;
         };
+        if self.pending_search_save.blocks_result(&action) {
+            return;
+        }
         if let LauncherResultOrigin::Missing { index, epoch } = &action.origin {
             if index.is_none() { return; }
             if !self.missing_row_current(&query, &action.action, *index, *epoch) {

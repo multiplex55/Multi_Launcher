@@ -3251,6 +3251,7 @@ struct RootWindow {
     plugin_editor_popup: Option<utility_mount::UtilityPopup>,
     plugin_editor_retiring: Vec<RetiringHashWindow>,
     plugin_membership_pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+    pending_search_save: plugin_editor::PendingSearchSave,
     plugin_membership_startup_safe: bool,
     plugin_membership_uncertain: bool,
     shell_editor: shell_commands::Host,
@@ -14151,7 +14152,9 @@ impl RootWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> bool {
-        if self.dashboard_body_owned(cx) { return false; }
+        if self.dashboard_body_owned(cx) || self.pending_search_save.blocks_result(&receipt.result) {
+            return false;
+        }
         #[cfg(windows)]
         if !self.native_window.is_some_and(|native| {
             self.root_visibility.is_current_visible_revision(receipt.visibility_revision, native)
@@ -15194,6 +15197,7 @@ impl RootWindow {
                 .resolve_result(generation, index, &query)
                 .as_ref()
                 != Some(&result)
+            || self.pending_search_save.blocks_result(&result)
             || !note_reload_result_is_current(
                 &self.search_catalog.providers,
                 &self.search_catalog.commands,
@@ -15346,6 +15350,7 @@ impl RootWindow {
             && self.search_command_epoch == receipt.command_epoch
             && result.action == receipt.action
             && result.origin == receipt.origin
+            && !self.pending_search_save.blocks_result(&result)
             && note_reload_result_is_current(
                 &self.search_catalog.providers,
                 &self.search_catalog.commands,
@@ -15518,7 +15523,11 @@ impl RootWindow {
         else {
             return;
         };
-        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
+        if self.pending_search_save.blocks_result(&result)
+            || matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name))
+        {
+            return;
+        }
         if network_search::passive(&result) { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
             return;
@@ -24754,6 +24763,7 @@ pub(crate) fn run_foundation_window(
                 plugin_editor_popup: None,
                 plugin_editor_retiring: Vec::new(),
                 plugin_membership_pending: None,
+                pending_search_save: Default::default(),
                 plugin_membership_startup_safe: initial_plugin_dirs.as_ref().is_none_or(Vec::is_empty),
                 plugin_membership_uncertain: false,
                 shell_editor: shell_commands::Host::default(),

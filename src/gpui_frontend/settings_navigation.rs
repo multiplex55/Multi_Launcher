@@ -25,7 +25,9 @@ pub(super) enum Target {
     Autocomplete,
     Exact,
     Fuzzy,
+    FuzzyValue,
     Usage,
+    UsageValue,
     Page,
     Grid,
     Rows,
@@ -146,8 +148,10 @@ impl Target {
             "plugin.omni_search.included_categories" => Self::OmniCategories,
             ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
             ids::SEARCH_MATCH_EXACT => Self::Exact,
-            ids::SEARCH_FUZZY_WEIGHT | ids::SEARCH_FUZZY_WEIGHT_VALUE => Self::Fuzzy,
-            ids::SEARCH_USAGE_WEIGHT | ids::SEARCH_USAGE_WEIGHT_VALUE => Self::Usage,
+            ids::SEARCH_FUZZY_WEIGHT => Self::Fuzzy,
+            ids::SEARCH_FUZZY_WEIGHT_VALUE => Self::FuzzyValue,
+            ids::SEARCH_USAGE_WEIGHT => Self::Usage,
+            ids::SEARCH_USAGE_WEIGHT_VALUE => Self::UsageValue,
             "search.page_jump" => Self::Page,
             ids::SEARCH_GRID_LAYOUT => Self::Grid,
             "search.grid_rows" => Self::Rows,
@@ -248,7 +252,9 @@ impl Target {
             Self::Autocomplete
                 | Self::Exact
                 | Self::Fuzzy
+                | Self::FuzzyValue
                 | Self::Usage
+                | Self::UsageValue
                 | Self::Page
                 | Self::Grid
                 | Self::Rows
@@ -1852,6 +1858,23 @@ mod tests {
         for id in ["mouse_gestures", "mouse_gestures.practice_mode", "mouse_gestures.trail_width.value",
             "mouse_gestures.ignore_window_titles.secret", "plugin.mouse_gestures.enabled"] {
             assert_eq!(Target::from_id(id), None);
+        }
+    }
+
+    #[test]
+    fn search_weight_catalog_routes_slider_and_numeric_editor_separately() {
+        let catalog = SettingsCatalog::default();
+        for (query, slider_id, slider, value_id, value) in [
+            ("fuzzy weight", ids::SEARCH_FUZZY_WEIGHT, Target::Fuzzy, ids::SEARCH_FUZZY_WEIGHT_VALUE, Target::FuzzyValue),
+            ("usage weight", ids::SEARCH_USAGE_WEIGHT, Target::Usage, ids::SEARCH_USAGE_WEIGHT_VALUE, Target::UsageValue),
+        ] {
+            let entries = catalog.search(query);
+            for (id, target) in [(slider_id, slider), (value_id, value)] {
+                assert!(entries.iter().any(|entry| entry.id.as_str() == id));
+                assert_eq!(Target::from_id(id), Some(target));
+                assert_eq!(target.main_section(), Some(MainSection::SearchResults));
+            }
+            assert_ne!(slider, value);
         }
     }
 

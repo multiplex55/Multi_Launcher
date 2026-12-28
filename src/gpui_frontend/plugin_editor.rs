@@ -161,6 +161,52 @@ fn editor_capabilities(name: &str) -> &'static [PluginCapabilityLeaf] {
     }
 }
 
+// A row can outlive the start of a settings write. Keep the committed
+// capability map intact until acknowledgement, including on write failure.
+#[derive(Default)]
+pub(super) struct PendingSearchSave(Option<String>);
+
+impl PendingSearchSave {
+    fn begin(&mut self, name: &str, leaf: PluginCapabilityLeaf) {
+        if leaf == PluginCapabilityLeaf::Search {
+            self.0 = Some(name.to_owned());
+        }
+    }
+
+    fn finish(&mut self, name: &str, leaf: PluginCapabilityLeaf) {
+        if leaf == PluginCapabilityLeaf::Search && self.0.as_deref() == Some(name) {
+            self.0 = None;
+        }
+    }
+
+    pub(super) fn blocks_result(&self, result: &LauncherSearchResult) -> bool {
+        self.blocks(&result.origin)
+            || (self.0.as_deref() == Some("notes")
+                && result.origin == LauncherResultOrigin::CachedCommand
+                && (is_note_reload_candidate(result) || result.action.action == "note:unused_assets"))
+    }
+
+    fn blocks(&self, origin: &LauncherResultOrigin) -> bool {
+        use LauncherResultOrigin::*;
+        let Some(pending) = self.0.as_deref() else { return false };
+        // Some providers replace the generic origin with a typed receipt.
+        let provider = match origin {
+            Provider(name) => name.as_str(),
+            Missing { .. } => "missing",
+            History(_) => "history",
+            Omni(_) | OmniNote { .. } => "omni_search",
+            CalendarJump { .. } => "calendar",
+            LinkNote(_) => "link",
+            Note { .. } | NoteRemove { .. } | NoteNew { .. } => "notes",
+            TodoEdit(_) | TodoLink(_) => "todo",
+            TimerMutation(_) => "timer",
+            StopwatchSearch(_) => "stopwatch",
+            Saved | Indexed { .. } | CachedCommand => return false,
+        };
+        pending == provider
+    }
+}
+
 fn capability_editable(member: bool, pending: bool) -> bool {
     member && !pending
 }
@@ -1324,6 +1370,9 @@ impl PluginEditorView {
                 .restart_admission
                 .admit()
                 .ok_or_else(|| "Application is closing.".to_owned())?;
+            if root.pending_search_save.0.is_some() {
+                return Err("Wait for the plugin Search capability save.".to_owned());
+            }
             let request = PluginCapabilitySaveRequest {
                 provider: name.clone(),
                 leaf,
@@ -1335,6 +1384,7 @@ impl PluginEditorView {
             let receiver = root
                 .settings_save_workers
                 .begin_plugin_capability_save(root.settings_path.clone(), request)?;
+            root.pending_search_save.begin(&name, leaf);
             root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
             if name == "processes" {
                 root.search_catalog.providers.processes.retire();
@@ -1435,6 +1485,7 @@ impl PluginEditorView {
                 None
             };
             let _ = root.update(cx, |root, cx| {
+                root.pending_search_save.finish(&name, leaf);
                 // A completed or canceled capability write ends the old settings
                 // epoch even when the canonical map did not change.
                 root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
@@ -2051,6 +2102,51 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_search_save_blocks_only_its_provider_until_settlement() {
+        use super::LauncherResultOrigin::*;
+        let mut pending = super::PendingSearchSave::default();
+        let row = Provider("notes".into());
+        let typed = NoteNew { version: 7 };
+        assert!(!pending.blocks(&row));
+        pending.begin("timer", PluginCapabilityLeaf::TimerCompletionDialog);
+        assert!(!pending.blocks(&Provider("timer".into())));
+        pending.begin("notes", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks(&row));
+        assert!(pending.blocks(&typed));
+        assert!(!pending.blocks(&Saved));
+        assert!(!pending.blocks(&Provider("timer".into())));
+        pending.finish("timer", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks(&row));
+        pending.finish("notes", PluginCapabilityLeaf::Search);
+        assert!(!pending.blocks(&row));
+        assert!(!pending.blocks(&typed));
+        let mut cached = super::LauncherSearchResult {
+            action: super::search_providers::note_reload_action().expect("stock note reload"),
+            origin: CachedCommand,
+            display_label: None,
+            hide_description: false,
+        };
+        pending.begin("notes", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks_result(&cached));
+        cached.action.action = "note:unused_assets".into();
+        assert!(pending.blocks_result(&cached));
+        cached.action.action = "hotfolder:open".into();
+        assert!(!pending.blocks_result(&cached));
+        cached.action.action = "note:unused_assets".into();
+        pending.finish("notes", PluginCapabilityLeaf::Search);
+        assert!(!pending.blocks_result(&cached));
+        let missing = Missing { index: Some(0), epoch: 1 };
+        let windows = Provider("windows".into());
+        pending.begin("missing", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks(&missing));
+        assert!(!pending.blocks(&windows));
+        pending.finish("missing", PluginCapabilityLeaf::Search);
+        pending.begin("windows", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks(&windows));
+        assert!(!pending.blocks(&missing));
+    }
+
     use multi_launcher::settings::StatelessPlugin;
     use super::{CloseDecision, EditorHost, ForegroundIdentity, InitialEntry, NativeWindow, PendingKind, PluginCapabilityLeaf, RootVisibility, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};

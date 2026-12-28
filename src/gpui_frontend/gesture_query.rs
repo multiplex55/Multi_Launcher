@@ -2600,6 +2600,7 @@ impl RootWindow {
             || !self.launcher_result_activation_is_live(origin, window, cx)
             || self.query.read(cx).value().as_ref() != query.as_str()
             || !first_result_still_current(&self.launcher_results, generation, &query, &row)
+            || self.pending_search_save.blocks_result(&row)
             || !request.owner.is_current(&request.release)
             || turn.pending() || turn.help_pending()
         {

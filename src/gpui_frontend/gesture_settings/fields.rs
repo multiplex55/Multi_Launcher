@@ -110,8 +110,8 @@ const PARSERS: [Parser; 6] = [
             .parse(value)
             .map(|value| NumericField::RecognitionInterval.edit(value))
     },
-    |value| parse_range(value, -200.0..=200.0).map(Edit::HintX),
-    |value| parse_range(value, -200.0..=200.0).map(Edit::HintY),
+    |value| NumericField::HintX.parse(value).map(|value| NumericField::HintX.edit(value)),
+    |value| NumericField::HintY.parse(value).map(|value| NumericField::HintY.edit(value)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,16 +119,26 @@ enum NumericField {
     Width,
     TrailInterval,
     RecognitionInterval,
+    HintX,
+    HintY,
 }
 
 impl NumericField {
-    const ALL: [Self; 3] = [Self::Width, Self::TrailInterval, Self::RecognitionInterval];
+    const ALL: [Self; 5] = [
+        Self::Width,
+        Self::TrailInterval,
+        Self::RecognitionInterval,
+        Self::HintX,
+        Self::HintY,
+    ];
 
     fn index(self) -> usize {
         match self {
             Self::Width => 0,
             Self::TrailInterval => 1,
             Self::RecognitionInterval => 2,
+            Self::HintX => 3,
+            Self::HintY => 4,
         }
     }
 
@@ -137,7 +147,12 @@ impl NumericField {
             Self::Width => 1.0..=20.0,
             Self::TrailInterval => 4.0..=250.0,
             Self::RecognitionInterval => 4.0..=500.0,
+            Self::HintX | Self::HintY => -200.0..=200.0,
         }
+    }
+
+    fn fractional(self) -> bool {
+        matches!(self, Self::Width | Self::HintX | Self::HintY)
     }
 
     fn speed(self) -> f64 {
@@ -147,12 +162,12 @@ impl NumericField {
     fn ticks(self) -> f64 {
         // The shared slider's rounded output is integral. Keep hundredths
         // for fractional trail widths, including the slow Shift drag.
-        if self == Self::Width { 100.0 } else { 1.0 }
+        if self.fractional() { 100.0 } else { 1.0 }
     }
 
     fn scale_value(self, value: f64, slow: bool, scale: f32) -> f64 {
         let value = value / self.ticks();
-        if self != Self::Width {
+        if !self.fractional() {
             return value;
         }
         let aim_radius = 1.0 / f64::from(scale.max(f32::MIN_POSITIVE));
@@ -165,7 +180,7 @@ impl NumericField {
     fn normalize(self, value: f64) -> f64 {
         let limits = self.limits();
         let value = value.clamp(*limits.start(), *limits.end());
-        if self == Self::Width {
+        if self.fractional() {
             value
         } else {
             value.trunc()
@@ -182,6 +197,8 @@ impl NumericField {
             Self::Width => f64::from(settings.trail_width),
             Self::TrailInterval => settings.trail_interval_ms as f64,
             Self::RecognitionInterval => settings.recognition_interval_ms as f64,
+            Self::HintX => f64::from(settings.hint_offset.0),
+            Self::HintY => f64::from(settings.hint_offset.1),
         }
     }
 
@@ -191,16 +208,18 @@ impl NumericField {
             Self::Width => Edit::TrailWidth(value as f32),
             Self::TrailInterval => Edit::TrailInterval(value as u64),
             Self::RecognitionInterval => Edit::RecognitionInterval(value as u64),
+            Self::HintX => Edit::HintX(value as f32),
+            Self::HintY => Edit::HintY(value as f32),
         }
     }
 
     fn text(self, value: f64) -> String {
         let value = self.normalize(value);
-        if self != Self::Width {
+        if !self.fractional() {
             return (value as u64).to_string();
         }
         let mut text = (value as f32).to_string();
-        if !text.contains('.') {
+        if self == Self::Width && !text.contains('.') {
             text.push_str(".0");
         }
         text
@@ -256,7 +275,7 @@ pub(super) struct Fields {
     hint_x: Entity<InputState>,
     hint_y: Entity<InputState>,
     ignore: Entity<InputState>,
-    numerics: [Rc<NumericInteraction>; 3],
+    numerics: [Rc<NumericInteraction>; 5],
 }
 
 impl Fields {
@@ -631,17 +650,21 @@ impl Fields {
             ))
             .child(
                 measured(GestureTarget::HintOffsetX, row("Hint offset (x, y)"))
-                    .child(input(
+                    .child(numeric_input(
+                        NumericField::HintX,
                         &self.hint_x,
+                        &self.numerics[NumericField::HintX.index()],
                         "Horizontal hint offset, −200 to 200",
-                        68.0,
                         text_disabled,
+                        &on_edit,
                     ))
-                    .child(input(
+                    .child(numeric_input(
+                        NumericField::HintY,
                         &self.hint_y,
+                        &self.numerics[NumericField::HintY.index()],
                         "Vertical hint offset, −200 to 200",
-                        68.0,
                         text_disabled,
+                        &on_edit,
                     )),
             )
             .child(measured(GestureTarget::WheelCycleGate, row("Wheel cycling")).child(choice(
@@ -688,7 +711,7 @@ impl Fields {
             .child(
                 div()
                     .text_sm()
-                    .child("Fallback runs when a gesture does not match."),
+                    .child("Fallback runs when a gesture does not match; default is pass-through right-click."),
             )
             .child(rule(border))
             .child(self.render_ignored(settings, disabled, text_disabled, on_edit, measure.clone()))
@@ -701,6 +724,9 @@ impl Fields {
                         .on_click(open_picker),
                 ),
             )
+            .child(div().text_sm().child(
+                "Tip: You can also open this window by running `mg settings` in the launcher.",
+            ))
             .into_any_element()
     }
 
@@ -843,14 +869,6 @@ fn parse_color(value: &str) -> Option<[u8; 4]> {
     u32::from_str_radix(digits, 16).ok().map(u32::to_be_bytes)
 }
 
-fn parse_range<T: PartialOrd + std::str::FromStr>(
-    value: &str,
-    range: std::ops::RangeInclusive<T>,
-) -> Option<T> {
-    let parsed = value.trim().parse().ok()?;
-    range.contains(&parsed).then_some(parsed)
-}
-
 fn row(label: &'static str) -> Div {
     div()
         .flex()
@@ -963,7 +981,11 @@ fn numeric_input(
         .id(label)
         .accessibility_id(label)
         .relative()
-        .w(px(40.0))
+        .w(px(if matches!(field, NumericField::HintX | NumericField::HintY) {
+            68.0
+        } else {
+            40.0
+        }))
         .capture_key_down(move |event, window, cx| {
             if text_disabled
                 || event.keystroke.modifiers != Modifiers::default()
@@ -1125,7 +1147,7 @@ mod tests {
     use super::super::trail_channels::{channel_edit, channel_text};
     use crate::gpui_frontend::settings_color_picker::popup::copy::{copy_values, tests::ColorClipboard};
     use eframe::egui::style::NumericColorSpace::{GammaByte, Linear};
-    use super::{Edit, MouseGestureSettings, NumericField, parse_color, parse_range};
+    use super::{Edit, MouseGestureSettings, NumericField, parse_color};
     use eframe::egui::ecolor::{Hsva, HsvaGamma};
     use multi_launcher::clipboard_modify::clipboard::ClipboardError;
     use std::collections::VecDeque;
@@ -1298,9 +1320,40 @@ mod tests {
     fn gesture_settings_field_parsing_keeps_alpha_and_rejects_invalid_drafts() {
         assert_eq!(parse_color("#FF00807F"), Some([255, 0, 128, 127]));
         assert_eq!(parse_color("#FF0080"), None);
-        assert_eq!(parse_range("250", 4_u64..=250), Some(250));
-        assert_eq!(parse_range("251", 4_u64..=250), None);
-        assert_eq!(parse_range("NaN", -200.0_f32..=200.0), None);
+        assert_eq!(NumericField::HintX.parse("NaN"), None);
+        assert_eq!(NumericField::HintY.parse("inf"), None);
+    }
+
+    #[test]
+    fn gesture_settings_hint_offsets_keep_signed_values_and_independent_drag_ranges() {
+        let mut settings = MouseGestureSettings::default();
+        let original_width = settings.trail_width;
+        for (field, raw, expected) in [
+            (NumericField::HintX, "-12.5", -12.5),
+            (NumericField::HintY, "250", 200.0),
+            (NumericField::HintX, "-250", -200.0),
+        ] {
+            let value = field.parse(raw).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(field.text(value).parse::<f64>().unwrap(), expected);
+            field.edit(value).apply(&mut settings);
+        }
+        assert_eq!(settings.hint_offset, (-200.0, 200.0));
+        assert_eq!(settings.trail_width, original_width);
+
+        let field = NumericField::HintY;
+        let ticks = field.ticks();
+        let mut drag = NumberDrag::new(
+            point(px(0.0), px(0.0)),
+            -10.0 * ticks,
+            field.speed() * ticks,
+            Precision::Whole,
+            -200.0 * ticks..=200.0 * ticks,
+        );
+        let moved = drag.update(point(px(9.0), px(0.0)), false, true, 1.0).unwrap();
+        let value = field.scale_value(moved, true, 1.0);
+        assert!((-10.0..=-8.0).contains(&value));
+        assert!(matches!(field.edit(value), Edit::HintY(v) if v == value as f32));
     }
 
     #[test]
