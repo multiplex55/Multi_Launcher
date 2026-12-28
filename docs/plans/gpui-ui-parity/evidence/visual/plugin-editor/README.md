@@ -154,3 +154,17 @@ Stock 1518 × 969 captures show alias-only and full-path rows, exact Settings ta
 ### GPUI Folders and Hot Folder capabilities
 
 [alias](gpui/folder-alias.jpg), [focus](gpui/folder-focus.jpg), [show](gpui/folder-show.jpg), [inert](gpui/folder-inert.jpg), [watch](gpui/folder-watch.jpg), [auto](gpui/folder-auto.jpg), [off](gpui/folder-off.jpg), [hot](gpui/folder-hot.jpg), [cold](gpui/folder-cold.jpg), [attached](gpui/folder-attached.jpg)
+
+## Hot Folder paused membership
+
+Paired Windows captures show explicit Pause, disabled membership, query refresh and the retained Resume control on reopen. [Replay](../../../VALIDATION_LOG.md#g06-p014-hot-folder-paused-membership-replay)
+
+| Step | Stock egui | GPUI |
+| --- | --- | --- |
+| open | [egui](egui/paused-open.jpg) | [GPUI](gpui/paused-open.jpg) |
+| pause | [egui](egui/paused-pause.jpg) | [GPUI](gpui/paused-pause.jpg) |
+| off | [egui](egui/paused-off.jpg) | [GPUI](gpui/paused-off.jpg) |
+| closed | [egui](egui/paused-closed.jpg) | [GPUI](gpui/paused-closed.jpg) |
+| refresh | [egui](egui/paused-refresh.jpg) | [GPUI](gpui/paused-refresh.jpg) |
+| on | [egui](egui/paused-on.jpg) | [GPUI](gpui/paused-on.jpg) |
+| reopen | [egui](egui/paused-reopen.jpg) | [GPUI](gpui/paused-reopen.jpg) |

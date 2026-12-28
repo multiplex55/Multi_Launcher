@@ -2,7 +2,7 @@
 
 ## Current continuation
 
-Branch `feat/gpui-ui-parity` after `4b3b00d2f`. G06/P0.14 paired Windows verified Folders path visibility, Hot Folder capabilities and disabled Search controls. Focused verification passed 86/87 before a JSON assertion correction, then 4/4 on the narrow rerun. Next Hot Folder explicit pause through disable and enable with empty rules, then JSON, XML, Regex and Table CSV membership. [Evidence](VALIDATION_LOG.md#g06-p014-folders-and-hot-folder-capabilities-stock-baseline)
+Branch `feat/gpui-ui-parity` after `96f8322df`. G06/P0.14 paired Windows verified explicit Hot Folder Pause survives disable and reenable with zero rules. GPUI refreshed the unchanged query immediately. Resume, rule activity and empty-view differences remain open. Next JSON, XML, Regex and Table CSV membership, in flight as a separate checkpoint. [Evidence](VALIDATION_LOG.md#g06-p014-hot-folder-paused-membership-replay)
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](EXECUTION.md).
 
