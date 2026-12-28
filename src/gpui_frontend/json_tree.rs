@@ -1,11 +1,20 @@
 //! Virtualized JSON tree presentation, backed by checked shared-session receipts.
 use super::json_utility::JsonWorkspace;
+use super::json_jump::{Control, RowTarget, Scope};
 use super::*;
 use multi_launcher::json_transform::JsonSearchFields;
 use multi_launcher::json_utility_session::{TreeCopyKind, TreeStamp};
 use multi_launcher::json_utility_session::TreeMatch;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::Sizable as _;
+
+const TREE_ROW_HEIGHT: f32 = 32.0;
+
+fn tree_viewport_height(count: usize) -> f32 {
+    // Keep space for the selected node's details. The virtual list scrolls
+    // independently and can grow into spare space in a taller workspace.
+    count.clamp(4, 6) as f32 * TREE_ROW_HEIGHT
+}
 
 pub(super) fn apply_row(
     view: &mut JsonWorkspace,
@@ -30,7 +39,8 @@ pub(super) fn apply_row(
 }
 
 pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<JsonWorkspace>) -> AnyElement {
-    let stamp = view.session.tree_stamp();
+    let scope = Scope::new(view);
+    let stamp = scope.stamp;
     let count = view.session.tree_row_count();
     let owner = cx.entity().downgrade();
     let mount = view.mount_receipt();
@@ -43,11 +53,17 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
         let Some(stamp) = stamp else {
             return Vec::new();
         };
+        // Seven tree actions precede the painted disclosure and selection targets.
+        let mut order = 7;
         range
             .filter_map(|index| {
                 let row = entity.read(app).session.tree_row(index)?;
                 let id = row.id;
-                let row_focus = row_draft.as_ref().map(|_| entity.read(app).mount.jump.row_focus(stamp, id, app));
+                let mut next_target = |toggle| {
+                    let target = RowTarget { stamp, id, toggle, order };
+                    order += 1;
+                    target
+                };
                 let select_owner = owner.clone();
                 let toggle_owner = owner.clone();
                 let select_mount = row_mount.clone();
@@ -58,15 +74,14 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                         stamp.source_generation(),
                         id.index()
                     )))
-                    .h(px(32.0))
+                    .h(px(TREE_ROW_HEIGHT))
                     .w_full()
                     .flex()
                     .items_center()
                     .gap_1()
                     .pl(px((row.depth.min(32) * 12) as f32));
                 if row.expandable {
-                    line = line.child(
-                        Button::new(SharedString::from(format!(
+                    let button = Button::new(SharedString::from(format!(
                             "json-tree-toggle-{}-{}", stamp.source_generation(),
                             id.index()
                         )))
@@ -76,8 +91,10 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                             if !toggle_mount.is_current() { return; }
                             let _ = toggle_owner
                                 .update(app, |view, cx| apply_row(view, stamp, id, true, cx));
-                        }),
-                    );
+                        });
+                    line = line.child(entity.read(app).mount.jump.wrap_row(
+                        button, next_target(true), row_draft.clone(), app,
+                    ));
                 }
                 let hit = match row.matched { Some(TreeMatch::Key) => " · key match", Some(TreeMatch::Value) => " · value match", Some(TreeMatch::Both) => " · key and value match", None => "" };
                 let active = if row.active_match { " · active match" } else { "" };
@@ -88,20 +105,29 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                         if !select_mount.is_current() { return; }
                         let _ = select_owner.update(app, |view, cx| apply_row(view, stamp, id, false, cx));
                     });
-                let button = if let Some(focus) = row_focus {
-                    entity.read(app).mount.jump.wrap(button.track_focus(&focus), super::json_jump::Role::Row(id, stamp), row_draft.clone(), app)
-                } else { button.into_any_element() };
+                let button = entity.read(app).mount.jump.wrap_row(
+                    button, next_target(false), row_draft.clone(), app,
+                );
                 Some(line.child(button).into_any_element())
             })
             .collect()
     })
     .track_scroll(&view.tree_scroll)
     .size_full();
+    let wrap = |button, control, app: &App| {
+        view.mount.jump.wrap_control(button, control, scope, jump_draft.clone(), app)
+    };
     let clear_mount = mount.clone();
-    let mut fields = div().flex().flex_wrap().gap_2().child(
-        Button::new("json-clear-tree-search")
+    let search = view.mount.jump.wrap(
+        Input::new(&view.tree_search).small().disabled(view.rehosting).aria_label("Tree search query"),
+        super::json_jump::Role::Search, jump_draft.clone(), cx,
+    );
+    let mut fields = div().flex().items_center().flex_wrap().gap_1().w_full()
+        .child(div().flex_basis(px(160.)).flex_grow(1.).min_w(px(0.)).child(search))
+        .child(
+        wrap(Button::new("json-clear-tree-search")
+            .small()
             .label("Clear search")
-            .tab_stop(true)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if !clear_mount.is_current() { return; }
                 if !view.open || view.rehosting || !view.tree_mode || view.admission.is_fenced() {
@@ -113,23 +139,23 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 let fields = view.session.tree_search_fields();
                 view.session.tree_set_search(String::new(), fields);
                 view.service(cx);
-            })),
+            })), Control::ClearSearch, cx),
     );
-    for (label, field) in [
-        ("Keys", JsonSearchFields::Keys),
-        ("Values", JsonSearchFields::Values),
-        ("Both", JsonSearchFields::Both),
+    for (label, field, control) in [
+        ("Keys", JsonSearchFields::Keys, Control::Keys),
+        ("Values", JsonSearchFields::Values, Control::Values),
+        ("Both", JsonSearchFields::Both, Control::Both),
     ] {
         let field_mount = mount.clone();
         let selected = view.session.tree_search_fields() == field;
         fields = fields.child(
-            Button::new(SharedString::from(format!("json-search-{label}")))
+            wrap(Button::new(SharedString::from(format!("json-search-{label}")))
+                .small()
                 .label(if selected {
                     format!("✓ {label}")
                 } else {
                     label.to_owned()
                 })
-                .tab_stop(true)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if !field_mount.is_current() { return; }
                     if !view.open || view.rehosting || !view.tree_mode || view.admission.is_fenced() {
@@ -139,7 +165,7 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                     let query = view.session.tree_search_query().to_owned();
                     view.session.tree_set_search(query, field);
                     view.service(cx);
-                })),
+                })), control, cx),
         );
     }
     let (count_matches, active, pending) = view.session.tree_search_status();
@@ -150,15 +176,12 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
     } else {
         format!("{count_matches} matches")
     };
-    let enabled = stamp.is_some() && active.is_some() && !pending;
-    let mut controls = div().flex().flex_wrap().gap_2();
     for (label, previous) in [("Previous", true), ("Next", false)] {
         let navigation_mount = mount.clone();
-        controls = controls.child(
-            Button::new(SharedString::from(format!("json-match-{label}")))
+        fields = fields.child(
+            wrap(Button::new(SharedString::from(format!("json-match-{label}")))
+                .small()
                 .label(label)
-                .tab_stop(enabled)
-                .disabled(!enabled)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if !navigation_mount.is_current() { return; }
                     if !view.open || view.rehosting || !view.tree_mode || view.admission.is_fenced() {
@@ -172,16 +195,25 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                             .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
                     }
                     cx.notify();
-                })),
+                })), if previous { Control::Previous } else { Control::Next }, cx),
         );
     }
+    fields = fields.child(
+        div()
+            .id("json-tree-search-status")
+            .role(Role::Status)
+            .aria_label(status.clone())
+            .text_sm()
+            .child(status),
+    );
+    let mut controls = div().flex().items_center().flex_wrap().gap_1().w_full();
     if let Some(stamp) = stamp {
         for (label, expanded) in [("Expand Branch", true), ("Collapse Branch", false)] {
             let branch_mount = mount.clone();
             controls = controls.child(
-                Button::new(SharedString::from(format!("json-branch-{label}")))
+                wrap(Button::new(SharedString::from(format!("json-branch-{label}")))
+                    .small()
                     .label(label)
-                    .tab_stop(true)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if !branch_mount.is_current() { return; }
                         if view.open && !view.rehosting && view.tree_mode && !view.admission.is_fenced()
@@ -190,22 +222,20 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                             view.session.tree_expand_selected(stamp, expanded);
                             cx.notify();
                         }
-                    })),
+                    })), if expanded { Control::Expand } else { Control::Collapse }, cx),
             );
         }
-        for (label, kind) in [
-            ("Copy Value", TreeCopyKind::Value),
-            ("Copy Subtree", TreeCopyKind::Subtree),
-            ("Copy JSON Pointer", TreeCopyKind::Pointer),
+        for (label, kind, control) in [
+            ("Copy Value", TreeCopyKind::Value, Control::CopyValue),
+            ("Copy Subtree", TreeCopyKind::Subtree, Control::CopySubtree),
+            ("Copy JSON Pointer", TreeCopyKind::Pointer, Control::CopyPointer),
         ] {
             let copy_mount = mount.clone();
-            let available = !view.lane.active;
             controls = controls.child(
-                Button::new(SharedString::from(format!("json-tree-{label}")))
+                wrap(Button::new(SharedString::from(format!("json-tree-{label}")))
+                    .small()
                     .label(label)
-                    .tab_stop(available)
-                    .disabled(!available)
-                    .on_click(cx.listener(move |view, _, _, cx| { if copy_mount.is_current() { view.copy_tree(stamp, kind, cx); } })),
+                    .on_click(cx.listener(move |view, _, _, cx| { if copy_mount.is_current() { view.copy_tree(stamp, kind, cx); } })), control, cx),
             );
         }
     }
@@ -213,23 +243,19 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .flex_grow(1.)
+        .flex_shrink_0()
+        .gap_1()
         .w_full()
-        .child(view.mount.jump.wrap(Input::new(&view.tree_search).disabled(view.rehosting).aria_label("Tree search query"), super::json_jump::Role::Search, jump_draft.clone(), cx))
         .child(fields)
         .child(controls)
         .child(
             div()
-                .id("json-tree-search-status")
-                .role(Role::Status)
-                .aria_label(status.clone())
-                .child(status),
-        )
-        .child(
-            div()
                 .id("json-tree-viewport")
                 .w_full()
-                .h(px(220.0))
+                .h(px(tree_viewport_height(count)))
+                .flex_grow(1.)
+                .flex_shrink_0()
                 .overflow_hidden()
                 .child(rows),
         )
@@ -238,6 +264,8 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 .id("json-tree-details")
                 .w_full()
                 .max_h(px(100.0))
+                .text_sm()
+                .line_height(px(18.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -249,4 +277,16 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 }))
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TREE_ROW_HEIGHT, tree_viewport_height};
+
+    #[test]
+    fn json_tree_viewport_reserves_whole_rows_and_bounds_long_documents() {
+        assert_eq!(tree_viewport_height(0), 4. * TREE_ROW_HEIGHT);
+        assert_eq!(tree_viewport_height(5), 5. * TREE_ROW_HEIGHT);
+        assert_eq!(tree_viewport_height(usize::MAX), 6. * TREE_ROW_HEIGHT);
+    }
 }

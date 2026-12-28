@@ -26,3 +26,7 @@ The JSON editor session and clipboard lane live in one retained owner. Window-bo
 ## GPUI scoped Jump
 
 Source, Format and Tree Search hints focus their controls. A fresh activation invokes Format. A visible Tree row hint selects and focuses its exact current node without expanding or copying. Targets belong to the active mount and current viewport in Dock or Pop Out. Matched Windows replay and additional control targets remain pending. [Checkpoint](../CHECKPOINTS.md#g14-d-first-scoped-json-jump-targets)
+
+## Passive pin toolbar and Tree Jump
+
+Paired Windows verified focus-only toolbar hints, separate activation, retained hosts and Tree search, branch, match and pointer behavior. Clear is undoable in GPUI, with more granular steps than stock. Compact Tree details are reachable by scrolling. UI Automation focus, trailing hints and native clipboard delivery remain open. [Evidence](../VALIDATION_LOG.md#g14-p110-json-utility-passive-pin-jump-stock-baseline)

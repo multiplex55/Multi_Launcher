@@ -384,7 +384,7 @@ pub(super) struct JsonWorkspace {
     pub(super) mount: JsonMount,
     pub(super) tree_mode: bool,
     pub(super) session: JsonEditorState,
-    intent: JsonUtilityIntent,
+    pub(super) intent: JsonUtilityIntent,
     pub(super) epoch: Arc<AtomicU64>,
     pub(super) tree_epoch: Arc<AtomicU64>,
     wake: Arc<HashWakeSignal>,
@@ -450,6 +450,23 @@ impl JsonMount {
             _subscriptions: vec![subscription, focus_subscription, search_subscription] }
     }
 }
+#[derive(Clone, Copy)]
+enum SourceUpdate {
+    Projection,
+    UserEdit,
+}
+
+impl SourceUpdate {
+    fn apply(self, input: &Entity<TextareaState>, text: &str, window: &mut Window, cx: &mut App) {
+        if input.read(cx).value().as_str() == text { return; }
+        input.update(cx, |input, cx| match self {
+            Self::Projection => input.set_value(text.to_owned(), window, cx),
+            // Kit transfers the edit history with the source across Pop Out and Dock.
+            Self::UserEdit => input.replace_all(text.to_owned(), window, cx),
+        });
+    }
+}
+
 impl JsonWorkspace {
     pub(super) fn pin_activation_guard(&self) -> (Arc<AtomicU64>, u64) {
         (self.activation_revision.clone(), self.activation_revision.load(Ordering::Acquire))
@@ -744,12 +761,8 @@ impl JsonWorkspace {
             self.checking = None;
         }
     }
-    fn sync_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.session.source().to_owned();
-        if self.input.read(cx).value().as_str() != text {
-            self.input
-                .update(cx, |input, cx| input.set_value(text, window, cx));
-        }
+    fn sync_input(&self, update: SourceUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        update.apply(&self.input, self.session.source(), window, cx);
     }
     fn start_wake(&self, cx: &mut Context<Self>) {
         let wake = self.wake.clone();
@@ -766,7 +779,7 @@ impl JsonWorkspace {
                             return false;
                         }
                         view.service(cx);
-                        if view.mount.receipt.is_current() { view.sync_input(window, cx); }
+                        if view.mount.receipt.is_current() { view.sync_input(SourceUpdate::Projection, window, cx); }
                         true
                     })
                 else {
@@ -843,7 +856,7 @@ impl JsonWorkspace {
                     );
                 }
                 view.service(cx);
-                view.sync_input(window, cx);
+                view.sync_input(SourceUpdate::Projection, window, cx);
                 view.drain_initial(cx);
             });
         })
@@ -950,7 +963,7 @@ impl JsonWorkspace {
         self.initial_projection = None;
         self.checking = None;
         self.session.transform(transform);
-        self.sync_input(window, cx);
+        self.sync_input(SourceUpdate::UserEdit, window, cx);
         self.service(cx);
     }
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -963,7 +976,7 @@ impl JsonWorkspace {
         self.initial_projection = None;
         self.checking = None;
         self.session.clear();
-        self.sync_input(window, cx);
+        self.sync_input(SourceUpdate::UserEdit, window, cx);
         self.service(cx);
         if self.tree_mode { self.tree_search.focus_handle(cx).focus(window, cx); }
         else { self.input.focus_handle(cx).focus(window, cx); }
@@ -1081,8 +1094,10 @@ impl JsonWorkspace {
         let copy_mount = mount.clone();
         let paste_mount = mount.clone();
         let clear_mount = mount.clone();
+        use super::json_jump::Control;
+        let scope = super::json_jump::Scope::new(self);
         let first = self.intent == JsonUtilityIntent::Minify;
-        let checking = self.checking.is_some();
+
         let actions = if first {
             [("Minify", Transform::Minify), ("Format", Transform::Format)]
         } else {
@@ -1092,61 +1107,63 @@ impl JsonWorkspace {
             .into_iter()
             .map(|(name, action)| {
                 let mount = mount.clone();
+                let control = match action {
+                    Transform::Format => Control::Format,
+                    Transform::Minify => Control::Minify,
+                };
                 let button = Button::new(SharedString::from(format!("json-{name}")))
                     .label(name).small()
-                    .tab_stop(!checking && !self.rehosting)
-                    .disabled(checking || self.rehosting)
                     .on_click(
                         cx.listener(move |view, _, window, cx| { if mount.is_current() { view.transform(action, window, cx); } }),
                     );
-                if name == "Format" { self.mount.jump.wrap(button.track_focus(&self.mount.jump.format), super::json_jump::Role::Format, if checking { None } else { jump_draft.clone() }, cx) } else { button.into_any_element() }
+                self.jump.wrap_control(button, control, scope, jump_draft.clone(), cx)
             })
             .collect::<Vec<_>>();
 
-        let busy = self.rehosting;
-        let can_rehost = self.can_rehost();
         let actions = div().flex().flex_wrap().gap_1()
             .children(buttons)
-            .child(Button::new("json-copy").label("Copy Result").small()
-                .tab_stop(!busy && !self.lane.active && !checking)
-                .disabled(busy || self.lane.active || checking)
+            .child(self.jump.wrap_control(Button::new("json-copy").label("Copy Result").small()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if copy_mount.is_current() { view.copy(cx); }
-                })))
-            .child(Button::new("json-paste").label("Paste from Clipboard").small()
-                .tab_stop(!busy && !self.lane.active).disabled(busy || self.lane.active)
+                })), Control::Copy, scope, jump_draft.clone(), cx))
+            .child(self.jump.wrap_control(Button::new("json-paste").label("Paste from Clipboard").small()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if paste_mount.is_current() { view.read_clipboard(false, cx); }
-                })))
-            .child(Button::new("json-clear").label("Clear").small().tab_stop(!busy).disabled(busy)
+                })), Control::Paste, scope, jump_draft.clone(), cx))
+            .child(self.jump.wrap_control(Button::new("json-clear").label("Clear").small()
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if clear_mount.is_current() { view.clear(window, cx); }
-                })));
+                })), Control::Clear, scope, jump_draft.clone(), cx));
         div().flex().flex_col().gap_1()
-            .child(div().flex().child(Button::new("json-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
-                .small().tab_stop(can_rehost).disabled(!can_rehost)
+            .child(div().flex().child(self.jump.wrap_control(Button::new("json-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
+                .small()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if rehost_mount.is_current() { view.request_rehost(!view.popout, cx); }
-                }))))
+                })), Control::Host, scope, jump_draft.clone(), cx)))
             .child(actions)
-            .child(self.render_view_modes(cx))
+            .child(self.render_view_modes(scope, jump_draft, cx))
             .into_any_element()
     }
 
     #[inline(never)]
-    fn render_view_modes(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_view_modes(&self, scope: super::json_jump::Scope, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         div().flex().gap_1()
             .children([(false, "Text", "json-view-text"), (true, "Tree", "json-view-tree")].into_iter().map(|(tree, label, id)| {
                 let mount = self.mount_receipt();
-                Button::new(id).label(label).small().tab_stop(!self.rehosting).disabled(self.rehosting)
+                use super::json_jump::Control;
+                let button = Button::new(id).label(label).small()
                     .selected(self.tree_mode == tree)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if mount.is_current() && !view.rehosting && view.tree_mode != tree {
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if mount.is_current() && view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                            && !view.rehosting && !view.admission.is_fenced() && view.tree_mode != tree {
                             view.tree_epoch.fetch_add(1, Ordering::AcqRel);
                             view.tree_mode = tree;
+                            // The old editor leaves the focus tree when its tab is hidden.
+                            view.focus_editor(window, cx);
                             cx.notify();
                         }
-                    }))
+                    }));
+                self.jump.wrap_control(button, if tree { Control::Tree } else { Control::Text }, scope, draft.clone(), cx)
             }))
             .into_any_element()
     }
@@ -1361,6 +1378,64 @@ mod tests {
         plugin::Plugin,
         plugins::json_utility::JsonUtilityPlugin,
     };
+    #[::core::prelude::v1::test]
+    fn json_source_undo_preserves_transforms_and_clear_until_a_new_projection() {
+        use super::SourceUpdate::{Projection, UserEdit};
+        use gpui_kit::*;
+        use gpui_kit::base::input::{Textarea, TextareaState};
+        use multi_launcher::json_utility_session::{JsonEditorState, Transform};
+
+        struct Editor(Entity<TextareaState>);
+        impl Render for Editor {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Textarea::new(&self.0)
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::base::init);
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let saved = slot.clone();
+        let (_, cx) = app.add_window_view(move |window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            *saved.borrow_mut() = Some(input.clone());
+            let editor = cx.new(|_| Editor(input));
+            gpui_kit::base::Root::new(editor, window, cx)
+        });
+        let input = slot.borrow().as_ref().unwrap().clone();
+        let original = r#"{ "name" : "Café" }"#;
+        let mut session = JsonEditorState::default();
+        session.set_source(original.into());
+        let mut undo = vec![original.to_owned()];
+        cx.update(|window, cx| {
+            window.activate_window();
+            Projection.apply(&input, session.source(), window, cx);
+            for transform in [Transform::Minify, Transform::Format] {
+                session.transform(transform);
+                UserEdit.apply(&input, session.source(), window, cx);
+                undo.push(session.source().to_owned());
+            }
+            session.clear();
+            UserEdit.apply(&input, session.source(), window, cx);
+            // A later worker wake with identical text must leave history intact.
+            Projection.apply(&input, session.source(), window, cx);
+            assert_eq!(input.read(cx).value().as_str(), "");
+            input.read(cx).focus_handle(cx).clone().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        for expected in undo.into_iter().rev() {
+            cx.simulate_keystrokes("ctrl-z");
+            cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), expected));
+        }
+        cx.simulate_keystrokes("ctrl-y");
+        cx.update(|window, cx| {
+            assert_ne!(input.read(cx).value().as_str(), original);
+            Projection.apply(&input, "[]", window, cx);
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), "[]"));
+    }
+
     #[test]
     fn json_explicit_popout_requires_current_activation_visibility_and_foreground() {
         use super::{PopoutIntent, PopoutRequest};
