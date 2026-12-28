@@ -194,3 +194,9 @@ Stock captures show exact Settings targets, disabled and restored Search routes,
 [egui off](egui/local-convert-off.jpg) · [egui on](egui/local-convert-on.jpg) · [GPUI off](gpui/local-convert-off.jpg) · [GPUI on](gpui/local-convert-on.jpg)
 
 Both show the same target between Color Picker and Crop. GPUI adds a reload button and save feedback. Neighboring membership boxes are absent in GPUI. [Replay](../../../VALIDATION_LOG.md#g06-local-utility-membership)
+
+## Local utility membership replay
+
+ASCII Art, Emoji, Lorem and QR captures show disabled, restarted and restored controls in both frontends. Files follow `local-<id>-<off,cold,on>.jpg` in each directory. [Replay](../../../VALIDATION_LOG.md#local-utility-membership-paired-replay).
+
+[egui](egui/) · [GPUI](gpui/)

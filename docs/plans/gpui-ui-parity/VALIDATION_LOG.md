@@ -8652,3 +8652,9 @@ Windows used `process:D:\Dev\rust\multi_launcher\target\fast-dev\multi_launcher.
 ### Corrected egui membership acknowledgement
 
 After 2f2319994, egui PID 59492 used the same 931F7398 build and the restored disposable stock directory. File → Apps → Edit Plugins showed ASCII Art enabled. Pointer disable and restore on ASCII Art and then filtered convert_panel preserved all six sibling entries each time. Readback matched all four changes. No toast.log appeared after any save or after Alt+F4 and verified window retirement. This covers normal acknowledgement only.
+
+### Local utility membership paired replay
+
+After 61be84a0a, both frontends used the same 931F7398 build and the restored disposable directories recorded above. File → Apps → Edit Plugins showed ASCII Art unfiltered, then Emoji, Lorem and QR using exact filters. Pointer disable ran in that order in egui PID 63580 and GPUI PID 43140. After closing and restarting (egui 54752, GPUI 61576), each unchecked control was restored in the same order. Disk matched each change and preserved Convert Panel, Diagram Studio and Settings. No toast.log appeared. All owned windows closed.
+
+The 24 local utility captures decoded at 1518 × 969. Stock retains a checked but dimmed Search control while disabled. GPUI retains stronger contrast and adds Reload membership and save feedback. Search navigation, failed-save rollback, restored cold start and full visual acceptance remain unverified in this replay. [Captures](evidence/visual/plugin-editor/README.md#local-utility-membership-replay).
