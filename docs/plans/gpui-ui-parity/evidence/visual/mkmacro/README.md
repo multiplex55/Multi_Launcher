@@ -685,3 +685,13 @@ Attached stock captures show the nested Delay context menu, Action Editor annota
 ### GPUI structured step context
 
 [initial](gpui/structured-initial.jpg), [menu](gpui/structured-menu.jpg), [editor](gpui/structured-editor.jpg), [applied](gpui/structured-applied.jpg), [fold](gpui/structured-fold.jpg), [unfold](gpui/structured-unfold.jpg), [break](gpui/structured-break.jpg), [disabled](gpui/structured-disabled.jpg), [saved](gpui/structured-saved.jpg)
+
+## Structured row mutations stock baseline
+
+Stock attached captures show exact ordinary-row inserts, moves, internal step clipboard and mutations through fold and Save. [Replay](../../../VALIDATION_LOG.md#g19-p108-mkmacro-structured-row-mutations-stock-baseline)
+
+[menu](egui/mutate-menu.jpg), [above](egui/mutate-above.jpg), [below](egui/mutate-below.jpg), [up](egui/mutate-up.jpg), [down](egui/mutate-down.jpg), [copy](egui/mutate-copy.jpg), [paste](egui/mutate-paste.jpg), [cut](egui/mutate-cut.jpg), [reinsert](egui/mutate-reinsert.jpg), [duplicate](egui/mutate-duplicate.jpg), [delete](egui/mutate-delete.jpg), [fold](egui/mutate-fold.jpg), [unfold](egui/mutate-unfold.jpg), [saved](egui/mutate-saved.jpg)
+
+### GPUI structured row mutations
+
+[menu](gpui/mutate-menu.jpg), [above](gpui/mutate-above.jpg), [below](gpui/mutate-below.jpg), [up](gpui/mutate-up.jpg), [down](gpui/mutate-down.jpg), [copy](gpui/mutate-copy.jpg), [paste](gpui/mutate-paste.jpg), [cut](gpui/mutate-cut.jpg), [reinsert](gpui/mutate-reinsert.jpg), [duplicate](gpui/mutate-duplicate.jpg), [delete](gpui/mutate-delete.jpg), [fold](gpui/mutate-fold.jpg), [unfold](gpui/mutate-unfold.jpg), [saved](gpui/mutate-saved.jpg)

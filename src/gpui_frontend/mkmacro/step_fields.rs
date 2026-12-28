@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::menu::ContextMenuExt;
 pub(super) use multi_launcher::gui::mkmacro_dialog::Selection;
 use multi_launcher::mkmacro::editor_mutation::{
-    MutationError, delete_selection, duplicate_selection, move_selection,
+    MutationError, delete_selection, duplicate_selection, move_selection, normalize_selection,
 };
 use multi_launcher::mkmacro::runtime::RuntimeState;
 use multi_launcher::mkmacro::editor_mutation::{delete_block, unwrap_block};
@@ -309,6 +309,12 @@ pub(super) struct RowReveal {
     search: Option<Arc<()>>,
 }
 
+fn expand_inserted_primary(folds: &mut step_folding::Folds, steps: &[MkStep], key: RowId) -> Option<RowId> {
+    let index = steps.iter().position(|step| step.id == key.1)?;
+    folds.expand_ancestors(key.0, steps, index);
+    Some(key)
+}
+
 fn reveal_vertical(
     row: gpui::Bounds<Pixels>,
     viewport: gpui::Bounds<Pixels>,
@@ -340,10 +346,6 @@ fn ordinary_row_index(steps: &[MkStep], folds: &step_folding::Folds, key: RowId)
         return None;
     }
     folds.project(key.0, steps, false).iter().any(|row| row.source_index == index).then_some(index)
-}
-
-fn ordinary_command_allowed(flat: bool, command: RowCommand) -> bool {
-    flat || matches!(command, RowCommand::Edit | RowCommand::ToggleEnabled | RowCommand::ToggleBreakpoint)
 }
 
 #[derive(Clone)]
@@ -386,17 +388,17 @@ fn command_availability(
     selected: &BTreeSet<u64>,
 ) -> bool {
     match command {
-        RowCommand::MoveUp => steps
-            .windows(2)
-            .any(|pair| !selected.contains(&pair[0].id) && selected.contains(&pair[1].id)),
-        RowCommand::MoveDown => steps
-            .windows(2)
-            .any(|pair| selected.contains(&pair[0].id) && !selected.contains(&pair[1].id)),
+        RowCommand::MoveUp | RowCommand::MoveDown => {
+            let mut candidate = steps.to_vec();
+            move_selection(&mut candidate, selected, command == RowCommand::MoveDown)
+                .is_ok_and(|_| candidate != steps)
+        }
         RowCommand::Edit => action_draft::Kind::of(&steps[index].action).is_some(),
         RowCommand::ToggleEnabled => steps[index].action.can_be_disabled(),
         RowCommand::InsertAbove | RowCommand::InsertBelow | RowCommand::ToggleBreakpoint => true,
         RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
-        RowCommand::Clipboard(_) => true,
+        RowCommand::Clipboard(step_clipboard::Command::Paste) => true,
+        RowCommand::Clipboard(_) => !selected.is_empty() && normalize_selection(steps, selected).is_ok(),
     }
 }
 
@@ -495,7 +497,8 @@ fn mutate_rows(
             );
         }
         RowCommand::MoveUp | RowCommand::MoveDown => {
-            move_selection(steps, &selection.ids, command == RowCommand::MoveDown)?;
+            selection.ids = move_selection(steps, &selection.ids, command == RowCommand::MoveDown)?;
+            selection.reconcile(&steps.iter().map(|step| step.id).collect::<Vec<_>>());
         }
         RowCommand::Delete => selection.replace(delete_selection(steps, &selection.ids)?),
         RowCommand::Edit
@@ -615,6 +618,7 @@ impl Manager {
         if !self.row_host_current(receipt, window, cx)
             || self.field_host != window.window_handle().window_id()
             || !window.is_window_active() || window.has_active_prompt()
+            || cx.has_active_drag()
             || self.preserves_numeric_text(cx)
         {
             return None;
@@ -743,7 +747,6 @@ Normal Run and macro hotkeys ignore breakpoints."
         let Some(item) = self.selected() else {
             return false;
         };
-        if !ordinary_command_allowed(flat_step_rows(&item.steps), command) { return false; }
         if command == RowCommand::ToggleBreakpoint {
             let changed = self.toggle_row_breakpoint(receipt, window, cx);
             if changed { self.step_table_focus.focus(window, cx); }
@@ -753,7 +756,9 @@ Normal Run and macro hotkeys ignore breakpoints."
             return matches!(command, RowCommand::MoveUp | RowCommand::MoveDown);
         }
         if let RowCommand::Clipboard(command) = command {
-            return self.run_step_clipboard(command, receipt.key.0, window, cx);
+            let handled = self.run_step_clipboard(command, receipt.key.0, window, cx);
+            if handled { self.step_table_focus.focus(window, cx); }
+            return handled;
         }
         if command == RowCommand::Edit {
             let Some(kind) = action_draft::Kind::of(&item.steps[index].action) else {
@@ -772,11 +777,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                 self.step_selection_epoch = Arc::new(());
                 self.step_table_epoch = Arc::new(());
                 self.step_reveal = if command == RowCommand::Duplicate {
-                    self.step_selection.primary.map(|step| RowReveal {
-                        row: self.step_row_receipt((receipt.key.0, step)),
-                        selection_epoch: self.step_selection_epoch.clone(),
-                        search: None,
-                    })
+                    self.inserted_step_reveal(receipt.key.0)
                 } else {
                     None
                 };
@@ -977,7 +978,20 @@ Normal Run and macro hotkeys ignore breakpoints."
         }
     }
 
-pub(super) fn finish_step_clipboard_edit(
+    fn inserted_step_reveal(&mut self, macro_id: u64) -> Option<RowReveal> {
+        // Only projected rows publish reveal geometry. Resolve the freshly
+        // allocated primary in the committed order before issuing its receipt.
+        let key = (macro_id, self.step_selection.primary?);
+        let item = self.draft.macros.iter().find(|item| item.id == macro_id)?;
+        expand_inserted_primary(&mut self.step_folds, &item.steps, key)?;
+        Some(RowReveal {
+            row: self.step_row_receipt(key),
+            selection_epoch: self.step_selection_epoch.clone(),
+            search: None,
+        })
+    }
+
+    pub(super) fn finish_step_clipboard_edit(
         &mut self,
         macro_id: u64,
         selected: Vec<u64>,
@@ -989,11 +1003,7 @@ pub(super) fn finish_step_clipboard_edit(
         self.step_selection_epoch = Arc::new(());
         self.step_table_epoch = Arc::new(());
         self.step_reveal = if reveal {
-            self.step_selection.primary.map(|step| RowReveal {
-                row: self.step_row_receipt((macro_id, step)),
-                selection_epoch: self.step_selection_epoch.clone(),
-                search: None,
-            })
+            self.inserted_step_reveal(macro_id)
         } else {
             None
         };
@@ -1055,13 +1065,14 @@ pub(super) fn finish_step_clipboard_edit(
                         command_availability(RowCommand::ToggleEnabled, steps, index, selected),
                         command_availability(RowCommand::MoveUp, steps, index, selected),
                         command_availability(RowCommand::MoveDown, steps, index, selected),
+                        command_availability(RowCommand::Clipboard(step_clipboard::Command::Copy), steps, index, selected),
                         view.step_clipboard.epoch.clone(),
                         debug_from,
                     ))
                 })
                 .ok()
                 .flatten();
-            let Some((flat, epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, clipboard_epoch, debug_from)) = admitted else {
+            let Some((flat, epoch, edit, breakpoint, toggle_label, toggle, move_up, move_down, copy_cut, clipboard_epoch, debug_from)) = admitted else {
                 return menu;
             };
             for (label, command, enabled, separator_before) in [
@@ -1079,12 +1090,11 @@ pub(super) fn finish_step_clipboard_edit(
                 ("Move Up", RowCommand::MoveUp, move_up, false),
                 ("Move Down", RowCommand::MoveDown, move_down, false),
                 ("Delete", RowCommand::Delete, true, false),
-                ("Copy", RowCommand::Clipboard(step_clipboard::Command::Copy), true, true),
-                ("Cut", RowCommand::Clipboard(step_clipboard::Command::Cut), true, false),
+                ("Copy", RowCommand::Clipboard(step_clipboard::Command::Copy), copy_cut, true),
+                ("Cut", RowCommand::Clipboard(step_clipboard::Command::Cut), copy_cut, false),
                 ("Paste", RowCommand::Clipboard(step_clipboard::Command::Paste), true, false),
                 ("Edit annotations", RowCommand::Edit, edit, false),
             ] {
-                if !ordinary_command_allowed(flat, command) { continue; }
                 if separator_before {
                     menu = menu.separator();
                 }
@@ -2275,20 +2285,86 @@ mod tests {
     }
 
     #[test]
-    fn mkmacro_ordinary_structured_menu_limits_commands_and_rejects_stale_edits() {
-        use super::{Arc, RowCommand::*, RowMenuEpoch, ordinary_command_allowed, step_clipboard};
+    fn mkmacro_ordinary_structured_menu_admits_edits_and_rejects_stale_sources() {
+        use super::{Arc, RowCommand::*, RowMenuEpoch, command_availability, step_clipboard};
         let epoch = RowMenuEpoch { revision: Arc::new(()), selection: Arc::new(()) };
         assert!(epoch.current(&epoch.revision, &epoch.selection));
         assert!(!epoch.current(&Arc::new(()), &epoch.selection));
         assert!(!epoch.current(&epoch.revision, &Arc::new(())));
-        for command in [Edit, ToggleEnabled, ToggleBreakpoint] {
-            assert!(ordinary_command_allowed(false, command));
-        }
-        for command in [InsertAbove, InsertBelow, Duplicate, Delete, MoveUp, MoveDown,
+        let steps = [MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(1) },
+            row(2), row(3), row(4), MkStep { action: MkAction::RepeatEnd, ..row(5) }];
+        for command in [Edit, ToggleEnabled, ToggleBreakpoint, InsertAbove, InsertBelow,
+            Duplicate, Delete, MoveUp, MoveDown,
             Clipboard(step_clipboard::Command::Copy), Clipboard(step_clipboard::Command::Cut),
             Clipboard(step_clipboard::Command::Paste)] {
-            assert!(!ordinary_command_allowed(false, command));
-            assert!(ordinary_command_allowed(true, command));
+            assert!(command_availability(command, &steps, 2, &[3].into()), "{command:?}");
+        }
+        for command in [step_clipboard::Command::Copy, step_clipboard::Command::Cut] {
+            assert!(!command_availability(Clipboard(command), &steps, 2, &[3, 99].into()));
+        }
+    }
+
+    #[test]
+    fn mkmacro_ordinary_structured_duplicate_reveals_mixed_selection_inside_folded_repeat() {
+        use super::{RowCommand, Selection, expand_inserted_primary, mutate_rows, ordinary_row_index, step_folding::Folds};
+        let mut steps = vec![row(90), MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(1) },
+            row(7), MkStep { action: MkAction::RepeatEnd, ..row(4) }, row(2)];
+        let mut folds = Folds::default();
+        let disclosure = folds.project(11, &steps, false).remove(1).block.unwrap();
+        assert!(folds.toggle(11, &steps, &disclosure));
+        let mut selection = Selection::default();
+        selection.replace([90, 7]);
+        mutate_rows(&mut steps, &mut selection, RowCommand::Duplicate).unwrap();
+        let key = (11, selection.primary.unwrap());
+        assert_eq!(key.1, steps[3].id);
+        assert_eq!(ordinary_row_index(&steps, &folds, key), None);
+        assert_eq!(expand_inserted_primary(&mut folds, &steps, (11, 999)), None);
+        assert_eq!(ordinary_row_index(&steps, &folds, key), None);
+        assert_eq!(expand_inserted_primary(&mut folds, &steps, key), Some(key));
+        assert_eq!(ordinary_row_index(&steps, &folds, key), Some(3));
+        assert_eq!(selection.ids, [steps[3].id, steps[4].id].into());
+    }
+
+    #[test]
+    fn mkmacro_ordinary_structured_move_normalizes_markers_and_keeps_primary_anchor() {
+        use super::{RowCommand::*, Selection, command_availability, mutate_rows};
+        let mut steps = vec![row(90), MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(1) },
+            row(7), MkStep { action: MkAction::RepeatEnd, ..row(4) }, row(2)];
+        let mut selection = Selection::default();
+        selection.replace([7, 4]);
+        selection.anchor = Some(4);
+        assert!(command_availability(MoveUp, &steps, 2, &selection.ids));
+        mutate_rows(&mut steps, &mut selection, MoveUp).unwrap();
+        assert_eq!(steps.iter().map(|step| step.id).collect::<Vec<_>>(), [1, 7, 4, 90, 2]);
+        assert_eq!(selection.ids, [1, 7, 4].into());
+        assert_eq!((selection.primary, selection.anchor), (Some(7), Some(4)));
+        assert!(!command_availability(MoveUp, &steps, 1, &[7, 4].into()));
+        assert!(command_availability(MoveDown, &steps, 1, &selection.ids));
+        mutate_rows(&mut steps, &mut selection, Delete).unwrap();
+        assert_eq!(steps, [row(90), row(2)]);
+        assert_eq!(selection.primary, Some(90));
+    }
+
+    #[test]
+    fn mkmacro_ordinary_structured_insertion_uses_clicked_row_not_primary() {
+        use super::{RowCommand::*, Selection, mutate_context_row};
+        let mut document: MkMacroDocument = serde_json::from_value(serde_json::json!({
+            "macros": [{"id": 100, "name": "Repeat", "steps": [row(1), row(9), row(2), row(7)]}]
+        })).unwrap();
+        document.macros[0].steps[0].action = MkAction::RepeatStart { count: 2 };
+        document.macros[0].steps[3].action = MkAction::RepeatEnd;
+        let mut selection = Selection::default();
+        selection.replace([9, 2]);
+        for command in [InsertAbove, InsertBelow] {
+            mutate_context_row(&mut document, &mut selection, (100, 2), command).unwrap();
+        }
+        let steps = &document.macros[0].steps;
+        assert_eq!(steps[3].id, 2);
+        assert_eq!(selection.ids, [9, 2].into());
+        assert_eq!((selection.primary, selection.anchor), (Some(9), Some(9)));
+        assert_ne!(steps[2].id, steps[4].id);
+        for i in [2, 4] {
+            assert!(matches!(&steps[i].action, MkAction::Delay(delay) if delay.fixed_ms == 1000));
         }
     }
 

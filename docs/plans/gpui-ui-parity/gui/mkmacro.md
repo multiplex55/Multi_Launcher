@@ -27,4 +27,8 @@ GPUI default native size shows all Delay details and aligns the eight headers an
 
 ## Structured ordinary step context menus
 
-Paired attached Windows replay verified full Action Editor annotations, retained selection through fold and unfold, and exact breakpoint and enable changes on Save. GPUI exposes Edit, Toggle Breakpoint, Enable or Disable and Edit annotations. Additional stock commands and compact label clipping remain open. The drag shortcut guard has automated evidence only. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-context-stock-baseline)
+Paired attached Windows replay verified full Action Editor annotations, retained selection through fold and unfold, and exact breakpoint and enable changes on Save. GPUI exposes Edit, Toggle Breakpoint, Enable or Disable and Edit annotations. The later ordinary row mutation replay is recorded below. Compact label clipping remains open. The drag shortcut guard has automated evidence only. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-step-context-stock-baseline)
+
+## Structured ordinary row mutations
+
+Paired Windows verified exact ordinary row inserts, moves, internal clipboard, duplicate and delete within a Repeat draft. Fold and unfold preserved the expected steps and Save matched stock bytes. Duplicate and Paste reveal through folded ancestors have focused evidence. Runtime mixed modifier and folded selection remain untested. [Evidence](../VALIDATION_LOG.md#g19-p108-mkmacro-structured-row-mutations-stock-baseline)

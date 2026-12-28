@@ -255,6 +255,51 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mkmacro_internal_mixed_repeat_if_cut_is_atomic_and_paste_rekeys_after_primary() {
+        use multi_launcher::mkmacro::MkCondition;
+        let marker = |id, action| MkStep { action, ..row(id, "marker") };
+        let steps = [
+            marker(1, MkAction::RepeatStart { count: 2 }),
+            row(2, "before"),
+            marker(3, MkAction::If(MkCondition::All { conditions: vec![] })),
+            row(4, "then"), marker(5, MkAction::Else), row(6, "otherwise"),
+            marker(7, MkAction::EndIf), row(8, "after"), marker(9, MkAction::RepeatEnd),
+        ];
+        let mut selection = Selection::default();
+        selection.replace([2, 5, 4]);
+        let mut clipboard = Clipboard::default();
+        assert_eq!(clipboard.prepare(Command::Paste, &steps, &selection).err().as_deref(),
+            Some("The MkMacro step clipboard is empty"));
+        let Change::Copy(fragment) = clipboard.prepare(Command::Copy, &steps, &selection).unwrap()
+            else { panic!("expected a normalized copy") };
+        assert_eq!(fragment, steps[1..7]);
+        clipboard.set(fragment);
+        let prior = clipboard.epoch.clone();
+        selection.ids.insert(999);
+        assert!(clipboard.prepare(Command::Cut, &steps, &selection).is_err());
+        assert!(std::sync::Arc::ptr_eq(&prior, &clipboard.epoch));
+        assert_eq!(clipboard.fragment, steps[1..7]);
+        selection.ids.remove(&999);
+        let Change::Cut { fragment, steps: cut, selected } =
+            clipboard.prepare(Command::Cut, &steps, &selection).unwrap()
+            else { panic!("expected a normalized cut") };
+        assert_eq!(fragment, steps[1..7]);
+        assert_eq!(cut, [steps[0].clone(), steps[7].clone(), steps[8].clone()]);
+        assert_eq!(selected, [8]);
+        let Change::Paste { steps: pasted, selected } =
+            clipboard.prepare(Command::Paste, &steps, &selection).unwrap()
+            else { panic!("expected paste after ordinary primary") };
+        assert_eq!(pasted[..2], steps[..2]);
+        assert_eq!(pasted[8..], steps[2..]);
+        assert_eq!(selected.len(), 6);
+        for (index, id) in selected.iter().enumerate() {
+            assert_eq!(pasted[2 + index].id, *id);
+            assert!(!steps.iter().any(|step| step.id == *id));
+            assert_eq!(pasted[2 + index].action, steps[1 + index].action);
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn mkmacro_internal_clipboard_normalizes_if_marker_selection_to_complete_block() {
         use multi_launcher::mkmacro::MkCondition;
 
