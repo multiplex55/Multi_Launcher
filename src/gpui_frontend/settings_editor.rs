@@ -243,6 +243,7 @@ pub(super) enum MainSection {
     Diff,
     Shell,
     History,
+    MkMacro,
     BrowserTabs,
     Radial,
     MouseGestures,
@@ -255,10 +256,10 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 22] = [
+    pub(super) const ORDER: [Self; 23] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::History, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
+        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::History, Self::MkMacro, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
     ];
 
     fn index(self) -> usize {
@@ -275,7 +276,7 @@ impl MainSection {
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Dashboard => Stock::Dashboard,
             Self::Radial => Stock::Radial,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Diff | Self::Shell | Self::History
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Diff | Self::Shell | Self::History | Self::MkMacro
             | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
@@ -304,6 +305,7 @@ impl MainSection {
             Self::Diff => "diff",
             Self::Shell => "shell",
             Self::History => "history",
+            Self::MkMacro => "mkmacro",
             Self::BrowserTabs => "browser_tabs",
             Self::VirtualDesktop => "virtual_desktop",
             Self::Network => "network",
@@ -708,6 +710,7 @@ impl RootWindow {
             MainSection::Diff => self.settings_diff.is_some(),
             MainSection::Shell => self.settings_shell.is_some(),
             MainSection::History => self.settings_history.is_some(),
+            MainSection::MkMacro => self.settings_mkmacro.is_some(),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.is_some(),
             MainSection::Network => self.settings_network.is_some(),
             MainSection::BrowserTabs => self.settings_browser_tabs.is_some(),
@@ -735,6 +738,7 @@ impl RootWindow {
             MainSection::Diff => self.settings_diff.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::Shell => self.settings_shell.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::History => self.settings_history.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::MkMacro => self.settings_mkmacro.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::BrowserTabs => self.settings_browser_tabs.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::Network => self.settings_network.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
@@ -962,6 +966,7 @@ impl RootWindow {
             || self.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -1039,6 +1044,7 @@ impl RootWindow {
             diff: visible.then(|| self.settings_diff.clone()).flatten(),
             shell: visible.then(|| self.settings_shell.clone()).flatten(),
             history: visible.then(|| self.settings_history.clone()).flatten(),
+            mkmacro: visible.then(|| self.settings_mkmacro.clone()).flatten(),
             theme: visible.then(|| self.settings_theme.clone()).flatten(),
             virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
             network: visible.then(|| self.settings_network.clone()).flatten(),
@@ -1199,6 +1205,7 @@ pub(super) struct SettingsEditorPanel {
     pub diff: Option<Entity<settings_diff::DiffSettings>>,
     pub shell: Option<Entity<settings_shell::ShellSettings>>,
     pub history: Option<Entity<settings_history::HistorySettings>>,
+    pub mkmacro: Option<Entity<settings_mkmacro::MkMacroSettings>>,
     pub theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
     pub virtual_desktop: Option<Entity<settings_virtual_network::Section>>,
@@ -1600,6 +1607,7 @@ impl RenderOnce for SettingsEditorPanel {
                                 || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || root.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || root.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
+                                || root.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || !root.native_window.is_some_and(|native| {
                                     current_foreground_identity() == Some(native.identity)
                                         && json_utility::native_host_current(
@@ -1688,6 +1696,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.diff.map(IntoElement::into_any_element),
             self.shell.map(IntoElement::into_any_element),
             self.history.map(IntoElement::into_any_element),
+            self.mkmacro.map(IntoElement::into_any_element),
             self.browser_tabs.map(IntoElement::into_any_element),
             self.radial.map(IntoElement::into_any_element),
             self.gestures.map(IntoElement::into_any_element),
@@ -2065,6 +2074,7 @@ impl RenderOnce for AttachedFrame {
                 || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_host.transition_pending()
                 || root.settings_host.recovery_pending();
             Some(floating_frame(
@@ -2476,6 +2486,19 @@ mod tests {
         assert!(disclosure.expanded[MainSection::Diff.index()]);
         assert!(!disclosure.expanded[MainSection::Stopwatch.index()]);
         assert!(!disclosure.expanded[MainSection::Shell.index()]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_section_tracks_registry_order_and_membership() {
+        let section = MainSection::MkMacro;
+        assert_eq!(section.plugin_name(), Some("mkmacro"));
+        assert!(!section.default_open());
+        assert_eq!(section.scroll_item(|s| s != section), None);
+        let plugins: Vec<_> = MainSection::plugin_order().collect();
+        assert_eq!(plugins.iter().filter(|s| **s == section).count(), 1);
+        let position = |target| plugins.iter().position(|s| *s == target).unwrap();
+        assert!(position(MainSection::History) < position(section));
+        assert!(position(section) < position(MainSection::Screenshot));
     }
 
     #[::core::prelude::v1::test]

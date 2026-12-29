@@ -95,6 +95,7 @@ pub(super) enum Target {
     DiffCaseSensitive,
     DiffPaneSplit,
     HistoryLimit,
+    MkMacroEnabled,
     ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     NetworkRefresh,
@@ -239,6 +240,7 @@ impl Target {
             "plugin.diff.case_sensitive" => Self::DiffCaseSensitive,
             "plugin.diff.pane_split" => Self::DiffPaneSplit,
             "plugin.history.max_entries" => Self::HistoryLimit,
+            "plugin.mkmacro.enabled" => Self::MkMacroEnabled,
             "plugin.shell.open_in_wezterm" => Self::ShellOpenInWezTerm,
             "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
             "plugin.network.refresh_rate" => Self::NetworkRefresh,
@@ -321,6 +323,7 @@ impl Target {
             Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
             | Self::DiffCaseSensitive | Self::DiffPaneSplit => Some(MainSection::Diff),
             Self::HistoryLimit => Some(MainSection::History),
+            Self::MkMacroEnabled => Some(MainSection::MkMacro),
             Self::ShellOpenInWezTerm => Some(MainSection::Shell),
             Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
             Self::NetworkRefresh | Self::NetworkUnit => Some(MainSection::Network),
@@ -593,6 +596,7 @@ impl SettingsNavigation {
         stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
         diff: Option<Entity<settings_diff::DiffSettings>>,
         history: Option<Entity<settings_history::HistorySettings>>,
+        mkmacro: Option<Entity<settings_mkmacro::MkMacroSettings>>,
         shell: Option<Entity<settings_shell::ShellSettings>>,
         dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
         browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
@@ -627,6 +631,7 @@ impl SettingsNavigation {
         if let Some(stopwatch) = stopwatch { watchers.push(cx.observe(&stopwatch, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(diff) = diff { watchers.push(cx.observe(&diff, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(history) = history { watchers.push(cx.observe(&history, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(mkmacro) = mkmacro { watchers.push(cx.observe(&mkmacro, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(shell) = shell { watchers.push(cx.observe(&shell, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(dashboard) = dashboard { watchers.push(cx.observe(&dashboard, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
@@ -937,6 +942,7 @@ impl SettingsNavigation {
                             MainSection::Stopwatch => root.settings_stopwatch.as_ref()?.read(cx).busy(),
                             MainSection::Calculator => root.settings_calculator.as_ref()?.read(cx).busy(),
                             MainSection::History => root.settings_history.as_ref()?.read(cx).busy(),
+                            MainSection::MkMacro => root.settings_mkmacro.as_ref()?.read(cx).busy(),
                             MainSection::Shell => root.settings_shell.as_ref()?.read(cx).busy(),
                             MainSection::BrowserTabs => root.settings_browser_tabs.as_ref()?.read(cx).busy(),
                             _ => return None,
@@ -1442,6 +1448,7 @@ impl NavigationDelivery {
                 MainSection::Network => root.settings_network.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(self.target, window, cx))),
                 MainSection::BrowserTabs => root.settings_browser_tabs.as_ref().is_some_and(|view| { view.update(cx, |view, cx| view.focus_control(window, cx)) }),
                 MainSection::History => root.settings_history.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx))),
+                MainSection::MkMacro => root.settings_mkmacro.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx))),
                 MainSection::Shell => root.settings_shell.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx))),
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
@@ -1579,6 +1586,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Stopwatch) => root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Diff) => root.settings_diff.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::History) => root.settings_history.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::MkMacro) => root.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Shell) => root.settings_shell.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
@@ -2387,6 +2395,18 @@ mod tests {
             .expect("the stock Calculator Settings search entry is registered");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
         assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_enabled_search_routes_to_the_stock_checkbox() {
+        let catalog = SettingsCatalog::default();
+        for query in ["Enable mouse and keyboard macros", "Enable mouse/keyboard macros"] {
+            let entry = catalog.search(query).into_iter()
+                .find(|entry| entry.id.as_str() == "plugin.mkmacro.enabled")
+                .expect("Both the catalog and checkbox labels must be searchable");
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::MkMacroEnabled));
+        }
+        assert_eq!(Target::MkMacroEnabled.main_section(), Some(MainSection::MkMacro));
     }
 
     #[::core::prelude::v1::test]

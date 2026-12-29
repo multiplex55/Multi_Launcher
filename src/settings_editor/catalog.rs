@@ -1912,8 +1912,8 @@ const SEEDS: &[Seed] = &[
         BuiltinPlugin("mkmacro"),
         S::Plugin,
         "Enable mouse and keyboard macros",
-        "Enable the mouse and keyboard macro plugin.",
-        &["macro playback", "recording"]
+        "Show mouse and keyboard macros in Search. This leaves registered hotkeys and running macros unchanged.",
+        &["macro playback", "recording", "Enable mouse/keyboard macros"]
     ),
     seed!(
         "plugin.network.refresh_rate",

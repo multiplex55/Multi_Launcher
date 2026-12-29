@@ -228,6 +228,7 @@ pub enum ScopedSetting {
     DiffCaseSensitive,
     DiffPaneSplit,
     ShellOpenInWezTerm,
+    MkMacroEnabled,
     HistoryLimit,
     BrowserTabsRecalculate,
     VirtualDesktopTimeout,
@@ -461,6 +462,7 @@ impl ScopedSetting {
             Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
             | Self::DiffCaseSensitive | Self::DiffPaneSplit => ("plugin_settings", Some("diff")),
             Self::ShellOpenInWezTerm => ("plugin_settings", Some("shell")),
+            Self::MkMacroEnabled => ("plugin_settings", Some("mkmacro")),
             Self::HistoryLimit => ("history_limit", None),
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
@@ -558,6 +560,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::ShellOpenInWezTerm => Bool(settings.plugin_settings.get("shell").and_then(|value| value.get("open_in_wezterm")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::MkMacroEnabled => Bool(settings.mkmacro_enabled_preference().unwrap_or(false)),
             Self::HistoryLimit => HistoryLimit {
                 limit: settings.history_limit,
                 plugin: settings.plugin_settings.get("history")
@@ -690,6 +693,7 @@ impl ScopedSetting {
                 | Self::DiffWrapText | Self::DiffSyntaxHighlighting
                 | Self::DiffIgnoreWhitespace | Self::DiffCaseSensitive
                 | Self::ShellOpenInWezTerm
+                | Self::MkMacroEnabled
                 | Self::BrowserTabsRecalculate
                 | Self::NoteSaveOnClose
                 | Self::NoteConfirmDiscard
@@ -908,6 +912,20 @@ fn file_search_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, R
     if let Some(raw) = plugins.get("file_search") {
         serde_json::from_str::<crate::file_search::settings::FileSearchSettings>(raw.get())
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid File Search settings: {error}")))?;
+    }
+    Ok((plugins, config))
+}
+
+fn mkmacro_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let config = plugins.get("mkmacro").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid MkMacro settings: {error}")))?
+        .unwrap_or_default();
+    if let Some(value) = config.get("enabled") {
+        serde_json::from_str::<bool>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid MkMacro enabled: {error}")))?;
     }
     Ok((plugins, config))
 }
@@ -1542,6 +1560,16 @@ impl Settings {
 }
 
 impl Settings {
+    pub fn mkmacro_enabled_preference(&self) -> Result<bool, String> {
+        let default = crate::plugins::mkmacro::MkMacroPluginSettings::default().enabled;
+        let Some(value) = self.plugin_settings.get("mkmacro") else { return Ok(default) };
+        let config = value.as_object().ok_or("MkMacro settings must be an object.")?;
+        match config.get("enabled") {
+            Some(value) => value.as_bool().ok_or_else(|| "MkMacro enabled must be a boolean.".into()),
+            None => Ok(default),
+        }
+    }
+
     pub fn history_limit_preferences(&self) -> Result<ScopedSettingValue, String> {
         let value = ScopedSetting::HistoryLimit.value(self);
         if let Some(history) = self.plugin_settings.get("history") {
@@ -1696,7 +1724,7 @@ impl Settings {
         let shell_group = seen.contains(&ScopedSetting::ShellOpenInWezTerm);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
-        let specialized_field = [ScopedSetting::HistoryLimit, ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
+        let specialized_field = [ScopedSetting::MkMacroEnabled, ScopedSetting::HistoryLimit, ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
             ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit,
             ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate].into_iter().find(|field| seen.contains(field))
             .or_else(|| changes.iter().map(|change| change.field).find(|field| field.diff_key().is_some()));
@@ -1847,6 +1875,9 @@ impl Settings {
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             if specialized_field.is_some() {
+                if seen.contains(&ScopedSetting::MkMacroEnabled) {
+                    mkmacro_objects(&root)?;
+                }
                 if seen.contains(&ScopedSetting::HistoryLimit) {
                     history_objects(&root)?;
                 }
@@ -1907,7 +1938,9 @@ impl Settings {
         let mut pending = Vec::new();
         for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some()) {
             let actual = change.field.value(&settings);
-            if actual == change.desired && change.desired != change.baseline && change.field.clipboard_key().is_none() {
+            // A stale macro toggle must not authorize a live change to the Search provider.
+            if actual == change.desired && change.desired != change.baseline
+                && change.field.clipboard_key().is_none() && change.field != ScopedSetting::MkMacroEnabled {
                 continue;
             }
             if actual != change.baseline {
@@ -2083,6 +2116,13 @@ impl Settings {
                     config.insert(key, value);
                 }
                 plugins.insert("file_search".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::MkMacroEnabled {
+                let (mut plugins, mut config) = mkmacro_objects(&root)?;
+                config.insert("enabled".into(), change.desired.raw()?);
+                plugins.insert("mkmacro".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -3036,6 +3076,54 @@ mod tests {
             &[change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false))],
         ).unwrap();
         assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, false));
+    }
+
+    #[test]
+    fn mkmacro_enabled_default_sparse_save_and_stale_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(Settings::default().mkmacro_enabled_preference().unwrap());
+        let source = r#"{"plugin_settings":{"mkmacro":{"future":{"wide":123456789012345678901}},"other":2},"opaque":7}"#;
+        std::fs::write(&path, source).unwrap();
+        assert!(Settings::read_current(&path).unwrap().mkmacro_enabled_preference().unwrap());
+        let save = |enabled: bool| Settings::save_scoped_preferences_checked(&path, &[
+            change(Field::MkMacroEnabled, Value::Bool(!enabled), Value::Bool(enabled)),
+        ]);
+        for enabled in [false, true] {
+            let ack = save(enabled).unwrap();
+            assert!(ack.persisted);
+            assert_eq!(ack.values, [(Field::MkMacroEnabled, Value::Bool(enabled))]);
+            let cold = Settings::read_current(&path).unwrap();
+            assert_eq!(cold.mkmacro_enabled_preference().unwrap(), enabled);
+            let stock: crate::plugins::mkmacro::MkMacroPluginSettings =
+                serde_json::from_value(cold.plugin_settings["mkmacro"].clone()).unwrap();
+            assert_eq!(stock.enabled, enabled);
+            let bytes = std::fs::read(&path).unwrap();
+            let root: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+            let (plugins, config) = mkmacro_objects(&root).unwrap();
+            assert_eq!(root["opaque"].get(), "7");
+            assert_eq!(plugins["other"].get(), "2");
+            assert_eq!(config["future"].get(), r#"{"wide":123456789012345678901}"#);
+            assert_eq!(save(enabled), Err(ScopedSettingsError::Conflict(Field::MkMacroEnabled)));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn mkmacro_enabled_rejects_malformed_and_duplicate_masks_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let edit = change(Field::MkMacroEnabled, Value::Bool(true), Value::Bool(false));
+        for (raw, malformed) in [("null", true), ("[]", true), (r#"{"enabled":null}"#, true),
+                    (r#"{"enabled":"true"}"#, true), (r#"{"enabled":true,"enabled":true}"#, false)] {
+            let source = format!(r#"{{"plugin_settings":{{"mkmacro":{raw}}}}}"#);
+            std::fs::write(&path, &source).unwrap();
+            if malformed {
+                assert!(Settings::read_current(&path).unwrap().mkmacro_enabled_preference().is_err());
+            }
+            assert!(Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&edit)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]

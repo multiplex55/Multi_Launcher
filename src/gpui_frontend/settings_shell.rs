@@ -1,4 +1,4 @@
-//! Inline Shell Settings mounted in the common Settings window.
+//! The retained single-checkbox editor shared by Shell and MkMacro.
 use super::*;
 use gpui_kit::base::{Checkbox, CheckboxState};
 use multi_launcher::settings::{
@@ -8,7 +8,55 @@ use multi_launcher::settings::{
 
 pub(super) const WAIT: &str = "Wait for Shell Settings to finish.";
 
-pub(super) struct ShellSettings {
+pub(super) trait BooleanPreference: Sized + 'static {
+    const SECTION: settings_editor::MainSection;
+    const FIELD: Field;
+    const TITLE: &'static str;
+    const LABEL: &'static str;
+    const PANEL_ID: &'static str;
+    const CONTROL_ID: &'static str;
+    const SAVE_ID: &'static str;
+    const RETRY_ID: &'static str;
+    const WAIT: &'static str;
+    const HELP: Option<&'static str> = None;
+
+    fn owner(root: &RootWindow) -> Option<&Entity<BooleanSettings<Self>>>;
+    fn read(settings: &multi_launcher::settings::Settings) -> Result<bool, String>;
+    fn apply(root: &mut RootWindow, enabled: bool, cx: &mut Context<RootWindow>);
+}
+
+pub(super) struct Shell;
+pub(super) type ShellSettings = BooleanSettings<Shell>;
+
+impl BooleanPreference for Shell {
+    const SECTION: settings_editor::MainSection = settings_editor::MainSection::Shell;
+    const FIELD: Field = Field::ShellOpenInWezTerm;
+    const TITLE: &'static str = "Shell Settings";
+    const LABEL: &'static str = "Open shell commands in WezTerm";
+    const PANEL_ID: &'static str = "settings-shell";
+    const CONTROL_ID: &'static str = "shell-open-in-wezterm";
+    const SAVE_ID: &'static str = "shell-settings-save";
+    const RETRY_ID: &'static str = "shell-settings-retry-read";
+    const WAIT: &'static str = self::WAIT;
+
+    fn owner(root: &RootWindow) -> Option<&Entity<ShellSettings>> {
+        root.settings_shell.as_ref()
+    }
+
+    fn read(settings: &multi_launcher::settings::Settings) -> Result<bool, String> {
+        match Self::FIELD.value(settings) {
+            Value::Bool(value) => Ok(value),
+            _ => Err("Unexpected Shell preference type.".into()),
+        }
+    }
+
+    fn apply(_: &mut RootWindow, enabled: bool, _: &mut Context<RootWindow>) {
+        apply_shell_setting(enabled);
+    }
+}
+
+pub(super) struct BooleanSettings<P> {
+    preference: std::marker::PhantomData<P>,
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
     owner: utility_mount::MountOwner,
@@ -24,7 +72,7 @@ pub(super) struct ShellSettings {
     retry_focus: FocusHandle,
 }
 
-impl ShellSettings {
+impl<P: BooleanPreference> BooleanSettings<P> {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
         host: settings_editor::SettingsHostOwner,
@@ -34,6 +82,7 @@ impl ShellSettings {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         Self {
+            preference: std::marker::PhantomData,
             root,
             host,
             owner,
@@ -87,6 +136,26 @@ impl ShellSettings {
         self.owner.retire();
     }
 
+    fn installed(root: &RootWindow, section: gpui::EntityId) -> bool {
+        P::owner(root).is_some_and(|current| current.entity_id() == section)
+    }
+
+    fn settle_wait(&self, cx: &mut Context<Self>) {
+        let _ = self.root.update(cx, |root, cx| {
+            if root.restart_status.as_deref() == Some(P::WAIT) {
+                root.restart_status = None;
+            }
+            if root.settings_editor.status.as_deref() == Some(P::WAIT) {
+                root.settings_editor.status = None;
+            }
+            cx.notify();
+        });
+    }
+
+    pub(super) fn acknowledgement_matches(expected: bool, actual: &ScopedSettingsAcknowledgement) -> bool {
+        actual.values.as_slice() == [(P::FIELD, Value::Bool(expected))]
+    }
+
     pub(super) fn read(
         &mut self,
         path: String,
@@ -124,7 +193,7 @@ impl ShellSettings {
                 match receiver.try_recv() {
                     Ok(result) => break result,
                     Err(TryRecvError::Disconnected) => {
-                        break Err("Shell Settings reader ended without a snapshot.".into());
+                        break Err(format!("{} reader ended without a snapshot.", P::TITLE));
                     }
                     Err(TryRecvError::Empty) => {
                         cx.background_executor()
@@ -149,29 +218,22 @@ impl ShellSettings {
                         view.attempt,
                     )
                         && root.settings_path == path
-                        && root
-                            .settings_shell
-                            .as_ref()
-                            .is_some_and(|current| current.entity_id() == cx.entity_id())
+                        && Self::installed(root, cx.entity_id())
                 });
                 if !valid {
                     return;
                 }
                 view.reading = false;
-                match result {
-                    Ok(settings) => {
-                        let Value::Bool(value) = Field::ShellOpenInWezTerm.value(&settings)
-                        else {
-                            unreachable!()
-                        };
+                match result.and_then(|settings| P::read(&settings)) {
+                    Ok(value) => {
                         view.baseline = Some(value);
                         view.draft = Some(value);
                     }
                     Err(error) => {
-                        view.status = Some(format!("Could not read Shell Settings: {error}"))
+                        view.status = Some(format!("Could not read {}: {error}", P::TITLE))
                     }
                 }
-                let _ = view.root.update(cx, |_, cx| cx.notify());
+                view.settle_wait(cx);
                 cx.notify();
             });
         })
@@ -179,7 +241,7 @@ impl ShellSettings {
     }
 
     fn preview(&mut self, value: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.mount.is_current() {
+        if !self.can_focus() || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt() {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -190,10 +252,8 @@ impl ShellSettings {
             if !root.settings_editor.open
                 || root.restart_admission.is_fenced()
                 || !root.settings_interaction_current(window, cx)
-                || root
-                    .settings_shell
-                    .as_ref()
-                    .is_none_or(|current| current.entity_id() != section)
+                || !root.settings_editor.section_expanded(P::SECTION)
+                || !Self::installed(root, section)
             {
                 return;
             }
@@ -201,6 +261,7 @@ impl ShellSettings {
             self.status = None;
             cx.notify();
         });
+        cx.notify();
     }
 
     fn retry_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -216,10 +277,9 @@ impl ShellSettings {
         if !state.settings_editor.open
             || state.restart_admission.is_fenced()
             || !state.settings_interaction_current(window, cx)
-            || state
-                .settings_shell
-                .as_ref()
-                .is_none_or(|current| current.entity_id() != cx.entity_id())
+            || !window.is_window_active()
+            || !state.settings_editor.section_expanded(P::SECTION)
+            || !Self::installed(state, cx.entity_id())
         {
             return;
         }
@@ -239,7 +299,7 @@ impl ShellSettings {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.mount.is_current() || !self.dirty() || window.has_active_dialog(cx)
+        if self.busy() || !self.mount.is_current() || !self.dirty() || window.has_active_dialog(cx) || window.has_active_prompt()
         {
             return;
         }
@@ -259,10 +319,8 @@ impl ShellSettings {
                 .settings_editor
                 .shell_receipt()
                 .is_some_and(|shell| state.settings_shell_host_current(&shell, window_id, cx))
-            || state
-                .settings_shell
-                .as_ref()
-                .is_none_or(|view| view.entity_id() != cx.entity_id())
+            || !state.settings_editor.section_expanded(P::SECTION)
+            || !Self::installed(state, cx.entity_id())
         {
             return;
         }
@@ -282,7 +340,7 @@ impl ShellSettings {
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let change = Change {
-            field: Field::ShellOpenInWezTerm,
+            field: P::FIELD,
             baseline: Value::Bool(baseline),
             desired: Value::Bool(desired),
         };
@@ -320,49 +378,53 @@ impl ShellSettings {
                 let valid = root.upgrade().is_some_and(|root| {
                     let root = root.read(cx);
                     root.settings_operation_session_current(&receipt, cx.entity_id(), &view.mount, view.attempt)
-                        && root.settings_shell.as_ref().is_some_and(|current| current.entity_id() == section)
+                        && root.settings_path == path && Self::installed(root, section)
                 });
                 if !valid { return; }
                 match result {
-                    Ok(ack) if acknowledgement_matches(desired, &ack) => {
+                    Ok(ack) if Self::acknowledgement_matches(desired, &ack) => {
                         view.baseline = Some(desired);
-                        view.status = Some("Shell Settings saved.".into());
+                        view.status = Some(format!("{} saved.", P::TITLE));
                         saved = true;
                     }
-                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some("Shell Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()),
-                    Err(error) => view.status = Some(format!("Could not save Shell Settings: {error}")),
+                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some(format!("{} were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.", P::TITLE)),
+                    Err(error) => view.status = Some(format!("Could not save {}: {error}", P::TITLE)),
                 }
-                let _ = view.root.update(cx, |_, cx| cx.notify());
+                view.settle_wait(cx);
                 cx.notify();
             });
-            if saved { apply_shell_setting(desired); }
+            // Release the section borrow before publishing to Search.
+            if saved {
+                let _ = root.update(cx, |root, cx| {
+                    if Self::installed(root, section) {
+                        P::apply(root, desired, cx);
+                        cx.notify();
+                    }
+                });
+            }
         }).detach();
         cx.notify();
     }
 }
 
-fn acknowledgement_matches(expected: bool, actual: &ScopedSettingsAcknowledgement) -> bool {
-    actual.values.as_slice() == [(Field::ShellOpenInWezTerm, Value::Bool(expected))]
-}
-
-impl Render for ShellSettings {
+impl<P: BooleanPreference> Render for BooleanSettings<P> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.can_focus();
         let save_enabled = enabled && self.dirty();
         let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
-        let section = settings_editor::MainSection::Shell;
+        let section = P::SECTION;
         let ring = appearance::to_hsla(appearance::current(cx).palette.focus);
         let checked = self.draft.unwrap_or(false);
         let owner = cx.weak_entity();
         let mut panel = div()
-            .id("settings-shell")
+            .id(P::PANEL_ID)
             .flex()
             .flex_col()
             .gap_2()
             .child(settings_editor::jump::field(
                 frame.as_ref().filter(|_| enabled), section, 1, TargetKind::Checkbox, self.focus.clone(),
-                Checkbox::new("shell-open-in-wezterm")
-                    .accessibility_label("Open shell commands in WezTerm")
+                Checkbox::new(P::CONTROL_ID)
+                    .accessibility_label(P::LABEL)
                     .checked(checked)
                     .disabled(!enabled)
                     .track_focus(&self.focus)
@@ -375,14 +437,15 @@ impl Render for ShellSettings {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
-                    .child(settings_editor::checkbox_content("Open shell commands in WezTerm", checked, cx)),
+                    .child(settings_editor::checkbox_content(P::LABEL, checked, cx)),
                 cx,
             ))
+            .when_some(P::HELP, |panel, help| panel.child(Label::new(help).whitespace_normal()))
             .child(settings_editor::jump::field(
                 frame.as_ref().filter(|_| save_enabled), section, 2, TargetKind::Button, self.save_focus.clone(),
-                Button::new("shell-settings-save")
+                Button::new(P::SAVE_ID)
                     .track_focus(&self.save_focus)
-                    .label("Save Shell Settings")
+                    .label(format!("Save {}", P::TITLE))
                     .disabled(!save_enabled)
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
                 cx,
@@ -393,9 +456,9 @@ impl Render for ShellSettings {
         if !self.busy() && self.draft.is_none() && self.mount.is_current() {
             panel = panel.child(settings_editor::jump::field(
                 frame.as_ref(), section, 3, TargetKind::Button, self.retry_focus.clone(),
-                Button::new("shell-settings-retry-read")
+                Button::new(P::RETRY_ID)
                     .track_focus(&self.retry_focus)
-                    .label("Retry reading Shell Settings")
+                    .label(format!("Retry reading {}", P::TITLE))
                     .on_click(cx.listener(|view, _, window, cx| view.retry_read(window, cx))),
                 cx,
             ));
@@ -437,7 +500,7 @@ fn apply_shell_setting(open_in_wezterm: bool) {
 }
 #[cfg(test)]
 mod tests {
-    use super::{acknowledgement_matches, apply_shell_setting, Field, ScopedSettingsAcknowledgement, Value};
+    use super::{ShellSettings, apply_shell_setting, Field, ScopedSettingsAcknowledgement, Value};
 
     #[test]
     fn shell_acknowledgement_requires_the_exact_leaf_and_value() {
@@ -445,15 +508,15 @@ mod tests {
             values: vec![(Field::ShellOpenInWezTerm, Value::Bool(true))],
             persisted: true,
         };
-        assert!(acknowledgement_matches(true, &ack));
-        assert!(!acknowledgement_matches(false, &ack));
+        assert!(ShellSettings::acknowledgement_matches(true, &ack));
+        assert!(!ShellSettings::acknowledgement_matches(false, &ack));
         // The store can verify an already matching value without writing again.
         ack.persisted = false;
-        assert!(acknowledgement_matches(true, &ack));
+        assert!(ShellSettings::acknowledgement_matches(true, &ack));
         ack.values.push((Field::CalculatorSaveOnEnter, Value::Bool(true)));
-        assert!(!acknowledgement_matches(true, &ack));
+        assert!(!ShellSettings::acknowledgement_matches(true, &ack));
         ack.values = vec![(Field::CalculatorSaveOnEnter, Value::Bool(true))];
-        assert!(!acknowledgement_matches(true, &ack));
+        assert!(!ShellSettings::acknowledgement_matches(true, &ack));
     }
 
     #[test]

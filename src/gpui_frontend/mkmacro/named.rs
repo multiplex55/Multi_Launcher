@@ -33,7 +33,8 @@ impl StoreSource {
     }
 
     pub(super) fn membership_busy(&self) -> bool { self.preparations.load(Ordering::Acquire) != 0 }
-    pub(super) fn retire_membership(&self) { self.membership_epoch.fetch_add(1, Ordering::AcqRel); }
+    pub(super) fn retire_membership(&self) { self.retire_search_preparations(); }
+    fn retire_search_preparations(&self) { self.membership_epoch.fetch_add(1, Ordering::AcqRel); }
     fn membership_current(&self, epoch: u64) -> bool { self.membership_epoch.load(Ordering::Acquire) == epoch }
 
     pub(in crate::gpui_frontend) fn prepare_radial(
@@ -105,6 +106,12 @@ pub(in crate::gpui_frontend) fn is_named_query(query: &str) -> bool {
     multi_launcher::common::strip_prefix_ci(base.trim(), "mkmacro ").is_some()
 }
 
+fn search_preference_affects(query: &str) -> bool {
+    let (base, _) = multi_launcher::common::query::split_action_filters(query);
+    base.trim().eq_ignore_ascii_case(KEY)
+        || multi_launcher::common::strip_prefix_ci(base.trim(), "mkmacro ").is_some()
+}
+
 struct Projection {
     query: String,
     effective: String,
@@ -165,6 +172,16 @@ impl Provider {
         self.settings = value.cloned().and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
     }
+
+    fn adopt_search_preference(&mut self, enabled: bool, source: &StoreSource) -> bool {
+        if self.settings.enabled == enabled { return false; }
+        // A disable/enable cycle must also invalidate work that has not yet
+        // published a projection. Running macros and hotkeys have separate owners.
+        source.retire_search_preparations();
+        self.retire_projection();
+        self.settings.enabled = enabled;
+        true
+    }
 }
 
 impl multi_launcher::plugin::Plugin for Provider {
@@ -181,6 +198,20 @@ impl multi_launcher::plugin::Plugin for Provider {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn apply_mkmacro_search_preference(
+        &mut self, enabled: bool, cx: &mut Context<Self>,
+    ) {
+        if !self.search_catalog.providers.mkmacro.adopt_search_preference(
+            enabled, &self.mkmacro_playback.lifetime.source,
+        ) { return; }
+        self.radial_runtime.invalidate_query_configuration();
+        let query = self.query.read(cx).value().to_string();
+        if search_preference_affects(&query) {
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        cx.notify();
+    }
+
     pub(in crate::gpui_frontend) fn start_radial_saved_macro(
         &mut self, document: multi_launcher::radial::dynamic::MacroDocumentSnapshot, id: u64,
         keyboard_target: Option<multi_launcher::active_window::ExternalKeyboardTarget>,
@@ -473,6 +504,43 @@ impl Projection {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn mkmacro_search_preference_refreshes_only_stock_queries() {
+        for query in ["MkMacro", " mkmacro  ", "mkmacro list", "mkmacro Delay kind:macro", "mkmacro !kind:folder"] {
+            assert!(search_preference_affects(query), "{query}");
+        }
+        for query in ["", "macro list", "mkmacros", "test mkmacro", "mkmacro:run:5"] {
+            assert!(!search_preference_affects(query), "{query}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_search_preference_retires_pending_work_and_requires_a_fresh_projection() {
+        let (_directory, lifetime, store) = fixture();
+        let query = "mkmacro list";
+        let initial = Arc::new(Projection::load(query.into(), store.clone()).unwrap());
+        let mut provider = Provider { projection: Some(initial.clone()), ..Default::default() };
+        let source = &lifetime.source;
+        let (pending, issued) = source.prepare_membership_work();
+        assert!(!provider.adopt_search_preference(true, source));
+        assert!(source.membership_current(issued));
+        assert_eq!(provider.search(query), initial.rows);
+        assert!(provider.adopt_search_preference(false, source));
+        assert!(!source.membership_current(issued));
+        assert!(provider.projection.is_none());
+        assert!(provider.search("mkmacro").is_empty());
+        assert!(provider.search(query).is_empty());
+        assert!(provider.adopt_search_preference(true, source));
+        assert!(!source.membership_current(issued));
+        assert!(source.membership_busy());
+        assert_eq!(provider.search("mkmacro"), [opener("mkmacro").unwrap()]);
+        assert!(provider.search(query).is_empty());
+        drop(pending);
+        assert!(!source.membership_busy());
+        provider.projection = Some(Arc::new(Projection::load(query.into(), store).unwrap()));
+        assert_eq!(provider.search(query), initial.rows);
+    }
+
     #[::core::prelude::v1::test]
     fn membership_retirement_fences_preparation_until_it_drains() {
         let source = super::StoreSource::default();

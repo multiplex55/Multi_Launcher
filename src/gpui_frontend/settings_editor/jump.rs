@@ -569,6 +569,21 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mkmacro_jump_orders_the_checkbox_before_save_and_retry() {
+        let section = MainSection::MkMacro;
+        let roles = [
+            Role::Section(MainSection::History),
+            Role::Section(section),
+            Role::Field(section, 1, TargetKind::Checkbox),
+            Role::Field(section, 2, TargetKind::Button),
+            Role::Field(section, 3, TargetKind::Button),
+            Role::Section(MainSection::Screenshot),
+        ];
+        assert!(roles.windows(2).all(|pair| pair[0].spec().2 < pair[1].spec().2));
+        assert_eq!(roles[2].spec().1, TargetKind::Checkbox);
+    }
+
+    #[::core::prelude::v1::test]
     fn history_jump_reveals_the_slider_before_save_and_retry() {
         let section = MainSection::History;
         let slider = Role::Field(section, 1, TargetKind::Slider);
