@@ -12967,16 +12967,9 @@ impl RootWindow {
         false
     }
 
-    // Separate checked editors cannot participate in the ordinary sparse write.
-    // Refuse the entire request before any of its fields are committed.
     fn settings_footer_blocker(&self, cx: &App) -> Option<String> {
-        let dirty = [
-            ("Hotkeys", self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
-            ("Radial", self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
-        ];
-        dirty.into_iter().find_map(|(name, changed)| {
-            changed.then(|| format!("Save or revert your changes in {name} first. No settings were saved."))
-        })
+        self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx))
+            .then(|| "Save or revert your changes in Radial first. No settings were saved.".into())
     }
 
     fn open_settings_editor(

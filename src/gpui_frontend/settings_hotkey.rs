@@ -1,6 +1,6 @@
 //! Retained launcher-hotkey draft backed by the checked Settings worker.
 use super::*;
-use multi_launcher::settings::{ShortcutEditSnapshot, StockShortcut, Settings};
+use multi_launcher::settings::{SettingsBooleanSaveToken, ShortcutEditSnapshot, StockShortcut, Settings};
 use multi_launcher::{LauncherHotkeySaveEvent as SaveEvent, LauncherHotkeySaveTicket};
 type LauncherHotkeySaveEvent = SaveEvent<ShortcutEditSnapshot>;
 type ShortcutSaveTicket = LauncherHotkeySaveTicket<ShortcutEditSnapshot>;
@@ -55,6 +55,19 @@ pub(super) struct HotkeyRestartDraft {
 }
 
 impl HotkeyRestartDraft {
+    fn checked_replacement(&self, baseline: &ShortcutEditSnapshot) -> Result<ShortcutEditSnapshot, String> {
+        if shortcut_of(baseline) != self.shortcut || baseline.value() != &self.baseline {
+            return Err("The selected shortcut changed. Retry the edit.".into());
+        }
+        let desired = self.desired.as_deref()
+            .map(|text| checked_chord(self.shortcut, text).map(str::to_owned))
+            .transpose()?;
+        match baseline {
+            ShortcutEditSnapshot::Launcher(row) => row.replacement(desired).map(ShortcutEditSnapshot::Launcher),
+            ShortcutEditSnapshot::Stock(row) => row.replacement(desired).map(ShortcutEditSnapshot::Stock),
+        }.map_err(|error| error.to_string())
+    }
+
     pub(super) fn dirty(&self) -> bool {
         self.baseline != self.desired
     }
@@ -105,6 +118,7 @@ pub(super) struct SettingsHotkey {
     focus_requested: bool,
     focus_request: Option<FocusRequest>,
     ticket: Option<ShortcutSaveTicket>,
+    footer_token: Option<SettingsBooleanSaveToken>,
     wake: Arc<HashWakeSignal>,
     reading: bool,
     reconciliation: bool,
@@ -188,6 +202,7 @@ impl SettingsHotkey {
             focus_requested: false,
             focus_request: None,
             ticket: None,
+            footer_token: None,
             wake: Arc::new(HashWakeSignal::default()),
             reading: false,
             reconciliation,
@@ -247,7 +262,7 @@ impl SettingsHotkey {
     }
 
     pub fn busy(&self) -> bool {
-        self.reading || self.ticket.is_some()
+        self.reading || self.ticket.is_some() || self.footer_token.is_some()
     }
     pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
         self.attempt == attempt
@@ -312,9 +327,12 @@ impl SettingsHotkey {
         self.wake.close();
     }
     pub fn cancel_pending(&self) {
-        if let Some(ticket) = &self.ticket {
-            ticket.request_cancel();
-        }
+        self.request_cancel();
+    }
+
+    fn request_cancel(&self) -> bool {
+        self.ticket.as_ref().is_some_and(|ticket| ticket.request_cancel())
+            || self.footer_token.as_ref().is_some_and(|token| token.request_cancel())
     }
 
     fn clear_wait(&self, cx: &mut Context<Self>) {
@@ -478,6 +496,162 @@ impl SettingsHotkey {
         .detach();
     }
 
+    fn project_shortcut(root: &mut RootWindow, snapshot: &ShortcutEditSnapshot) {
+        let mut lines = root.quick_help_hotkeys.to_vec();
+        match snapshot {
+            ShortcutEditSnapshot::Launcher(snapshot) => {
+                if let Some(line) = lines.first_mut() {
+                    line.chord = snapshot.value.clone().unwrap_or_else(|| "F2".into());
+                }
+            }
+            ShortcutEditSnapshot::Stock(snapshot) if snapshot.shortcut == StockShortcut::QuickHelp => {
+                lines.retain(|line| line.label != "Help overlay");
+                if let Some(chord) = snapshot.value.clone() {
+                    lines.insert(1.min(lines.len()), QuickHelpHotkeyLine { label: "Help overlay".into(), chord });
+                }
+            }
+            _ => {}
+        }
+        root.quick_help_hotkeys = lines.into();
+    }
+
+    fn accept_shortcut(&mut self, receipt: settings_editor::SettingsOperationReceipt, snapshot: ShortcutEditSnapshot) {
+        let text = snapshot.value().clone().unwrap_or_default();
+        self.pending_text_sync = Some((receipt, text));
+        if let Some(rows) = &mut self.saved {
+            rows[row_index(self.shortcut)] = snapshot.clone();
+        }
+        self.baseline = Some(snapshot);
+        if let Ok(mut proof) = self.proof.lock() { *proof = None; }
+        let state = if self.enabled { "active" } else { "disabled" };
+        self.status = Some(format!("{} saved and {state}.", chord_label(self.shortcut)));
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::RoutePlan>, String> {
+        use multi_launcher::settings::{MainRouteEdit, MainRouteSnapshot, ScopedSettingsError};
+
+        if self.reconciliation {
+            return Err(format!("Check saved and active shortcuts. {RECOVERY}"));
+        }
+        if self.busy() { return Err(WAIT.into()); }
+        let Some(draft) = self.restart_draft(cx).filter(HotkeyRestartDraft::dirty) else {
+            return Ok(None);
+        };
+        let stale = "The shortcut editor changed. Retry Save.";
+        if !self.current(window, cx) || window.has_active_dialog(cx) {
+            return Err(stale.into());
+        }
+        self.sync_pending_text(window, cx);
+        let baseline = self.baseline.clone().ok_or(stale)?;
+        let expected = draft.checked_replacement(&baseline)?;
+        if expected.value() == baseline.value() {
+            self.input.update(cx, |input, cx| {
+                input.set_value(baseline.value().clone().unwrap_or_default(), window, cx)
+            });
+            cx.notify();
+            return Ok(None);
+        }
+        let root = self.root.upgrade().ok_or(stale)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if !state.settings_hotkey.as_ref().is_some_and(|view| view.entity_id() == section) {
+            return Err(stale.into());
+        }
+        let turn = state.invocation.turn().ok_or("Launcher listener is unavailable.")?;
+        if !turn.current() || !turn.matches_shortcut(&baseline) {
+            return Err(format!("Saved and active shortcuts differ. {RECOVERY}"));
+        }
+        let generation = turn.generation();
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(stale)?;
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let reconcile = freeze.clone();
+        let settle = freeze.clone();
+        let operation = receipt.clone();
+        let prior = baseline.clone();
+        let owner = state.invocation.clone();
+        Ok(Some(settings_footer::RoutePlan {
+            edit: MainRouteEdit::Shortcut(baseline.clone(), expected.value().clone()),
+            freeze: Box::new(move |token, app| {
+                freeze.update(app, |view, cx| {
+                    view.attempt = attempt;
+                    view.footer_token = Some(token.clone());
+                    if let Ok(mut proof) = view.proof.lock() {
+                        *proof = Some(RecoveryProof { baseline, generation, request_id: token.id() });
+                    }
+                    view.input.update(cx, |input, cx| input.set_readonly(true, cx));
+                    view.status = Some(format!("Saving {}…", chord_label(view.shortcut)));
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |request, app| {
+                let view = current.read(app);
+                operation.host_current(&view.host_owner, section, &view.mount, view.attempt, view.host.window_id())
+                    && view.footer_token.as_ref().is_some_and(|token| token.id() == request)
+                    && view.baseline.as_ref() == Some(&prior)
+                    && view.restart_draft(app).as_ref() == Some(&draft)
+                    && root.read(app).settings_hotkey.as_ref().is_some_and(|active| active.entity_id() == section)
+            }),
+            verify: Box::new(move |snapshot, applied, _| {
+                matches!(snapshot, MainRouteSnapshot::Shortcut(row)
+                    if expected.matches_written_shortcut(row) && owner.matches_shortcut_at(applied, row))
+            }),
+            reconcile: Box::new(move |message, app| {
+                reconcile.update(app, |view, cx| {
+                    if view.attempt == attempt && view.footer_token.is_some() {
+                        view.reconciliation = true;
+                        view.reconciliation_owner.store(true, Ordering::Release);
+                        view.status = Some(message.to_owned());
+                        cx.notify();
+                    }
+                });
+            }),
+            settle: Box::new(move |request, result, app| {
+                // Release this request even when the initiating window has closed.
+                settle.update(app, |view, cx| {
+                    if !view.footer_token.as_ref().is_some_and(|token| token.id() == request) {
+                        return;
+                    }
+                    view.footer_token = None;
+                    let uncertain = match result {
+                        Ok(MainRouteSnapshot::Shortcut(row)) => {
+                            let _ = view.root.update(cx, |root, cx| {
+                                Self::project_shortcut(root, &row);
+                                cx.notify();
+                            });
+                            view.accept_shortcut(receipt, row);
+                            false
+                        }
+                        Ok(_) => {
+                            view.status = Some(format!("Unexpected shortcut receipt. {RECOVERY}"));
+                            true
+                        }
+                        Err(error) => {
+                            let uncertain = matches!(error, ScopedSettingsError::CommittedUnverified(_));
+                            view.status = Some(if uncertain { format!("{error} {RECOVERY}") } else { error.to_string() });
+                            uncertain
+                        }
+                    };
+                    if !uncertain && let Ok(mut proof) = view.proof.lock() {
+                        *proof = None;
+                    }
+                    view.reconciliation = uncertain;
+                    view.reconciliation_owner.store(uncertain, Ordering::Release);
+                    view.input.update(cx, |input, cx| input.set_readonly(uncertain || !view.enabled, cx));
+                    view.clear_wait(cx);
+                    cx.notify();
+                });
+            }),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
             || self.reconciliation
@@ -632,22 +806,7 @@ impl SettingsHotkey {
                                         })
                                     });
                                     if active && let Ok(ack) = &result {
-                                        let mut lines = root.quick_help_hotkeys.to_vec();
-                                        match &ack.snapshot {
-                                            ShortcutEditSnapshot::Launcher(snapshot) => {
-                                                if let Some(line) = lines.first_mut() {
-                                                    line.chord = snapshot.value.clone().unwrap_or_else(|| "F2".into());
-                                                }
-                                            }
-                                            ShortcutEditSnapshot::Stock(snapshot) if snapshot.shortcut == StockShortcut::QuickHelp => {
-                                                lines.retain(|line| line.label != "Help overlay");
-                                                if let Some(chord) = snapshot.value.clone() {
-                                                    lines.insert(1, QuickHelpHotkeyLine { label: "Help overlay".into(), chord });
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                        root.quick_help_hotkeys = lines.into();
+                                        Self::project_shortcut(root, &ack.snapshot);
                                         cx.notify();
                                     }
                                     terminal_hotkey = Some((active, result.clone(), ticket_id));
@@ -663,15 +822,7 @@ impl SettingsHotkey {
                                     let active = terminal_hotkey.as_ref().is_some_and(|(active, _, _)| *active);
                                     if operation_current {
                                         if active {
-                                            let text = ack.snapshot.value().clone().unwrap_or_default();
-                                            view.pending_text_sync = Some((receipt.clone(), text));
-                                            if let Some(rows) = &mut view.saved {
-                                                rows[row_index(view.shortcut)] = ack.snapshot.clone();
-                                            }
-                                            view.baseline = Some(ack.snapshot);
-                                            if let Ok(mut proof) = view.proof.lock() { *proof = None; }
-                                            let state = if view.enabled { "active" } else { "disabled" };
-                                            view.status = Some(format!("{} saved and {state}.", chord_label(view.shortcut)));
+                                            view.accept_shortcut(receipt.clone(), ack.snapshot);
                                         } else {
                                             view.reconciliation = true;
                                             view.reconciliation_owner.store(true, Ordering::Release);
@@ -944,16 +1095,16 @@ impl Render for SettingsHotkey {
                         }
                     }))),
             )
-            .when(self.ticket.is_some(), |panel| {
+            .when(self.ticket.is_some() || self.footer_token.is_some(), |panel| {
                 panel.child(
                     button(HotkeyButton::Cancel, true, Button::new("settings-launcher-hotkey-cancel-save")
                         .label("Cancel hotkey save")
                         .on_click(cx.listener(|view, _, window, cx| {
                             if view.current(window, cx)
-                                && let Some(ticket) = &view.ticket
+                                && (view.ticket.is_some() || view.footer_token.is_some())
                             {
                                 view.status = Some(
-                                    if ticket.request_cancel() {
+                                    if view.request_cancel() {
                                         "Cancelling hotkey save…"
                                     } else {
                                         "The hotkey commit is already settling."
@@ -1008,6 +1159,30 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_footer_route_shortcuts_require_exact_row_and_typed_replacement() {
+        use super::{HotkeyRestartDraft, Settings, StockShortcut::*, shortcut_of};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"hotkey":"F2","quit_hotkey":"F9","help_hotkey":"F9","recording_stop_hotkey":"F10"}"#).unwrap();
+        let rows = Settings::shortcut_edit_snapshots(&path).unwrap();
+        let draft = |index: usize, enabled, text: &str| HotkeyRestartDraft::new(
+            shortcut_of(&rows[index]), rows[index].value().clone(), enabled, text.to_owned(),
+        );
+        let launcher = draft(0, true, " Ctrl+F8 ").checked_replacement(&rows[0]).unwrap();
+        assert_eq!(launcher.value().as_deref(), Some("Ctrl+F8"));
+        assert!(draft(0, true, "").checked_replacement(&rows[0]).is_err());
+        assert!(draft(1, false, "F9").checked_replacement(&rows[2]).is_err());
+        let disabled = draft(2, false, "F9").checked_replacement(&rows[2]).unwrap();
+        assert_eq!(shortcut_of(&disabled), Some(QuickHelp));
+        assert!(disabled.value().is_none());
+        assert!(draft(3, true, "Ctrl+Escape").checked_replacement(&rows[3]).is_err());
+        std::fs::write(&path, r#"{"hotkey":"Ctrl+F8","help_hotkey":null}"#).unwrap();
+        let saved = Settings::shortcut_edit_snapshots(&path).unwrap();
+        assert_eq!(launcher, saved[0]);
+        assert_eq!(disabled, saved[2]);
+    }
+
     #[test]
     fn hotkey_jump_retains_distinct_slots_for_each_enable_and_chord_in_stock_order() {
         use super::{HotkeyButton::*, StockShortcut::*};

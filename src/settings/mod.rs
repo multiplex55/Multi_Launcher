@@ -19,7 +19,9 @@ pub use defaults::*;
 pub use io::{set_settings_path, settings_path};
 pub use model::*;
 pub(crate) use store::LauncherClosePreferences;
+pub(crate) use store::PreparedMainRoute;
 pub use store::{
+    MainRouteEdit, MainRouteSnapshot,
     JumpPreferences, JumpPreferencesSnapshot, LauncherHotkeySnapshot, PlaybackChordSnapshot, StockShortcut, StockShortcutSnapshot, ShortcutEditSnapshot,
     OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified,
     FileSearchConfiguration, MainPreferencesAcknowledgement, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError,

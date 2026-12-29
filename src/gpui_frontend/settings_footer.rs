@@ -4,11 +4,12 @@ use multi_launcher::plugins::{
     omni_search::OmniSearchSettings, screenshot::ScreenshotPluginSettings,
 };
 use multi_launcher::settings::{
-    MainPreferencesAcknowledgement as MainAck, ScopedSetting as Field,
-    ScopedSettingChange as Change, ScopedSettingValue as Value,
+    MainPreferencesAcknowledgement as MainAck, MainRouteEdit, MainRouteSnapshot,
+    ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     ScopedSettingsAcknowledgement as Ack, ScopedSettingsError as SaveError,
     SettingsBooleanSaveToken,
 };
+use multi_launcher::{LauncherHotkeySaveEvent, LauncherHotkeySaveTicket, MainRouteReceipt};
 use std::path::PathBuf;
 
 type Outcome = Result<Ack, SaveError>;
@@ -17,6 +18,132 @@ type Current = Box<dyn Fn(u64, &App) -> bool>;
 type Settle = Box<dyn FnOnce(Outcome, &mut App, Option<PathBuf>)>;
 type Readback = Box<dyn Fn(&multi_launcher::settings::Settings) -> Result<(), String>>;
 type SettleSnapshot<S> = Box<dyn FnOnce(u64, Result<S, SaveError>, &mut App)>;
+
+type VerifyRoute = Box<dyn Fn(&MainRouteSnapshot, u64, &App) -> bool>;
+type ReconcileRoute = Box<dyn Fn(&str, &mut App)>;
+
+pub(super) struct RoutePlan {
+    pub edit: MainRouteEdit,
+    pub freeze: Freeze,
+    pub current: Current,
+    pub verify: VerifyRoute,
+    pub reconcile: ReconcileRoute,
+    pub settle: SettleSnapshot<MainRouteSnapshot>,
+}
+
+struct RouteCallbacks {
+    current: Current,
+    verify: VerifyRoute,
+    reconcile: ReconcileRoute,
+    settle: SettleSnapshot<MainRouteSnapshot>,
+}
+
+impl RoutePlan {
+    fn freeze(self, token: &SettingsBooleanSaveToken, app: &mut App) -> RouteCallbacks {
+        (self.freeze)(token, app);
+        RouteCallbacks {
+            current: self.current,
+            verify: self.verify,
+            reconcile: self.reconcile,
+            settle: self.settle,
+        }
+    }
+}
+
+enum Writer {
+    Preferences(Receiver<Result<MainAck, SaveError>>),
+    Route {
+        ticket: LauncherHotkeySaveTicket<MainRouteReceipt>,
+        wake: Arc<HashWakeSignal>,
+    },
+}
+
+struct Written {
+    preferences: MainAck,
+    route: Option<(MainRouteSnapshot, u64)>,
+}
+
+impl Writer {
+    async fn receive(
+        self,
+        route: Option<&RouteCallbacks>,
+        cx: &mut AsyncApp,
+    ) -> Result<Written, SaveError> {
+        let disconnected = || {
+            SaveError::CommittedUnverified(
+                "The Settings writer ended without an acknowledgement.".into(),
+            )
+        };
+        match self {
+            Self::Preferences(receiver) => loop {
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        return result.map(|preferences| Written {
+                            preferences,
+                            route: None,
+                        });
+                    }
+                    Err(TryRecvError::Disconnected) => return Err(disconnected()),
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
+                }
+            },
+            Self::Route { ticket, wake } => {
+                // The listener can report uncertainty before the authoritative
+                // terminal result. Every wake drains all events in order.
+                while wake.wait().await {
+                    loop {
+                        match ticket.try_recv() {
+                            Ok(LauncherHotkeySaveEvent::ReconciliationRequired(message)) => {
+                                if let Some(route) = route {
+                                    cx.update(|app| (route.reconcile)(&message, app));
+                                }
+                            }
+                            Ok(LauncherHotkeySaveEvent::Completed {
+                                result,
+                                reconciliation_required,
+                            }) => {
+                                return terminal_route(result, reconciliation_required);
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => return Err(disconnected()),
+                        }
+                    }
+                }
+                Err(disconnected())
+            }
+        }
+    }
+}
+
+fn terminal_route(
+    result: Result<multi_launcher::LauncherHotkeySaveAcknowledgement<MainRouteReceipt>, String>,
+    reconciliation_required: bool,
+) -> Result<Written, SaveError> {
+    if reconciliation_required {
+        return Err(SaveError::CommittedUnverified(result.err().unwrap_or_else(
+            || "The active shortcut installation could not be verified.".into(),
+        )));
+    }
+    result
+        .map(|ack| Written {
+            preferences: ack.snapshot.preferences,
+            route: Some((ack.snapshot.route, ack.applied.generation.0)),
+        })
+        .map_err(SaveError::Store)
+}
+
+fn select_route<T>(shortcut: Option<T>, jump: Option<T>) -> Result<Option<T>, String> {
+    match (shortcut, jump) {
+        (Some(_), Some(_)) => {
+            Err("Save Hotkeys or Jump preferences separately first. No settings were saved.".into())
+        }
+        (shortcut, jump) => Ok(shortcut.or(jump)),
+    }
+}
 
 /// These editors retain raw baseline information that cannot be reconstructed
 /// from individual Settings leaves. The worker returns a new snapshot for each.
@@ -382,8 +509,23 @@ pub(super) fn save(
             .map(|view| view.update(cx, |view, cx| view.prepare_footer(window, cx)))
             .transpose()?
             .flatten();
+        let shortcut = root
+            .read(cx)
+            .settings_hotkey
+            .clone()
+            .map(|view| view.update(cx, |view, cx| view.prepare_footer(window, cx)))
+            .transpose()?
+            .flatten();
+        let jump = root
+            .read(cx)
+            .settings_search
+            .clone()
+            .map(|view| view.update(cx, |view, cx| view.prepare_footer_jump(window, cx)))
+            .transpose()?
+            .flatten();
+        let route = select_route(shortcut, jump)?;
         let changes = combined_changes(plans.iter().map(|plan| plan.changes.as_slice()))?;
-        if changes.is_empty() && omni.is_none() && screenshot.is_none() {
+        if changes.is_empty() && omni.is_none() && screenshot.is_none() && route.is_none() {
             return Err("No Settings changes to save.".into());
         }
         let controls = root
@@ -395,15 +537,33 @@ pub(super) fn save(
                 calculation_pad::recovery::SettingsPreference::reserve(&root, desired, cx)
             })
             .transpose()?;
-        match workers.begin_main_preferences_save(
-            path.clone(),
-            changes.clone(),
-            omni.as_ref().map(Specialized::request),
-            screenshot.as_ref().map(Specialized::request),
-        ) {
-            Ok((receiver, token)) => {
-                Ok((changes, controls, pad, receiver, token, omni, screenshot))
-            }
+        let categories = omni.as_ref().map(Specialized::request);
+        let capture = screenshot.as_ref().map(Specialized::request);
+        let dispatched = if let Some(plan) = &route {
+            let wake = Arc::new(HashWakeSignal::default());
+            let notify = wake.clone();
+            workers
+                .begin_main_route_save(
+                    path.clone(),
+                    changes.clone(),
+                    categories,
+                    capture,
+                    plan.edit.clone(),
+                    Arc::new(move || notify.notify()),
+                )
+                .map(|ticket| {
+                    let token = ticket.token();
+                    (Writer::Route { ticket, wake }, token)
+                })
+        } else {
+            workers
+                .begin_main_preferences_save(path.clone(), changes.clone(), categories, capture)
+                .map(|(receiver, token)| (Writer::Preferences(receiver), token))
+        };
+        match dispatched {
+            Ok((writer, token)) => Ok((
+                changes, controls, pad, writer, token, omni, screenshot, route,
+            )),
             Err(error) => {
                 if let Some(pad) = pad {
                     pad.cancel(cx);
@@ -412,7 +572,7 @@ pub(super) fn save(
             }
         }
     })();
-    let (changes, controls, pad, receiver, token, omni, screenshot) = match prepared {
+    let (changes, controls, pad, writer, token, omni, screenshot, route) = match prepared {
         Ok(values) => values,
         Err(message) => {
             for plan in plans {
@@ -445,30 +605,19 @@ pub(super) fn save(
             }
         })
         .collect::<Vec<_>>();
+    let route = route.map(|plan| plan.freeze(&token, cx));
     cx.spawn(async move |cx| {
         let _permit = permit;
-        let receipt = loop {
-            match receiver.try_recv() {
-                Ok(result) => break result,
-                Err(TryRecvError::Disconnected) => {
-                    break Err(SaveError::CommittedUnverified(
-                        "The Settings writer ended without an acknowledgement.".into(),
-                    ));
-                }
-                Err(TryRecvError::Empty) => {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(20))
-                        .await
-                }
-            }
-        };
-        workers.acknowledge_boolean_preference_save(token.id());
+        let receipt = writer.receive(route.as_ref(), cx).await;
+        if route.is_none() || !matches!(&receipt, Err(SaveError::CommittedUnverified(_))) {
+            workers.acknowledge_boolean_preference_save(token.id());
+        }
         let mut result = match &receipt {
             Ok(ack) => checked_main_result(
                 &changes,
                 omni.as_ref().map(|plan| &plan.desired),
                 screenshot.as_ref().map(|plan| &plan.desired),
-                ack,
+                &ack.preferences,
             ),
             Err(error) => Err(error.clone()),
         };
@@ -538,16 +687,45 @@ pub(super) fn save(
                     .is_none_or(|plan| (plan.current)(token.id(), app))
                 && screenshot
                     .as_ref()
+                    .is_none_or(|plan| (plan.current)(token.id(), app))
+                && route
+                    .as_ref()
                     .is_none_or(|plan| (plan.current)(token.id(), app));
+            if let Ok(written) = &receipt {
+                let route_verified =
+                    match (&route, &written.route) {
+                        (None, None) => true,
+                        (Some(plan), Some((snapshot, generation))) => {
+                            state.invocation.turn().is_some_and(|turn| {
+                                turn.current() && turn.generation() == *generation
+                            }) && (plan.verify)(snapshot, *generation, app)
+                        }
+                        _ => false,
+                    };
+                if !route_verified {
+                    result = Err(SaveError::CommittedUnverified(
+                        "The saved shortcut could not be confirmed active.".into(),
+                    ));
+                }
+            }
             let result = for_current_editor(result, current);
             root.update(app, |state, cx| {
                 if state.settings_footer.owns(token.id()) {
                     state.restore_settings_transfer_controls_readonly(&controls, cx);
                 }
             });
-            let (omni_ack, screenshot_ack) = receipt
-                .map(|ack| (ack.omni, ack.screenshot))
+            let (omni_ack, screenshot_ack, route_ack) = receipt
+                .map(|ack| (ack.preferences.omni, ack.preferences.screenshot, ack.route))
                 .unwrap_or_default();
+            if let Some(plan) = route {
+                let terminal = match &result {
+                    Ok(_) => route_ack.map(|(snapshot, _)| snapshot).ok_or_else(|| {
+                        SaveError::CommittedUnverified("Missing shortcut receipt.".into())
+                    }),
+                    Err(error) => Err(error.clone()),
+                };
+                (plan.settle)(token.id(), terminal, app);
+            }
             if let Some(plan) = omni {
                 plan.finish(&result, omni_ack, app);
             }
@@ -593,6 +771,20 @@ mod tests {
         Ack, Change, Field, SaveError, Value, checked_result, combined_changes, for_current_editor,
         section_result, status,
     };
+
+    #[test]
+    fn settings_footer_route_requires_one_listener_and_preserves_uncertainty() {
+        assert!(super::select_route(Some(true), Some(false)).is_err());
+        assert_eq!(super::select_route(None, Some(false)), Ok(Some(false)));
+        assert!(matches!(
+            super::terminal_route(Err("rejected".into()), false),
+            Err(SaveError::Store(message)) if message == "rejected"
+        ));
+        assert!(matches!(
+            super::terminal_route(Err("unconfirmed".into()), true),
+            Err(SaveError::CommittedUnverified(message)) if message == "unconfirmed"
+        ));
+    }
 
     fn edit(field: Field) -> Change {
         Change {

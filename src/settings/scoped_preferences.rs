@@ -396,6 +396,33 @@ pub struct MainPreferencesAcknowledgement {
     pub screenshot: Option<ScreenshotPreferencesSnapshot>,
 }
 
+const PLACEMENT_FIELDS: [ScopedSetting; 4] = [
+    ScopedSetting::FollowMouse,
+    ScopedSetting::StaticLocationEnabled,
+    ScopedSetting::StaticPosition,
+    ScopedSetting::StaticSize,
+];
+
+enum PreferenceInstall {
+    Strict { conflict: Option<ScopedSetting> },
+    Conditional,
+    Pretty(RawSettingsObject),
+    Unchanged,
+}
+
+pub(super) struct MainCandidate {
+    pub(super) bytes: Vec<u8>,
+    pub(super) ack: MainPreferencesAcknowledgement,
+    install: PreferenceInstall,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreferenceScope {
+    Ordinary,
+    Mouse,
+    Route,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopedSettingsError {
     Cancelled,
@@ -1306,7 +1333,7 @@ fn screenshot_canonical_field_matches(
     }
 }
 
-fn screenshot_snapshot_from_bytes(
+pub(super) fn screenshot_snapshot_from_bytes(
     path: &Path,
     bytes: Option<&[u8]>,
 ) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
@@ -1765,6 +1792,30 @@ impl Settings {
         token: Option<&SettingsBooleanSaveToken>,
         dedicated_mouse: bool,
     ) -> Result<MainPreferencesAcknowledgement, ScopedSettingsError> {
+        let _transaction = transaction_guard();
+        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+            return Err(ScopedSettingsError::Cancelled);
+        }
+        let original = super::launcher_hotkey::source(path)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        let scope = if dedicated_mouse { PreferenceScope::Mouse } else { PreferenceScope::Ordinary };
+        let candidate = Self::main_preferences_candidate(
+            path, original.as_deref(), changes, omni, screenshot, scope,
+        )?;
+        candidate.install(path, original, changes, token)
+    }
+
+    /// Compose the complete settings document in memory. A listener may need
+    /// to prepare a new route before the caller is allowed to install a byte.
+    pub(super) fn main_preferences_candidate(
+        path: &Path,
+        original: Option<&[u8]>,
+        changes: &[ScopedSettingChange],
+        omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+        screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+        scope: PreferenceScope,
+    ) -> Result<MainCandidate, ScopedSettingsError> {
+        let dedicated_mouse = scope == PreferenceScope::Mouse;
         let mut seen = HashSet::new();
         for change in changes {
             if !seen.insert(change.field)
@@ -1775,7 +1826,7 @@ impl Settings {
                 return Err(ScopedSettingsError::Invalid(change.field));
             }
         }
-        let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
+        let placement = PLACEMENT_FIELDS;
         let grouped = placement.iter().any(|field| seen.contains(field));
         let timer_field = [ScopedSetting::DisableTimerUpdates, ScopedSetting::TimerRefresh]
             .into_iter().find(|field| seen.contains(field));
@@ -1820,7 +1871,7 @@ impl Settings {
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
         let has_snapshots = omni.is_some() || screenshot.is_some();
-        let strict_group = has_snapshots || specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let strict_group = scope == PreferenceScope::Route || has_snapshots || specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive)
@@ -1868,23 +1919,12 @@ impl Settings {
         if grouped && !placement.iter().all(|field| seen.contains(field)) {
             return Err(ScopedSettingsError::Invalid(ScopedSetting::FollowMouse));
         }
-        let _transaction = transaction_guard();
-        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
-            return Err(ScopedSettingsError::Cancelled);
-        }
-        let original = if strict_group {
-            match std::fs::read(path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(ScopedSettingsError::Store(error.to_string())),
-            }
-        } else { Some(read_exact_bytes(path).map_err(|error| ScopedSettingsError::Store(error.to_string()))?) };
         // Both specialized editors validate their raw baselines against the
         // original source. Only their disjoint edits flow into the sparse patch.
         let mut staged = None;
         let screenshot = if let Some((baseline, desired)) = screenshot {
             let (next, candidate) = Self::screenshot_candidate(
-                path, original.as_deref(), baseline, desired,
+                path, original, baseline, desired,
             ).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
             if next.values != normalized_screenshot(baseline, desired) {
                 return Err(ScopedSettingsError::Store(
@@ -1898,7 +1938,7 @@ impl Settings {
         };
         let omni = if let Some((baseline, desired)) = omni {
             let (next, candidate) = Self::omni_candidate(
-                path, original.as_deref(), baseline, desired, staged.as_deref(),
+                path, original, baseline, desired, staged.as_deref(),
             ).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
             staged = candidate.or(staged);
             Some(next)
@@ -1906,7 +1946,7 @@ impl Settings {
             None
         };
         let snapshot_changed = staged.is_some();
-        let bytes = staged.or_else(|| original.clone()).unwrap_or_default();
+        let bytes = staged.unwrap_or_else(|| original.unwrap_or_default().to_vec());
         let settings = parse_effective_settings(path, &bytes)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         for field in [ScopedSetting::QueryScale, ScopedSetting::ListScale] {
@@ -2048,7 +2088,7 @@ impl Settings {
         }
         // Escape is adopted live only after this request writes the leaf. A
         // different edit must not lend its persisted receipt to a stale toggle.
-        if escape_already_matched && (snapshot_changed || !pending.is_empty()) {
+        if escape_already_matched && (scope == PreferenceScope::Route || snapshot_changed || !pending.is_empty()) {
             return Err(ScopedSettingsError::Conflict(ScopedSetting::PasteSequencesEscapeCancelEnabled));
         }
         let values = changes
@@ -2057,17 +2097,14 @@ impl Settings {
             .map(|change| (change.field, change.desired.clone()))
             .collect();
         if pending.is_empty() && !snapshot_changed {
-            if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
-                return Err(ScopedSettingsError::Cancelled);
-            }
-            if strict_group {
-                let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => return Err(ScopedSettingsError::Store(error.to_string())) };
-                if now != original { return Err(ScopedSettingsError::Store("Settings changed while reading; reload and retry".into())); }
-            }
-            return Ok(MainPreferencesAcknowledgement {
-                scoped: ScopedSettingsAcknowledgement { values, persisted: false },
-                omni,
-                screenshot,
+            return Ok(MainCandidate {
+                bytes,
+                install: PreferenceInstall::Unchanged,
+                ack: MainPreferencesAcknowledgement {
+                    scoped: ScopedSettingsAcknowledgement { values, persisted: false },
+                    omni,
+                    screenshot,
+                },
             });
         }
         let raw_source = if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -2384,7 +2421,37 @@ impl Settings {
                 "Settings patch did not produce the requested values".into(),
             ));
         }
-        if strict_group {
+        let install = if strict_group {
+            PreferenceInstall::Strict { conflict: (!has_snapshots).then_some(strict_conflict_field) }
+        } else if grouped || mouse_group {
+            PreferenceInstall::Conditional
+        } else {
+            PreferenceInstall::Pretty(root)
+        };
+        Ok(MainCandidate {
+            bytes: candidate, install,
+            ack: MainPreferencesAcknowledgement {
+                scoped: ScopedSettingsAcknowledgement { values, persisted: true },
+                omni,
+                screenshot,
+            },
+        })
+    }
+}
+
+impl MainCandidate {
+    fn install(
+        self,
+        path: &Path,
+        original: Option<Vec<u8>>,
+        changes: &[ScopedSettingChange],
+        token: Option<&SettingsBooleanSaveToken>,
+    ) -> Result<MainPreferencesAcknowledgement, ScopedSettingsError> {
+        let Self { bytes: candidate, ack, install } = self;
+        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+            return Err(ScopedSettingsError::Cancelled);
+        }
+        if let PreferenceInstall::Strict { conflict } = install {
             use std::io::Write;
             let claimed = std::cell::Cell::new(false);
             let failure = std::cell::RefCell::new(None);
@@ -2396,11 +2463,10 @@ impl Settings {
                 claimed.set(true);
                 let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => { *failure.borrow_mut() = Some(ScopedSettingsError::Store(error.to_string())); return false; } };
                 if now != original {
-                    *failure.borrow_mut() = Some(if has_snapshots {
-                        ScopedSettingsError::Store("Settings changed while saving. Reload and retry.".into())
-                    } else {
-                        ScopedSettingsError::Conflict(strict_conflict_field)
-                    });
+                    *failure.borrow_mut() = Some(conflict.map_or_else(
+                        || ScopedSettingsError::Store("Settings changed while saving. Reload and retry.".into()),
+                        ScopedSettingsError::Conflict,
+                    ));
                     return false;
                 }
                 true
@@ -2426,7 +2492,9 @@ impl Settings {
                 Ok(_) => return Err(ScopedSettingsError::CommittedUnverified("Settings changed after installation".into())),
                 Err(error) => return Err(ScopedSettingsError::CommittedUnverified(error.to_string())),
             }
-        } else if grouped || mouse_group {
+        } else if matches!(install, PreferenceInstall::Conditional) {
+            let bytes = original.unwrap_or_default();
+            let placement = PLACEMENT_FIELDS;
             let failure = std::cell::RefCell::new(None);
             let committed = std::cell::Cell::new(false);
             let result = crate::common::atomic_file::save_atomic_if(path, &candidate, || {
@@ -2442,15 +2510,17 @@ impl Settings {
             });
             if let Some(error) = failure.into_inner() { return Err(error); }
             result.map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
-        } else {
+        } else if let PreferenceInstall::Pretty(root) = install {
             if token.is_some_and(|token| !token.begin_irrevocable_commit()) { return Err(ScopedSettingsError::Cancelled); }
             save_json_atomic(path, &root).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        } else {
+            let now = super::launcher_hotkey::source(path)
+                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            if now != original {
+                return Err(ScopedSettingsError::Store("Settings changed while reading; reload and retry".into()));
+            }
         }
-        Ok(MainPreferencesAcknowledgement {
-            scoped: ScopedSettingsAcknowledgement { values, persisted: true },
-            omni,
-            screenshot,
-        })
+        Ok(ack)
     }
 }
 #[cfg(test)]

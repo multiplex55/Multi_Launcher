@@ -8,6 +8,8 @@ pub use scoped_preferences::{
 #[path = "launcher_hotkey.rs"]
 mod launcher_hotkey;
 pub use launcher_hotkey::{JumpPreferencesSnapshot, LauncherHotkeySnapshot, PlaybackChordSnapshot, StockShortcut, StockShortcutSnapshot, ShortcutEditSnapshot};
+pub use launcher_hotkey::{MainRouteEdit, MainRouteSnapshot};
+pub(crate) use launcher_hotkey::PreparedMainRoute;
 #[path = "omni_preferences.rs"]
 mod omni_preferences;
 pub use omni_preferences::{OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified};

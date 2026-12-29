@@ -841,6 +841,12 @@ pub struct LauncherHotkeySaveAcknowledgement<S = crate::settings::LauncherHotkey
 }
 
 #[derive(Clone, Debug)]
+pub struct MainRouteReceipt {
+    pub preferences: crate::settings::MainPreferencesAcknowledgement,
+    pub route: crate::settings::MainRouteSnapshot,
+}
+
+#[derive(Clone, Debug)]
 pub enum LauncherHotkeySaveEvent<S = crate::settings::LauncherHotkeySnapshot> {
     ReconciliationRequired(String),
     Completed { result: Result<LauncherHotkeySaveAcknowledgement<S>, String>, reconciliation_required: bool },
@@ -872,6 +878,7 @@ impl<S> Drop for LauncherHotkeyEventProducer<S> {
 
 impl<S> LauncherHotkeySaveTicket<S> {
     pub fn id(&self) -> u64 { self.token.id() }
+    pub fn token(&self) -> SettingsBooleanSaveToken { self.token.clone() }
     pub fn request_cancel(&self) -> bool { self.token.request_cancel() }
     pub fn try_recv(&self) -> Result<LauncherHotkeySaveEvent<S>, TryRecvError> { self.receiver.try_recv() }
 }
@@ -1081,6 +1088,28 @@ impl SettingsSaveWorkerRegistry {
             run_jump_save(&path, &baseline, desired, token, reconciliation, events, notify,
                 crate::paste_sequence::admission::physical_paste_bridge(),
                 |settings| crate::hotkey::reconfiguration::prepare_jump_reconfiguration(settings, baseline.values.clone()))
+        })
+    }
+
+    pub fn begin_main_route_save(
+        &self,
+        path: String,
+        changes: Vec<crate::settings::ScopedSettingChange>,
+        omni: Option<(crate::settings::OmniPreferencesSnapshot, crate::plugins::omni_search::OmniSearchSettings)>,
+        screenshot: Option<(crate::settings::ScreenshotPreferencesSnapshot, crate::plugins::screenshot::ScreenshotPluginSettings)>,
+        route: crate::settings::MainRouteEdit,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<LauncherHotkeySaveTicket<MainRouteReceipt>, String> {
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            let prepared = Settings::prepare_main_route(
+                std::path::Path::new(&path), &changes, omni.as_ref(), screenshot.as_ref(), &route,
+            ).map_err(|error| error.to_string())?;
+            run_main_route_save(&prepared, route, token, reconciliation, events, notify,
+                crate::paste_sequence::admission::physical_paste_bridge(),
+                |settings, jump| match jump {
+                    None => crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration(settings),
+                    Some(before) => crate::hotkey::reconfiguration::prepare_jump_reconfiguration(settings, before),
+                })
         })
     }
 
@@ -3108,6 +3137,39 @@ fn run_invocation_save<S, P>(
     exchange: impl Fn(&str, &S, &S, &dyn Fn() -> bool) -> anyhow::Result<(S, Settings)>,
 ) -> Result<LauncherHotkeySaveAcknowledgement<S>, String>
 where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    run_invocation_transaction(candidate, token, reconciliation, sender, notify, paste_admission, prepare,
+        |current| exchange(path, baseline, &replacement, current),
+        |written| exchange(path, written, baseline, &|| true).map(|_| ()))
+}
+
+fn run_main_route_save<P>(
+    prepared: &crate::settings::PreparedMainRoute, route: crate::settings::MainRouteEdit,
+    token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
+) -> Result<LauncherHotkeySaveAcknowledgement<MainRouteReceipt>, String>
+where P: FnOnce(Settings, Option<crate::settings::JumpPreferences>) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    let jump = match route {
+        crate::settings::MainRouteEdit::Shortcut(..) => None,
+        crate::settings::MainRouteEdit::Jump(before, _) => Some(before.values),
+    };
+    run_invocation_transaction(prepared.settings.clone(), token, reconciliation, sender, notify, paste_admission,
+        |settings| prepare(settings, jump),
+        |current| {
+            let installed = prepared.install(current)?;
+            Ok((MainRouteReceipt { preferences: prepared.preferences.clone(), route: prepared.route.clone() }, installed))
+        },
+        |_| prepared.rollback())
+}
+
+fn run_invocation_transaction<S, P>(
+    candidate: Settings, token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
+    install: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<(S, Settings)>,
+    rollback: impl FnOnce(&S) -> anyhow::Result<()>,
+) -> Result<LauncherHotkeySaveAcknowledgement<S>, String>
+where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
     use crate::hotkey::reconfiguration::HotkeyTerminalDisposition as Disposition;
     if token.is_canceled() { return Err("Shortcut save was cancelled before preparation.".into()); }
     let mut ticket = prepare(candidate).map_err(|error| error.to_string())?;
@@ -3136,7 +3198,7 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         return Err(format!("settings save cancelled before persistence; {}", resolution_description(&terminal)));
     }
     let committed = std::cell::Cell::new(false);
-    let persisted = exchange(path, baseline, &replacement, &|| {
+    let persisted = install(&|| {
         if committed.get() { return true; }
         if !token.begin_irrevocable_commit() { return false; }
         paste_admission.invalidate_route_policy();
@@ -3147,7 +3209,10 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         Ok(value) => value,
         Err(error) => {
             let terminal = cancel(&mut ticket, "Settings persistence failed; hotkey cancellation is awaiting confirmation.");
-            reconciliation.store(!matches!(terminal, Ok(Disposition::ConfirmedNotAppliedOrRestored(_))), std::sync::atomic::Ordering::Release);
+            // Runtime cancellation cannot resolve an unverified disk replacement.
+            let uncertain = matches!(error.downcast_ref::<crate::settings::ScopedSettingsError>(),
+                Some(crate::settings::ScopedSettingsError::CommittedUnverified(_)));
+            reconciliation.store(uncertain || !matches!(terminal, Ok(Disposition::ConfirmedNotAppliedOrRestored(_))), std::sync::atomic::Ordering::Release);
             return Err(format!("settings persistence failed after preparation ({error}); {}", resolution_description(&terminal)));
         }
     };
@@ -3162,7 +3227,7 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         },
         Err(HotkeyApplySubmissionError::NotEnqueued(error)) => {
             let _ = ticket.cancel();
-            return match exchange(path, &written, baseline, &|| true) {
+            return match rollback(&written) {
                 Ok(_) => Err(format!("hotkey apply was not enqueued; prior shortcut settings restored: {error}")),
                 Err(rollback) => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("hotkey apply was not enqueued ({error}); rollback failed: {rollback}")) }
             };
@@ -3174,7 +3239,7 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
             reconciliation.store(false, std::sync::atomic::Ordering::Release);
             Ok(LauncherHotkeySaveAcknowledgement { snapshot: written, applied })
         }
-        Ok(Disposition::ConfirmedNotAppliedOrRestored(error)) => match exchange(path, &written, baseline, &|| true) {
+        Ok(Disposition::ConfirmedNotAppliedOrRestored(error)) => match rollback(&written) {
             Ok(_) => { reconciliation.store(false, std::sync::atomic::Ordering::Release); Err(format!("hotkey application failed; prior shortcut settings restored: {error}")) }
             Err(rollback) => { reconciliation.store(true, std::sync::atomic::Ordering::Release); Err(format!("hotkey application failed ({error}); rollback failed: {rollback}")) }
         },
@@ -3793,6 +3858,163 @@ mod tests {
             disabled.enabled = false;
             assert!(disabled.validate_for(&settings).is_ok());
         }
+    }
+
+    #[test]
+    fn settings_footer_route_binds_mixed_install_and_checked_inverse_to_runtime() {
+        use crate::hotkey::reconfiguration::test_reconfiguration_runtime;
+        use crate::paste_sequence::admission::PasteAdmissionBridge;
+        use crate::settings::{
+            MainRouteEdit, MainRouteSnapshot, ScopedSetting, ScopedSettingChange,
+            ScopedSettingValue::Bool, ShortcutEditSnapshot,
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Outcome { Rejected, Applied, Restored, Conflict, Uncertain, WrongGeneration }
+        use Outcome::*;
+        for outcome in [Rejected, Applied, Restored, Conflict, Uncertain, WrongGeneration] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("settings.json");
+            let initial = br#"{"hotkey":"F2","query_autocomplete":false,"other":123456789012345678901,"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#;
+            std::fs::write(&path, initial).unwrap();
+            let before = ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap());
+            let route = MainRouteEdit::Shortcut(before, Some("Ctrl+F8".into()));
+            let change = ScopedSettingChange {
+                field: ScopedSetting::QueryAutocomplete, baseline: Bool(false), desired: Bool(true),
+            };
+            let (client, runtime, _wake) = test_reconfiguration_runtime();
+            let worker_path = path.clone();
+            let worker = thread::spawn(move || {
+                let prepared = Settings::prepare_main_route(&worker_path, &[change], None, None, &route).unwrap();
+                let token = SettingsBooleanSaveToken::new(1);
+                let reconciliation = AtomicBool::new(false);
+                let (events, _receiver) = mpsc::channel();
+                let bridge = PasteAdmissionBridge::default();
+                let revision = bridge.route_revision();
+                let result = run_main_route_save(&prepared, route, &token, &reconciliation, &events, &|| {},
+                    &bridge, |settings, jump| client.prepare_scoped(settings, None, jump));
+                assert_eq!(bridge.route_revision(), revision + if outcome == Rejected { 0 } else { 1 });
+                (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
+            });
+            let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+            assert!(request.jump_baseline().is_none());
+            assert!(request.settings().query_autocomplete);
+            assert_eq!(request.settings().hotkey.as_deref(), Some("Ctrl+F8"));
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial);
+            if outcome == Rejected {
+                request.complete(Err(HotkeyReconfigurationError::StaleGeneration)).unwrap();
+            } else {
+                complete_prepare(request, 4);
+                let HotkeyRuntimeMessage::Apply(request) = next_runtime_message(&runtime) else { panic!("expected Apply") };
+                assert_eq!(request.generation(), HotkeyRuntimeGeneration(4));
+                let installed = Settings::read_current(&path).unwrap();
+                assert!(installed.query_autocomplete && request.settings().query_autocomplete);
+                assert_eq!(installed.hotkey.as_deref(), Some("Ctrl+F8"));
+                assert_eq!(request.settings().hotkey, installed.hotkey);
+                if outcome == Conflict {
+                    let bytes = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, bytes.replace("Ctrl+F8", "Ctrl+F9")).unwrap();
+                }
+                match outcome {
+                    Applied | WrongGeneration => {
+                        let receipt = AppliedHotkeyReconfiguration {
+                            request_id: request.request_id(),
+                            generation: if outcome == Applied { request.generation() } else { HotkeyRuntimeGeneration(5) },
+                        };
+                        request.complete_applied(receipt).unwrap();
+                    }
+                    Restored | Conflict => request.complete_restored(HotkeyReconfigurationError::StaleGeneration).unwrap(),
+                    Uncertain => request.complete_restoration_unavailable(HotkeyReconfigurationError::RuntimeUnavailable).unwrap(),
+                    Rejected => unreachable!(),
+                }
+            }
+            let (result, reconciliation) = worker.join().unwrap();
+            assert_eq!(result.is_ok(), outcome == Applied);
+            assert_eq!(reconciliation, matches!(outcome, Conflict | Uncertain | WrongGeneration));
+            let final_settings = Settings::read_current(&path).unwrap();
+            assert_eq!(final_settings.query_autocomplete, !matches!(outcome, Rejected | Restored));
+            assert_eq!(final_settings.hotkey.as_deref(), Some(match outcome {
+                Rejected | Restored => "F2", Conflict => "Ctrl+F9", _ => "Ctrl+F8",
+            }));
+            if outcome == Applied {
+                let receipt = result.unwrap().snapshot;
+                assert_eq!(receipt.preferences.scoped.values, vec![(ScopedSetting::QueryAutocomplete, Bool(true))]);
+                let MainRouteSnapshot::Shortcut(snapshot) = receipt.route else { panic!("expected shortcut") };
+                assert_eq!(snapshot, ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap()));
+            }
+            if outcome == Rejected { assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial); }
+            assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        }
+    }
+
+    #[test]
+    fn settings_footer_route_jump_prepares_against_original_revision() {
+        use crate::hotkey::reconfiguration::test_reconfiguration_runtime;
+        use crate::paste_sequence::admission::PasteAdmissionBridge;
+        use crate::settings::{
+            JumpPreferences, MainRouteEdit, MainRouteSnapshot, ScopedSetting, ScopedSettingChange,
+            ScopedSettingValue::Bool,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"hotkey":"F2","query_autocomplete":false,"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+        let before = Settings::jump_preferences_snapshot(&path).unwrap();
+        let desired = JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap();
+        let route = MainRouteEdit::Jump(before.clone(), desired.clone());
+        let change = ScopedSettingChange {
+            field: ScopedSetting::QueryAutocomplete, baseline: Bool(false), desired: Bool(true),
+        };
+        let (client, runtime, _wake) = test_reconfiguration_runtime();
+        let worker_path = path.clone();
+        let worker = thread::spawn(move || {
+            let prepared = Settings::prepare_main_route(&worker_path, &[change], None, None, &route).unwrap();
+            let (events, _receiver) = mpsc::channel();
+            run_main_route_save(&prepared, route, &SettingsBooleanSaveToken::new(1), &AtomicBool::new(false),
+                &events, &|| {}, &PasteAdmissionBridge::default(),
+                |settings, jump| client.prepare_scoped(settings, None, jump))
+        });
+        let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+        assert_eq!(request.jump_baseline(), Some(&before.values));
+        assert_eq!(JumpPreferences::from_settings(request.settings()), desired);
+        assert!(request.settings().query_autocomplete);
+        assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap(), before);
+        complete_prepare(request, 7);
+        let HotkeyRuntimeMessage::Apply(request) = next_runtime_message(&runtime) else { panic!("expected Apply") };
+        let installed = Settings::jump_preferences_snapshot(&path).unwrap();
+        assert_eq!(installed.values, desired);
+        assert!(Settings::read_current(&path).unwrap().query_autocomplete);
+        let applied = AppliedHotkeyReconfiguration { request_id: request.request_id(), generation: request.generation() };
+        request.complete_applied(applied).unwrap();
+        let receipt = worker.join().unwrap().unwrap().snapshot;
+        let MainRouteSnapshot::Jump(snapshot) = receipt.route else { panic!("expected Jump") };
+        assert_eq!(snapshot, installed);
+        assert_eq!(receipt.preferences.scoped.values, vec![(ScopedSetting::QueryAutocomplete, Bool(true))]);
+    }
+
+    #[test]
+    fn settings_footer_route_confirmed_cancellation_does_not_clear_storage_uncertainty() {
+        use crate::hotkey::reconfiguration::test_reconfiguration_runtime;
+        use crate::paste_sequence::admission::PasteAdmissionBridge;
+        let (client, runtime, _wake) = test_reconfiguration_runtime();
+        let worker = thread::spawn(move || {
+            let token = SettingsBooleanSaveToken::new(1);
+            let reconciliation = AtomicBool::new(false);
+            let (events, _receiver) = mpsc::channel();
+            let result = run_invocation_transaction(Settings::default(), &token, &reconciliation, &events, &|| {},
+                &PasteAdmissionBridge::default(), |settings| client.prepare(settings),
+                |current| {
+                    assert!(current());
+                    Err(crate::settings::ScopedSettingsError::CommittedUnverified("verification failed".into()).into())
+                },
+                |_: &()| panic!("an unverified write cannot be rolled back"));
+            (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
+        });
+        let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+        complete_prepare(request, 4);
+        let HotkeyRuntimeMessage::Cancel(request) = next_runtime_message(&runtime) else { panic!("expected Cancel") };
+        request.complete_restored(HotkeyReconfigurationError::TransactionCancelled).unwrap();
+        let (result, reconciliation) = worker.join().unwrap();
+        assert!(result.unwrap_err().contains("verification failed"));
+        assert!(reconciliation);
     }
 
     #[test]

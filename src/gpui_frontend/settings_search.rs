@@ -4,7 +4,7 @@ use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{Sizable as _, Size};
 use settings_navigation::Target;
-use multi_launcher::settings::{JumpPreferences, JumpPreferencesSnapshot};
+use multi_launcher::settings::{JumpPreferences, JumpPreferencesSnapshot, MainRouteEdit, MainRouteSnapshot};
 use multi_launcher::{JumpSaveEvent, JumpSaveTicket};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
@@ -499,6 +499,7 @@ pub(super) struct SearchSettings {
     jump_cancel_focus: FocusHandle,
     snapshot_focus: FocusHandle,
     jump_ticket: Option<JumpSaveTicket>,
+    footer_jump_pending: Option<u64>,
     jump_wake: Arc<HashWakeSignal>,
     jump_status: Option<String>,
     pending_jump_text: Option<(String, String)>,
@@ -728,6 +729,7 @@ impl SearchSettings {
             jump_cancel_focus: cx.focus_handle(),
             snapshot_focus: cx.focus_handle(),
             jump_ticket: None,
+            footer_jump_pending: None,
             jump_wake: Arc::new(HashWakeSignal::default()),
             jump_status: None,
             pending_jump_text: None,
@@ -882,7 +884,7 @@ impl SearchSettings {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.reading || self.pending.is_some() || self.jump_ticket.is_some()
+        self.reading || self.pending.is_some() || self.jump_ticket.is_some() || self.footer_jump_pending.is_some()
     }
     pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
         self.attempt == attempt
@@ -1161,9 +1163,6 @@ impl SearchSettings {
             return Err(WAIT.into());
         }
         self.sync_pending_controls(window, cx);
-        if footer && self.jump_dirty(cx) {
-            return Err("Save Jump preferences separately before saving Settings.".into());
-        }
         let (Some(baseline), Some(draft)) = (self.baseline.clone(), self.draft.clone()) else {
             return Err("Search and Launcher settings could not be loaded. Reopen Settings.".into());
         };
@@ -1214,7 +1213,7 @@ impl SearchSettings {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pending = None;
-        self.readonly(false, cx);
+        self.readonly(self.footer_jump_pending.is_some(), cx);
         let accepted = accept_draft_ack(
             &mut self.baseline,
             &mut self.draft,
@@ -1237,6 +1236,110 @@ impl SearchSettings {
         self.clear_wait(cx);
         cx.notify();
         accepted
+    }
+
+    pub(super) fn prepare_footer_jump(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::RoutePlan>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        self.sync_pending_controls(window, cx);
+        let Some(baseline) = self.jump_baseline.clone() else { return Ok(None); };
+        let desired = self.jump_values(cx)?;
+        if desired == baseline.values {
+            return Ok(None);
+        }
+        let unavailable = "Jump settings are no longer active.";
+        let host = window.window_handle().window_id();
+        let root = self.root.upgrade().ok_or(unavailable)?;
+        if !self.shell_installed(host, cx.entity_id(), cx)
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !root.read(cx).settings_interaction_current(window, cx)
+        {
+            return Err(unavailable.into());
+        }
+        // Both plans are prepared before either freezes this shared section.
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = root.read(cx).capture_settings_operation(
+            cx.entity_id(), self.mount.clone(), attempt, host, cx,
+        ).ok_or(unavailable)?;
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let reconcile = freeze.clone();
+        let settle = freeze.clone();
+        let checking = receipt.clone();
+        let checking_values = desired.clone();
+        let verifying = desired.clone();
+        let owner = self.root.clone();
+        Ok(Some(settings_footer::RoutePlan {
+            edit: MainRouteEdit::Jump(baseline.clone(), desired.clone()),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.footer_jump_pending = Some(token.id());
+                    view.jump_status = Some("Saving Jump preferences…".into());
+                    view.readonly(true, cx);
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                let section = current.entity_id();
+                save_settlement_is_current(&checking, section, &view.mount, view.attempt, view.footer_jump_pending, id)
+                    && view.jump_baseline.as_ref() == Some(&baseline)
+                    && view.jump_values(cx).as_ref() == Ok(&checking_values)
+                    && view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.settings_operation_session_current(&checking, section, &view.mount, attempt)
+                            && root.settings_search.as_ref().is_some_and(|entity| entity.entity_id() == section)
+                    })
+            }),
+            verify: Box::new(move |snapshot, _, cx| {
+                owner.upgrade().is_some_and(|root| {
+                    jump_route_verified(snapshot, &verifying, &root.read(cx).search_jump_mode.preferences())
+                })
+            }),
+            reconcile: Box::new(move |message, cx| {
+                reconcile.update(cx, |view, cx| {
+                    if view.attempt == attempt && view.footer_jump_pending.is_some() {
+                        view.jump_status = Some(message.to_owned());
+                        cx.notify();
+                    }
+                });
+            }),
+            settle: Box::new(move |id, result, cx| {
+                settle.update(cx, |view, cx| {
+                    if !save_settlement_is_current(&receipt, cx.entity_id(), &view.mount, view.attempt, view.footer_jump_pending, id) {
+                        return;
+                    }
+                    view.footer_jump_pending = None;
+                    match result {
+                        Ok(MainRouteSnapshot::Jump(saved)) if saved.values == desired => {
+                            view.jump_enabled = saved.values.enabled;
+                            view.pending_jump_text = Some((saved.values.chord.canonical_text(), saved.values.alphabet.canonical_text()));
+                            view.jump_baseline = Some(saved);
+                            view.jump_status = Some("Jump preferences saved and active.".into());
+                        }
+                        Ok(_) => {
+                            view.jump_baseline = None;
+                            view.jump_status = Some("Jump readback did not match. Reopen Settings.".into());
+                        }
+                        Err(error) => {
+                            if matches!(error, ScopedSettingsError::CommittedUnverified(_)) {
+                                view.jump_baseline = None;
+                            }
+                            view.jump_status = Some(error.to_string());
+                        }
+                    }
+                    view.readonly(view.pending.is_some(), cx);
+                    cx.notify();
+                });
+            }),
+        }))
     }
 
     pub(super) fn prepare_footer(
@@ -1354,6 +1457,14 @@ impl SearchSettings {
         })
         .detach();
     }
+}
+
+fn jump_route_verified(
+    snapshot: &MainRouteSnapshot,
+    desired: &JumpPreferences,
+    active: &JumpPreferences,
+) -> bool {
+    matches!(snapshot, MainRouteSnapshot::Jump(saved) if &saved.values == desired && active == desired)
 }
 
 struct SearchSave {
@@ -2185,6 +2296,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_footer_route_jump_requires_saved_and_active_preferences() {
+        use super::{MainRouteSnapshot, Settings, jump_route_verified};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let snapshot = Settings::jump_preferences_snapshot(path).unwrap();
+        let desired = snapshot.values.clone();
+        let mut other = desired.clone();
+        other.enabled = !desired.enabled;
+        let saved = MainRouteSnapshot::Jump(snapshot);
+        assert!(jump_route_verified(&saved, &desired, &desired));
+        assert!(!jump_route_verified(&saved, &desired, &other));
+        assert!(!jump_route_verified(&saved, &other, &other));
+    }
+
     #[test]
     fn search_reveal_projects_inner_layout_bounds_into_the_short_outer_viewport() {
         use super::{Bounds, px, reveal_projection_row, settings_navigation::reveal_control_offset};

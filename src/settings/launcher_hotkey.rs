@@ -2,6 +2,11 @@
 use super::*;
 use std::io::Write;
 
+#[path = "main_route.rs"]
+mod main_route;
+pub use main_route::{MainRouteEdit, MainRouteSnapshot};
+pub(crate) use main_route::PreparedMainRoute;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherHotkeySnapshot {
     pub value: Option<String>,
@@ -63,6 +68,24 @@ pub enum ShortcutEditSnapshot {
 }
 
 impl ShortcutEditSnapshot {
+    /// A checked mixed save may extend a legacy array to reach this shortcut
+    /// or another edited field. Keep exact equality for baseline and rollback.
+    pub fn matches_written_shortcut(&self, written: &Self) -> bool {
+        match (self, written) {
+            (Self::Stock(expected), Self::Stock(actual)) => {
+                expected.shortcut == actual.shortcut
+                    && expected.value == actual.value
+                    && expected.raw == actual.raw
+                    && match (expected.positional_len, actual.positional_len) {
+                        (None, None) => true,
+                        (Some(before), Some(after)) => after >= before,
+                        _ => false,
+                    }
+            }
+            _ => self == written,
+        }
+    }
+
     pub fn value(&self) -> &Option<String> {
         match self {
             Self::Launcher(snapshot) => &snapshot.value,
@@ -449,7 +472,7 @@ impl Settings {
     }
 }
 
-fn source(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+pub(super) fn source(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -636,6 +659,25 @@ mod tests {
             assert_eq!(rows.each_ref().map(|row| row.value().as_deref()), [Some("F2"), Some("Ctrl+F9"), None, Some("F11")]);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn settings_footer_route_stock_receipt_allows_only_positional_growth() {
+        let expected = ShortcutEditSnapshot::Stock(StockShortcutSnapshot {
+            shortcut: StockShortcut::QuickHelp,
+            value: Some("F9".into()),
+            raw: Some(r#""F9""#.into()),
+            positional_len: Some(3),
+        });
+        let ShortcutEditSnapshot::Stock(mut row) = expected.clone() else { unreachable!() };
+        row.positional_len = Some(50);
+        let matches = |row| expected.matches_written_shortcut(&ShortcutEditSnapshot::Stock(row));
+        assert!(matches(row.clone()));
+        assert!(!matches(StockShortcutSnapshot { positional_len: Some(2), ..row.clone() }));
+        assert!(!matches(StockShortcutSnapshot { positional_len: None, ..row.clone() }));
+        assert!(!matches(StockShortcutSnapshot { shortcut: StockShortcut::Quit, ..row.clone() }));
+        assert!(!matches(StockShortcutSnapshot { value: None, ..row.clone() }));
+        assert!(!matches(StockShortcutSnapshot { raw: Some(r#""\u00469""#.into()), ..row }));
     }
 
     #[test]
