@@ -70,6 +70,8 @@ pub(super) enum Target {
     LauncherIcon,
     LauncherTitle,
     Theme,
+    OffscreenX,
+    OffscreenY,
     FollowMouse,
     StaticPosition,
     StaticX,
@@ -202,6 +204,8 @@ impl Target {
             ids::LAUNCHER_SHOW_ICON => Self::LauncherIcon,
             ids::LAUNCHER_SHOW_TITLE => Self::LauncherTitle,
             ids::LAUNCHER_FOLLOW_MOUSE => Self::FollowMouse,
+            "launcher.offscreen_x" => Self::OffscreenX,
+            "launcher.offscreen_y" => Self::OffscreenY,
             ids::LAUNCHER_STATIC_POSITION => Self::StaticPosition,
             "launcher.static_x" => Self::StaticX,
             "launcher.static_y" => Self::StaticY,
@@ -305,7 +309,8 @@ impl Target {
             Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
-            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle
+            | Self::OffscreenX | Self::OffscreenY | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight | Self::QueryScale | Self::QueryScaleValue
             | Self::ListScale | Self::ListScaleValue => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
@@ -1260,11 +1265,15 @@ impl NavigationDelivery {
             if focused {
                 let scroll = &root.settings_panel_scroll;
                 // On short hosts even an entire inner scroll viewport may not fit.
-                let measured = root.settings_actions.as_ref().and_then(|view| match section {
-                    MainSection::Notes => view.read(cx).focused_note_row(window),
-                    MainSection::ActionsFeedback => view.read(cx).focused_action_row(window),
+                let measured = match section {
+                    MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search
+                        .as_ref().and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
+                    MainSection::Notes => root.settings_actions.as_ref()
+                        .and_then(|view| view.read(cx).focused_note_row(window)),
+                    MainSection::ActionsFeedback => root.settings_actions.as_ref()
+                        .and_then(|view| view.read(cx).focused_action_row(window)),
                     _ => None,
-                });
+                };
                 if let Some(row) = measured {
                     let mut offset = scroll.offset();
                     offset.y = reveal_control_offset(scroll.bounds(), row, offset.y, scroll.max_offset().y);
@@ -1963,7 +1972,15 @@ mod tests {
     #[test]
     fn real_catalog_routes_launcher_placement_controls() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
-        for (query, expected) in [("follow mouse", Target::FollowMouse), ("use static position", Target::StaticPosition), ("static position x", Target::StaticX), ("static window height", Target::StaticHeight)] {
+        for (query, expected) in [
+            ("off-screen position x", Target::OffscreenX),
+            ("off-screen position y", Target::OffscreenY),
+            ("follow mouse", Target::FollowMouse),
+            ("use static position", Target::StaticPosition),
+            ("static position x", Target::StaticX),
+            ("static window height", Target::StaticHeight),
+        ] {
+            assert_eq!(expected.main_section(), Some(MainSection::LauncherWindow));
             assert!(catalog.search(query).iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(expected)));
         }
     }

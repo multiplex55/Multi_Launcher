@@ -192,6 +192,7 @@ pub enum ScopedSetting {
     StaticLocationEnabled,
     StaticPosition,
     StaticSize,
+    OffscreenPosition,
     DashboardEnabled,
     DashboardShowWhenEmpty,
     DashboardConfigPath,
@@ -429,6 +430,7 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => ("static_location_enabled", None),
             Self::StaticPosition => ("static_pos", None),
             Self::StaticSize => ("static_size", None),
+            Self::OffscreenPosition => ("offscreen_pos", None),
             Self::DashboardEnabled => ("dashboard", Some("enabled")),
             Self::DashboardShowWhenEmpty => ("dashboard", Some("show_when_query_empty")),
             Self::DashboardConfigPath => ("dashboard", Some("config_path")),
@@ -519,6 +521,7 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => Bool(settings.static_location_enabled),
             Self::StaticPosition => OptionalPair(settings.static_pos),
             Self::StaticSize => OptionalPair(settings.static_size),
+            Self::OffscreenPosition => OptionalPair(settings.offscreen_pos),
             Self::DashboardEnabled => Bool(settings.dashboard.enabled),
             Self::DashboardShowWhenEmpty => Bool(settings.dashboard.show_when_query_empty),
             Self::DashboardConfigPath => OptionalText(settings.dashboard.config_path.clone()),
@@ -614,7 +617,7 @@ impl ScopedSetting {
             }
             (Self::GridPluginOptOut, Strings(_)) => true,
             (Self::DashboardConfigPath | Self::DashboardDefaultLocation, OptionalText(_)) => true,
-            (Self::StaticPosition | Self::StaticSize, OptionalPair(_)) => true,
+            (Self::StaticPosition | Self::StaticSize | Self::OffscreenPosition, OptionalPair(_)) => true,
             (
                 Self::PreserveCommand
                 | Self::RequireConfirmDestructive
@@ -1559,7 +1562,8 @@ impl Settings {
         let timer_field = [ScopedSetting::DisableTimerUpdates, ScopedSetting::TimerRefresh]
             .into_iter().find(|field| seen.contains(field));
         let launcher_field = [ScopedSetting::AlwaysOnTop, ScopedSetting::LauncherIcon,
-            ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale]
+            ScopedSetting::LauncherTitle, ScopedSetting::QueryScale, ScopedSetting::ListScale,
+            ScopedSetting::OffscreenPosition]
             .into_iter().find(|field| seen.contains(field));
         let dashboard_field = [ScopedSetting::DashboardEnabled, ScopedSetting::DashboardShowWhenEmpty,
             ScopedSetting::DashboardConfigPath, ScopedSetting::DashboardDefaultLocation,
@@ -3362,6 +3366,51 @@ mod tests {
             Settings::read_current(path).unwrap().hide_after_run,
             !defaults.hide_after_run
         );
+    }
+
+    #[test]
+    fn offscreen_position_creates_missing_file_with_only_signed_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let edit = change(
+            Field::OffscreenPosition,
+            Value::OptionalPair(Settings::default().offscreen_pos),
+            Value::OptionalPair(Some((-3200, 140))),
+        );
+        Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"offscreen_pos": [-3200, 140]}));
+        assert_eq!(Settings::read_current(&path).unwrap().offscreen_pos, Some((-3200, 140)));
+    }
+
+    #[test]
+    fn offscreen_position_preserves_disjoint_placement_and_rejects_stale_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let baseline = Settings::read_current(&path).unwrap().offscreen_pos;
+        std::fs::write(&path, br#"{"static_pos":[42,20],"opaque":123456789012345678901}"#).unwrap();
+        let edit = change(
+            Field::OffscreenPosition,
+            Value::OptionalPair(baseline),
+            Value::OptionalPair(Some((21, -4400))),
+        );
+        Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let current = Settings::read_current(&path).unwrap();
+        assert_eq!(current.static_pos, Some((42, 20)));
+        assert_eq!(current.offscreen_pos, Some((21, -4400)));
+        let stale = change(
+            Field::OffscreenPosition,
+            Value::OptionalPair(baseline),
+            Value::OptionalPair(Some((-10, -20))),
+        );
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &[stale]),
+            Err(ScopedSettingsError::Conflict(Field::OffscreenPosition))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
 
     #[test]

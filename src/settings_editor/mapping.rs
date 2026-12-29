@@ -1147,6 +1147,22 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_position_from_scoped_launcher_save_round_trips_through_egui() {
+        use crate::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let position = Some((-3120, 2100));
+        Settings::save_scoped_preferences_checked(&path, &[ScopedSettingChange {
+            field: ScopedSetting::OffscreenPosition,
+            baseline: ScopedSettingValue::OptionalPair(Settings::default().offscreen_pos),
+            desired: ScopedSettingValue::OptionalPair(position),
+        }]).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let editor = SettingsEditor::new(&loaded);
+        assert_eq!(editor.to_settings(&loaded).unwrap().offscreen_pos, position);
+    }
+
+    #[test]
     fn error_visibility_round_trip_editor_conversion() {
         let mut initial = Settings::default();
         initial.show_inline_errors = false;

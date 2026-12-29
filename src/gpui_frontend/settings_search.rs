@@ -11,6 +11,7 @@ use multi_launcher::settings::{
     ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
 };
 
+pub(super) const SEARCH_INPUT_COUNT: usize = 16;
 pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish.";
 
 #[derive(Clone, Copy)]
@@ -24,6 +25,7 @@ enum SettingRow {
     Number(Target, usize, &'static str),
     NumberGroup(&'static [(Target, usize, &'static str, &'static str)]),
     GridSize,
+    Offscreen,
 }
 
 impl SettingRow {
@@ -35,6 +37,7 @@ impl SettingRow {
             Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) | Self::Text(row_target, ..) => row_target == target,
             Self::CheckboxGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
             Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+            Self::Offscreen => matches!(target, Target::OffscreenX | Target::OffscreenY),
             Self::GridSize => matches!(target, Target::Rows | Target::Columns),
         }
     }
@@ -57,6 +60,11 @@ impl SettingRow {
                 .iter()
                 .find(|(field_target, ..)| *field_target == target)
                 .map(|(_, input, ..)| *input),
+            Self::Offscreen => match target {
+                Target::OffscreenX => Some(14),
+                Target::OffscreenY => Some(15),
+                _ => None,
+            },
             Self::GridSize => match target {
                 Target::Rows => Some(8),
                 Target::Columns => Some(3),
@@ -96,15 +104,30 @@ pub(super) enum Projection {
 }
 
 // Indexed by the retained editor slot, independent of grid and placement visibility.
-const INPUT_ORDER: [u16; 14] = [3, 5, 7, 10, 6, 7, 8, 9, 9, 12, 12, 14, 16, 17];
+const INPUT_ORDER: [u16; 16] = [3, 5, 7, 10, 14, 15, 16, 17, 9, 12, 20, 22, 5, 6, 10, 11];
+// Jump preferences have a separate save transaction and occupy slots 12 and 13.
+const ORDINARY_SLOTS: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15];
+
+fn reveal_projection_row(
+    viewport: Bounds<Pixels>,
+    mut row: Bounds<Pixels>,
+    offset: Pixels,
+    max: Pixels,
+) -> (Pixels, Bounds<Pixels>) {
+    // ScrollHandle stores child layout bounds before its own scroll transform.
+    row.origin.y += offset;
+    let next = settings_navigation::reveal_control_offset(viewport, row, offset, max);
+    row.origin.y += next - offset;
+    (next, row)
+}
 
 fn checkbox_order(field: Field, follow_mouse: bool) -> Option<u16> {
     Some(match field {
         Field::QueryAutocomplete | Field::AlwaysOnTop => 1,
         Field::LauncherIcon => 2,
         Field::LauncherTitle => 3,
-        Field::FollowMouse => 4,
-        Field::StaticLocationEnabled if !follow_mouse => 5,
+        Field::FollowMouse => 12,
+        Field::StaticLocationEnabled if !follow_mouse => 13,
         Field::MatchExact => 6,
         Field::GridEnabled => 8,
         Field::GridRespectCapability => 11,
@@ -129,15 +152,16 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Projection::Launcher => &[
         Checkbox(Target::AlwaysOnTop, Field::AlwaysOnTop, "Always on top"),
         CheckboxGroup(LAUNCHER_BRANDING_FIELDS),
+        SettingRow::JumpToggle,
+        Text(Target::JumpChord, 12, "Jump activation chord"),
+        Text(Target::JumpAlphabet, 13, "Jump hint alphabet"),
+        SettingRow::JumpReset,
+        SettingRow::Offscreen,
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
         NumberGroup(STATIC_GEOMETRY_FIELDS),
         SettingRow::Scale(0, Target::QueryScale, Target::QueryScaleValue, "Query scale", "Query scale value"),
         SettingRow::Scale(1, Target::ListScale, Target::ListScaleValue, "List scale", "List scale value"),
-        SettingRow::JumpToggle,
-        Text(Target::JumpChord, 12, "Jump activation chord"),
-        Text(Target::JumpAlphabet, 13, "Jump hint alphabet"),
-        SettingRow::JumpReset,
         ],
     };
     rows.iter().copied().filter(move |row| match row {
@@ -165,6 +189,7 @@ struct Values {
     show_launcher_icon: bool,
     show_launcher_title: bool,
     follow_mouse: bool,
+    offscreen: Option<(i32, i32)>,
     static_enabled: bool,
     static_position: Option<(i32, i32)>,
     static_size: Option<(i32, i32)>,
@@ -188,6 +213,7 @@ impl Values {
             show_launcher_icon: settings.show_launcher_icon,
             show_launcher_title: settings.show_launcher_title,
             follow_mouse: settings.follow_mouse,
+            offscreen: settings.offscreen_pos,
             static_enabled: settings.static_location_enabled,
             static_position: settings.static_pos,
             static_size: settings.static_size,
@@ -270,6 +296,7 @@ impl Values {
                 Value::Bool(self.show_launcher_title),
                 Value::Bool(next.show_launcher_title),
             ),
+            (Field::OffscreenPosition, Value::OptionalPair(self.offscreen), Value::OptionalPair(next.offscreen)),
         ]
         .into_iter()
         .filter(|(_, old, new)| old != new)
@@ -289,7 +316,8 @@ impl Values {
         }
         changes
     }
-    fn texts(&self) -> [String; 12] {
+    fn texts(&self) -> [String; 14] {
+        let (off_x, off_y) = self.offscreen.unwrap_or((2000, 2000));
         let (x, y) = self.static_position.unwrap_or((0, 0));
         let (width, height) = self.static_size.unwrap_or((400, 220));
         [
@@ -300,9 +328,17 @@ impl Values {
             x.to_string(), y.to_string(), width.to_string(), height.to_string(),
             self.rows.to_string(), self.plugin_opt_out.join(", "),
             self.query_scale.to_string(), self.list_scale.to_string(),
+            off_x.to_string(), off_y.to_string(),
         ]
     }
 }
+fn resolve_offscreen(x: &str, y: &str, baseline: Option<(i32, i32)>) -> Result<Option<(i32, i32)>, &'static str> {
+    let parse = |text: &str| text.trim().parse::<i32>()
+        .map_err(|_| "Off-screen position values must be signed 32-bit integers.");
+    let pair = (parse(x)?, parse(y)?);
+    Ok(if baseline.is_none() && pair == (2000, 2000) { None } else { Some(pair) })
+}
+
 fn resolve_scale(text: &str) -> Result<f32, &'static str> {
     text.trim().parse::<f32>().ok().filter(|value| (0.5..=5.0).contains(value))
         .ok_or("Query and list scales must be numbers from 0.5 to 5.")
@@ -379,7 +415,7 @@ pub(super) struct RestartDraft {
     jump_dirty: bool,
     baseline: Option<Values>,
     draft: Option<Values>,
-    texts: [String; 12],
+    texts: [String; 14],
     placement_text_baseline: [String; 4],
     busy: bool,
 }
@@ -411,7 +447,7 @@ pub(super) struct SearchSettings {
     launcher_scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
-    inputs: [Entity<InputState>; 14],
+    inputs: [Entity<InputState>; SEARCH_INPUT_COUNT],
     scales: [Option<ScaleSlider>; 4],
     scale_focus: [FocusHandle; 4],
     placement_text_baseline: [String; 4],
@@ -701,7 +737,7 @@ impl SearchSettings {
 
     pub(super) fn install_native_transfer_controls(
         &mut self,
-        inputs: [Entity<InputState>; 14],
+        inputs: [Entity<InputState>; SEARCH_INPUT_COUNT],
         cx: &mut Context<Self>,
     ) {
         self.inputs = inputs;
@@ -730,7 +766,7 @@ impl SearchSettings {
         match target {
             Autocomplete | Exact | Fuzzy | FuzzyValue | Usage | UsageValue | Page | Grid => true,
             Rows | Columns | Respect | PluginOptOut => draft.grid,
-            AlwaysOnTop | LauncherIcon | LauncherTitle | FollowMouse
+            AlwaysOnTop | LauncherIcon | LauncherTitle | OffscreenX | OffscreenY | FollowMouse
             | QueryScale | QueryScaleValue | ListScale | ListScaleValue => true,
             JumpMode | JumpChord | JumpAlphabet | JumpReset => self.jump_baseline.is_some(),
             StaticPosition => !draft.follow_mouse,
@@ -747,27 +783,18 @@ impl SearchSettings {
             || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
     }
-    pub(super) fn focus_control(
-        &mut self,
-        target: settings_navigation::Target,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn focus_row(&self, target: Target, cx: &App) -> Option<(Projection, usize, FocusHandle)> {
         if !self.can_focus(target) {
-            return false;
+            return None;
         }
-        let Some(draft) = &self.draft else {
-            return false;
-        };
+        let draft = self.draft.as_ref()?;
         let projection = match target.main_section() {
             Some(settings_editor::MainSection::SearchResults) => Projection::Search,
             Some(settings_editor::MainSection::LauncherWindow) => Projection::Launcher,
-            _ => return false,
+            _ => return None,
         };
         let rows = rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled);
-        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.contains(target)) else {
-            return false;
-        };
+        let (index, row) = rows.enumerate().find(|(_, row)| row.contains(target))?;
         let focus = match row {
             SettingRow::Scale(index, slider, ..) => Some(if target == slider {
                 self.scale_focus[index].clone()
@@ -778,14 +805,40 @@ impl SearchSettings {
             SettingRow::JumpReset => Some(self.jump_reset_focus.clone()),
             SettingRow::Checkbox(..) | SettingRow::CheckboxGroup(..) => row.checkbox_field(target)
                 .and_then(|field| self.checkbox_focus.get(&field).cloned()),
-            SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::GridSize | SettingRow::Text(..) => row
+            SettingRow::Number(..) | SettingRow::NumberGroup(..) | SettingRow::GridSize | SettingRow::Offscreen | SettingRow::Text(..) => row
                 .number_input(target)
                 .map(|input| self.inputs[input].focus_handle(cx)),
         };
-        let Some(focus) = focus else {
+        Some((projection, index, focus?))
+    }
+
+    pub(super) fn focused_search_row(&self, target: Target, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+        let (projection, index, focus) = self.focus_row(target, cx)?;
+        if !focus.is_focused(window) {
+            return None;
+        }
+        let scroll = self.projection_scroll(projection);
+        let row = scroll.bounds_for_item(index)?;
+        let mut offset = scroll.offset();
+        let (next, projected) = reveal_projection_row(scroll.bounds(), row, offset.y, scroll.max_offset().y);
+        offset.y = next;
+        scroll.set_offset(offset);
+        Some(projected)
+    }
+
+    pub(super) fn focus_control(
+        &mut self,
+        target: settings_navigation::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((projection, index, focus)) = self.focus_row(target, cx) else {
             return false;
         };
-        self.projection_scroll(projection).scroll_to_top_of_item(index);
+        let scroll = self.projection_scroll(projection);
+        if scroll.bounds_for_item(index).is_none() {
+            scroll.scroll_to_top_of_item(index);
+        }
         focus.focus(window, cx);
         cx.notify();
         true
@@ -806,8 +859,8 @@ impl SearchSettings {
         self.jump_wake.close();
         self.owner.retire();
     }
-    fn texts(&self, cx: &App) -> [String; 12] {
-        std::array::from_fn(|i| self.inputs[i].read(cx).value().to_string())
+    fn texts(&self, cx: &App) -> [String; 14] {
+        ORDINARY_SLOTS.map(|slot| self.inputs[slot].read(cx).value().to_string())
     }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
         let mut texts = self.texts(cx);
@@ -840,7 +893,7 @@ impl SearchSettings {
         }
     }
     fn set_texts(&self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
-        for (input, text) in self.inputs.iter().zip(values.texts()) {
+        for (input, text) in ORDINARY_SLOTS.iter().map(|&slot| &self.inputs[slot]).zip(values.texts()) {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
     }
@@ -898,7 +951,7 @@ impl SearchSettings {
     }
     fn settle_texts(&mut self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
         self.set_search_texts(values, window, cx);
-        for (input, text) in self.inputs[8..].iter().zip(values.texts().into_iter().skip(8)) {
+        for (input, text) in ORDINARY_SLOTS[8..].iter().map(|&slot| &self.inputs[slot]).zip(values.texts().into_iter().skip(8)) {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         if !values.follow_mouse && values.static_enabled {
@@ -1071,6 +1124,7 @@ impl SearchSettings {
         };
         let texts = self.texts(cx);
         let parsed = (|| {
+            desired.offscreen = resolve_offscreen(&texts[12], &texts[13], baseline.offscreen)?;
             desired.fuzzy = resolve_float(&texts[0], baseline.fuzzy)?;
             if texts[10] != baseline.query_scale.to_string() {
                 desired.query_scale = resolve_scale(&texts[10])?;
@@ -1575,7 +1629,7 @@ impl SearchSettings {
         let preferences = jump.filter(|_| self.jump_baseline.is_some());
         let input = |index: usize, label: &'static str| {
             let editor = &self.inputs[index];
-            let readonly = busy || (index >= 12 && self.jump_baseline.is_none());
+            let readonly = busy || (matches!(index, 12 | 13) && self.jump_baseline.is_none());
             field(jump.filter(|_| !readonly), section, INPUT_ORDER[index], TargetKind::TextEntry,
                 editor.focus_handle(cx), Input::new(editor).with_size(Size::Small).readonly(readonly).aria_label(label), cx)
         };
@@ -1635,7 +1689,7 @@ impl SearchSettings {
                         let palette = appearance::current(cx).palette;
                         let weak = cx.weak_entity();
                         let mount = self.mount.clone();
-                        panel.child(field(preferences, section, 15, TargetKind::Checkbox, self.jump_focus.clone(), Checkbox::new("jump-mode-toggle")
+                        panel.child(field(preferences, section, 4, TargetKind::Checkbox, self.jump_focus.clone(), Checkbox::new("jump-mode-toggle")
                             .checked(checked).track_focus(&self.jump_focus)
                             .disabled(busy || self.jump_baseline.is_none())
                             .accessibility_label("Jump Mode")
@@ -1671,7 +1725,7 @@ impl SearchSettings {
                         if let Some(status) = &self.jump_status {
                             controls = controls.child(Label::new(status.clone()));
                         }
-                        controls = controls.child(field(preferences, section, 18, TargetKind::Button, self.jump_reset_focus.clone(),
+                        controls = controls.child(field(preferences, section, 7, TargetKind::Button, self.jump_reset_focus.clone(),
                             Button::new("jump-reset").label("Reset Jump preferences")
                             .track_focus(&self.jump_reset_focus).disabled(busy || self.jump_baseline.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -1682,12 +1736,12 @@ impl SearchSettings {
                                 cx.notify();
                             })), cx));
                         let valid = self.jump_values(cx).is_ok();
-                        controls = controls.child(field(preferences.filter(|_| valid), section, 19, TargetKind::Button,
+                        controls = controls.child(field(preferences.filter(|_| valid), section, 8, TargetKind::Button,
                             self.jump_save_focus.clone(), Button::new("jump-save").label("Save Jump preferences")
                             .track_focus(&self.jump_save_focus)
                             .disabled(busy || self.jump_baseline.is_none() || !valid)
                             .on_click(cx.listener(|view, _, window, cx| view.save_jump(window, cx))), cx));
-                        controls = controls.child(field(preferences, section, 20, TargetKind::Button, self.jump_cancel_focus.clone(),
+                        controls = controls.child(field(preferences, section, 9, TargetKind::Button, self.jump_cancel_focus.clone(),
                             Button::new("jump-cancel").label("Cancel Jump changes")
                             .track_focus(&self.jump_cancel_focus)
                             .disabled(busy || self.jump_baseline.is_none())
@@ -1717,6 +1771,16 @@ impl SearchSettings {
                             .child(div().w(px(76.0)).min_w_0().child(
                                 input(index, label),
                             )),
+                    ),
+                    SettingRow::Offscreen => panel.child(
+                        div().id("settings-offscreen-position").flex().flex_wrap().items_center().gap_2()
+                            .child(Label::new("Off-screen position"))
+                            .children([(14, "X", "Off-screen position X"), (15, "Y", "Off-screen position Y")]
+                                .into_iter().map(|(index, short, label)| {
+                                    div().id(("settings-offscreen-axis", index)).flex().items_center().gap_1()
+                                        .child(Label::new(short))
+                                        .child(div().w(px(76.0)).child(input(index, label)))
+                                })),
                     ),
                     SettingRow::GridSize => panel.child(
                         div().id("settings-grid-size").flex().flex_wrap().items_center().gap_2()
@@ -1755,7 +1819,7 @@ impl SearchSettings {
                             );
                         }
                         group = group.child(
-                            field(jump, section, 10, TargetKind::Button, self.snapshot_focus.clone(),
+                            field(jump, section, 18, TargetKind::Button, self.snapshot_focus.clone(),
                             Button::new("launcher-static-snapshot").track_focus(&self.snapshot_focus)
                                 .label("Snapshot")
                                 .accessibility_label("Snapshot launcher position and size")
@@ -2036,21 +2100,42 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn search_reveal_projects_inner_layout_bounds_into_the_short_outer_viewport() {
+        use super::{Bounds, px, reveal_projection_row, settings_navigation::reveal_control_offset};
+        use gpui_kit::{point, size};
+        let rect = |top, height| Bounds::new(point(px(0.), px(top)), size(px(360.), px(height)));
+        let outer = rect(90., 74.);
+        let inner = rect(122., 350.);
+        for (layout_top, old, expected) in [
+            (260., 0., 0.),      // Only the outer viewport clips this row.
+            (540., -20., -253.), // Both viewports need to move.
+            (310., -300., -23.), // Above the viewport after manual scrolling.
+            (540., -250., -250.), // Already visible within the projection.
+        ] {
+            let (next, row) = reveal_projection_row(inner, rect(layout_top, 20.), px(old), px(400.));
+            assert_eq!(next, px(expected));
+            assert_eq!(row.top(), px(layout_top + expected));
+            let delta = reveal_control_offset(outer, row, px(-100.), px(900.)) + px(100.);
+            assert!(row.top() + delta >= outer.top() && row.bottom() + delta <= outer.bottom());
+        }
+    }
+
+    #[test]
     fn settings_search_jump_orders_separate_sliders_inputs_and_conditional_controls() {
         use super::{Field, INPUT_ORDER, checkbox_order, slider_input};
         assert_eq!(checkbox_order(Field::StaticLocationEnabled, true), None);
-        assert_eq!(checkbox_order(Field::StaticLocationEnabled, false), Some(5));
+        assert_eq!(checkbox_order(Field::StaticLocationEnabled, false), Some(13));
         let pair = |index| {
             let editor = INPUT_ORDER[slider_input(index)];
             [editor - 1, editor]
         };
         assert_eq!(pair(2), [2, 3]);
         assert_eq!(pair(3), [4, 5]);
-        assert_eq!(pair(0), [11, 12]);
-        assert_eq!(pair(1), [13, 14]);
+        assert_eq!(pair(0), [19, 20]);
+        assert_eq!(pair(1), [21, 22]);
         assert_eq!([INPUT_ORDER[8], INPUT_ORDER[3]], [9, 10]);
-        assert_eq!(&INPUT_ORDER[4..8], &[6, 7, 8, 9]);
-        assert_eq!(&INPUT_ORDER[12..], &[16, 17]);
+        assert_eq!(&INPUT_ORDER[4..8], &[14, 15, 16, 17]);
+        assert_eq!(&INPUT_ORDER[12..], &[5, 6, 10, 11]);
     }
 
     #[test]
@@ -2059,7 +2144,8 @@ mod tests {
         use Target::*;
 
         let basic = [Autocomplete, Fuzzy, FuzzyValue, Usage, UsageValue, Exact, Page, Grid];
-        let window = [AlwaysOnTop, LauncherIcon, LauncherTitle, FollowMouse, StaticPosition];
+        let window = [AlwaysOnTop, LauncherIcon, LauncherTitle, JumpMode, JumpChord,
+            JumpAlphabet, JumpReset, OffscreenX, OffscreenY, FollowMouse, StaticPosition];
         let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
         for grid in [false, true] {
             for static_geometry in [false, true] {
@@ -2072,7 +2158,7 @@ mod tests {
                     expected_window.extend(static_rows);
                 }
                 expected_window.extend([QueryScale, QueryScaleValue, ListScale, ListScaleValue]);
-                expected_window.extend([JumpMode, JumpChord, JumpAlphabet, JumpReset]);
+
                 for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
                         .flat_map(|row| match row {
@@ -2083,6 +2169,7 @@ mod tests {
                             SettingRow::CheckboxGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
                             SettingRow::GridSize => vec![Rows, Columns],
+                            SettingRow::Offscreen => vec![OffscreenX, OffscreenY],
                         })
                         .collect();
                     assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
@@ -2137,7 +2224,7 @@ mod tests {
             let found = rows.iter().copied().enumerate()
                 .find(|(_, row)| row.contains(target))
                 .and_then(|(index, row)| row.number_input(target).map(|input| (index, input)));
-            assert_eq!(found, Some((4, input)));
+            assert_eq!(found, Some((9, input)));
         }
         assert_eq!(rows.iter().filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(), 1);
         assert!(rendered_settings_rows(Projection::Launcher, false, false)
@@ -2221,7 +2308,7 @@ mod tests {
         for geometry in [false, true] {
             let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, geometry).collect();
             for (index, slider, value) in [(0, QueryScale, QueryScaleValue), (1, ListScale, ListScaleValue)] {
-                let row = rows[4 + usize::from(geometry) + index];
+                let row = rows[9 + usize::from(geometry) + index];
                 assert!(matches!(row, super::SettingRow::Scale(row_id, ..) if row_id == index));
                 assert!(row.contains(slider) && row.contains(value));
                 assert_eq!(row.number_input(slider), None);
@@ -2246,7 +2333,7 @@ mod tests {
             assert!(draft.dirty());
             draft.texts = before.texts();
             assert!(!draft.dirty());
-            assert_eq!(&draft.texts[10..], &["1.75", "0.75"]);
+            assert_eq!(&draft.texts[10..12], &["1.75", "0.75"]);
         }
     }
 
@@ -2255,7 +2342,7 @@ mod tests {
         use super::{changed_scales, resolve_scale, ScopedSettingsAcknowledgement};
         let settings = Settings { query_scale: None, list_scale: None, ..Settings::default() };
         let before = Values::from_settings(&settings);
-        assert_eq!(&before.texts()[10..], &["1", "1"]);
+        assert_eq!(&before.texts()[10..12], &["1", "1"]);
         assert_eq!(changed_scales(&before.changes(&before)), (None, None));
         for text in ["", "NaN", "inf", "0.49", "5.001"] {
             assert!(resolve_scale(text).is_err());
@@ -2569,6 +2656,32 @@ mod tests {
         assert!(changes.iter().any(|change| change.field == Field::GridPluginOptOut
             && change.desired == Value::Strings(grid.plugin_opt_out.clone())));
         assert!(super::refresh_policy(&changes, "").relayout);
+    }
+
+    #[test]
+    fn offscreen_position_is_sparse_signed_and_independent_of_static_geometry() {
+        use super::{ORDINARY_SLOTS, Projection, Target, rendered_settings_rows, resolve_offscreen};
+        let before = Values::from_settings(&Settings { offscreen_pos: None, ..Settings::default() });
+        assert_eq!(&before.texts()[12..], &["2000", "2000"]);
+        assert_eq!(resolve_offscreen("2000", "2000", None), Ok(None));
+        assert_eq!(resolve_offscreen("2000", "2000", Some((1, 2))), Ok(Some((2000, 2000))));
+        for invalid in ["", "0.5", "2147483648", "-2147483649"] {
+            assert!(resolve_offscreen(invalid, "0", None).is_err());
+            assert!(resolve_offscreen("0", invalid, None).is_err());
+        }
+        let mut after = before.clone();
+        after.offscreen = resolve_offscreen("-2147483648", "2147483647", None).unwrap();
+        let changes = before.changes(&after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::OffscreenPosition);
+        assert_eq!(changes[0].baseline, Value::OptionalPair(None));
+        assert_eq!(changes[0].desired, Value::OptionalPair(Some((i32::MIN, i32::MAX))));
+        assert_eq!(&ORDINARY_SLOTS[12..], &[14, 15]);
+        for geometry in [false, true] {
+            let row = rendered_settings_rows(Projection::Launcher, false, geometry).nth(6).unwrap();
+            assert_eq!(row.number_input(Target::OffscreenX), Some(14));
+            assert_eq!(row.number_input(Target::OffscreenY), Some(15));
+        }
     }
 
     #[test]

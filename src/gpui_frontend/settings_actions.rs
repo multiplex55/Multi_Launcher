@@ -579,6 +579,8 @@ pub(super) struct ActionsSettings {
     playback_chord_baseline: Option<Result<PlaybackChordSnapshot, String>>,
     playback_chord_controls: Option<(WindowId, [Entity<InputState>; 2], Vec<Subscription>)>,
     playback_enable_focus: [FocusHandle; 2],
+    playback_cancel_focus: FocusHandle,
+    playback_save_focus: FocusHandle,
     status: Option<String>,
     status_section: SaveSection,
     clipboard_status: Option<String>,
@@ -679,6 +681,8 @@ impl ActionsSettings {
             playback_chord_baseline: None,
             playback_chord_controls: None,
             playback_enable_focus: [cx.focus_handle(), cx.focus_handle()],
+            playback_cancel_focus: cx.focus_handle(),
+            playback_save_focus: cx.focus_handle(),
             status: None,
             status_section: SaveSection::Actions,
             clipboard_status: None,
@@ -1049,6 +1053,8 @@ impl ActionsSettings {
             || self.duration.focus_handle(cx).is_focused(window)
             || self.timer_rate.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
+            || self.playback_cancel_focus.is_focused(window)
+            || self.playback_save_focus.is_focused(window)
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
     }
     fn measure_note_row(&self, focus: FocusHandle, row: Div) -> Div {
@@ -2713,16 +2719,21 @@ impl ActionsSettings {
     }
 }
 
+fn playback_shortcut_slots(index: usize, busy: bool, enabled: bool) -> (Option<u16>, Option<u16>) {
+    let toggle = 1 + 2 * index as u16;
+    ((!busy).then_some(toggle), (!busy && enabled).then_some(toggle + 1))
+}
+
 fn playback_shortcut_control(
     view: &ActionsSettings, index: usize, id: &'static str, label: &'static str,
-    enabled: bool, input: Entity<InputState>, cx: &mut Context<ActionsSettings>,
+    enabled: bool, input: Entity<InputState>, jump: Option<&jump::PanelJump>, cx: &mut Context<ActionsSettings>,
 ) -> impl IntoElement {
     let mount = view.mount.clone();
     let owner = cx.entity().downgrade();
     let field = input.clone();
     let busy = view.busy() || !cfg!(windows);
-    div().flex().items_center().gap_2()
-        .child(Checkbox::new(id).checked(enabled).track_focus(&view.playback_enable_focus[index])
+    let (toggle_slot, input_slot) = playback_shortcut_slots(index, busy, enabled);
+    let toggle = Checkbox::new(id).checked(enabled).track_focus(&view.playback_enable_focus[index])
             .disabled(busy).accessibility_label(label)
             .on_change(move |state, _, window, app| {
                 let _ = owner.update(app, |view, cx| {
@@ -2735,11 +2746,21 @@ fn playback_shortcut_control(
                     cx.notify();
                 });
             })
-            .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(enabled))
-                .child(Label::new(label))))
-        .child(Input::new(&input).aria_label(if index == 0 { "Next shortcut chord" } else { "Cancel shortcut chord" })
-            .tab_index(0).readonly(busy || !enabled))
+            .child(settings_editor::checkbox_content(label, enabled, cx));
+    let chord = Input::new(&input).aria_label(if index == 0 { "Next shortcut chord" } else { "Cancel shortcut chord" })
+        .tab_index(0).readonly(busy || !enabled);
+    div().flex().items_center().gap_2()
+        .child(match toggle_slot {
+            Some(slot) => jump::field(jump, MainSection::PasteSequences, slot, TargetKind::Checkbox,
+                view.playback_enable_focus[index].clone(), toggle, cx),
+            None => toggle.into_any_element(),
+        })
+        // Keep the same flexible column when Jump wraps an enabled input.
+        .child(div().flex_1().min_w_0().child(match input_slot {
+            Some(slot) => jump::field(jump, MainSection::PasteSequences, slot, TargetKind::TextEntry,
+                input.focus_handle(cx), chord, cx),
+            None => chord.into_any_element(),
+        }))
 }
 
 impl ActionsSettings {
@@ -2845,6 +2866,8 @@ impl RenderOnce for PastePlaybackSettings {
             let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape
                 || draft.playback_chords() != baseline.playback_chords();
             let busy = view.busy();
+            let jump = view.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump())
+                .filter(|_| !busy && view.mount.is_current());
             let binding = |shortcut| view.root.upgrade().map(|root| {
                 let root = root.read(cx);
                 let (candidate, active) = root.invocation.playback_binding(shortcut);
@@ -2875,18 +2898,25 @@ impl RenderOnce for PastePlaybackSettings {
                 .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new(format!("Saved sequence Start shortcuts · {saved_start}")))
-                .child(playback_shortcut_control(view, 0, "settings-paste-enable-next", "Enable Next shortcut", draft.paste_next_chord.is_some(), next_input, cx))
-                .child(playback_shortcut_control(view, 1, "settings-paste-enable-cancel", "Enable Cancel shortcut", draft.paste_cancel_chord.is_some(), cancel_input, cx))
-                .child(section_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
-                    "settings-paste-escape", "Escape cancels active playback", draft.paste_escape, cx))
-                .child(section_checkbox(view, Field::PasteSequencesKeepDialogVisible,
-                    "settings-paste-keep-visible", "Keep dialog visible during playback", draft.paste_keep_visible, cx))
+                .child(playback_shortcut_control(view, 0, "settings-paste-enable-next", "Enable Next shortcut", draft.paste_next_chord.is_some(), next_input, jump.as_ref(), cx))
+                .child(playback_shortcut_control(view, 1, "settings-paste-enable-cancel", "Enable Cancel shortcut", draft.paste_cancel_chord.is_some(), cancel_input, jump.as_ref(), cx))
+                .child(jump::field(jump.as_ref(), MainSection::PasteSequences, 5, TargetKind::Checkbox,
+                    view.checkbox_focus[&Field::PasteSequencesEscapeCancelEnabled].clone(),
+                    section_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
+                        "settings-paste-escape", "Escape cancels active playback", draft.paste_escape, cx).into_any_element(), cx))
+                .child(jump::field(jump.as_ref(), MainSection::PasteSequences, 6, TargetKind::Checkbox,
+                    view.checkbox_focus[&Field::PasteSequencesKeepDialogVisible].clone(),
+                    section_checkbox(view, Field::PasteSequencesKeepDialogVisible,
+                        "settings-paste-keep-visible", "Keep dialog visible during playback", draft.paste_keep_visible, cx).into_any_element(), cx))
                 .child(Label::new("Leave this editor open when starting playback into another application."));
             panel.children(view.status.clone().map(|message| Label::new(message).id("settings-paste-status")))
                 .children(view.playback_chord_baseline.as_ref().and_then(|baseline| baseline.as_ref().err())
                     .map(|error| Label::new(format!("Could not validate the saved playback shortcuts: {error}"))))
                 .child(div().flex().gap_2()
-                    .child(Button::new("settings-paste-cancel").label("Cancel changes")
+                    .child(jump::field(jump.as_ref().filter(|_| dirty), MainSection::PasteSequences,
+                        7, TargetKind::Button, view.playback_cancel_focus.clone(),
+                        Button::new("settings-paste-cancel").label("Cancel changes")
+                        .track_focus(&view.playback_cancel_focus)
                         .disabled(busy || !dirty)
                         .on_click(cx.listener(|view, _, window, cx| {
                             if view.control_current(&view.mount, window, cx)
@@ -2899,7 +2929,7 @@ impl RenderOnce for PastePlaybackSettings {
                                 view.status = None;
                                 cx.notify();
                             }
-                        }))))
+                        })), cx)))
         })
     }
 }
@@ -3019,13 +3049,18 @@ impl RenderOnce for PastePlaybackSave {
             let dirty = view.baseline.as_ref().zip(view.draft.as_ref())
                 .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible || base.paste_escape != draft.paste_escape
                     || base.playback_chords() != draft.playback_chords());
-            Button::new("settings-paste-save")
+            let jump = view.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump())
+                .filter(|_| !view.busy() && dirty && view.mount.is_current());
+            let button = Button::new("settings-paste-save")
+                .track_focus(&view.playback_save_focus)
                 .label(if view.playback_edit_pending || view.pending.as_ref().is_some_and(|(_, changes)| {
                     changes.iter().any(|change| is_playback_field(change.field))
                 }) { "Saving…" } else { "Save Playback Settings" })
                 .small()
                 .disabled(view.busy() || !dirty)
-                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Playback, window, cx)))
+                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Playback, window, cx)));
+            jump::field(jump.as_ref(), MainSection::PasteSequences, 8, TargetKind::Button,
+                view.playback_save_focus.clone(), button, cx)
         })
     }
 }
@@ -3068,6 +3103,18 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playback_jump_excludes_readonly_chords_without_renumbering_cancel() {
+        use super::playback_shortcut_slots;
+        assert_eq!(playback_shortcut_slots(0, false, false), (Some(1), None));
+        assert_eq!(playback_shortcut_slots(0, false, true), (Some(1), Some(2)));
+        assert_eq!(playback_shortcut_slots(1, false, false), (Some(3), None));
+        assert_eq!(playback_shortcut_slots(1, false, true), (Some(3), Some(4)));
+        for index in 0..2 {
+            assert_eq!(playback_shortcut_slots(index, true, true), (None, None));
+        }
+    }
+
     #[test]
     fn actions_jump_distinguishes_duration_controls_and_skips_disabled_fields() {
         use super::{action_jump_kind, TargetKind};
