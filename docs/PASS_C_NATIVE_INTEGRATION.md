@@ -16,7 +16,9 @@ For each affected workflow choose existing receipt and validate applicability: s
 - Preserve .config/nextest.toml, scripts/nextest-test-stack.ps1 and target-runner wrapper with Windows RUST_MIN_STACK 4 MiB floor and normalized larger value. Test executable console subsystem and exit forwarding separate from production GUI; keep wrapper and test isolation. Never normalize a stack abort as expected parity failure or use global production hack. Do not change lockfile/profile/config absent concrete need.
 - Use nonzero actual tests. Targeted re-run for failing cases; use fresh diagnostic only if new hypothesis. Preserve failed receipts and fix responsible boundary. Full Nextest/workspace and release gate only once at justified integrated final gate per existing final criteria, not every checkpoint. Don't change test assertions solely to pass.
 
-Illustrative Windows commands (use current profile/test config, verify selected selectors, avoid starting in parallel):
+On MUX follow the [measured Windows preset](../dev/README.md#mux-windows-gpui-builds). Use `& .\dev\track_b\mux.ps1 -Filter 'test(settings_calendar_)'` for a focused binary test example. Use `& .\dev\track_b\mux.ps1 -Launcher` when the stable EXE needs updating. Run them serially. Do not request an unrelated integration target to force production EXE creation. A focused binary test builds a test harness and leaves the production EXE untouched.
+
+For other Windows targets the following are illustrative commands. Select only required targets. On MUX use six build jobs and the same process-local fast-dev debug override as the preset for supplemental targets.
 
 ```powershell
 cargo check --locked --profile fast-dev -p multi_launcher --lib --bin multi_launcher
@@ -25,7 +27,6 @@ cargo nextest run --locked --cargo-profile fast-dev -p multi_launcher --test plu
 cargo nextest run --locked --cargo-profile fast-dev -p multi_launcher --test focus_visibility
 cargo nextest run --locked --cargo-profile fast-dev -p multi_launcher --lib -E 'test(clipboard_modify) | test(protected_clipboard)'
 cargo nextest run --locked --cargo-profile fast-dev -p multi_launcher_table_core --lib -E 'test(=tests::table_parse_csv_quotes_escaped_quotes_and_embedded_newlines_preserve_strings)'
-cargo build --locked --profile fast-dev --bin multi_launcher
 # Only when fixture source changed or fixture binary missing:
 cargo build --locked --profile fast-dev --bin multi_launcher_test_fixture
 Get-FileHash target/fast-dev/multi_launcher.exe -Algorithm SHA256

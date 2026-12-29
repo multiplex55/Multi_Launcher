@@ -298,6 +298,48 @@ was compatible but explicitly made no improvement claim; these timings are
 workflow evidence, not a speedup result. The retained comparison receipt
 records the full provenance and report-only census.
 
+## MUX Windows GPUI builds
+
+Use one Cargo operation at a time in the shared checkout. Only the coordinator runs it. Freeze source and build inputs until it exits. Batch compatible changes and select the narrowest useful target before filtering tests. These are independent examples, not a sequence to run every time.
+
+~~~powershell
+# Compile the runnable target/fast-dev/multi_launcher.exe for a native campaign
+& .\dev\track_b\mux.ps1 -Launcher
+# Binary unit tests, without the integration suite or fixture executable
+& .\dev\track_b\mux.ps1 -Filter 'test(settings_calendar_)'
+# Shared library tests alone, or add -IncludeLibrary to a mixed binary filter
+& .\dev\track_b\mux.ps1 -LibraryOnly -Filter 'test(snooze_checked_)'
+~~~
+
+The preset uses six build jobs inside one invocation. Nextest test threads retain their configured limits. It scopes `CARGO_PROFILE_FAST_DEV_DEBUG=0` to the command, preserves incremental compilation, unwinding, debug assertions and overflow checks, and restores the calling environment. Use ordinary fast-dev when line tables are needed and dev for full debugging. Keep release and other workstations unchanged.
+
+The launcher uses `cargo rustc --locked --profile fast-dev --bin multi_launcher -j 6` with the active MSVC sysroot's `rust-lld.exe` and `-Clinker-flavor=lld-link` after `--`. Only the final binary gets the linker flags. Cargo's artifact message must identify the stable executable. Nextest uses the ordinary linker and `--build-jobs 6`. Add an integration target only for a relevant contract. Keep the same debug override and job count for such commands. Avoid changing global rustflags, deleting target or alternating symbol profiles during a batch.
+
+### MUX measurements on 2026-12-29
+
+Intel i7-9700, eight cores and eight logical CPUs, Windows x86_64 MSVC, Rust 1.100.1 with LLVM 23.1.5, Nextest 0.9.152. The shared checkout contained the first comparative sweep over `674e90d92`. Results include process startup. Peak MiB is the largest sampled combined working set of tracked Cargo, rustc and linker processes at 500 ms intervals. Shared pages may count twice. Link seconds are approximate observed lifetimes of the final linker. Short processes can escape sampling.
+
+| Workload | Jobs | Wall seconds | Link seconds | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Line tables, MSVC, warm library and app rebuild | 4 | 546.19 | 17.45 | 10328 |
+| Line tables, MSVC, app only | 4 | 40.50 / 41.41 | 12.69 / 13.48 | 5500 / 5618 |
+| Line tables, MSVC, app only | 6 | 41.97 / 39.15 | 13.07 / 13.14 | 5490 / 5502 |
+| Line tables, MSVC, app only | 8 | 40.22 / 41.15 | 12.98 / 13.43 | 5492 / 5581 |
+| Debug off, MSVC, clean launcher build | 6 | 519.95 | 11.20 | 8069 |
+| Debug off, MSVC, app only | 6 | 38.55 / 36.69 | 10.93 / 10.61 | 4803 / 4744 |
+| Debug off, LLD, first launcher link configuration | 6 | 82.01 | 5.52 | 7503 |
+| Debug off, LLD, app only | 6 | 32.77 / 32.88 | 5.61 / 5.46 | 4900 / 4682 |
+| Debug off, LLD, restore original source | 6 | 32.37 | 5.48 | 4884 |
+| Line tables, MSVC, edited binary Nextest | 6 | 213.80 | 53.27 | 5780 |
+| Debug off, MSVC, first binary Nextest preparation and run | 6 | 405.65 | 10.34 | 8528 |
+| Debug off, MSVC, edited binary Nextest | 6 | 52.40 | 10.38 | 5546 |
+
+Each edit changed the icon decode diagnostic string in `src/main.rs` and restored the source at phase end. Cargo `--timings` showed 794 fresh units and two dirty units in the initial mixed rebuild (library 258.40s and launcher 284.54s). Exclude it from the job comparison. The first round used six, eight and then four jobs on restoration, followed by eight, six and four with fresh edits. Each comparable launcher run had one dirty unit. Six jobs had the lowest two-run mean at 40.56s but all three means were within 0.4s. The six-job clean measurement used a previously absent `mux-clean` profile inheriting fast-dev with debug zero, 796 dirty units and zero fresh. Reuse of that profile isolated debug-off MSVC and LLD edits without clearing FastDev. No unchanged invocation counted as an incremental sample.
+
+The Nextest filter was `test(saved_tool_aliases_) | test(settings_calendar_) | test(result_activation_preserves_search_)` on `--bin multi_launcher`. All three samples passed 4/4 with 3287 skipped. Cargo build times were 203s, 395s and 42.02s. Test execution took 0.347s, 0.316s and 0.291s respectively. The first debug-off preparation paid the cache transition. Host load and single samples limit generalization. The launcher change from 40.56s to 32.83s averaged about 19% on this fixture. The observed linker saving supports the scoped LLD choice. No evidence isolated a codegen-unit bottleneck, so codegen defaults and the stable LLVM backend remain in place.
+
+The selected preset produced the stable launcher in 5m32s on its first FastDev configuration transition. SHA-256 `EA32318F4A339742F7F19E3F2B99892C2A86D8A2F0DF856B6EA93679814B9321` launched as GPUI PID 1992 with a disposable Settings-only profile and both Paste bindings unset. Search accepted `settings`, returned Open settings and the window closed normally. With original source restored, the preset rebuilt the binary harness in 45.69s and passed 5/5 in 0.333s including the factory-reset retry (3286 skipped, Nextest `506ffeec-9273-457d-9baa-36133f654ecc`). The benchmarked sweep sources remain separate from the build-only checkpoint.
+
 ## Opt-in reduced-symbol development profile
 
 `fast-dev` is accepted as an opt-in for repeated launcher builds and selected
