@@ -11,7 +11,8 @@ pub(super) fn checkbox_content(label: &'static str, checked: bool, cx: &App) -> 
             .bg(appearance::to_hsla(palette.control_fill))
             .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
                 .text_color(appearance::to_hsla(palette.primary_text)))
-            .items_center().justify_center().child(if checked { "✓" } else { "" }))
+            .flex().items_center().justify_center().text_size(px(13.)).line_height(px(14.))
+            .child(if checked { "✓" } else { "" }))
         .child(Label::new(label))
 }
 
@@ -241,6 +242,7 @@ pub(super) enum MainSection {
     Stopwatch,
     Diff,
     Shell,
+    History,
     BrowserTabs,
     Radial,
     MouseGestures,
@@ -253,10 +255,10 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 21] = [
+    pub(super) const ORDER: [Self; 22] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
+        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::History, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
     ];
 
     fn index(self) -> usize {
@@ -273,7 +275,7 @@ impl MainSection {
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Dashboard => Stock::Dashboard,
             Self::Radial => Stock::Radial,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Diff | Self::Shell
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Diff | Self::Shell | Self::History
             | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
@@ -301,6 +303,7 @@ impl MainSection {
             Self::Stopwatch => "stopwatch",
             Self::Diff => "diff",
             Self::Shell => "shell",
+            Self::History => "history",
             Self::BrowserTabs => "browser_tabs",
             Self::VirtualDesktop => "virtual_desktop",
             Self::Network => "network",
@@ -704,6 +707,7 @@ impl RootWindow {
             MainSection::Stopwatch => self.settings_stopwatch.is_some(),
             MainSection::Diff => self.settings_diff.is_some(),
             MainSection::Shell => self.settings_shell.is_some(),
+            MainSection::History => self.settings_history.is_some(),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.is_some(),
             MainSection::Network => self.settings_network.is_some(),
             MainSection::BrowserTabs => self.settings_browser_tabs.is_some(),
@@ -730,6 +734,7 @@ impl RootWindow {
             MainSection::Stopwatch => self.settings_stopwatch.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty(cx)),
             MainSection::Diff => self.settings_diff.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::Shell => self.settings_shell.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::History => self.settings_history.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::BrowserTabs => self.settings_browser_tabs.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::Network => self.settings_network.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
@@ -956,6 +961,7 @@ impl RootWindow {
             || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -1032,6 +1038,7 @@ impl RootWindow {
             stopwatch: visible.then(|| self.settings_stopwatch.clone()).flatten(),
             diff: visible.then(|| self.settings_diff.clone()).flatten(),
             shell: visible.then(|| self.settings_shell.clone()).flatten(),
+            history: visible.then(|| self.settings_history.clone()).flatten(),
             theme: visible.then(|| self.settings_theme.clone()).flatten(),
             virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
             network: visible.then(|| self.settings_network.clone()).flatten(),
@@ -1191,6 +1198,7 @@ pub(super) struct SettingsEditorPanel {
     pub stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
     pub diff: Option<Entity<settings_diff::DiffSettings>>,
     pub shell: Option<Entity<settings_shell::ShellSettings>>,
+    pub history: Option<Entity<settings_history::HistorySettings>>,
     pub theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
     pub virtual_desktop: Option<Entity<settings_virtual_network::Section>>,
@@ -1591,6 +1599,7 @@ impl RenderOnce for SettingsEditorPanel {
                                     .is_some_and(|view| view.read(cx).busy())
                                 || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || root.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
+                                || root.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || !root.native_window.is_some_and(|native| {
                                     current_foreground_identity() == Some(native.identity)
                                         && json_utility::native_host_current(
@@ -1678,6 +1687,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.stopwatch.map(IntoElement::into_any_element),
             self.diff.map(IntoElement::into_any_element),
             self.shell.map(IntoElement::into_any_element),
+            self.history.map(IntoElement::into_any_element),
             self.browser_tabs.map(IntoElement::into_any_element),
             self.radial.map(IntoElement::into_any_element),
             self.gestures.map(IntoElement::into_any_element),
@@ -2054,6 +2064,7 @@ impl RenderOnce for AttachedFrame {
                 || root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_host.transition_pending()
                 || root.settings_host.recovery_pending();
             Some(floating_frame(
@@ -2464,6 +2475,22 @@ mod tests {
         assert!(disclosure.plugins_open);
         assert!(disclosure.expanded[MainSection::Diff.index()]);
         assert!(!disclosure.expanded[MainSection::Stopwatch.index()]);
+        assert!(!disclosure.expanded[MainSection::Shell.index()]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_section_uses_stock_membership_and_disclosure_order() {
+        let history = MainSection::History;
+        assert_eq!(history.plugin_name(), Some("history"));
+        assert!(!history.default_open());
+        assert_eq!(history.scroll_item(|section| section != history), None);
+        let plugins: Vec<_> = MainSection::plugin_order().collect();
+        assert_eq!(plugins.iter().filter(|section| **section == history).count(), 1);
+        assert!(plugins.windows(2).any(|pair| pair == [MainSection::Shell, history]));
+        let mut disclosure = super::SettingsDisclosure::default();
+        assert!(disclosure.set(history, true));
+        assert!(disclosure.plugins_open);
+        assert!(disclosure.expanded[history.index()]);
         assert!(!disclosure.expanded[MainSection::Shell.index()]);
     }
 

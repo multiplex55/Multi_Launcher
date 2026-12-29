@@ -569,6 +569,17 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn history_jump_reveals_the_slider_before_save_and_retry() {
+        let section = MainSection::History;
+        let slider = Role::Field(section, 1, TargetKind::Slider);
+        let save = Role::Field(section, 2, TargetKind::Button);
+        let retry = Role::Field(section, 3, TargetKind::Button);
+        let roles = [Role::Section(MainSection::Shell), Role::Section(section), slider, save, retry];
+        assert!(roles.windows(2).all(|pair| pair[0].spec().2 < pair[1].spec().2));
+        assert_eq!(slider.spec().1, TargetKind::Slider);
+    }
+
+    #[::core::prelude::v1::test]
     fn field_hints_remain_between_their_section_and_the_next_header() {
         use MainSection::{ActionsFeedback, LauncherWindow, SearchResults};
         let roles = [

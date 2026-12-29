@@ -228,6 +228,7 @@ pub enum ScopedSetting {
     DiffCaseSensitive,
     DiffPaneSplit,
     ShellOpenInWezTerm,
+    HistoryLimit,
     BrowserTabsRecalculate,
     VirtualDesktopTimeout,
     VirtualDesktopRules,
@@ -298,6 +299,9 @@ impl PartialEq for FileSearchConfiguration {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopedSettingValue {
+    /// History's stock plugin editor mirrors its value to the runtime limit.
+    /// Retain both originals so a concurrent edit to either one conflicts.
+    HistoryLimit { limit: usize, plugin: Option<usize> },
     VirtualDesktopRules(Vec<crate::virtual_desktop::rules::VirtualDesktopRule>),
     NetworkUnit(crate::settings::NetUnit),
     FileSearch(FileSearchConfiguration),
@@ -457,6 +461,7 @@ impl ScopedSetting {
             Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
             | Self::DiffCaseSensitive | Self::DiffPaneSplit => ("plugin_settings", Some("diff")),
             Self::ShellOpenInWezTerm => ("plugin_settings", Some("shell")),
+            Self::HistoryLimit => ("history_limit", None),
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
             Self::NetworkRefresh | Self::NetworkUnit => ("plugin_settings", Some("network")),
@@ -553,6 +558,13 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::ShellOpenInWezTerm => Bool(settings.plugin_settings.get("shell").and_then(|value| value.get("open_in_wezterm")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::HistoryLimit => HistoryLimit {
+                limit: settings.history_limit,
+                plugin: settings.plugin_settings.get("history")
+                    .and_then(|value| value.get("max_entries"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok()),
+            },
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::BrowserTabsRecalculate => Bool(settings.plugin_settings.get("browser_tabs").and_then(|value| value.get("recalc_each_query")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::VirtualDesktopTimeout => Milliseconds(settings.plugin_settings.get("virtual_desktop")
@@ -633,6 +645,9 @@ impl ScopedSetting {
             (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::NetworkUnit, NetworkUnit(_)) => true,
             (Self::StopwatchPrecision, Count(value)) => *value <= 9,
+            (Self::HistoryLimit, HistoryLimit { limit, plugin: Some(plugin) }) => {
+                limit == plugin && (10..=500).contains(limit)
+            }
             (Self::DiffPaneSplit, Float(value)) => value.is_finite() && (0.1..=0.9).contains(value),
             (Self::StopwatchRefreshRate, Float(value)) => value.is_finite() && (0.0..=5.0).contains(value),
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
@@ -751,6 +766,7 @@ impl ScopedSettingValue {
             Self::FileSearch(value) => serde_json::to_string(&value.0),
             Self::Float(value) => serde_json::to_string(value),
             Self::Count(value) => serde_json::to_string(value),
+            Self::HistoryLimit { limit, .. } => serde_json::to_string(limit),
             Self::Strings(value) => serde_json::to_string(value),
             Self::OptionalText(value) => serde_json::to_string(value),
             Self::OptionalPair(value) => serde_json::to_string(value),
@@ -908,6 +924,20 @@ fn shell_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSett
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid Shell open_in_wezterm: {error}")))?;
     }
     Ok((plugins, shell))
+}
+
+fn history_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let history = plugins.get("history").map(|value| super::omni_preferences::unique_object(value.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid History settings: {error}")))?
+        .unwrap_or_default();
+    if let Some(value) = history.get("max_entries") {
+        serde_json::from_str::<usize>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid History max_entries: {error}")))?;
+    }
+    Ok((plugins, history))
 }
 
 fn diff_preferences(settings: &Settings) -> crate::diff::settings::DiffConfigV1 {
@@ -1512,6 +1542,19 @@ impl Settings {
 }
 
 impl Settings {
+    pub fn history_limit_preferences(&self) -> Result<ScopedSettingValue, String> {
+        let value = ScopedSetting::HistoryLimit.value(self);
+        if let Some(history) = self.plugin_settings.get("history") {
+            let config = history.as_object().ok_or("History settings must be an object.")?;
+            if config.contains_key("max_entries")
+                && matches!(value, ScopedSettingValue::HistoryLimit { plugin: None, .. })
+            {
+                return Err("History max_entries must be a nonnegative integer.".into());
+            }
+        }
+        Ok(value)
+    }
+
     pub fn stopwatch_preferences(&self) -> crate::plugins::stopwatch::StopwatchPluginSettings {
         self.plugin_settings.get("stopwatch")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
@@ -1653,7 +1696,7 @@ impl Settings {
         let shell_group = seen.contains(&ScopedSetting::ShellOpenInWezTerm);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
-        let specialized_field = [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
+        let specialized_field = [ScopedSetting::HistoryLimit, ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
             ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit,
             ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate].into_iter().find(|field| seen.contains(field))
             .or_else(|| changes.iter().map(|change| change.field).find(|field| field.diff_key().is_some()));
@@ -1804,6 +1847,9 @@ impl Settings {
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             if specialized_field.is_some() {
+                if seen.contains(&ScopedSetting::HistoryLimit) {
+                    history_objects(&root)?;
+                }
                 if seen.iter().any(|field| field.diff_key().is_some()) {
                     diff_objects(&root)?;
                 }
@@ -2038,6 +2084,14 @@ impl Settings {
                 }
                 plugins.insert("file_search".into(), raw_value(&config).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::HistoryLimit {
+                let (mut plugins, mut history) = history_objects(&root)?;
+                history.insert("max_entries".into(), change.desired.raw()?);
+                plugins.insert("history".into(), raw_value(&history).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("history_limit".into(), change.desired.raw()?);
                 continue;
             }
             if change.field == ScopedSetting::ShellOpenInWezTerm {
@@ -2982,6 +3036,87 @@ mod tests {
             &[change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false))],
         ).unwrap();
         assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, false));
+    }
+
+    #[test]
+    fn history_limit_sparse_creation_and_stock_readback_cover_both_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut baseline = Settings::default().history_limit_preferences().unwrap();
+        assert_eq!(baseline, Value::HistoryLimit { limit: 100, plugin: None });
+        for limit in [10, 500] {
+            let desired = Value::HistoryLimit { limit, plugin: Some(limit) };
+            let edit = change(Field::HistoryLimit, baseline, desired.clone());
+            let save = || Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&edit)).unwrap();
+            let ack = save();
+            assert!(ack.persisted);
+            assert_eq!(ack.values, [(Field::HistoryLimit, desired.clone())]);
+            let cold = Settings::read_current(&path).unwrap();
+            assert_eq!(cold.history_limit, limit);
+            let stock: crate::plugins::history::HistoryPluginSettings =
+                serde_json::from_value(cold.plugin_settings["history"].clone()).unwrap();
+            assert_eq!(stock.max_entries, limit);
+            baseline = cold.history_limit_preferences().unwrap();
+            assert_eq!(baseline, desired);
+            assert!(!save().persisted);
+        }
+        let root: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(root.len(), 2);
+    }
+
+    #[test]
+    fn history_limit_preserves_raw_siblings_and_refuses_either_stale_leaf() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let source = r#"{"history_limit":65,"plugin_settings":{"history":{"max_entries":60,"future":{"wide":123456789012345678901}},"other":{"v":2}},"opaque":9}"#;
+        std::fs::write(&path, source).unwrap();
+        let baseline = Settings::read_current(&path).unwrap().history_limit_preferences().unwrap();
+        assert_eq!(baseline, Value::HistoryLimit { limit: 65, plugin: Some(60) });
+        let edit = change(Field::HistoryLimit, baseline, Value::HistoryLimit { limit: 70, plugin: Some(70) });
+        let save = || Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&edit));
+        for changed in [source.replace(":65", ":70"), source.replace(":60", ":70"), source.replace("\"max_entries\":60,", "")] {
+            std::fs::write(&path, &changed).unwrap();
+            assert_eq!(save(), Err(ScopedSettingsError::Conflict(Field::HistoryLimit)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, source.replace(":9}", ":11}")).unwrap();
+        assert!(save().unwrap().persisted);
+        let root: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let (plugins, history) = history_objects(&root).unwrap();
+        assert_eq!(root["opaque"].get(), "11");
+        assert_eq!(plugins["other"].get(), r#"{"v":2}"#);
+        assert_eq!(history["future"].get(), r#"{"wide":123456789012345678901}"#);
+    }
+
+    #[test]
+    fn history_limit_refuses_malformed_data_and_invalid_or_unpaired_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let save = |limit, plugin| {
+            let edit = change(Field::HistoryLimit, Value::HistoryLimit { limit: 100, plugin: None },
+                Value::HistoryLimit { limit, plugin });
+            Settings::save_scoped_preferences_checked(&path, &[edit])
+        };
+        for (limit, plugin) in [(9, Some(9)), (501, Some(501)), (50, None), (50, Some(51))] {
+            assert_eq!(save(limit, plugin), Err(ScopedSettingsError::Invalid(Field::HistoryLimit)));
+        }
+        assert!(!path.exists());
+        for source in [
+            r#"{"history_limit":"100"}"#,
+            r#"{"plugin_settings":{"history":null}}"#,
+            r#"{"plugin_settings":{"history":{"max_entries":"100"}}}"#,
+            r#"{"plugin_settings":{"history":{"max_entries":100,"max_entries":100}}}"#,
+            r#"{"plugin_settings":{"history":{},"history":{}}}"#,
+        ] {
+            std::fs::write(&path, source).unwrap();
+            assert!(save(50, Some(50)).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        let mut settings = Settings::default();
+        for malformed in [serde_json::json!(false), serde_json::json!({"max_entries": "100"})] {
+            settings.plugin_settings.insert("history".into(), malformed);
+            assert!(settings.history_limit_preferences().is_err());
+        }
     }
 
     #[test]

@@ -101,6 +101,23 @@ fn stock_snapshot(settings: &Settings, document: &RawDocument, shortcut: StockSh
 }
 
 impl Settings {
+    /// Read the launcher, quit, help and recording rows from one document.
+    /// Each row retains its own exact leaf for the existing checked save.
+    pub fn shortcut_edit_snapshots(path: impl AsRef<Path>) -> anyhow::Result<[ShortcutEditSnapshot; 4]> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = source(path)?;
+        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        let document = playback_document(bytes.as_deref())?;
+        let stock = |shortcut| stock_snapshot(&settings, &document, shortcut).map(ShortcutEditSnapshot::Stock);
+        Ok([
+            ShortcutEditSnapshot::Launcher(launcher_snapshot(&settings, &document)),
+            stock(StockShortcut::Quit)?,
+            stock(StockShortcut::QuickHelp)?,
+            stock(StockShortcut::RecordingStop)?,
+        ])
+    }
+
     pub fn stock_shortcut_snapshot(path: impl AsRef<Path>, shortcut: StockShortcut)
         -> anyhow::Result<StockShortcutSnapshot>
     {
@@ -465,15 +482,19 @@ fn snapshot(
     root: &RawDocument,
 ) -> anyhow::Result<LauncherHotkeySnapshot> {
     let settings = parse_effective_settings(path, bytes.unwrap_or_default())?;
-    Ok(LauncherHotkeySnapshot {
-        value: settings.hotkey,
+    Ok(launcher_snapshot(&settings, root))
+}
+
+fn launcher_snapshot(settings: &Settings, root: &RawDocument) -> LauncherHotkeySnapshot {
+    LauncherHotkeySnapshot {
+        value: settings.hotkey.clone(),
         raw: match root {
             RawDocument::Object(root) => root.get("hotkey"),
             RawDocument::Positional(root) => root.first(),
         }
         .map(|raw| raw.get().to_owned()),
         positional: matches!(root, RawDocument::Positional(_)),
-    })
+    }
 }
 
 impl Settings {
@@ -591,6 +612,32 @@ impl LauncherHotkeySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_rows_keep_individual_raw_baselines_for_object_and_positional_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        settings.hotkey = Some("F2".into());
+        settings.quit_hotkey = Some("Ctrl+F9".into());
+        settings.help_hotkey = None;
+        settings.recording_stop_hotkey = Some("F11".into());
+        for bytes in [
+            br#"{"hotkey":"\u00462","quit_hotkey":"Ctrl+\u00469","help_hotkey":null,"recording_stop_hotkey":"F11","opaque":true}"#.to_vec(),
+            legacy_positional_settings(&settings),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let rows = Settings::shortcut_edit_snapshots(&path).unwrap();
+            assert_eq!(rows[0], ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap()));
+            for (index, shortcut) in [StockShortcut::Quit, StockShortcut::QuickHelp, StockShortcut::RecordingStop].into_iter().enumerate() {
+                assert_eq!(rows[index + 1], ShortcutEditSnapshot::Stock(Settings::stock_shortcut_snapshot(&path, shortcut).unwrap()));
+            }
+            assert_eq!(rows.each_ref().map(|row| row.value().as_deref()), [Some("F2"), Some("Ctrl+F9"), None, Some("F11")]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn stock_shortcut_cas_preserves_raw_siblings_and_refuses_conflicting_rollback() {
         let directory = tempfile::tempdir().unwrap();

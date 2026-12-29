@@ -573,14 +573,7 @@ impl Panel {
                     }
                 });
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(CheckboxIndicator::new().checked(enabled))
-                    .child(Label::new(label)),
-            )
+            .child(settings_editor::checkbox_content(label, enabled, cx))
     }
     fn choice(
         &self,

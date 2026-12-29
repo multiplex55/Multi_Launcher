@@ -5,7 +5,7 @@ use multi_launcher::{LauncherHotkeySaveEvent as SaveEvent, LauncherHotkeySaveTic
 type LauncherHotkeySaveEvent = SaveEvent<ShortcutEditSnapshot>;
 type ShortcutSaveTicket = LauncherHotkeySaveTicket<ShortcutEditSnapshot>;
 
-pub(super) const WAIT: &str = "Wait for the launcher hotkey save to finish.";
+pub(super) const WAIT: &str = "Wait for the hotkey save to finish.";
 const RECOVERY: &str = "Cancel Settings to discard the draft, then close Multi Launcher and manually relaunch the desired frontend.";
 
 fn drain_events(
@@ -44,34 +44,46 @@ pub(super) struct RecoveryProof {
     request_id: u64,
 }
 
-// Stable slots for the fixed shortcut strip and conditionally rendered actions.
-#[derive(Clone, Copy)]
-enum HotkeyButton {
-    Directory,
-    Shortcut(Option<StockShortcut>),
-    Save,
-    Cancel,
-    Reconcile,
+mod rows;
+use rows::{HotkeyButton, checked_chord, chord_label, row_index, shortcut_of};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HotkeyRestartDraft {
+    shortcut: Option<StockShortcut>,
+    baseline: Option<String>,
+    desired: Option<String>,
 }
 
-impl HotkeyButton {
-    fn slot(self) -> usize {
-        match self {
-            Self::Directory => 0,
-            Self::Shortcut(None) => 1,
-            Self::Shortcut(Some(StockShortcut::Quit)) => 2,
-            Self::Shortcut(Some(StockShortcut::QuickHelp)) => 3,
-            Self::Shortcut(Some(StockShortcut::RecordingStop)) => 4,
-            Self::Save => 5,
-            Self::Cancel => 6,
-            Self::Reconcile => 7,
-        }
+impl HotkeyRestartDraft {
+    pub(super) fn dirty(&self) -> bool {
+        self.baseline != self.desired
     }
 
-    fn order(self) -> u16 {
-        let slot = self.slot() as u16;
-        // Leave order 6 for the editor between the strip and Save.
-        slot + if slot < 5 { 1 } else { 2 }
+    fn new(shortcut: Option<StockShortcut>, baseline: Option<String>, enabled: bool, text: String) -> Self {
+        // The launcher has no Enable toggle. A missing legacy value starts clean.
+        let desired = match shortcut {
+            None if baseline.is_none() && text.is_empty() => None,
+            None => Some(text),
+            Some(_) => enabled.then_some(text),
+        };
+        Self { shortcut, baseline, desired }
+    }
+}
+
+struct ToggleIntent {
+    observed: ShortcutEditSnapshot,
+    enabled: bool,
+}
+
+struct FocusRequest {
+    host: WindowId,
+    origin: Option<FocusHandle>,
+    disclosure: u64,
+}
+
+impl ToggleIntent {
+    fn apply(&self, current: &ShortcutEditSnapshot) -> Option<bool> {
+        (self.observed == *current).then_some(self.enabled)
     }
 }
 
@@ -83,11 +95,15 @@ pub(super) struct SettingsHotkey {
     attempt: u64,
     host: AnyWindowHandle,
     input: Entity<InputState>,
-    button_focus: [FocusHandle; 8],
+    button_focus: [FocusHandle; HotkeyButton::COUNT],
+    last_focus: Option<FocusHandle>,
+    saved: Option<[ShortcutEditSnapshot; 4]>,
+    enabled: bool,
     _subscription: Subscription,
     baseline: Option<ShortcutEditSnapshot>,
     shortcut: Option<StockShortcut>,
     focus_requested: bool,
+    focus_request: Option<FocusRequest>,
     ticket: Option<ShortcutSaveTicket>,
     wake: Arc<HashWakeSignal>,
     reading: bool,
@@ -100,31 +116,40 @@ pub(super) struct SettingsHotkey {
 
 impl SettingsHotkey {
     pub(super) fn select_stock(&mut self, shortcut: Option<StockShortcut>, focus: bool, cx: &mut Context<Self>) -> bool {
+        self.select_row(shortcut, focus, None, cx)
+    }
+
+    fn select_row(&mut self, shortcut: Option<StockShortcut>, focus: bool, toggle: Option<ToggleIntent>, cx: &mut Context<Self>) -> bool {
         if self.shortcut == shortcut {
             self.focus_requested |= focus;
             cx.notify();
             return true;
         }
         if self.busy() || self.reconciliation || self.dirty(cx) { return false; }
-        let initialized = self.baseline.is_some();
         self.shortcut = shortcut;
         self.baseline = None;
+        self.pending_text_sync = None;
         self.focus_requested = focus;
+        self.focus_request = None;
         self.status = None;
         self.input.update(cx, |input, cx| input.set_readonly(true, cx));
-        if initialized { self.read(cx); }
+        if self.saved.is_some() {
+            // Search can select a row inside RootWindow::update. Defer the read
+            // until that borrow ends so we can obtain a fresh operation receipt.
+            let weak = cx.weak_entity();
+            let attempt = self.attempt;
+            cx.defer(move |app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.mount.is_current() && view.shortcut == shortcut && view.attempt == attempt {
+                        view.read(toggle, cx);
+                    }
+                });
+            });
+        }
         cx.notify();
         true
     }
 
-    fn shortcut_label(&self) -> &'static str {
-        match self.shortcut {
-            None => "Launcher hotkey",
-            Some(StockShortcut::Quit) => "Quit launcher hotkey",
-            Some(StockShortcut::QuickHelp) => "Quick Help hotkey",
-            Some(StockShortcut::RecordingStop) => "Recording Stop hotkey",
-        }
-    }
     fn new(
         root: WeakEntity<RootWindow>,
         host_owner: settings_editor::SettingsHostOwner,
@@ -135,13 +160,16 @@ impl SettingsHotkey {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("F2"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a shortcut"));
         let subscription = cx.subscribe(&input, |_: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
         let reconciliation = reconciliation_owner.load(Ordering::Acquire);
+        let shortcut = if reconciliation {
+            proof.lock().ok().and_then(|proof| proof.as_ref().and_then(|prior| shortcut_of(&prior.baseline)))
+        } else { None };
         Self {
             root,
             host_owner,
@@ -151,10 +179,14 @@ impl SettingsHotkey {
             host: window.window_handle(),
             input,
             button_focus: std::array::from_fn(|_| cx.focus_handle()),
+            last_focus: None,
+            saved: None,
+            enabled: true,
             _subscription: subscription,
             baseline: None,
-            shortcut: None,
+            shortcut,
             focus_requested: false,
+            focus_request: None,
             ticket: None,
             wake: Arc::new(HashWakeSignal::default()),
             reading: false,
@@ -183,7 +215,7 @@ impl SettingsHotkey {
     ) -> settings_host::InputControl {
         let value = self.input.read(cx).value().to_string();
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("F2");
+            let mut input = InputState::new(window, cx).placeholder("Enter a shortcut");
             input.set_value(value, window, cx);
             input.set_readonly(true, cx);
             input
@@ -205,6 +237,8 @@ impl SettingsHotkey {
     ) {
         self.input = input;
         self.host = window;
+        self.focus_requested = false;
+        self.focus_request = None;
         self._subscription = cx.subscribe(&self.input, |_: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -219,41 +253,58 @@ impl SettingsHotkey {
         self.attempt == attempt
     }
     pub fn dirty(&self, cx: &App) -> bool {
-        self.baseline.as_ref().is_some_and(|baseline| {
-            let baseline = baseline.value().as_deref().unwrap_or("");
-            if let Some((_, text)) = self.pending_text_sync.as_ref().filter(|(receipt, _)| {
-                receipt.section_attempt_current(&self.mount, self.attempt)
-            }) {
-                text != baseline
-            } else {
-                self.input.read(cx).value().as_str() != baseline
-            }
-        })
+        self.restart_draft(cx).is_some_and(|draft| draft.dirty())
     }
-    pub fn restart_draft(&self, cx: &App) -> Option<(Option<String>, String)> {
-        self.baseline.as_ref().map(|baseline| {
-            (
-                baseline.value().clone(),
-                self.pending_text_sync
-                    .as_ref()
-                    .filter(|(receipt, _)| receipt.section_attempt_current(&self.mount, self.attempt))
-                    .map(|(_, text)| text.clone())
-                    .unwrap_or_else(|| self.input.read(cx).value().to_string()),
-            )
-        })
+
+    pub(super) fn restart_draft(&self, cx: &App) -> Option<HotkeyRestartDraft> {
+        let baseline = self.baseline.as_ref()?;
+        let text = self.pending_text_sync.as_ref()
+            .filter(|(receipt, _)| receipt.section_attempt_current(&self.mount, self.attempt))
+            .map(|(_, text)| text.clone())
+            .unwrap_or_else(|| self.input.read(cx).value().to_string());
+        Some(HotkeyRestartDraft::new(self.shortcut, baseline.value().clone(), self.enabled, text))
     }
     pub fn can_focus(&self) -> bool {
-        self.mount.is_current() && !self.busy() && self.baseline.is_some()
+        self.mount.is_current() && !self.busy() && !self.reconciliation && self.baseline.is_some()
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.input.focus_handle(cx).is_focused(window)
             || self.button_focus.iter().any(|focus| focus.is_focused(window))
     }
-    pub fn focus_control(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn queue_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let origin = window.focused(cx);
+        let host = window.window_handle().window_id();
+        let shortcut = self.shortcut;
+        let weak = cx.weak_entity();
+        // Navigation may still have RootWindow leased. Capture the initiating
+        // focus now, then read the disclosure revision as that event settles.
+        cx.defer(move |app| {
+            let _ = weak.update(app, |view, cx| {
+                if !view.focus_requested || view.shortcut != shortcut || host != view.host.window_id() {
+                    return;
+                }
+                let Some(root) = view.root.upgrade() else { return };
+                let editor = &root.read(cx).settings_editor;
+                if editor.section_expanded(settings_editor::MainSection::Hotkeys) && !editor.attached_collapsed() {
+                    view.focus_request = Some(FocusRequest { host, origin, disclosure: editor.disclosure_revision() });
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub fn focus_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_focus() {
+            if self.focus_requested { self.queue_focus(window, cx); }
             return false;
         }
-        self.input.focus_handle(cx).focus(window, cx);
+        self.focus_requested = false;
+        self.focus_request = None;
+        if let Some(shortcut) = self.shortcut.filter(|_| !self.enabled) {
+            self.button_focus[HotkeyButton::Enable(shortcut).slot()].focus(window, cx);
+        } else {
+            self.input.focus_handle(cx).focus(window, cx);
+        }
         true
     }
     pub fn retire(&mut self) {
@@ -264,6 +315,16 @@ impl SettingsHotkey {
         if let Some(ticket) = &self.ticket {
             ticket.request_cancel();
         }
+    }
+
+    fn clear_wait(&self, cx: &mut Context<Self>) {
+        let section = cx.entity_id();
+        let _ = self.root.update(cx, |root, cx| {
+            if !root.settings_hotkey.as_ref().is_some_and(|view| view.entity_id() == section) { return; }
+            if root.restart_status.as_deref() == Some(WAIT) { root.restart_status = None; }
+            if root.settings_editor.status.as_deref() == Some(WAIT) { root.settings_editor.status = None; }
+            cx.notify();
+        });
     }
 
     fn current(&self, window: &Window, cx: &App) -> bool {
@@ -318,7 +379,7 @@ impl SettingsHotkey {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    fn read(&mut self, cx: &mut Context<Self>) {
+    fn read(&mut self, toggle: Option<ToggleIntent>, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
@@ -359,10 +420,7 @@ impl SettingsHotkey {
             .update(cx, |input, cx| input.set_readonly(true, cx));
         let shortcut = self.shortcut;
         let task = cx.background_executor().spawn(async move {
-            match shortcut {
-                Some(shortcut) => Settings::stock_shortcut_snapshot(path, shortcut).map(ShortcutEditSnapshot::Stock),
-                None => Settings::launcher_hotkey_snapshot(path).map(ShortcutEditSnapshot::Launcher),
-            }.map_err(|error| error.to_string())
+            Settings::shortcut_edit_snapshots(path).map_err(|error| error.to_string())
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -370,7 +428,7 @@ impl SettingsHotkey {
             let Some(view) = weak.upgrade() else { return; };
             let _ = view.update(cx, |view, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
-                    || !view.reading
+                    || !view.reading || view.shortcut != shortcut
                 {
                     return;
                 }
@@ -390,16 +448,28 @@ impl SettingsHotkey {
                     return;
                 }
                 view.reading = false;
-                view.input
-                    .update(cx, |input, cx| input.set_readonly(view.reconciliation, cx));
+                view.clear_wait(cx);
                 match result {
-                    Ok(baseline) => {
+                    Ok(rows) => {
+                        let baseline = rows[row_index(shortcut)].clone();
                         let text = baseline.value().clone().unwrap_or_default();
+                        view.enabled = shortcut.is_none() || baseline.value().is_some();
+                        if let Some(intent) = toggle {
+                            if let Some(enabled) = intent.apply(&baseline) {
+                                view.enabled = enabled;
+                            } else {
+                                view.status = Some("The saved shortcut changed. Review it before toggling again.".into());
+                            }
+                        }
+                        view.input.update(cx, |input, cx| input.set_readonly(view.reconciliation || !view.enabled, cx));
                         view.pending_text_sync = Some((receipt, text));
+                        view.saved = Some(rows);
                         view.baseline = Some(baseline);
                     }
                     Err(error) => {
-                        view.status = Some(format!("Could not read launcher hotkey: {error}"))
+                        view.focus_requested = false;
+                        view.focus_request = None;
+                        view.status = Some(format!("Could not read hotkeys: {error}"));
                     }
                 }
                 cx.notify();
@@ -419,27 +489,23 @@ impl SettingsHotkey {
         let Some(baseline) = self.baseline.clone() else {
             return;
         };
-        let text = self.input.read(cx).value().trim().to_owned();
-        let desired = if text.is_empty() && self.shortcut.is_some() {
-            None
-        } else {
-            let Some(parsed) = parse_hotkey(&text) else {
-                self.status = Some("Enter a valid shortcut.".into());
-                cx.notify();
-                return;
-            };
-            if legacy_virtual_key(parsed.key).is_none() {
-                self.status = Some("That key is not supported by the shortcut listener.".into());
-                cx.notify();
-                return;
+        let desired = if self.enabled {
+            match checked_chord(self.shortcut, self.input.read(cx).value().as_str()) {
+                Ok(text) => Some(text.to_owned()),
+                Err(message) => {
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
             }
-            Some(text.clone())
+        } else {
+            None
         };
         if baseline.value() == &desired {
             self.input.update(cx, |input, cx| {
                 input.set_value(baseline.value().clone().unwrap_or_default(), window, cx)
             });
-            self.status = Some("Launcher hotkey is unchanged.".into());
+            self.status = Some(format!("{} is unchanged.", chord_label(self.shortcut)));
             let _ = self.root.update(cx, |root, cx| {
                 let others_clean = root
                     .settings_search
@@ -466,7 +532,7 @@ impl SettingsHotkey {
         };
         if !turn.matches_shortcut(&baseline) {
             self.status = Some(format!(
-                "Saved and active launcher hotkeys differ. {RECOVERY}"
+                "Saved and active shortcuts differ. {RECOVERY}"
             ));
             cx.notify();
             return;
@@ -512,7 +578,11 @@ impl SettingsHotkey {
         let workers = root.settings_save_workers.clone();
         self.input
             .update(cx, |input, cx| input.set_readonly(true, cx));
-        self.status = Some("Saving launcher hotkey…".into());
+        self.status = Some(if self.shortcut.is_none() {
+            "Saving launcher hotkey…".into()
+        } else {
+            format!("Saving {}…", chord_label(self.shortcut))
+        });
         let signal = self.wake.clone();
         let mount = self.mount.clone();
         let section = cx.entity_id();
@@ -586,7 +656,7 @@ impl SettingsHotkey {
                             if operation_current {
                                 view.reconciliation = reconciliation_required;
                                 view.reconciliation_owner.store(reconciliation_required, Ordering::Release);
-                                view.input.update(cx, |input, cx| input.set_readonly(reconciliation_required, cx));
+                                view.input.update(cx, |input, cx| input.set_readonly(reconciliation_required || !view.enabled, cx));
                             }
                             match result {
                                 Ok(ack) => {
@@ -595,9 +665,13 @@ impl SettingsHotkey {
                                         if active {
                                             let text = ack.snapshot.value().clone().unwrap_or_default();
                                             view.pending_text_sync = Some((receipt.clone(), text));
+                                            if let Some(rows) = &mut view.saved {
+                                                rows[row_index(view.shortcut)] = ack.snapshot.clone();
+                                            }
                                             view.baseline = Some(ack.snapshot);
                                             if let Ok(mut proof) = view.proof.lock() { *proof = None; }
-                                            view.status = Some("Launcher hotkey saved and active.".into());
+                                            let state = if view.enabled { "active" } else { "disabled" };
+                                            view.status = Some(format!("{} saved and {state}.", chord_label(view.shortcut)));
                                         } else {
                                             view.reconciliation = true;
                                             view.reconciliation_owner.store(true, Ordering::Release);
@@ -630,6 +704,7 @@ impl SettingsHotkey {
                         done = true;
                         cx.notify();
                     }
+                    if done && operation_current { view.clear_wait(cx); }
                 });
                 if done {
                     let _ = root_owner.update(cx, |root, cx| {
@@ -753,16 +828,20 @@ impl SettingsHotkey {
                     return;
                 }
                 view.reading = false;
+                view.clear_wait(cx);
                 match result {
                     Ok(()) => {
                         view.reconciliation = false;
                         view.reconciliation_owner.store(false, Ordering::Release);
-                        view.input.update(cx, |input, cx| input.set_readonly(false, cx));
+                        view.input.update(cx, |input, cx| input.set_readonly(!view.enabled, cx));
+                        if let Some(rows) = &mut view.saved {
+                            rows[row_index(view.shortcut)] = proof.baseline.clone();
+                        }
                         view.baseline = Some(proof.baseline);
                         if let Ok(mut saved) = view.proof.lock() {
                             *saved = None;
                         }
-                        view.status = Some("The saved and active prior launcher hotkey are confirmed. You can retry the edit.".into());
+                        view.status = Some("The saved and active prior shortcut are confirmed. You can retry the edit.".into());
                     }
                     Err(error) => {
                         view.status = Some(format!("Hotkey state remains unresolved ({error}). {RECOVERY}"));
@@ -799,7 +878,24 @@ impl SettingsHotkey {
 impl Render for SettingsHotkey {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_text(window, cx);
-        if self.focus_requested && self.focus_control(window, cx) { self.focus_requested = false; }
+        if self.can_focus() && let Some(request) = self.focus_request.take() {
+            self.focus_requested = false;
+            if request.host == window.window_handle().window_id() && request.origin == window.focused(cx)
+                && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                && self.current(window, cx)
+                && self.root.upgrade().is_some_and(|root| {
+                    let editor = &root.read(cx).settings_editor;
+                    editor.disclosure_revision() == request.disclosure && !editor.attached_collapsed()
+                        && editor.section_expanded(settings_editor::MainSection::Hotkeys)
+                })
+            {
+                self.focus_control(window, cx);
+            }
+        }
+        let focus = window.focused(cx);
+        let changed = self.last_focus != focus;
+        self.last_focus = focus;
+        let reveal = self.last_focus.as_ref().filter(|_| changed);
         let busy = self.busy();
         let can_switch = !busy && !self.reconciliation && !self.dirty(cx);
         let editable = !busy && !self.reconciliation && self.baseline.is_some();
@@ -807,10 +903,11 @@ impl Render for SettingsHotkey {
         let section = settings_editor::MainSection::Hotkeys;
         let button = |role: HotkeyButton, enabled: bool, control: Button| {
             let focus = &self.button_focus[role.slot()];
-            settings_editor::jump::field(
+            let control = settings_editor::jump::field(
                 jump.as_ref().filter(|_| enabled), section, role.order(), TargetKind::Button,
                 focus.clone(), control.track_focus(focus).disabled(!enabled), cx,
-            )
+            );
+            self.reveal_field(div().child(control), focus, reveal, cx)
         };
         let mount = self.mount.clone();
         div()
@@ -818,6 +915,7 @@ impl Render for SettingsHotkey {
             .flex()
             .flex_col()
             .gap_2()
+            .child(self.render_rows(jump.as_ref(), editable, can_switch, reveal, cx))
             .child(
                 button(HotkeyButton::Directory, true, Button::new("settings-hotkey-directory")
                     .label("Open Hotkey Directory")
@@ -825,27 +923,18 @@ impl Render for SettingsHotkey {
                         let _ = view.root.update(cx, |root, cx| root.open_hotkey_directory(window, cx));
                     }))),
             )
-            .child(
-                div().flex().flex_wrap().gap_2().children([
-                    (None, "Launcher"),
-                    (Some(StockShortcut::Quit), "Quit"),
-                    (Some(StockShortcut::QuickHelp), "Quick Help"),
-                    (Some(StockShortcut::RecordingStop), "Recording Stop"),
-                ].into_iter().enumerate().map(|(index, (shortcut, label))| {
-                    button(HotkeyButton::Shortcut(shortcut), can_switch && self.shortcut != shortcut,
-                        Button::new(("settings-stock-shortcut", index)).label(label)
-                            .on_click(cx.listener(move |view, _, _, cx| { view.select_stock(shortcut, true, cx); })))
-                }))
-            )
-            .child(Label::new(self.shortcut_label()))
-            .when(self.shortcut.is_some(), |panel| panel.child(Label::new("Leave empty to disable this shortcut.")))
-            .child(
-                settings_editor::jump::field(
-                    jump.as_ref().filter(|_| editable), section, 6, TargetKind::TextEntry,
-                    self.input.focus_handle(cx),
-                    Input::new(&self.input).readonly(!editable).aria_label(self.shortcut_label()), cx,
-                ),
-            )
+            .child(Label::new("Search configured shortcuts, see reported status and conflicts, and open the current owning editor.")
+                .id("settings-hotkey-directory-help").whitespace_normal())
+            .when(!busy && !self.reconciliation && self.baseline.is_none(), |panel| {
+                panel.child(button(HotkeyButton::Retry, true, Button::new("settings-hotkey-read-retry")
+                    .label("Retry reading hotkeys")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.current(window, cx) && !view.reconciliation && view.baseline.is_none() {
+                            view.status = None;
+                            view.read(None, cx);
+                        }
+                    }))))
+            })
             .child(
                 button(HotkeyButton::Save, editable, Button::new("settings-launcher-hotkey-save")
                     .label("Save hotkey")
@@ -865,9 +954,9 @@ impl Render for SettingsHotkey {
                             {
                                 view.status = Some(
                                     if ticket.request_cancel() {
-                                        "Cancelling launcher hotkey save…"
+                                        "Cancelling hotkey save…"
                                     } else {
-                                        "The launcher hotkey commit is already settling."
+                                        "The hotkey commit is already settling."
                                     }
                                     .into(),
                                 );
@@ -895,7 +984,11 @@ impl RootWindow {
     pub(super) fn open_settings_stock_shortcut(&mut self, shortcut: StockShortcut, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open_settings_hotkey(window, cx);
         let Some(view) = self.settings_hotkey.clone() else { return false; };
-        view.update(cx, |view, cx| view.select_stock(Some(shortcut), true, cx))
+        view.update(cx, |view, cx| {
+            if !view.select_stock(Some(shortcut), true, cx) { return false; }
+            view.focus_control(window, cx);
+            true
+        })
     }
     pub(super) fn open_settings_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_hotkey.is_some() {
@@ -909,22 +1002,56 @@ impl RootWindow {
             SettingsHotkey::new(root, host_owner, reconciliation, proof, window, cx)
         });
         self.settings_hotkey = Some(view.clone());
-        window.defer(cx, move |_, app| view.update(app, |view, cx| view.read(cx)));
+        window.defer(cx, move |_, app| view.update(app, |view, cx| view.read(None, cx)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hotkey_jump_retains_distinct_button_slots_around_the_editor() {
-        use super::{HotkeyButton::*, StockShortcut};
-        let buttons = [
-            Directory, Shortcut(None), Shortcut(Some(StockShortcut::Quit)),
-            Shortcut(Some(StockShortcut::QuickHelp)), Shortcut(Some(StockShortcut::RecordingStop)),
-            Save, Cancel, Reconcile,
+    fn hotkey_jump_retains_distinct_slots_for_each_enable_and_chord_in_stock_order() {
+        use super::{HotkeyButton::*, StockShortcut::*};
+        let controls = [
+            Chord(None), Enable(Quit), Chord(Some(Quit)), Enable(QuickHelp), Chord(Some(QuickHelp)),
+            Enable(RecordingStop), Chord(Some(RecordingStop)), Directory, Save, Cancel, Reconcile, Retry,
         ];
-        assert_eq!(buttons.map(|button| button.slot()), [0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(buttons.map(|button| button.order()), [1, 2, 3, 4, 5, 7, 8, 9]);
+        assert_eq!(controls.map(|role| role.slot()), std::array::from_fn(|index| index));
+        assert_eq!(controls.map(|role| role.order()), std::array::from_fn(|index| index as u16 + 1));
+    }
+
+    #[test]
+    fn disabled_hotkeys_preserve_input_but_enabled_blank_is_dirty_and_invalid() {
+        use super::{HotkeyRestartDraft, StockShortcut::*, checked_chord};
+        let draft = |enabled, text: &str| HotkeyRestartDraft::new(Some(Quit), None, enabled, text.to_owned());
+        assert!(!draft(false, "").dirty());
+        assert!(draft(true, "").dirty());
+        assert!(checked_chord(Some(Quit), "  ").is_err());
+        let text = "Ctrl+F9";
+        assert!(!draft(false, text).dirty());
+        assert_eq!(draft(true, text).desired.as_deref(), Some(text));
+        assert!(HotkeyRestartDraft::new(Some(QuickHelp), Some("F1".into()), false, "F1".into()).dirty());
+        assert!(!HotkeyRestartDraft::new(None, None, true, String::new()).dirty());
+        assert!(checked_chord(Some(RecordingStop), "Ctrl+Escape").is_err());
+        assert_eq!(checked_chord(Some(RecordingStop), " Ctrl+F9 "), Ok("Ctrl+F9"));
+    }
+
+    #[test]
+    fn inactive_enable_intent_requires_the_exact_observed_row() {
+        use super::{Settings, ToggleIntent, row_index, shortcut_of, StockShortcut::*};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"quit_hotkey":null,"help_hotkey":null}"#).unwrap();
+        let rows = Settings::shortcut_edit_snapshots(&path).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row_index(shortcut_of(row)), index);
+        }
+        let old = &rows[row_index(Some(Quit))];
+        let intent = ToggleIntent { observed: old.clone(), enabled: true };
+        assert_eq!(intent.apply(old), Some(true));
+        assert_eq!(intent.apply(&rows[row_index(Some(QuickHelp))]), None);
+        std::fs::write(&path, r#"{"quit_hotkey":"F10","help_hotkey":null}"#).unwrap();
+        let changed = Settings::shortcut_edit_snapshots(&path).unwrap();
+        assert_eq!(intent.apply(&changed[row_index(Some(Quit))]), None);
     }
 
     use super::drain_events;
