@@ -621,6 +621,16 @@ fn note_owner_settings(
 }
 
 impl LauncherSearchCatalog {
+    fn note_features(&self) -> multi_launcher::plugins::note::NotePluginSettings {
+        note_owner_settings(self.note_provider_settings.as_ref(), &self.note_settings)
+    }
+
+    fn refresh_note_features(&mut self) {
+        self.providers.configure_note_features(self.note_features());
+        self.command_help_providers = self.providers.command_help_providers();
+        self.read_only_command_help.take();
+    }
+
     fn command_help_display(&self) -> Arc<[CommandHelpProvider]> {
         Arc::clone(self.read_only_command_help.get_or_init(|| {
             self.providers.read_only_command_help(&self.command_help_providers)
@@ -657,7 +667,9 @@ impl LauncherSearchCatalog {
             multi_launcher::plugin::Plugin::apply_settings(&mut providers.color_picker, settings);
         }
         let note_features = note_owner_settings(startup.note_provider_settings.as_ref(), &startup.note_settings);
-        let note_provider_settings = serde_json::to_value(&note_features).ok();
+        // Retain the independent provider preference. A temporary global opt-out
+        // must not turn into a permanent provider opt-out on the next save.
+        let note_provider_settings = startup.note_provider_settings;
         providers.configure_note_features(note_features);
         providers.omni.configure(startup.omni_settings.as_ref());
         // Installed command labels and completion fallbacks follow plugin
@@ -13302,6 +13314,10 @@ impl RootWindow {
         self.sync_playback_shortcut_scope();
         self.dismiss_revoked_cold_preparation(cx);
         self.revalidate_note_remove_provider();
+        self.refresh_provider_commands(cx);
+    }
+
+    fn refresh_provider_commands(&mut self, cx: &mut Context<Self>) {
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.refresh_commands(effective.as_deref(), self.enabled_capabilities.as_ref());
         let query = self.query.read(cx).value().to_string();
@@ -29782,6 +29798,30 @@ mod tests {
         assert!(toggled_off.consumed && toggled_off.session_transition);
         assert!(!jump.is_active());
         assert_eq!(multi_character_hint.0.generation(), TargetGeneration(31));
+    }
+
+    #[test]
+    fn note_feature_refresh_rebuilds_commands_and_respects_provider_opt_out() {
+        let enabled = HashSet::from([String::from("notes")]);
+        let mut catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        catalog.note_provider_settings = Some(serde_json::json!({
+            "external_open": "Neither", "aliases_enabled": false
+        }));
+        let previous = catalog.command_help_display();
+        for active in [false, true] {
+            catalog.note_settings.backlinks_enabled = active;
+            catalog.note_settings.aliases_enabled = active;
+            catalog.note_settings.templates_enabled = active;
+            catalog.refresh_note_features();
+            catalog.refresh_commands(Some(&enabled), None);
+            let current = catalog.command_help_display();
+            assert!(!std::sync::Arc::ptr_eq(&previous, &current));
+            let help = current.iter().find(|provider| provider.name == "notes").unwrap();
+            for (label, expected) in [("note backlinks", active), ("note templates", active), ("note aliases", false)] {
+                assert_eq!(catalog.commands.iter().any(|row| row.label == label), expected, "{label}");
+                assert_eq!(help.commands.iter().any(|row| row.label == label), expected, "{label}");
+            }
+        }
     }
 
     pub(super) fn completion_catalog(

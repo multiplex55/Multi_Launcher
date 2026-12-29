@@ -240,6 +240,9 @@ pub enum ScopedSetting {
     NoteCollapsibleSectionsEnabled,
     NoteCollapsedSectionsPersist,
     NoteCalloutsEnabled,
+    NoteBacklinksEnabled,
+    NoteAliasesEnabled,
+    NoteTemplatesEnabled,
     NoteDefaultViewMode,
     NoteExternalOpen,
     NoteShowDetails,
@@ -460,6 +463,9 @@ impl ScopedSetting {
             Self::NoteCollapsibleSectionsEnabled => ("note", Some("collapsible_sections_enabled")),
             Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
             Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
+            Self::NoteBacklinksEnabled => ("note", Some("backlinks_enabled")),
+            Self::NoteAliasesEnabled => ("note", Some("aliases_enabled")),
+            Self::NoteTemplatesEnabled => ("note", Some("templates_enabled")),
             Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
             Self::NoteExternalOpen => ("plugin_settings", Some("note")),
             Self::NoteShowDetails => ("note_show_details", None),
@@ -570,6 +576,9 @@ impl ScopedSetting {
             Self::NoteCollapsibleSectionsEnabled => Bool(settings.note.collapsible_sections_enabled),
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
+            Self::NoteBacklinksEnabled => Bool(settings.note.backlinks_enabled),
+            Self::NoteAliasesEnabled => Bool(settings.note.aliases_enabled),
+            Self::NoteTemplatesEnabled => Bool(settings.note.templates_enabled),
             Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
             Self::NoteShowDetails => Bool(settings.note_show_details),
             Self::NoteMoreLimit => Count(settings.note_more_limit),
@@ -656,6 +665,9 @@ impl ScopedSetting {
                 | Self::NoteCollapsibleSectionsEnabled
                 | Self::NoteCollapsedSectionsPersist
                 | Self::NoteCalloutsEnabled
+                | Self::NoteBacklinksEnabled
+                | Self::NoteAliasesEnabled
+                | Self::NoteTemplatesEnabled
                 | Self::NoteOutlineSidebarEnabled
                 | Self::NoteOutlineSidebarDefaultOpen
                 | Self::NoteShowDetails,
@@ -1580,7 +1592,9 @@ impl Settings {
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
             ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
-            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode,
+            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteBacklinksEnabled,
+            ScopedSetting::NoteAliasesEnabled, ScopedSetting::NoteTemplatesEnabled,
+            ScopedSetting::NoteDefaultViewMode,
             ScopedSetting::NoteOutlineSidebarEnabled, ScopedSetting::NoteOutlineSidebarDefaultOpen, ScopedSetting::NoteMaxOutlineDepth]
             .into_iter().find(|field| seen.contains(field));
         let note_external = seen.contains(&ScopedSetting::NoteExternalOpen);
@@ -3639,6 +3653,48 @@ mod note_detail_preferences_tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsError, Settings,
     };
+
+    #[test]
+    fn note_feature_toggles_are_sparse_and_preserve_concurrent_siblings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for (field, key) in [
+            (Field::NoteBacklinksEnabled, "backlinks_enabled"),
+            (Field::NoteAliasesEnabled, "aliases_enabled"),
+            (Field::NoteTemplatesEnabled, "templates_enabled"),
+        ] {
+            let edit = Change { field, baseline: Value::Bool(true), desired: Value::Bool(false) };
+            std::fs::write(&path, br#"{"note":{"callouts_enabled":false,"future":7},"plugin_settings":{"note":{"opaque":123456789012345678901}}}"#).unwrap();
+            let ack = Settings::save_scoped_preferences_checked(&path, std::slice::from_ref(&edit)).unwrap();
+            assert!(ack.persisted);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("123456789012345678901"));
+            let raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(raw["note"], serde_json::json!({"callouts_enabled":false,"future":7,(key):false}));
+            assert!(raw["plugin_settings"]["note"]["opaque"].is_number());
+            assert_eq!(field.value(&Settings::read_current(&path).unwrap()), Value::Bool(false));
+            let converged = Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+            assert!(!converged.persisted);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn note_feature_toggle_is_not_written_with_stale_note_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let raw = br#"{"note_more_limit":9,"note":{"templates_enabled":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let changes = [
+            Change { field: Field::NoteTemplatesEnabled, baseline: Value::Bool(true), desired: Value::Bool(false) },
+            Change { field: Field::NoteMoreLimit, baseline: Value::Count(4), desired: Value::Count(12) },
+        ];
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &changes),
+            Err(ScopedSettingsError::Conflict(Field::NoteMoreLimit))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
 
     #[test]
     fn note_details_save_is_sparse_checked_and_preserves_legacy_data() {

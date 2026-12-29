@@ -70,6 +70,9 @@ struct Values {
     note_collapsible_sections: bool,
     note_remember_collapsed_sections: bool,
     note_callouts: bool,
+    note_backlinks: bool,
+    note_aliases: bool,
+    note_templates: bool,
     note_default_view_mode: NoteViewMode,
     note_external_open: Option<NoteExternalOpen>,
     note_outline_enabled: bool,
@@ -195,6 +198,9 @@ impl Values {
         self.note_collapsible_sections = source.note_collapsible_sections;
         self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
         self.note_callouts = source.note_callouts;
+        self.note_backlinks = source.note_backlinks;
+        self.note_aliases = source.note_aliases;
+        self.note_templates = source.note_templates;
         self.note_default_view_mode = source.note_default_view_mode;
         self.note_external_open = source.note_external_open;
         self.note_outline_enabled = source.note_outline_enabled;
@@ -225,6 +231,9 @@ impl Values {
             note_collapsible_sections: settings.note.collapsible_sections_enabled,
             note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
             note_callouts: settings.note.callouts_enabled,
+            note_backlinks: settings.note.backlinks_enabled,
+            note_aliases: settings.note.aliases_enabled,
+            note_templates: settings.note.templates_enabled,
             note_default_view_mode: settings.note.default_view_mode,
             note_external_open: None,
             note_outline_enabled: settings.note.outline_sidebar_enabled,
@@ -267,6 +276,9 @@ impl Values {
             (Field::NoteCollapsibleSectionsEnabled, Value::Bool(self.note_collapsible_sections), Value::Bool(desired.note_collapsible_sections)),
             (Field::NoteCollapsedSectionsPersist, Value::Bool(self.note_remember_collapsed_sections), Value::Bool(desired.note_remember_collapsed_sections)),
             (Field::NoteCalloutsEnabled, Value::Bool(self.note_callouts), Value::Bool(desired.note_callouts)),
+            (Field::NoteBacklinksEnabled, Value::Bool(self.note_backlinks), Value::Bool(desired.note_backlinks)),
+            (Field::NoteAliasesEnabled, Value::Bool(self.note_aliases), Value::Bool(desired.note_aliases)),
+            (Field::NoteTemplatesEnabled, Value::Bool(self.note_templates), Value::Bool(desired.note_templates)),
             (Field::NoteDefaultViewMode, Value::NoteViewMode(self.note_default_view_mode), Value::NoteViewMode(desired.note_default_view_mode)),
             (Field::NoteOutlineSidebarEnabled, Value::Bool(self.note_outline_enabled), Value::Bool(desired.note_outline_enabled)),
             (Field::NoteOutlineSidebarDefaultOpen, Value::Bool(self.note_outline_default_open), Value::Bool(desired.note_outline_default_open)),
@@ -631,6 +643,9 @@ impl ActionsSettings {
             Field::NoteCollapsibleSectionsEnabled,
             Field::NoteCollapsedSectionsPersist,
             Field::NoteCalloutsEnabled,
+            Field::NoteBacklinksEnabled,
+            Field::NoteAliasesEnabled,
+            Field::NoteTemplatesEnabled,
             Field::NoteOutlineSidebarEnabled,
             Field::NoteOutlineSidebarDefaultOpen,
             Field::PreserveCommand,
@@ -1018,7 +1033,8 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | CalculationPadRememberSource | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | CalculationPadRememberSource | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts
+            | NoteBacklinks | NoteAliases | NoteTemplates => true,
             NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite | NoteShowDetails
             | NoteMoreLimit | NotePanelWidth | NotePanelHeight => true,
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
@@ -1146,6 +1162,9 @@ impl ActionsSettings {
             NoteCollapsibleSections => (0, self.checkbox_focus.get(&Field::NoteCollapsibleSectionsEnabled).cloned()),
             NoteRememberCollapsedSections => (0, self.checkbox_focus.get(&Field::NoteCollapsedSectionsPersist).cloned()),
             NoteCallouts => (0, self.checkbox_focus.get(&Field::NoteCalloutsEnabled).cloned()),
+            NoteBacklinks => (0, self.checkbox_focus.get(&Field::NoteBacklinksEnabled).cloned()),
+            NoteAliases => (0, self.checkbox_focus.get(&Field::NoteAliasesEnabled).cloned()),
+            NoteTemplates => (0, self.checkbox_focus.get(&Field::NoteTemplatesEnabled).cloned()),
             NoteOutlineSidebar => (0, self.checkbox_focus.get(&Field::NoteOutlineSidebarEnabled).cloned()),
             NoteOutlineDefaultOpen => (0, self.checkbox_focus.get(&Field::NoteOutlineSidebarDefaultOpen).cloned()),
             NoteMaxOutlineDepth => (0, self.outline_depth_control.as_ref()
@@ -2055,6 +2074,9 @@ impl ActionsSettings {
                         if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
                             root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
                         }
+                        if apply_acknowledged_note_features(&mut root.search_catalog.note_settings, &changes, &ack) {
+                            root.refresh_note_feature_preferences(cx);
+                        }
                         apply_if_acknowledged(
                             &mut root.external_launch_preferences,
                             &changes,
@@ -2224,7 +2246,8 @@ fn is_note_field(field: Field) -> bool {
     matches!(field, Field::NoteSaveOnClose | Field::NoteConfirmDiscard | Field::NoteAlwaysOverwrite
         | Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
-        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode
+        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled
+        | Field::NoteBacklinksEnabled | Field::NoteAliasesEnabled | Field::NoteTemplatesEnabled | Field::NoteDefaultViewMode
         | Field::NoteOutlineSidebarEnabled | Field::NoteOutlineSidebarDefaultOpen | Field::NoteMaxOutlineDepth | Field::NoteExternalOpen
         | Field::NoteShowDetails | Field::NoteMoreLimit | Field::NotePanelSize)
 }
@@ -2265,6 +2288,29 @@ fn acknowledged_note_outline_default_open(ack: &ScopedSettingsAcknowledgement) -
         (Field::NoteOutlineSidebarDefaultOpen, Value::Bool(open)) => Some(*open),
         _ => None,
     })
+}
+
+fn apply_acknowledged_note_features(
+    settings: &mut multi_launcher::settings::NoteSettings,
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+) -> bool {
+    if !ack_matches(changes, ack) {
+        return false;
+    }
+    let mut refresh = false;
+    for (field, value) in &ack.values {
+        let Value::Bool(value) = value else { continue };
+        let current = match field {
+            Field::NoteBacklinksEnabled => &mut settings.backlinks_enabled,
+            Field::NoteAliasesEnabled => &mut settings.aliases_enabled,
+            Field::NoteTemplatesEnabled => &mut settings.templates_enabled,
+            _ => continue,
+        };
+        refresh |= *current != *value;
+        *current = *value;
+    }
+    refresh
 }
 
 fn apply_acknowledged_note_preview(
@@ -2833,6 +2879,9 @@ fn section_checkbox(
                         Field::NoteCollapsibleSectionsEnabled => draft.note_collapsible_sections = value,
                         Field::NoteCollapsedSectionsPersist => draft.note_remember_collapsed_sections = value,
                         Field::NoteCalloutsEnabled => draft.note_callouts = value,
+                        Field::NoteBacklinksEnabled => draft.note_backlinks = value,
+                        Field::NoteAliasesEnabled => draft.note_aliases = value,
+                        Field::NoteTemplatesEnabled => draft.note_templates = value,
                         Field::NoteOutlineSidebarEnabled => draft.note_outline_enabled = value,
                         Field::NoteOutlineSidebarDefaultOpen if draft.note_outline_enabled => draft.note_outline_default_open = value,
                         Field::DisableTimerUpdates => draft.disable_timer_updates = value,
@@ -2956,6 +3005,9 @@ impl RenderOnce for NotesSettings {
             let collapsible_sections = draft.note_collapsible_sections;
             let remember_collapsed_sections = draft.note_remember_collapsed_sections;
             let callouts = draft.note_callouts;
+            let backlinks = draft.note_backlinks;
+            let aliases = draft.note_aliases;
+            let templates = draft.note_templates;
             let outline_enabled = draft.note_outline_enabled;
             let outline_default = draft.note_outline_default_open;
             let outline_depth = draft.note_outline_depth.clone();
@@ -3000,6 +3052,12 @@ impl RenderOnce for NotesSettings {
                     .child(Label::new("Default view mode")))
                 .child(section_checkbox(view, Field::NoteCalloutsEnabled, "notes-callouts",
                     "Enable callouts", callouts, cx))
+                .child(section_checkbox(view, Field::NoteBacklinksEnabled, "notes-backlinks",
+                    "Enable backlinks", backlinks, cx))
+                .child(section_checkbox(view, Field::NoteAliasesEnabled, "notes-aliases",
+                    "Enable aliases", aliases, cx))
+                .child(section_checkbox(view, Field::NoteTemplatesEnabled, "notes-templates",
+                    "Enable templates", templates, cx))
                 .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
                     "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(view.render_outline_depth(&outline_depth, cx))
@@ -3899,6 +3957,39 @@ mod notes_preference_tests {
         assert!(open_editor_settings.split_view_enabled);
         assert_eq!(open_editor_settings.default_view_mode, Preview);
         assert_eq!(acknowledged_note_default_view_mode(&ack), Some(Edit));
+    }
+
+    #[test]
+    fn note_features_save_sparsely_and_refresh_only_on_exact_acknowledgement() {
+        use super::apply_acknowledged_note_features;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"backlinks_enabled":true,"aliases_enabled":false,"templates_enabled":true,"opaque":7},"plugin_settings":{"notes":{"external_open":"Neither","aliases_enabled":false}}}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_backlinks = false;
+        desired.note_aliases = true;
+        desired.note_templates = false;
+        desired.preserve = !baseline.preserve;
+        let mut notes = baseline.clone();
+        notes.copy_notes_from(&desired);
+        let changes = baseline.changes(&notes);
+        assert_eq!(changes.iter().map(|change| change.field).collect::<Vec<_>>(),
+            [Field::NoteBacklinksEnabled, Field::NoteAliasesEnabled, Field::NoteTemplatesEnabled]);
+        assert!(changes.iter().all(|change| is_note_field(change.field)));
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        let mut live = loaded.note;
+        let original = live.clone();
+        assert!(!apply_acknowledged_note_features(&mut live, &changes[..2], &ack));
+        assert_eq!(live, original);
+        assert!(apply_acknowledged_note_features(&mut live, &changes, &ack));
+        assert!(!live.backlinks_enabled && live.aliases_enabled && !live.templates_enabled);
+        assert!(!apply_acknowledged_note_features(&mut live, &changes, &ack));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["opaque"], 7);
+        assert_eq!(saved["plugin_settings"]["notes"]["aliases_enabled"], false);
+        assert!(saved.get("preserve_command").is_none());
     }
 
     #[test]

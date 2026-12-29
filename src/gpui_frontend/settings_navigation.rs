@@ -124,6 +124,9 @@ pub(super) enum Target {
     NoteCollapsibleSections,
     NoteRememberCollapsedSections,
     NoteCallouts,
+    NoteBacklinks,
+    NoteAliases,
+    NoteTemplates,
     NoteDefaultViewMode,
     NoteOutlineSidebar,
     NoteOutlineDefaultOpen,
@@ -257,6 +260,9 @@ impl Target {
             "notes.collapsible_sections" => Self::NoteCollapsibleSections,
             "notes.collapsed_sections_persist" => Self::NoteRememberCollapsedSections,
             "notes.callouts" => Self::NoteCallouts,
+            "notes.backlinks" => Self::NoteBacklinks,
+            "notes.aliases" => Self::NoteAliases,
+            "notes.templates" => Self::NoteTemplates,
             "notes.default_view_mode" => Self::NoteDefaultViewMode,
             "notes.outline_sidebar" => Self::NoteOutlineSidebar,
             "notes.outline_default_open" => Self::NoteOutlineDefaultOpen,
@@ -304,7 +310,8 @@ impl Target {
             | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
             | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
-            | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode
+            | Self::NoteRememberCollapsedSections | Self::NoteCallouts
+            | Self::NoteBacklinks | Self::NoteAliases | Self::NoteTemplates | Self::NoteDefaultViewMode
             | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
             Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
@@ -1756,6 +1763,9 @@ mod tests {
             ("interactive checkboxes", "notes.interactive_checkboxes", Target::NoteInteractiveCheckboxes),
             ("collapsible sections", "notes.collapsible_sections", Target::NoteCollapsibleSections),
             ("callouts", "notes.callouts", Target::NoteCallouts),
+            ("backlinks", "notes.backlinks", Target::NoteBacklinks),
+            ("aliases", "notes.aliases", Target::NoteAliases),
+            ("templates", "notes.templates", Target::NoteTemplates),
             ("default view mode", "notes.default_view_mode", Target::NoteDefaultViewMode),
             ("note outline sidebar", "notes.outline_sidebar", Target::NoteOutlineSidebar),
             ("open note outline by default", "notes.outline_default_open", Target::NoteOutlineDefaultOpen),

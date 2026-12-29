@@ -3828,11 +3828,12 @@ pub fn note_relationship_args(query: &str) -> Option<(NoteRelationshipCommand, &
     Some((kind, args))
 }
 
-impl Plugin for NotePlugin {
-    fn search(&self, query: &str) -> Vec<Action> {
+impl NotePlugin {
+    /// Search the installed cache with the caller's current feature preferences.
+    pub fn search_with_settings(&self, query: &str, settings: &NotePluginSettings) -> Vec<Action> {
         if let Some((rest, command, args)) = note_search_parts(query) {
             if rest.is_empty() {
-                return note_root_actions(self.backlinks_enabled, self.templates_enabled);
+                return note_root_actions(settings.backlinks_enabled, settings.templates_enabled);
             }
 
             let cmd = command.to_ascii_lowercase();
@@ -3864,7 +3865,7 @@ impl Plugin for NotePlugin {
                     }
                     if !title.is_empty() {
                         let slug = slugify(title);
-                        if template.is_some() && !self.templates_enabled {
+                        if template.is_some() && !settings.templates_enabled {
                             return vec![templates_disabled_action()];
                         }
                         let mut action = encoded_note_new_action(&slug, template.as_deref());
@@ -4014,7 +4015,7 @@ impl Plugin for NotePlugin {
                 }
                 "today" => {
                     let slug = Local::now().format("%Y-%m-%d").to_string();
-                    let tmpl = self
+                    let tmpl = settings
                         .templates_enabled
                         .then_some(())
                         .and_then(|_| self.templates.lock().ok())
@@ -4051,7 +4052,7 @@ impl Plugin for NotePlugin {
                         NoteRelationshipCommand::Backlinks,
                         &guard,
                         args,
-                        self.backlinks_enabled,
+                        settings.backlinks_enabled,
                     );
                 }
                 "mentions" => {
@@ -4059,7 +4060,7 @@ impl Plugin for NotePlugin {
                         NoteRelationshipCommand::Mentions,
                         &guard,
                         args,
-                        self.backlinks_enabled,
+                        settings.backlinks_enabled,
                     );
                 }
                 "links" | "link" => {
@@ -4067,16 +4068,16 @@ impl Plugin for NotePlugin {
                         NoteRelationshipCommand::Links,
                         &guard,
                         args,
-                        self.backlinks_enabled,
+                        settings.backlinks_enabled,
                     );
                 }
                 "meta" => {
                     if args.is_empty() {
                         return note_suggestions_for_query_prefix(
                             rest,
-                            self.backlinks_enabled,
-                            self.aliases_enabled,
-                            self.templates_enabled,
+                            settings.backlinks_enabled,
+                            settings.aliases_enabled,
+                            settings.templates_enabled,
                         );
                     }
 
@@ -4090,18 +4091,18 @@ impl Plugin for NotePlugin {
 
                     let suggestions = note_suggestions_for_query_prefix(
                         rest,
-                        self.backlinks_enabled,
-                        self.aliases_enabled,
-                        self.templates_enabled,
+                        settings.backlinks_enabled,
+                        settings.aliases_enabled,
+                        settings.templates_enabled,
                     );
                     if !suggestions.is_empty() {
                         return suggestions;
                     }
 
                     return note_command_suggestions(
-                        self.backlinks_enabled,
-                        self.aliases_enabled,
-                        self.templates_enabled,
+                        settings.backlinks_enabled,
+                        settings.aliases_enabled,
+                        settings.templates_enabled,
                     );
                 }
                 "rm" => {
@@ -4122,21 +4123,21 @@ impl Plugin for NotePlugin {
                     }];
                 }
                 "templates" => {
-                    if !self.templates_enabled {
+                    if !settings.templates_enabled {
                         return Vec::new();
                     }
                     return self.template_list_actions(args);
                 }
                 "alias" | "aliases" => {
-                    if !self.aliases_enabled {
+                    if !settings.aliases_enabled {
                         return Vec::new();
                     }
                     if args.is_empty() {
                         return note_suggestions_for_query_prefix(
                             rest,
-                            self.backlinks_enabled,
-                            self.aliases_enabled,
-                            self.templates_enabled,
+                            settings.backlinks_enabled,
+                            settings.aliases_enabled,
+                            settings.templates_enabled,
                         );
                     }
                     let filter = args;
@@ -4158,7 +4159,7 @@ impl Plugin for NotePlugin {
                     return actions;
                 }
                 "template" => {
-                    if !self.templates_enabled {
+                    if !settings.templates_enabled {
                         return Vec::new();
                     }
                     let mut template_parts = args.splitn(2, ' ');
@@ -4169,9 +4170,9 @@ impl Plugin for NotePlugin {
                     {
                         let suggestions = note_suggestions_for_query_prefix(
                             rest,
-                            self.backlinks_enabled,
-                            self.aliases_enabled,
-                            self.templates_enabled,
+                            settings.backlinks_enabled,
+                            settings.aliases_enabled,
+                            settings.templates_enabled,
                         );
                         if !suggestions.is_empty() {
                             return suggestions;
@@ -4200,9 +4201,9 @@ impl Plugin for NotePlugin {
 
             let suggestions = note_suggestions_for_query_prefix(
                 rest,
-                self.backlinks_enabled,
-                self.aliases_enabled,
-                self.templates_enabled,
+                settings.backlinks_enabled,
+                settings.aliases_enabled,
+                settings.templates_enabled,
             );
             if !suggestions.is_empty() {
                 return suggestions;
@@ -4210,6 +4211,17 @@ impl Plugin for NotePlugin {
         }
 
         Vec::new()
+    }
+}
+
+impl Plugin for NotePlugin {
+    fn search(&self, query: &str) -> Vec<Action> {
+        self.search_with_settings(query, &NotePluginSettings {
+            external_open: self.external_open,
+            backlinks_enabled: self.backlinks_enabled,
+            aliases_enabled: self.aliases_enabled,
+            templates_enabled: self.templates_enabled,
+        })
     }
 
     fn name(&self) -> &str {
@@ -4337,6 +4349,30 @@ mod tests {
             },
             data,
         )
+    }
+
+    #[test]
+    fn note_search_with_live_settings_does_not_mutate_installed_features() {
+        let (mut plugin, _) = test_plugin_with_notes(vec![test_note(
+            "Alpha", "alpha", "# Alpha\nAliases: shared one, shared two",
+        )]);
+        let disabled = NotePluginSettings {
+            backlinks_enabled: false,
+            aliases_enabled: false,
+            templates_enabled: false,
+            ..Default::default()
+        };
+        for query in ["note", "note aliases shared", "note new example --template today"] {
+            let stock = plugin.search(query);
+            assert!(!stock.is_empty());
+            assert_ne!(plugin.search_with_settings(query, &disabled), stock);
+            assert_eq!(plugin.search_with_settings(query, &NotePluginSettings::default()), stock);
+            assert_eq!(plugin.search(query), stock);
+        }
+        plugin.apply_settings(&serde_json::to_value(&disabled).unwrap());
+        assert!(plugin.search("note aliases shared").is_empty());
+        assert_eq!(plugin.search_with_settings("note aliases shared", &NotePluginSettings::default()).len(), 2);
+        assert!(plugin.search("note aliases shared").is_empty());
     }
 
     static TEMPLATE_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));

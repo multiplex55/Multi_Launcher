@@ -135,7 +135,16 @@ struct Row {
     note: Note,
     search: String,
     preview: String,
-    metadata: String,
+    backlinks: usize,
+    checkboxes: usize,
+}
+
+impl Row {
+    // A snapshot can outlive a Settings change, including while a draft
+    // defers reloading. Only the counts belong to the snapshot.
+    fn metadata(&self, show_backlinks: bool) -> String {
+        note::quick_note_metadata(&self.note, show_backlinks.then_some(self.backlinks), self.checkboxes)
+    }
 }
 
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -2163,7 +2172,6 @@ impl QuickNotesView {
         self.loading = true;
         self.advance_open_projection_generation();
         let mount = self.mount.clone();
-        let backlinks_enabled = self.note_settings.backlinks_enabled;
         let task_lists_enabled = self.note_settings.task_lists_enabled;
         let task = cx.background_executor().spawn(async move {
             note::quick_note_browse_snapshot().map(|(version, notes)| {
@@ -2176,7 +2184,8 @@ impl QuickNotesView {
                     Row {
                         search: note::quick_note_search_text(&note),
                         preview: note::quick_note_preview(&note.content),
-                        metadata: note::quick_note_metadata(&note, backlinks_enabled.then_some(backlinks), checkboxes),
+                        backlinks,
+                        checkboxes,
                         note,
                     }
                 }).collect::<Vec<_>>();
@@ -3376,6 +3385,7 @@ impl Render for QuickNotesView {
             let controls_enabled = controls_enabled;
             let focus_ring = cx.theme().ring;
             let muted = cx.theme().muted_foreground;
+            let show_backlinks = self.note_settings.backlinks_enabled;
             let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, window, app| {
                 let first = range.start;
                 range
@@ -3460,7 +3470,7 @@ impl Render for QuickNotesView {
                                 Label::new(title).text_size(title_size).line_height(title_line),
                             )
                             .child(
-                                Label::new(row.metadata).text_size(detail_size).line_height(detail_line)
+                                Label::new(row.metadata(show_backlinks)).text_size(detail_size).line_height(detail_line)
                                     .text_color(muted),
                             );
                         Some(
@@ -3663,6 +3673,23 @@ impl RootWindow {
         true
     }
 
+    pub(super) fn refresh_note_feature_preferences(&mut self, cx: &mut Context<Self>) {
+        self.search_catalog.refresh_note_features();
+        let settings = &self.search_catalog.note_settings;
+        self.note_editors.apply_view_settings(settings, cx);
+        if let Some(view) = &self.quick_notes_view {
+            view.update(cx, |view, cx| {
+                view.note_settings.backlinks_enabled = settings.backlinks_enabled;
+                view.note_settings.aliases_enabled = settings.aliases_enabled;
+                view.note_settings.templates_enabled = settings.templates_enabled;
+                view.context_menu = None;
+                view.advance_open_projection_generation();
+                cx.notify();
+            });
+        }
+        self.refresh_provider_commands(cx);
+    }
+
     pub(super) fn ensure_notes_owner(&mut self, _cx: &mut Context<Self>) {
         let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         if !notes_owner_needed(
@@ -3678,7 +3705,7 @@ impl RootWindow {
         let owner = self.search_catalog.providers.notes_owner();
         let wake = self.search_catalog.providers.notes_wake.clone();
         let errors = self.search_catalog.providers.notes_error.clone();
-        let settings = self.search_catalog.note_provider_settings.clone();
+        let settings = serde_json::to_value(self.search_catalog.note_features()).ok();
         let admission = self.restart_admission.clone();
         let worker_wake = wake.clone();
         let mut worker = self.search_catalog.providers.notes_worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4443,6 +4470,21 @@ mod tests {
     }
 
     #[test]
+    fn note_feature_metadata_uses_current_backlink_preference_for_retained_rows() {
+        let row = super::Row {
+            note: note("alpha", "alpha.md"),
+            search: String::new(),
+            preview: String::new(),
+            backlinks: 3,
+            checkboxes: 2,
+        };
+        assert!(row.metadata(true).contains("3 backlinks"));
+        assert!(!row.metadata(false).contains("backlinks"));
+        assert!(row.metadata(false).contains("2 checkboxes"));
+        assert!(row.metadata(true).contains("3 backlinks"));
+    }
+
+    #[test]
     fn quick_note_open_receipt_keeps_exact_row_and_rejects_replaced_projection() {
         let owner = super::super::utility_mount::MountOwner::default();
         let mount = owner.attach();
@@ -4451,7 +4493,8 @@ mod tests {
             note: expected.clone(),
             search: "alpha meeting notes".into(),
             preview: "meeting notes".into(),
-            metadata: String::new(),
+            backlinks: 0,
+            checkboxes: 0,
         }];
         assert!(super::open_row_receipt_current(
             &mount,

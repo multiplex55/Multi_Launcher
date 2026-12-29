@@ -2728,6 +2728,8 @@ impl NoteEditor {
         self.settings.collapsible_sections_enabled = settings.collapsible_sections_enabled;
         self.settings.collapsed_sections_persist = settings.collapsed_sections_persist;
         self.settings.callouts_enabled = settings.callouts_enabled;
+        self.settings.aliases_enabled = settings.aliases_enabled;
+        self.settings.templates_enabled = settings.templates_enabled;
         let tasks_are_interactive = self.settings.can_render_interactive_tasks();
         if task_lists_changed || callouts_changed || sections_changed || tasks_were_interactive != tasks_are_interactive {
             self.link_revision.fetch_add(1, Ordering::AcqRel);

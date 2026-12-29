@@ -968,6 +968,7 @@ impl RootWindow {
             });
             GestureSection { root: cx.weak_entity(), origin, small_text_size: metrics.small_text_size }
         });
+        let (jump, jump_publisher) = self.begin_settings_jump(busy, section_presence, cx);
         let utility_sizes = (visible && self.settings_section_present(MainSection::LauncherWindow))
             .then(|| {
                 let key = self.settings_editor.utility_size_selected
@@ -976,6 +977,7 @@ impl RootWindow {
                 let status = self.utility_size_store.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
                 Some(UtilitySizesSection {
+                    jump: jump.clone(),
                     root: cx.weak_entity(),
                     origin: UtilitySizesOrigin {
                         shell, mount, key,
@@ -989,7 +991,6 @@ impl RootWindow {
                         .filter(|(error_key, _)| *error_key == key).map(|(_, message)| message.clone()),
                 })
             }).flatten();
-        let (jump, jump_publisher) = self.begin_settings_jump(busy, section_presence, cx);
         Some(SettingsEditorPanel {
             theme_page: self.settings_editor.showing_theme(),
             jump,
@@ -1309,6 +1310,7 @@ impl RootWindow {
 
 #[derive(IntoElement)]
 struct UtilitySizesSection {
+    jump: Option<jump::PanelJump>,
     root: WeakEntity<RootWindow>,
     origin: UtilitySizesOrigin,
     picker_open: bool,
@@ -1329,7 +1331,7 @@ impl UtilitySizesSection {
 }
 
 impl RenderOnce for UtilitySizesSection {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         use multi_launcher::settings::UtilitySizePreference;
         let label = utility_size_choices().find(|choice| choice.key == self.origin.key.as_str())
             .map_or("Select a utility", |choice| choice.label);
@@ -1344,7 +1346,8 @@ impl RenderOnce for UtilitySizesSection {
         };
         let mut section = div().flex().flex_col().items_start().gap_2()
             .child(Label::new("Utility window sizes"))
-            .child(self.button("settings-utility-size-picker", label, UtilitySizesAction::TogglePicker, true));
+            .child(jump::button(&self.jump, jump::Role::UtilityPicker, app,
+                self.button("settings-utility-size-picker", label, UtilitySizesAction::TogglePicker, true)));
         if self.picker_open {
             let options = utility_size_choices().enumerate().filter_map(|(index, choice)| {
                 let key = UtilityToolKey::parse(choice.key).ok()?;
@@ -1376,9 +1379,15 @@ impl RenderOnce for UtilitySizesSection {
         if let Some(error) = &self.error {
             section = section.child(Label::new(format!("Could not update this size: {error}")));
         }
-        section = section.child(self.button("settings-utility-size-reset", "Reset size to default", UtilitySizesAction::Reset, can_reset));
+        let reset = self.button("settings-utility-size-reset", "Reset size to default", UtilitySizesAction::Reset, can_reset);
+        section = section.child(if can_reset {
+            jump::button(&self.jump, jump::Role::UtilityReset, app, reset)
+        } else { reset.into_any_element() });
         if self.status.failure.is_some() {
-            section = section.child(self.button("settings-utility-size-retry", "Retry saving", UtilitySizesAction::Retry, can_retry));
+            let retry = self.button("settings-utility-size-retry", "Retry saving", UtilitySizesAction::Retry, can_retry);
+            section = section.child(if can_retry {
+                jump::button(&self.jump, jump::Role::UtilityRetry, app, retry)
+            } else { retry.into_any_element() });
         }
         section
     }
@@ -1622,10 +1631,11 @@ impl RenderOnce for SettingsEditorPanel {
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
             projection(settings_search::Projection::Launcher).map(|launcher| {
                 div().flex().flex_col().gap_2()
+                    .child(launcher)
                     .when_some(self.theme, |panel, _| {
                         let root = self.root.clone();
                         panel.child(jump::button(&self.jump, jump::Role::Theme, app,
-                            Button::new("open-theme-settings").label("Theme Settings…")
+                            Button::new("open-theme-settings").label("Open Theme Settings...")
                             .on_click(move |_, window, app| {
                                 let _ = root.update(app, |root, cx| {
                                     if disclosure_action_current(root, mount, window, cx)
@@ -1636,7 +1646,6 @@ impl RenderOnce for SettingsEditorPanel {
                                 });
                             })))
                     })
-                    .child(launcher)
                     .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
                     .into_any_element()
             }),

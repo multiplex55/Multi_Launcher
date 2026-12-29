@@ -564,10 +564,10 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
         }
         if bare_notes_query(query) {
             // Keep the command list navigable while the watcher starts. Its wake
-            // reprojects the query with the installed plugin's optional features.
+            // reprojects the query with the current optional features.
             let mut rows = self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(
                 || multi_launcher::plugins::note::note_root_actions(self.features.backlinks_enabled, self.features.templates_enabled),
-                |plugin| plugin.search(query),
+                |plugin| plugin.search_with_settings(query, &self.features),
             );
             rows.retain(|row| installed_note_root_query(row)
                 || matches!(row.action.as_str(), "note:dialog" | "note:unused_assets"));
@@ -608,7 +608,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             let bare_new = command == "new" && query.split_whitespace().count() == 2;
             if bare_new || matches!(command.as_str(), "templates" | "template") {
                 let rows = self.owner.lock().ok().and_then(|owner| owner.clone())
-                    .map_or_else(Vec::new, |plugin| plugin.search(query).into_iter()
+                    .map_or_else(Vec::new, |plugin| plugin.search_with_settings(query, &self.features).into_iter()
                         .filter(|row| row.action == "query:note new " && if bare_new {
                             row.label == "note new" && row.args.is_none()
                         } else {
@@ -626,7 +626,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
                 let requests_template = query.to_ascii_lowercase().contains("--template");
                 return self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(Vec::new, |plugin| {
                     let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
-                    let rows: Vec<Action> = plugin.search(query).into_iter().filter(|action|
+                    let rows: Vec<Action> = plugin.search_with_settings(query, &self.features).into_iter().filter(|action|
                         action.action.starts_with("note:new:")
                         && matches!(multi_launcher::commands::parse_action(action), Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::New { template, .. })) if today || (requests_template && template.is_some()) || (!requests_template && template.is_none() && action.args.is_none()))
                     ).collect();
@@ -639,7 +639,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
                 return self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(Vec::new, |plugin| {
                     let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
                     let version = snapshot.version;
-                    let rows = plugin.search(query);
+                    let rows = plugin.search_with_settings(query, &self.features);
                     if multi_launcher::plugins::note::note_version() != version { return Vec::new(); }
                     let mut projected = std::collections::HashMap::new();
                     let mut admitted = Vec::new();
@@ -671,7 +671,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
                 let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
                 let version = snapshot.version;
                 let mut projected: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
-                let rows: Vec<Action> = plugin.search(query).into_iter().filter(|action| {
+                let rows: Vec<Action> = plugin.search_with_settings(query, &self.features).into_iter().filter(|action| {
                     let Ok(multi_launcher::commands::Command::Note(
                         multi_launcher::commands::NoteCommand::Open { slug },
                     )) = multi_launcher::commands::parse_action(action) else { return false; };
@@ -1444,6 +1444,15 @@ impl InstalledLauncherProviders {
     }
 
     pub(super) fn configure_note_features(&mut self, settings: multi_launcher::plugins::note::NotePluginSettings) {
+        let old = &self.quick_notes.features;
+        if old.backlinks_enabled != settings.backlinks_enabled
+            || old.aliases_enabled != settings.aliases_enabled
+            || old.templates_enabled != settings.templates_enabled
+        {
+            // Keep the installed watcher and snapshots, but retire every row
+            // receipt so an off/on cycle cannot revive an earlier projection.
+            self.quick_notes = self.quick_notes.fork_pinned();
+        }
         self.quick_notes.features = settings;
     }
     pub(super) fn apply_calculator_save_on_enter(&mut self, enabled: bool) {
@@ -2280,6 +2289,22 @@ mod tests {
     }
 
     #[test]
+    fn note_feature_round_trip_requires_new_projection_receipts() {
+        use multi_launcher::plugin::Plugin;
+        let mut providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let row = providers.quick_notes.search("note").into_iter()
+            .find(|row| row.action == "query:note templates").unwrap();
+        assert!(providers.note_query_row("note", &row, true));
+        providers.configure_note_features(multi_launcher::plugins::note::NotePluginSettings {
+            templates_enabled: false, ..Default::default()
+        });
+        providers.configure_note_features(Default::default());
+        assert!(!providers.note_query_row("note", &row, true));
+        assert!(providers.quick_notes.search("note").contains(&row));
+        assert!(providers.note_query_row("note", &row, true));
+    }
+
+    #[test]
     fn notes_completion_and_guidance_use_current_canonical_routes() {
         use multi_launcher::commands::{Command, QueryPolicy, parse_action};
         use multi_launcher::plugin::Plugin;
@@ -2690,7 +2715,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("templates")).unwrap();
         std::fs::write(dir.path().join("templates/today.md"), "# Today\n\n{{date}}").unwrap();
         std::fs::write(dir.path().join("templates/default.md"), "# Default").unwrap();
-        let provider = super::QuickNotesBare::default();
+        let mut provider = super::QuickNotesBare::default();
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(multi_launcher::plugins::note::NotePlugin::new()));
         let root = provider.search("notes");
         assert_eq!(root[3].action, "query:note graph");
@@ -2774,13 +2799,22 @@ mod tests {
         multi_launcher::plugins::note::delete_template("default").unwrap();
         assert!(provider.search("note today")[0].args.is_none());
         multi_launcher::plugins::note::save_template("today", "# Today").unwrap();
-        let mut disabled = multi_launcher::plugins::note::NotePlugin::new();
-        let settings = multi_launcher::plugins::note::NotePluginSettings { templates_enabled: false, ..Default::default() };
-        disabled.apply_settings(&serde_json::to_value(settings).unwrap());
-        *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(disabled));
+        let installed = provider.owner.lock().unwrap().clone().unwrap();
+        provider.features.templates_enabled = false;
+        provider.features.aliases_enabled = false;
+        provider.features.backlinks_enabled = false;
+        assert!(installed.search("note").iter().any(|row| row.action == "query:note templates"));
+        assert!(!provider.search("note").iter().any(|row| row.action == "query:note backlinks "));
         assert!(!provider.search("note").iter().any(|row| row.action == "query:note templates"));
         assert!(provider.search("note today")[0].args.is_none());
         assert!(provider.search("note new alpha --template today").is_empty());
+        assert!(provider.search("note aliases shared").is_empty());
+        provider.features = Default::default();
+        assert!(provider.search("note").iter().any(|row| row.action == "query:note backlinks "));
+        assert!(provider.search("note today")[0].args.is_some());
+        assert_eq!(provider.search("note new alpha --template today").len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&installed, provider.owner.lock().unwrap().as_ref().unwrap()));
+        drop(installed);
         let aliases = provider.search("note aliases shared");
         assert_eq!(aliases.len(), 2);
         assert!(aliases.iter().all(|row| row.action == "note:open:alpha"));

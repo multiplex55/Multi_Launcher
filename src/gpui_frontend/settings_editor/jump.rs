@@ -11,6 +11,9 @@ pub(in crate::gpui_frontend) enum Role {
     ExpandAll(bool),
     Section(MainSection),
     Theme,
+    UtilityPicker,
+    UtilityReset,
+    UtilityRetry,
     Field(MainSection, u16, TargetKind),
     Plugins,
     TogglePlugins,
@@ -60,9 +63,17 @@ impl Role {
                     (4 + rank as u64) * SECTION_STRIDE,
                 );
             }
-            Self::Theme => {
+            Self::Theme | Self::UtilityPicker | Self::UtilityReset | Self::UtilityRetry => {
                 let start = Self::Section(MainSection::LauncherWindow).spec().2;
-                return ("open-theme".into(), Button, start + 1);
+                // The launcher projection owns every u16 field slot. Its trailing
+                // controls follow the scales regardless of conditional fields.
+                let end = start + SECTION_STRIDE;
+                return match self {
+                    Self::Theme => ("open-theme".into(), Button, end - 4),
+                    Self::UtilityPicker => ("utility-picker".into(), TargetKind::ComboBox, end - 3),
+                    Self::UtilityReset => ("utility-reset".into(), Button, end - 2),
+                    _ => ("utility-retry".into(), Button, end - 1),
+                };
             }
             Self::Field(section, slot, kind) => {
                 let (name, _, start) = Self::Section(section).spec();
@@ -82,6 +93,7 @@ impl Role {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
     disclosure: u64,
+    utility_revision: u64,
     visibility: u64,
     present: [bool; MainSection::ORDER.len()],
 }
@@ -132,6 +144,7 @@ impl PanelJump {
             && root.settings_editor.host.matches(&self.shell)
             && !root.settings_editor.attached_collapsed()
             && !root.settings_editor.utility_size_picker_open
+            && self.scope.utility_revision == root.settings_editor.utility_size_revision
             && self.scope.disclosure == root.settings_editor.disclosure_revision()
             && self.scope.visibility
                 == root
@@ -218,6 +231,7 @@ impl RootWindow {
         }
         let scope = Scope {
             disclosure: editor.disclosure_revision(),
+            utility_revision: editor.utility_size_revision,
             visibility: self
                 .root_visibility
                 .request_revision
@@ -232,6 +246,9 @@ impl RootWindow {
                 let mut handles: Vec<_> = [
                     Role::Dock,
                     Role::Theme,
+                    Role::UtilityPicker,
+                    Role::UtilityReset,
+                    Role::UtilityRetry,
                     Role::ExpandAll(true),
                     Role::ExpandAll(false),
                     Role::TogglePlugins,
@@ -490,13 +507,31 @@ mod tests {
                 .all(|pair| pair[0].spec().2 < pair[1].spec().2)
         );
         assert_ne!(roles[1].spec().0, roles[3].spec().0);
-        assert!(roles[0].spec().2 < Role::Theme.spec().2);
-        assert!(Role::Theme.spec().2 < roles[1].spec().2);
+        assert!(roles[1].spec().2 < Role::Theme.spec().2);
+        assert!(Role::Theme.spec().2 < roles[2].spec().2);
         assert_eq!(roles[4].spec().1, TargetKind::Slider);
         assert_eq!(roles[5].spec().1, TargetKind::TextEntry);
         assert!(roles[3].suppresses_held_activation());
         assert!(!roles[5].suppresses_held_activation());
         assert!(!Role::Filter.suppresses_held_activation());
+    }
+
+    #[::core::prelude::v1::test]
+    fn utility_size_jump_follows_scales_and_theme_and_suppresses_held_activation() {
+        let roles = [
+            Role::Field(MainSection::LauncherWindow, u16::MAX, TargetKind::TextEntry),
+            Role::Theme,
+            Role::UtilityPicker,
+            Role::UtilityReset,
+            Role::UtilityRetry,
+            Role::Section(MainSection::SearchResults),
+        ];
+        assert!(roles.windows(2).all(|pair| pair[0].spec().2 < pair[1].spec().2));
+        assert_eq!(Role::UtilityPicker.spec().1, TargetKind::ComboBox);
+        for (index, role) in roles.iter().enumerate().skip(1) {
+            assert!(role.suppresses_held_activation());
+            assert!(roles[..index].iter().all(|previous| previous.spec().0 != role.spec().0));
+        }
     }
 
     #[::core::prelude::v1::test]
