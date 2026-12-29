@@ -1,0 +1,353 @@
+//! A saved Execute First row authorizes one synchronous Search publication.
+//! The editor echo can suppress a duplicate refresh, never activate a result.
+use super::*;
+
+pub(super) fn outcome(command: &Command, source: ActivationSource) -> Option<CommandOutcome> {
+    let Command::Query(command @ QueryCommand::ExecuteFirst { .. }) = command else {
+        return None;
+    };
+    if !matches!(source, ActivationSource::Enter | ActivationSource::Click) {
+        return None;
+    }
+    let mut outcome = handle_query(command, source);
+    if outcome.activate_first_result.take() != Some(source) {
+        return None;
+    }
+    let query = query_set_outcome_text(&outcome)?;
+    (!query.trim().is_empty() && !query.contains('\0')).then_some(outcome)
+}
+
+pub(super) struct Echo {
+    query: String,
+    generation: u64,
+}
+
+impl Echo {
+    pub(super) fn consume(slot: &mut Option<Self>, query: &str, generation: u64) -> bool {
+        slot.take()
+            .is_some_and(|echo| echo.generation == generation && echo.query == query)
+    }
+}
+
+fn ordinary_source(origin: LauncherResultActivationOrigin, source: ActivationSource) -> bool {
+    matches!(
+        (origin, source),
+        (
+            LauncherResultActivationOrigin::DeferredSearchEnter,
+            ActivationSource::Enter
+        ) | (
+            LauncherResultActivationOrigin::ResultWidget,
+            ActivationSource::Click | ActivationSource::Enter
+        )
+    )
+}
+
+struct Submission {
+    query: String,
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+}
+
+impl Submission {
+    fn first(
+        &self,
+        results: &LauncherSearchResults,
+        terminal: bool,
+        epoch: u64,
+        revision: u64,
+    ) -> Option<LauncherSearchResult> {
+        if !terminal
+            || self.epoch != epoch
+            || self.revision != revision
+            || results.selected.is_some()
+        {
+            return None;
+        }
+        results.resolve_result(self.generation, 0, &self.query)
+    }
+}
+
+fn supported_first(
+    query: &str,
+    row: &LauncherSearchResult,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    // Some async providers publish provisional rows even on a successful
+    // refresh. Only a direct, reproducible provider result can run here.
+    matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "hash_generator")
+        && multi_launcher::plugin::search_filtered_plugins(
+            [
+                &multi_launcher::plugins::hash_generator::HashGeneratorPlugin
+                    as &dyn multi_launcher::plugin::Plugin,
+            ],
+            query,
+            enabled,
+            capabilities,
+        )
+        .first()
+            == Some(&row.action)
+        && matches!(
+            parse_action(&row.action),
+            Ok(Command::HashGenerator(HashGeneratorCommand::Open))
+        )
+}
+
+impl RootWindow {
+    fn saved_query_host_current(&self, revision: u64, window: &mut Window, cx: &mut App) -> bool {
+        #[cfg(windows)]
+        if self.root_visibility.has_current_visibility_request()
+            || self.gesture_query_execute.is_some()
+            || !self
+                .native_window
+                .is_some_and(|native| root_owns_keyboard(native))
+        {
+            return false;
+        }
+        self.root_window == Some(window.window_handle())
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                revision,
+                self.native_window,
+                false,
+            )
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && !self.query.read(cx).has_active_composition()
+            && !self.restart_admission.is_fenced()
+            && !self.plugin_membership_uncertain
+            && self.plugin_membership_pending.is_none()
+            && !self
+                .invocation
+                .turn()
+                .is_some_and(|turn| !turn.current() || turn.pending() || turn.help_pending())
+    }
+
+    pub(super) fn submit_saved_query(
+        &mut self,
+        outcome: CommandOutcome,
+        source: ActivationSource,
+        origin: LauncherResultActivationOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        if !ordinary_source(origin, source)
+            || self.saved_query_echo.is_some()
+            || !self.saved_query_host_current(revision, window, cx)
+        {
+            return;
+        }
+        let Some(query) = query_set_outcome_text(&outcome).map(str::to_owned) else {
+            return;
+        };
+        let submission = Submission {
+            query,
+            generation: self.launcher_results.generation.wrapping_add(1).max(1),
+            epoch: self.search_command_epoch,
+            revision,
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
+            self.launcher_search_error = Some(error);
+            cx.notify();
+            return;
+        }
+        let actual = self.query.read(cx).value().to_string();
+        self.calendar_results.retire();
+        let terminal = self.apply_launcher_query_change(actual.clone(), cx);
+        self.saved_query_echo = Some(Echo {
+            query: actual.clone(),
+            generation: self.launcher_results.generation,
+        });
+        if actual != submission.query
+            || !self.search_input_is_live(window, cx)
+            || !self.saved_query_host_current(revision, window, cx)
+        {
+            return;
+        }
+        let Some(first) = submission.first(
+            &self.launcher_results,
+            terminal,
+            self.search_command_epoch,
+            self.root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        ) else {
+            return;
+        };
+        if !supported_first(
+            &actual,
+            &first,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        ) {
+            self.launcher_search_error =
+                Some("This first result needs manual selection in Search.".into());
+            cx.notify();
+            return;
+        }
+        self.activate_launcher_result(submission.generation, 0, source, origin, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrapper(target: &str) -> Action {
+        Action {
+            label: "Saved first".into(),
+            desc: String::new(),
+            action: format!("queryexec:{target}"),
+            args: Some(r#"{"query":"ignored"}"#.into()),
+        }
+    }
+
+    fn hash_row() -> LauncherSearchResult {
+        use multi_launcher::plugin::Plugin;
+        LauncherSearchResult {
+            action: multi_launcher::plugins::hash_generator::HashGeneratorPlugin
+                .search("hash")
+                .remove(0),
+            origin: LauncherResultOrigin::Provider("hash_generator".into()),
+            display_label: None,
+            hide_description: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_query_preserves_literal_suffix_and_only_admits_ordinary_activation() {
+        use LauncherResultActivationOrigin::*;
+        let action = wrapper("  東 hash  ");
+        let command = parse_action(&action).unwrap();
+        for (origin, source) in [
+            (DeferredSearchEnter, ActivationSource::Enter),
+            (ResultWidget, ActivationSource::Enter),
+            (ResultWidget, ActivationSource::Click),
+        ] {
+            assert!(ordinary_source(origin, source));
+            let set = outcome(&command, source).unwrap();
+            assert_eq!(query_set_outcome_text(&set), Some("  東 hash  "));
+            assert_eq!(set.history, HistoryPolicy::Skip);
+            assert!(parse_installed_search_invocation(action.clone(), source).is_err());
+        }
+        for other in [
+            ActivationSource::Gesture,
+            ActivationSource::Dashboard,
+            ActivationSource::Macro,
+        ] {
+            assert!(outcome(&command, other).is_none());
+        }
+        assert!(!ordinary_source(DeferredGesture, ActivationSource::Enter));
+        assert!(!ordinary_source(
+            DashboardQuickTool,
+            ActivationSource::Click
+        ));
+        assert!(!ordinary_source(
+            DeferredSearchEnter,
+            ActivationSource::Click
+        ));
+        let admitted = supported_saved_search_actions(
+            vec![
+                action.clone(),
+                wrapper(""),
+                wrapper("  "),
+                wrapper("hash\nother"),
+                wrapper("hash\r"),
+                wrapper("ha\0sh"),
+            ],
+            &[],
+        );
+        assert_eq!(admitted, vec![action]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_query_first_requires_an_exact_fresh_terminal_publication() {
+        let mut results = LauncherSearchResults::default();
+        let publish = |results: &mut LauncherSearchResults| {
+            results.replace(
+                "hash".into(),
+                vec![hash_row()],
+                ResolvedQueryResultsLayout::default(),
+                1,
+            )
+        };
+        publish(&mut results);
+        let submission = Submission {
+            query: "hash".into(),
+            generation: results.generation,
+            epoch: 7,
+            revision: 8,
+        };
+        assert_eq!(submission.first(&results, true, 7, 8), Some(hash_row()));
+        assert!(submission.first(&results, false, 7, 8).is_none());
+        assert!(submission.first(&results, true, 6, 8).is_none());
+        assert!(submission.first(&results, true, 7, 9).is_none());
+        results.selected = Some(0);
+        assert!(submission.first(&results, true, 7, 8).is_none());
+        publish(&mut results);
+        assert!(submission.first(&results, true, 7, 8).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_query_never_skips_a_nested_or_unsupported_first_row() {
+        let mut results = LauncherSearchResults::default();
+        let nested = LauncherSearchResult {
+            origin: LauncherResultOrigin::Saved,
+            action: wrapper("hash"),
+            ..hash_row()
+        };
+        results.replace(
+            "hash".into(),
+            vec![nested.clone(), hash_row()],
+            ResolvedQueryResultsLayout::default(),
+            1,
+        );
+        let submission = Submission {
+            query: "hash".into(),
+            generation: results.generation,
+            epoch: 1,
+            revision: 2,
+        };
+        let first = submission.first(&results, true, 1, 2).unwrap();
+        assert_eq!(first, nested);
+        assert!(!supported_first("hash", &first, None, None));
+        let mut row = hash_row();
+        assert!(supported_first("hash", &row, None, None));
+        assert!(!supported_first("hash", &row, Some(&HashSet::new()), None));
+        assert!(!supported_first(
+            "hash",
+            &row,
+            None,
+            Some(&HashMap::from([("hash_generator".into(), vec![])]))
+        ));
+        assert!(!supported_first("other", &row, None, None));
+        row.action.args = Some("stale".into());
+        assert!(!supported_first("hash", &row, None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_query_echo_is_consumed_once_and_never_survives_an_edit() {
+        let echo = || {
+            Some(Echo {
+                query: "hash".into(),
+                generation: 4,
+            })
+        };
+        let mut slot = echo();
+        assert!(Echo::consume(&mut slot, "hash", 4));
+        assert!(!Echo::consume(&mut slot, "hash", 4));
+        assert!(!Echo::consume(&mut echo(), "hash", 5));
+        let mut slot = echo();
+        assert!(!Echo::consume(&mut slot, "edited", 4));
+        assert!(!Echo::consume(&mut slot, "hash", 4));
+    }
+}

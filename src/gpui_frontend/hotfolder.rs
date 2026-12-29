@@ -632,6 +632,7 @@ pub(super) struct HotFolderView {
     snapshot: Option<HotFolderRulesSnapshot>,
     editor: Option<Editor>,
     delete_confirmation: Option<DeleteConfirmation>,
+    clear_confirmation: Option<Receipt>,
     last_deleted: Option<HotFolderRule>,
     notice: Option<String>,
     generation: u64,
@@ -670,7 +671,7 @@ enum EditorChange {
 }
 
 #[derive(Clone)]
-enum ControlKind { Load, Reload, Pause, Resume, Save { mode: EditorMode, expected: u64, issued: HotFolderRule }, Delete { rule: HotFolderRule }, Undo { rule: HotFolderRule }, Prepare, Confirm, Cancel, Disable }
+enum ControlKind { Load, Reload, Pause, Resume, ClearHistory, Save { mode: EditorMode, expected: u64, issued: HotFolderRule }, Delete { rule: HotFolderRule }, Undo { rule: HotFolderRule }, Prepare, Confirm, Cancel, Disable }
 
 impl HotFolderView {
     fn new(
@@ -695,6 +696,7 @@ impl HotFolderView {
             snapshot: None,
             editor: None,
             delete_confirmation: None,
+            clear_confirmation: None,
             last_deleted: None,
             generation: 0,
             pending: None,
@@ -715,6 +717,7 @@ impl HotFolderView {
             _ if self.preview.is_some() => Some("Cancel the Hot Folder enable confirmation first."),
             _ if self.editor.is_some() => Some("Hot Folder has an unsaved rule draft."),
             _ if self.delete_confirmation.is_some() => Some("Cancel the Hot Folder delete confirmation first."),
+            _ if self.clear_confirmation.is_some() => Some("Finish reviewing the Hot Folder history confirmation first."),
             _ => None,
         }
     }
@@ -885,6 +888,7 @@ impl HotFolderView {
                     ControlKind::Disable => view.notice = Some("Rule disabled.".into()),
                     ControlKind::Pause => view.notice = Some("Hot Folder paused. Cancellation of owned work was requested.".into()),
                     ControlKind::Resume => view.notice = Some("Hot Folder resumed.".into()),
+                    ControlKind::ClearHistory => view.notice = Some("History cleared. Recovery and duplicate detection records were kept.".into()),
                     ControlKind::Load | ControlKind::Reload => view.notice = snapshot.error,
                 }
             });
@@ -1445,6 +1449,9 @@ impl Render for HotFolderView {
                     .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
                     .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
         }
+        if self.clear_confirmation.is_some() {
+            return body.child(self.clear_history_panel(cx));
+        }
         if let Some(confirmation) = &self.delete_confirmation {
             let receipt = self.receipt();
             let can_confirm = self.snapshot.as_ref().and_then(|s| reviewed_delete(confirmation, receipt, s, true)).is_some();
@@ -1707,7 +1714,7 @@ impl RootWindow {
             || self.hotfolder_control_pending.is_some()
             || self.hotfolder_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
-                view.pending.is_some() || view.editor.is_some() || view.preview.is_some() || view.delete_confirmation.is_some()
+                view.pending.is_some() || view.editor.is_some() || view.preview.is_some() || view.delete_confirmation.is_some() || view.clear_confirmation.is_some()
             })
         {
             self.hotfolder_control_notice = Some((epoch, query, "Hot Folder is waiting for a control request.".into()));
@@ -1888,7 +1895,7 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.hotfolder_view {
-            if view.read(cx).pending.is_some() || view.read(cx).preview.is_some() || view.read(cx).delete_confirmation.is_some() {
+            if view.read(cx).pending.is_some() || view.read(cx).preview.is_some() || view.read(cx).delete_confirmation.is_some() || view.read(cx).clear_confirmation.is_some() {
                 return;
             }
             view.update(cx, |view, cx| {
@@ -1915,7 +1922,7 @@ impl RootWindow {
             (
                 view.mount,
                 view.owns_focus(window, cx),
-                (view.delete_confirmation.is_some() && view.pending.is_none()).then(|| view.receipt()),
+                ((view.delete_confirmation.is_some() || view.clear_confirmation.is_some()) && view.pending.is_none()).then(|| view.receipt()),
             )
         };
         if !owns_focus
@@ -1929,7 +1936,11 @@ impl RootWindow {
             self.pane_escape_latched = true;
             if let Some(receipt) = cancel_receipt {
                 owner.update(cx, |view, cx| {
-                    view.cancel_delete(receipt, cx);
+                    if view.clear_confirmation.is_some() {
+                        view.keep_history(receipt, cx);
+                    } else {
+                        view.cancel_delete(receipt, cx);
+                    }
                 });
             } else {
                 self.close_hotfolder_view(mount, window, cx);
@@ -2505,7 +2516,7 @@ mod tests {
                 resize_focus: cx.focus_handle(), focus: cx.focus_handle(), root: WeakEntity::new_invalid(),
                 admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,
                 preview: None, paused: false, report: None, snapshot: None, editor: Some(editor),
-                delete_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
+                delete_confirmation: None, clear_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
                 macro_picker: None,
                 launcher_picker: None,
             }

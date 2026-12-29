@@ -1,4 +1,4 @@
-//! Read-only observations. A refresh does not reload rules or restart watchers.
+//! Runtime observations and confirmed terminal history clearing.
 use super::*;
 use multi_launcher::{
     gui::hotfolder_runtime::HotFolderDriverSnapshot,
@@ -11,6 +11,27 @@ pub(super) struct RuntimeReport {
     status: String,
     details: Vec<String>,
     history: Vec<String>,
+    terminal_ids: Option<Vec<u128>>,
+}
+
+fn terminal_ids(snapshot: &HotFolderDriverSnapshot) -> Option<Vec<u128>> {
+    let execution = snapshot.execution.as_ref()?;
+    (snapshot.plugin_enabled && !execution.shutdown).then(|| {
+        execution
+            .receipts
+            .iter()
+            .map(|row| row.operation_id)
+            .collect()
+    })
+}
+
+fn reviewed_history(
+    confirmation: Option<Receipt>,
+    receipt: Receipt,
+    reviewed: Option<&[u128]>,
+    current: Option<&[u128]>,
+) -> bool {
+    confirmation == Some(receipt) && reviewed.is_some() && reviewed == current
 }
 
 impl RuntimeReport {
@@ -83,6 +104,7 @@ impl RuntimeReport {
             status: state.into(),
             details,
             history,
+            terminal_ids: terminal_ids(snapshot),
         }
     }
 }
@@ -141,6 +163,124 @@ fn receipt_text(receipt: &HotFolderExecutionReceipt) -> String {
 }
 
 impl HotFolderView {
+    pub(super) fn keep_history(&mut self, receipt: Receipt, cx: &mut Context<Self>) {
+        if self.receipt() != receipt || self.pending.is_some() || self.clear_confirmation.is_none()
+        {
+            return;
+        }
+        self.clear_confirmation = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn review_history(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(receipt, window, cx)
+            || !self.can_publish(window, cx)
+            || window.has_active_dialog(cx)
+            || self.pending.is_some()
+            || self.editor.is_some()
+            || self.preview.is_some()
+            || self.delete_confirmation.is_some()
+            || self.clear_confirmation.is_some()
+            || self
+                .report
+                .as_ref()
+                .and_then(|report| report.terminal_ids.as_ref())
+                .is_none()
+        {
+            return;
+        }
+        self.focus.focus(window, cx);
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_confirmation = Some(self.receipt());
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn confirm_clear_history(
+        &mut self,
+        receipt: Receipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current(receipt, window, cx)
+            || !self.can_publish(window, cx)
+            || window.has_active_dialog(cx)
+            || self.pending.is_some()
+            || self.clear_confirmation != Some(receipt)
+        {
+            return;
+        }
+        let reviewed = self
+            .report
+            .as_ref()
+            .and_then(|report| report.terminal_ids.clone());
+        let confirmation = self.clear_confirmation.take();
+        self.generation = self.generation.wrapping_add(1);
+        self.control(
+            ControlKind::ClearHistory,
+            |driver| {
+                let snapshot = driver
+                    .checked_snapshot()
+                    .map_err(|_| "Hot Folder owner state is unavailable.")?;
+                if !reviewed_history(
+                    confirmation,
+                    receipt,
+                    reviewed.as_deref(),
+                    terminal_ids(&snapshot).as_deref(),
+                ) {
+                    return Err(
+                        "History changed or is unavailable. Refresh status and review it again.",
+                    );
+                }
+                driver.clear_history()
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn clear_history_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let receipt = self.receipt();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Label::new("Clear all completed operations from history? Recovery and duplicate detection records will be kept.")
+                    .id("hf-clear-history-explanation").w_full().whitespace_normal(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("hf-confirm-clear-history")
+                            .small()
+                            .label("Clear Terminal History")
+                            .disabled(self.clear_confirmation != Some(receipt))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.confirm_clear_history(receipt, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("hf-keep-history")
+                            .small()
+                            .label("Keep History")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.current(receipt, window, cx)
+                                    && !window.has_active_dialog(cx)
+                                    && !window.has_active_prompt()
+                                {
+                                    view.keep_history(receipt, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
     pub(super) fn runtime_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let receipt = self.receipt();
         let state = self
@@ -197,7 +337,22 @@ impl HotFolderView {
                             directory_label(text).id(format!("hf-runtime-detail-{index}"))
                         }),
                 )
-                .child(Label::new("Terminal history").id("hf-history-heading"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new("Terminal history").id("hf-history-heading"))
+                        .child(
+                            Button::new("hf-clear-history")
+                                .small()
+                                .label("Clear History…")
+                                .disabled(report.terminal_ids.is_none())
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.review_history(receipt, window, cx)
+                                })),
+                        ),
+                )
                 .child(
                     div()
                         .id("hotfolder-terminal-history")
@@ -222,6 +377,97 @@ mod tests {
     use multi_launcher::hotfolder::{
         HotFolderExecutionProgress, HotFolderExecutionSnapshot, HotFolderRuntimeSnapshot,
     };
+
+    #[test]
+    fn hotfolder_clear_history_requires_current_confirmation_and_terminal_rows() {
+        use super::{MountIdentity, Receipt, reviewed_history};
+        let receipt = Receipt {
+            mount: MountIdentity {
+                generation: 1,
+                session_epoch: 2,
+            },
+            generation: 3,
+        };
+        let ids = Some(&[41u128, 42][..]);
+        assert!(reviewed_history(Some(receipt), receipt, ids, ids));
+        assert!(!reviewed_history(None, receipt, ids, ids));
+        assert!(!reviewed_history(
+            Some(receipt),
+            Receipt {
+                generation: 4,
+                ..receipt
+            },
+            ids,
+            ids
+        ));
+        assert!(!reviewed_history(
+            Some(receipt),
+            Receipt {
+                mount: MountIdentity {
+                    generation: 1,
+                    session_epoch: 3
+                },
+                ..receipt
+            },
+            ids,
+            ids
+        ));
+        assert!(!reviewed_history(
+            Some(receipt),
+            receipt,
+            ids,
+            Some(&[41, 43])
+        ));
+        assert!(!reviewed_history(Some(receipt), receipt, ids, None));
+        assert!(!reviewed_history(Some(receipt), receipt, None, None));
+    }
+
+    #[test]
+    fn hotfolder_clear_history_requires_enabled_execution_and_preserves_recovery_reporting() {
+        let mut snapshot = HotFolderDriverSnapshot {
+            execution: Some(HotFolderExecutionSnapshot {
+                paused: false,
+                shutdown: false,
+                active: false,
+                completed_runs: 2,
+                suppressed_duplicates: 1,
+                suppressed_outputs: 0,
+                global_throttled_until: None,
+                tripped_rules: vec![],
+                recovery_required: 1,
+                receipts: vec![],
+                journal_error: None,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            RuntimeReport::from_snapshot(&snapshot)
+                .terminal_ids
+                .is_none()
+        );
+        snapshot.plugin_enabled = true;
+        let report = RuntimeReport::from_snapshot(&snapshot);
+        assert_eq!(report.terminal_ids, Some(vec![]));
+        assert_eq!(report.history, ["No terminal receipts yet."]);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|line| line.contains("1 recovery"))
+        );
+        snapshot.execution.as_mut().unwrap().shutdown = true;
+        assert!(
+            RuntimeReport::from_snapshot(&snapshot)
+                .terminal_ids
+                .is_none()
+        );
+        snapshot.execution = None;
+        assert!(
+            RuntimeReport::from_snapshot(&snapshot)
+                .terminal_ids
+                .is_none()
+        );
+    }
 
     #[test]
     fn runtime_report_distinguishes_candidate_progress_from_terminal_history() {

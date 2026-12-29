@@ -171,6 +171,7 @@ mod dashboard_editor;
 mod gesture_editor;
 mod gesture_settings;
 mod gesture_query;
+mod saved_query;
 mod invocation;
 #[cfg(windows)]
 mod radial_runtime;
@@ -2486,6 +2487,7 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
                 external_launch::ordinary_external(&command).is_some()
                     || external_launch::document_external(action, &command).is_some()
                     || external_launch::url_external(action, &command).is_some()
+                    || saved_query::outcome(&command, ActivationSource::Click).is_some()
                     || classify_installed_search_command(&command, ActivationSource::Click).is_ok()
             })
         })
@@ -3255,6 +3257,7 @@ struct RootWindow {
     settings_focus_intent_epoch: u64,
     settings_entry_epoch: settings_host::EntryEpoch,
     search_command_epoch: u64,
+    saved_query_echo: Option<saved_query::Echo>,
     search_command_epoch_signal: Arc<AtomicU64>,
     layout_preview_pending: Option<layout_preview::Pending>,
     #[cfg(windows)]
@@ -15933,6 +15936,16 @@ impl RootWindow {
             return;
         }
         let search_command_epoch = self.claim_search_command_epoch();
+        if result.origin == LauncherResultOrigin::Saved
+            && let Ok(command @ Command::Query(QueryCommand::ExecuteFirst { .. })) = parse_action(&result.action)
+        {
+            if self.search_catalog.saved_actions().contains(&result.action)
+                && let Some(outcome) = saved_query::outcome(&command, source)
+            {
+                self.submit_saved_query(outcome, source, origin, window, cx);
+            }
+            return;
+        }
         if result.origin == LauncherResultOrigin::CachedCommand
             && matches!(parse_action(&result.action), Ok(Command::HotFolder(_)))
         {
@@ -25030,6 +25043,7 @@ pub(crate) fn run_foundation_window(
                 settings_focus_intent_epoch: 0,
                 settings_entry_epoch: Default::default(),
                 search_command_epoch: 0,
+                saved_query_echo: None,
                 search_command_epoch_signal: Arc::new(AtomicU64::new(0)),
                 layout_preview_pending: None,
                 #[cfg(windows)]
@@ -25578,6 +25592,7 @@ pub(crate) fn run_foundation_window(
                                 let query_text = query.read(cx).value().to_string();
                                 root.search_catalog.providers.network.revoke_changed_query(&query_text);
                                 root.search_catalog.providers.layout.revoke_changed_query(&query_text);
+                                if saved_query::Echo::consume(&mut root.saved_query_echo, &query_text, root.launcher_results.generation) { return; }
                                 if root.consume_quick_tool_search_echo(&query_text) { return; }
                                 #[cfg(windows)]
                                 if root.consume_mkmacro_search_echo(&query_text) { return; }
@@ -32214,14 +32229,20 @@ mod tests {
                 Some(r#"{"query":"line\nbreak"}"#),
             ),
             saved_action("Execute First", "queryexec:hash", None),
-            saved_action("Uninstalled tool", "mouse:settings", None),
+            saved_action("Uninstalled tool", "unsupported-tool:settings", None),
             saved_action("External", "launch-external", None),
         ] {
             assert!(
-                parse_installed_search_invocation(action, ActivationSource::Click).is_err(),
-                "unsupported or multiline action must not enter the installed catalog"
+                parse_installed_search_invocation(action.clone(), ActivationSource::Click).is_err(),
+                "unsupported or multiline action must not enter the installed catalog: {action:?}"
             );
         }
+
+        let mouse = parse_installed_search_invocation(
+            saved_action("Mouse settings", "mouse:settings", None),
+            ActivationSource::Click,
+        ).expect("Mouse Settings is installed");
+        assert!(matches!(mouse.route, InstalledSearchRoute::MouseSettings));
 
         let hash = parse_installed_search_invocation(
             saved_hash_action("Hash Open"),
@@ -33827,7 +33848,7 @@ mod tests {
         let unsupported = multi_launcher::actions::Action {
             label: "Unsupported QMarker".into(),
             desc: "Other feature".into(),
-            action: "queryexec:hash".into(),
+            action: "queryexec:  ".into(),
             args: None,
         };
         let catalog = LauncherSearchCatalog::new(
@@ -34022,15 +34043,21 @@ mod tests {
     fn gpui_completion_uses_admitted_actions_and_enabled_hash_commands() {
         let alpha = saved_hash_action("G05 Comp 東 Alpha");
         let beta = saved_hash_action("G05 Comp 東 Beta");
+        let execute = saved_action("G05 Execute Hash", "queryexec:hash", None);
         let unsupported = multi_launcher::actions::Action {
             label: "G05 Comp 東 Unsupported".into(),
             desc: "Other route".into(),
-            action: "queryexec:hash".into(),
+            action: "queryexec:hash\nother".into(),
             args: None,
         };
         let catalog =
-            completion_catalog(vec![alpha.clone(), beta.clone(), unsupported], true, None);
+            completion_catalog(vec![alpha.clone(), beta.clone(), execute.clone(), unsupported], true, None);
 
+        assert!(catalog.saved_actions().contains(&execute));
+        assert_eq!(
+            multi_launcher::completion::suggestions(&catalog.completion_index, "app g05 exec", 5),
+            vec!["app g05 execute hash"]
+        );
         assert_eq!(
             multi_launcher::completion::suggestions(
                 &catalog.completion_index,
