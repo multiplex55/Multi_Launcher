@@ -425,6 +425,7 @@ impl SettingsDisclosure {
 #[derive(Default)]
 pub(super) struct SettingsEditorState {
     pub open: bool,
+    theme_page: bool,
     pub status: Option<String>,
     pub restart_status: Option<String>,
     attached_collapsed: bool,
@@ -460,6 +461,19 @@ pub(super) struct DashboardHandoff {
 }
 
 impl SettingsEditorState {
+    pub(super) fn showing_theme(&self) -> bool {
+        self.theme_page
+    }
+
+    pub(super) fn show_theme(&mut self, theme: bool) -> bool {
+        if self.theme_page == theme { return false; }
+        self.theme_page = theme;
+        self.jump = None;
+        self.playback_reveal = None;
+        self.disclosure.advance();
+        true
+    }
+
     fn mouse_disclosure_current(&self, mount: floating_workspace::MountIdentity, shell: &SettingsShellReceipt, disclosure: u64) -> bool {
         self.is_current(mount) && shell.is_current(self) && self.host.matches(shell)
             && !self.attached_collapsed() && self.disclosure_revision() == disclosure
@@ -491,6 +505,7 @@ impl SettingsEditorState {
 
     pub(super) fn retire(&mut self) {
         self.jump = None;
+        self.theme_page = false;
         self.open = false;
         self.status = None;
         self.restart_status = None;
@@ -518,7 +533,7 @@ impl SettingsEditorState {
     }
 
     pub(super) fn section_expanded(&self, section: MainSection) -> bool {
-        self.disclosure.expanded[section.index()]
+        !self.theme_page && self.disclosure.expanded[section.index()]
             && (!section.is_plugin() || self.disclosure.plugins_open)
     }
 
@@ -921,6 +936,7 @@ impl RootWindow {
         let transitioning = self.settings_host.transition_pending()
             || self.settings_host.recovery_pending();
         let busy = transitioning
+            || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -975,6 +991,7 @@ impl RootWindow {
             }).flatten();
         let (jump, jump_publisher) = self.begin_settings_jump(busy, section_presence, cx);
         Some(SettingsEditorPanel {
+            theme_page: self.settings_editor.showing_theme(),
             jump,
             jump_publisher,
             gestures,
@@ -1141,6 +1158,7 @@ impl RenderOnce for GestureSection {
 
 #[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
+    theme_page: bool,
     jump: Option<jump::PanelJump>,
     jump_publisher: Option<AnyElement>,
     gestures: Option<GestureSection>,
@@ -1409,6 +1427,33 @@ impl RenderOnce for SettingsEditorPanel {
         let cancel_root = self.root.clone();
         let restart_root = self.root.clone();
         let popout_root = self.root.clone();
+        let popout_button = Button::new("settings-floating-popout")
+            .label("Pop Out")
+            .small()
+            .disabled(self.busy)
+            .on_click(move |_, window, app| {
+                let _ = popout_root.update(app, |root, cx| root.start_settings_popout(window, cx));
+            });
+        if self.theme_page {
+            let root = self.root.clone();
+            return div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_2()
+                .child(div().flex().items_center().gap_2()
+                    .child(Button::new("theme-back-to-settings").small().label("Back to Settings")
+                        .disabled(self.busy)
+                        .on_click(move |_, window, app| {
+                            let _ = root.update(app, |root, cx| {
+                                if disclosure_action_current(root, mount, window, cx)
+                                    && root.settings_editor.showing_theme()
+                                    && !root.settings_transition_busy(cx)
+                                {
+                                    root.return_to_general_settings(window, cx);
+                                }
+                            });
+                        }))
+                    .when(self.attached, |row| row.child(popout_button)))
+                .children(self.status.map(Label::new))
+                .children(self.theme);
+        }
         let cancel_mount = mount;
         let scroll = self.scroll.clone();
         let line_height = px(self.metrics.line_height);
@@ -1577,7 +1622,19 @@ impl RenderOnce for SettingsEditorPanel {
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
             projection(settings_search::Projection::Launcher).map(|launcher| {
                 div().flex().flex_col().gap_2()
-                    .when_some(self.theme, |panel, theme| panel.child(theme))
+                    .when_some(self.theme, |panel, _| {
+                        let root = self.root.clone();
+                        panel.child(Button::new("open-theme-settings").label("Theme Settings…")
+                            .on_click(move |_, window, app| {
+                                let _ = root.update(app, |root, cx| {
+                                    if disclosure_action_current(root, mount, window, cx)
+                                        && root.settings_editor.section_expanded(MainSection::LauncherWindow)
+                                    {
+                                        root.open_settings_theme_section(window, cx);
+                                    }
+                                });
+                            }))
+                    })
                     .child(launcher)
                     .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
                     .into_any_element()
@@ -1819,13 +1876,6 @@ impl RenderOnce for SettingsEditorPanel {
             );
         let footer_padding = self.metrics.panel_padding;
         let resize_clearance = if self.attached { SETTINGS_RESIZE_HANDLE_SIZE } else { 0.0 };
-        let popout_button = Button::new("settings-floating-popout")
-            .label("Pop Out")
-            .small()
-            .disabled(self.busy)
-            .on_click(move |_, window, app| {
-                let _ = popout_root.update(app, |root, cx| root.start_settings_popout(window, cx));
-            });
         let footer = div()
             .id("settings-editor-footer")
             .min_w(px(0.0))
@@ -2092,7 +2142,8 @@ fn floating_frame(
                     }),
                 )
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
-                .child(Label::new("Settings").text_size(px(metrics.heading_text_size))),
+                .child(Label::new(if content.theme_page { "Theme Settings" } else { "Settings" })
+                    .text_size(px(metrics.heading_text_size))),
         )
         .child(close_button);
     let resize_handle = div()
@@ -2440,6 +2491,30 @@ mod tests {
         assert_ne!(first.generation, second.generation);
         assert_eq!(first.session_epoch, second.session_epoch);
         assert!(!state.is_current(first));
+    }
+
+    #[test]
+    fn theme_page_replaces_general_controls_and_preserves_their_state_across_hosts() {
+        let mut state = SettingsEditorState::default();
+        let native = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
+        let mount = state.attach(WindowId::from(31), native);
+        state.reveal_section(MainSection::Dashboard);
+        let expanded = state.disclosure.expanded;
+        let revision = state.disclosure_revision();
+        assert!(!state.showing_theme());
+        assert!(state.show_theme(true));
+        assert_ne!(state.disclosure_revision(), revision);
+        assert!(MainSection::ORDER.into_iter().all(|section| !state.section_expanded(section)));
+        state.replace_host(WindowId::from(32), native, SettingsPresentation::Popout).unwrap();
+        assert!(state.showing_theme());
+        assert!(state.is_current(mount));
+        assert!(state.show_theme(false));
+        assert_eq!(state.disclosure.expanded, expanded);
+        assert!(state.section_expanded(MainSection::Dashboard));
+        state.show_theme(true);
+        state.retire();
+        state.attach(WindowId::from(31), native);
+        assert!(!state.showing_theme());
     }
 
     #[test]

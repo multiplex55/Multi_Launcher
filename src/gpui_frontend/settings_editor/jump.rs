@@ -155,6 +155,7 @@ impl RootWindow {
             return (None, None);
         };
         if busy
+            || editor.showing_theme()
             || editor.attached_collapsed()
             || editor.utility_size_picker_open
             || !self.search_jump_mode.enabled()

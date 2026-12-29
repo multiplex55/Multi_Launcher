@@ -168,7 +168,6 @@ pub(super) struct ThemeSettingsEditor {
     draft: Option<ThemeSettings>,
     busy: bool,
     conflict: bool,
-    expanded: bool,
     status: Option<String>,
     family: PaletteFamily,
     field: ColorField,
@@ -200,7 +199,6 @@ impl ThemeSettingsEditor {
             draft: None,
             busy: true,
             conflict: false,
-            expanded: false,
             status: None,
             family: PaletteFamily::Oled,
             field: ColorField::Window,
@@ -258,17 +256,10 @@ impl ThemeSettingsEditor {
             .is_some_and(|(a, b)| a != b)
     }
     pub(super) fn can_focus(&self) -> bool {
-        self.mount.is_current() && !self.busy
+        self.mount.is_current()
     }
-    pub(super) fn focus_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.can_focus() {
-            return false;
-        }
-        self.expanded = true;
-        self.revision = self.revision.wrapping_add(1);
-        self.focus.focus(window, cx);
-        cx.notify();
-        true
+    pub(super) fn editor_focus(&self) -> FocusHandle {
+        self.focus.clone()
     }
     pub(super) fn retire(&mut self, _: &mut Context<Self>) {
         self.owner.retire();
@@ -332,6 +323,7 @@ impl ThemeSettingsEditor {
                 root.settings_theme
                     .as_ref()
                     .is_some_and(|v| v.entity_id() == cx.entity_id())
+                    && root.settings_editor.showing_theme()
                     && !root.restart_admission.is_fenced()
                     && root.settings_interaction_current(window, cx)
             })
@@ -571,22 +563,21 @@ impl Render for ThemeSettingsEditor {
         }
         let revision = self.revision;
         let enabled = self.mount.is_current() && !self.busy && self.draft.is_some();
-        let mut panel = div().id("theme-settings").flex().flex_col().gap_2().child(
-            Button::new("theme-settings-focus")
-                .label("Theme Settings")
-                .track_focus(&self.focus)
-                .disabled(self.busy)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !view.accept(revision, window, cx) {
-                        return;
-                    }
-                    view.expanded = !view.expanded;
-                    cx.notify();
-                })),
-        );
-        if !self.expanded {
-            return panel;
-        }
+        let mut panel = div()
+            .id("theme-settings")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2();
+        let mut footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0();
         panel = panel.child(
             Button::new("theme-settings-reload")
                 .label("Reload saved theme")
@@ -608,7 +599,12 @@ impl Render for ThemeSettingsEditor {
                 names.sort();
                 names
             };
-            panel = panel.child(Label::new("Appearance"));
+            let mut modes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Label::new("Appearance"));
             for (index, (option, label)) in [
                 (ThemeMode::System, "System"),
                 (ThemeMode::Dark, "Dark"),
@@ -618,7 +614,7 @@ impl Render for ThemeSettingsEditor {
             .into_iter()
             .enumerate()
             {
-                panel = panel.child(
+                modes = modes.child(
                     Button::new(("theme-mode", index))
                         .label(format!(
                             "{}{}",
@@ -642,7 +638,12 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
             }
-            panel = panel.child(Label::new("Density"));
+            let mut densities = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Label::new("Density"));
             for (index, (option, label)) in [
                 (ThemeDensity::Compact, "Compact"),
                 (ThemeDensity::Comfortable, "Comfortable"),
@@ -650,7 +651,7 @@ impl Render for ThemeSettingsEditor {
             .into_iter()
             .enumerate()
             {
-                panel = panel.child(
+                densities = densities.child(
                     Button::new(("theme-density", index))
                         .label(format!(
                             "{}{}",
@@ -666,13 +667,18 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
             }
-            panel = panel.child(Label::new(format!("Text size: {:.0}%", scale * 100.0)));
+            let mut sizes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Label::new(format!("Text size: {:.0}%", scale * 100.0)));
             for (index, (delta, label)) in
                 [(-0.05, "Decrease text size"), (0.05, "Increase text size")]
                     .into_iter()
                     .enumerate()
             {
-                panel = panel.child(
+                sizes = sizes.child(
                     Button::new(("theme-scale", index))
                         .label(label)
                         .disabled(!enabled)
@@ -696,7 +702,11 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
             }
-            panel = panel.child(Label::new("Saved palettes"));
+            panel = panel
+                .child(modes)
+                .child(densities)
+                .child(sizes)
+                .child(Label::new("Saved palettes"));
             for (index, name) in names.into_iter().enumerate() {
                 let label = format!(
                     "{}{}",
@@ -849,7 +859,7 @@ impl Render for ThemeSettingsEditor {
                             });
                         })),
                 );
-            panel = panel
+            footer = footer
                 .child(
                     Button::new("theme-cancel")
                         .label("Cancel changes")
@@ -892,10 +902,17 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
         }
-        if let Some(status) = &self.status {
-            panel = panel.child(Label::new(status.clone()));
-        }
-        panel
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .gap_2()
+            .track_focus(&self.focus)
+            .child(panel)
+            .children(self.status.clone().map(Label::new))
+            .child(footer)
     }
 }
 

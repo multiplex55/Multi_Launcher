@@ -1434,6 +1434,18 @@ struct LauncherMenuBar {
     regex_pin_focus_handle: FocusHandle,
 }
 
+// A retained dropdown otherwise stays open across Alt+Tab or a hotkey hide.
+// Dismiss through the dropdown's own subscription so its trigger and the
+// root's menu-open flags are restored together.
+fn dismiss_launcher_menu_on_deactivation(window: &mut Window, cx: &mut Context<PopupMenu>) {
+    let subscription = cx.observe_window_activation(window, |_, window, cx| {
+        if !window.is_window_active() {
+            cx.emit(DismissEvent);
+        }
+    });
+    cx.on_release(move |_, _| drop(subscription)).detach();
+}
+
 impl RenderOnce for LauncherMenuBar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let file_action_context = self.action_context.clone();
@@ -1445,6 +1457,7 @@ impl RenderOnce for LauncherMenuBar {
             .ghost()
             .small()
             .dropdown_menu(move |menu, window, cx| {
+                dismiss_launcher_menu_on_deactivation(window, cx);
                 let action_context = file_action_context.clone();
                 let editor_context = file_action_context.clone();
                 let hash_context = file_action_context.clone();
@@ -1503,6 +1516,7 @@ impl RenderOnce for LauncherMenuBar {
 
         let settings_action_context = self.action_context.clone();
         let settings_root = self.root.clone();
+        let theme_settings_root = self.root.clone();
         let gesture_settings_root = self.root.clone();
         let settings_menu = Button::new("launcher-settings-menu")
             .max_w_full()
@@ -1511,9 +1525,11 @@ impl RenderOnce for LauncherMenuBar {
             .ghost()
             .small()
             .track_focus(&self.settings_menu_focus_handle)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, cx| {
+                dismiss_launcher_menu_on_deactivation(window, cx);
                 let action_context = settings_action_context.clone();
                 let gesture_settings_root = gesture_settings_root.clone();
+                let theme_settings_root = theme_settings_root.clone();
                 menu.item(
                     PopupMenuItem::new("Edit Settings")
                         .action(Box::new(ToggleSettings))
@@ -1521,6 +1537,11 @@ impl RenderOnce for LauncherMenuBar {
                             action_context.dispatch_action(&ToggleSettings, window, app);
                         }),
                 )
+                .item(PopupMenuItem::new("Theme Settings").on_click(move |_, window, app| {
+                    let _ = theme_settings_root.update(app, |root, cx| {
+                        root.open_theme_settings_from_menu(window, cx);
+                    });
+                }))
                 .item(PopupMenuItem::new("Mouse Gesture Settings").on_click(move |_, window, app| {
                     let _ = gesture_settings_root.update(app, |root, cx| {
                         root.open_gesture_settings_from_menu(window, cx);
@@ -1541,7 +1562,8 @@ impl RenderOnce for LauncherMenuBar {
             .label("Help")
             .ghost()
             .small()
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, cx| {
+                dismiss_launcher_menu_on_deactivation(window, cx);
                 let command_list_context = help_action_context.clone();
                 let quick_help_context = help_action_context.clone();
                 let linking_guide_context = help_action_context.clone();
@@ -1638,6 +1660,7 @@ impl RenderOnce for LauncherMenuBar {
             )
         });
         let menus = div()
+            .key_context("LauncherMenuBar")
             .min_h(px(self.row_height))
             .flex()
             .flex_row()
@@ -3988,6 +4011,7 @@ fn render_launcher_result_cell(
     let list_pressed = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Pressed);
     let cell = div()
         .id(launcher_result_row_id(generation, absolute_index))
+        .key_context("LauncherResultRow")
         .relative()
         .flex()
         .flex_col()
@@ -4641,6 +4665,16 @@ fn launcher_result_activation_is_current(
 
 fn search_completion_session_is_current(session_revision: Option<u64>, revision: u64) -> bool {
     session_revision == Some(revision)
+}
+
+fn search_tab_session(session: Option<u64>, revision: u64, visibility_pending: bool) -> Option<u64> {
+    // A focused Tab can be the first interaction after keyboard focus returns.
+    // Do not revive a stale grant or start a session during a visibility change.
+    if visibility_pending || session.is_some_and(|granted| granted != revision) {
+        None
+    } else {
+        Some(revision)
+    }
 }
 
 fn context_stack_has_primary(context_stack: &[KeyContext], name: &str) -> bool {
@@ -7029,6 +7063,9 @@ impl RootWindow {
     }
 
     fn capture_root_pointer_down(&mut self, cx: &mut Context<Self>) {
+        // A click that activates the window chooses its own destination.
+        #[cfg(windows)]
+        { self.pending_search_activation = None; }
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
         self.app_editor.revoke_picker_prelaunch();
@@ -12845,6 +12882,7 @@ impl RootWindow {
             }) {
                 return false;
             }
+            self.return_to_general_settings(window, cx);
             if let Some(mount) = self
                 .release_settings_dashboard_handoff()
                 .or_else(|| self.settings_editor.mount_identity())
@@ -13004,6 +13042,11 @@ impl RootWindow {
                     window,
                     cx,
                 );
+                return;
+            }
+            if self.settings_editor.showing_theme() {
+                self.root_menu_action_routed_focus = self.settings_menu_open;
+                self.open_settings_editor(window, cx, SettingsOpenOrigin::Menu, None);
                 return;
             }
             if let Some(mount) = self.release_settings_dashboard_handoff() {
@@ -13990,13 +14033,27 @@ impl RootWindow {
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
-        if require_focus_session
-            && !search_completion_session_is_current(
+        if require_focus_session {
+            if self.file_menu_open || self.settings_menu_open || self.help_menu_open
+                || self.context_favorite_popup.is_some() || self.action_sheet.is_some()
+            {
+                return false;
+            }
+            #[cfg(windows)]
+            let pending = self.root_visibility.has_current_visibility_request();
+            #[cfg(not(windows))]
+            let pending = false;
+            self.search_completion_focus_revision = search_tab_session(
                 self.search_completion_focus_revision,
                 visibility_revision,
-            )
-        {
-            return false;
+                pending,
+            );
+            if !search_completion_session_is_current(
+                self.search_completion_focus_revision,
+                self.root_visibility.request_revision.load(Ordering::Acquire),
+            ) {
+                return false;
+            }
         }
 
         let current_query = self.query.read(cx).value().to_string();
@@ -14042,10 +14099,13 @@ impl RootWindow {
         // Inspect the destination before touching focus. In particular, an
         // activation callback must never displace a plugin selected since show.
         let available = !self.restart_admission.is_fenced()
+            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
             && self.root_visibility.current_visible_revision(native).is_some()
             && !self.root_visibility.has_current_visibility_request()
+            && !window.has_active_prompt()
             && self.gesture_query_destination_available(window, cx)
-            && window.focused(cx).is_none_or(|focus| focus == query || focus == self.focus_handle);
+            && (window.focused(cx).is_none_or(|focus| focus == query || focus == self.focus_handle)
+                || launcher_activation_control(&window.context_stack()));
         if let Some(revision) = handoff_search_activation(
             &mut self.pending_search_activation, edge, &self.root_visibility, available,
             window.is_window_active(), root_owns_keyboard(native),
@@ -16033,8 +16093,9 @@ impl RootWindow {
             {
                 let was_open = self.settings_editor.open;
                 if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
-                    if was_open || !self.schedule_theme_settings_popout(search_command_epoch, index, result.action.clone(), window, cx) {
-                        self.open_settings_theme_section(window, cx);
+                    self.open_settings_theme_section(window, cx);
+                    if !was_open {
+                        self.schedule_theme_settings_popout(search_command_epoch, index, result.action.clone(), window, cx);
                     }
                 } else {
                     self.request_settings_popup_entry(settings_host::PopupEntry::Theme, Some(search_command_epoch), window, cx);
@@ -20477,9 +20538,12 @@ impl Render for RootWindow {
                     cx.stop_propagation();
                 }))
                 .capture_action(cx.listener(|root, _: &IndentInline, window, cx| {
-                    if root.accept_search_completion(true, window, cx) {
-                        cx.stop_propagation();
-                    }
+                    if !root.query.focus_handle(cx).is_focused(window) { return; }
+                    // Kit otherwise propagates a single-line indent to Root's Tab traversal.
+                    // Search owns plain Tab even when completion is off or has no candidate.
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    root.accept_search_completion(true, window, cx);
                 }))
                 .capture_action(cx.listener(|root, _: &MoveDown, window, cx| {
                     if root.move_search_selection(QuerySelectionMove::Down, window, cx) {
@@ -23805,6 +23869,23 @@ enum SearchActivationEdge {
 }
 
 #[cfg(any(test, windows))]
+fn launcher_activation_control(contexts: &[KeyContext]) -> bool {
+    context_stack_has_primary(contexts, "LauncherMenuBar")
+        || context_stack_has_primary(contexts, "LauncherResultRow")
+}
+
+#[cfg(any(test, windows))]
+fn search_reactivation(
+    visibility: &RootVisibility,
+    turn: Option<invocation::Turn>,
+) -> Option<(u64, invocation::Turn)> {
+    // Minimized windows are still logically visible. Check the displayed
+    // HWND and the actual focus owner only on the subsequent activation.
+    let revision = visibility.request_revision.load(Ordering::Acquire);
+    visibility.is_current(revision, true).then_some((revision, turn?))
+}
+
+#[cfg(any(test, windows))]
 fn handoff_search_activation(
     pending: &mut Option<(u64, invocation::Turn)>,
     edge: SearchActivationEdge,
@@ -25370,7 +25451,10 @@ pub(crate) fn run_foundation_window(
                             InputEvent::Blur => {
                                 root.fresh_search_enter = None;
                                 root.retire_search_jump_mode();
-                                root.revoke_search_completion_focus();
+                                // GPUI also emits Blur when an inactive frame is
+                                // painted. Keep the one-shot window activation
+                                // receipt until its destination can be checked.
+                                root.search_completion_focus_revision = None;
                                 cx.notify();
                             }
                         }
@@ -25488,6 +25572,11 @@ pub(crate) fn run_foundation_window(
                         root.retire_context_favorite();
                         root.retire_search_jump_mode();
                         root.revoke_search_completion_focus();
+                        #[cfg(windows)]
+                        {
+                            root.pending_search_activation =
+                                search_reactivation(&root.root_visibility, root.invocation.turn());
+                        }
                         cx.notify();
                     }
                 })
@@ -33786,6 +33875,18 @@ mod tests {
     }
 
     #[test]
+    fn focused_tab_starts_completion_without_a_pointer_but_respects_visibility_changes() {
+        let eligible = |session, pending| {
+            search_completion_session_is_current(super::search_tab_session(session, 8, pending), 8)
+        };
+        assert!(eligible(None, false));
+        assert!(eligible(Some(8), false));
+        assert!(!eligible(Some(7), false));
+        assert!(!eligible(None, true));
+        assert!(!eligible(Some(8), true));
+    }
+
+    #[test]
     fn gpui_completion_respects_the_setting_and_declines_without_candidates() {
         let catalog = completion_catalog(Vec::new(), false, None);
         let mut completion = SearchCompletion::default();
@@ -34871,6 +34972,48 @@ mod tests {
         // A fresh minimization after presentation is a restore, not a hide.
         assert!(visibility.next_toggle(true, None).1);
         assert!(!visibility.next_toggle(false, None).1);
+    }
+
+    #[test]
+    fn root_activation_reclaims_launcher_controls_but_leaves_editors_alone() {
+        let control = |name| super::launcher_activation_control(&[
+            super::KeyContext::parse("RootWindow").unwrap(),
+            super::KeyContext::parse(name).unwrap(),
+        ]);
+        assert!(control("LauncherMenuBar"));
+        assert!(control("LauncherResultRow"));
+        for owner in ["PopupMenu", "Dialog", "SettingsPane", "FileSearchPane", "Input"] {
+            assert!(!control(owner), "{owner}");
+        }
+    }
+
+    #[test]
+    fn root_activation_visible_return_is_one_shot_and_cannot_cross_a_hide() {
+        use super::{SearchActivationEdge::Activated, handoff_search_activation, search_reactivation};
+        let visibility = super::RootVisibility::new();
+        let (turn, _) = super::invocation::test_turn();
+        let arm = || search_reactivation(&visibility, Some(turn.clone()));
+        assert!(arm().is_none());
+        visibility.active.store(true, std::sync::atomic::Ordering::Release);
+        let focused = std::cell::Cell::new(0);
+        let deliver = |pending: &mut _, available| {
+            handoff_search_activation(pending, Activated, &visibility, available, true, true,
+                || focused.set(focused.get() + 1))
+        };
+        for _ in 0..2 {
+            let mut pending = arm();
+            assert_eq!(deliver(&mut pending, true), Some(0));
+            assert_eq!(deliver(&mut pending, true), None);
+        }
+        let mut pending = arm();
+        assert_eq!(deliver(&mut pending, false), None);
+        assert_eq!(deliver(&mut pending, true), None);
+        let mut stale = arm();
+        visibility.set_visible(false);
+        assert!(arm().is_none());
+        visibility.set_visible(true);
+        assert_eq!(deliver(&mut stale, true), None);
+        assert_eq!(focused.get(), 2);
     }
 
     #[test]

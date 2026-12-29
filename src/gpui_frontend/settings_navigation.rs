@@ -821,6 +821,7 @@ fn navigate(
         )
         || !issued.is_current()
         || !state.settings_editor.is_current(frame_mount)
+        || state.settings_editor.showing_theme()
         || state.settings_editor.shell_receipt().is_none_or(|shell| {
             !state.settings_shell_host_current(&shell, window.window_handle().window_id(), app)
         })
@@ -835,6 +836,10 @@ fn navigate(
         return;
     }
     let target = match target {
+        SearchTarget::Main(Target::Theme) => {
+            root_entity.update(app, |root, cx| root.open_settings_theme_section(window, cx));
+            return;
+        }
         SearchTarget::Main(Target::Mouse(id)) => {
             MouseOpenRequest::Search(MouseSearchRequest {
                 id, receipt, frame_mount, issued, epoch, serial, expected_query,
@@ -1210,9 +1215,6 @@ impl NavigationDelivery {
                     };
                     view.update(cx, |view, cx| view.select_stock(shortcut, true, cx) && view.focus_control(window, cx))
                 }),
-                MainSection::LauncherWindow if self.target == Target::Theme => root.settings_theme.as_ref().is_some_and(|view| {
-                    view.update(cx, |view, cx| view.focus_control(window, cx))
-                }),
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
@@ -1286,22 +1288,46 @@ impl NavigationDelivery {
 }
 
 impl RootWindow {
+    pub(super) fn open_theme_settings_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_menu_open || self.restart_admission.is_fenced()
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.native_window.is_some_and(|native| checked_native_window(window).ok().flatten() == Some(native)
+                && current_foreground_identity() == Some(native.identity))
+        { return; }
+        let was_open = self.settings_editor.open;
+        self.root_menu_action_routed_focus = true;
+        if self.open_settings_editor(window, cx, SettingsOpenOrigin::Menu, None) {
+            self.open_settings_theme_section(window, cx);
+            if !was_open {
+                self.schedule_remembered_settings_popout(None, None, window, cx);
+            }
+        } else {
+            self.request_settings_popup_entry(settings_host::PopupEntry::Theme, None, window, cx);
+        }
+    }
+
     pub(super) fn open_settings_theme_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shell) = self.settings_editor.shell_receipt() else { return; };
         if !self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
             || self.restart_admission.is_fenced() || !window.is_window_active()
             || window.has_active_dialog(cx) || window.has_active_prompt()
         { return; }
-        let section = MainSection::LauncherWindow;
-        self.settings_editor.reveal_section(section);
-        let revision = self.settings_editor.disclosure_revision();
-        let entry = self.settings_entry_epoch.receipt();
-        let root = cx.weak_entity();
+        let Some(theme) = self.settings_theme.clone() else { return; };
+        self.settings_editor.set_attached_collapsed(false);
+        self.settings_editor.show_theme(true);
+        theme.read(cx).editor_focus().focus(window, cx);
         window.refresh();
-        window.on_next_frame(move |window, app| {
-            deliver_theme_section(root, shell, entry, revision, 16, window, app);
-        });
         cx.notify();
+    }
+
+    pub(super) fn return_to_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_editor.show_theme(false) {
+            if let Some(navigation) = self.settings_navigation.clone() {
+                navigation.update(cx, |view, cx| view.focus_filter(window, cx));
+            }
+            window.refresh();
+            cx.notify();
+        }
     }
 
     pub(super) fn open_settings_playback_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1322,39 +1348,6 @@ impl RootWindow {
     }
 }
 
-fn deliver_theme_section(
-    root: WeakEntity<RootWindow>,
-    shell: settings_editor::SettingsShellReceipt,
-    entry: settings_host::EntryReceipt,
-    revision: u64,
-    retries: u8,
-    window: &mut Window,
-    app: &mut App,
-) {
-    if !entry.is_current() || retries == 0 { return; }
-    let retry = root.update(app, |root, cx| {
-        let host = window.window_handle().window_id();
-        if !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
-            || root.restart_admission.is_fenced()
-            || root.settings_editor.disclosure_revision() != revision
-            || !root.settings_editor.section_expanded(MainSection::LauncherWindow)
-            || !root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&shell)
-                && root.settings_shell_host_current(&current, host, cx))
-        { return false; }
-        if !root.settings_editor.disclosure_rendered(host, revision) { return true; }
-        let Some(view) = root.settings_theme.clone() else { return false; };
-        if !view.update(cx, |view, cx| view.focus_control(window, cx)) { return true; }
-        if let Some(item) = MainSection::LauncherWindow.scroll_item(|section| root.settings_section_present(section)) {
-            root.settings_panel_scroll.scroll_to_top_of_item(item);
-        }
-        window.refresh();
-        cx.notify();
-        false
-    }).unwrap_or(false);
-    if retry {
-        window.on_next_frame(move |window, app| deliver_theme_section(root, shell, entry, revision, retries - 1, window, app));
-    }
-}
 
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     if matches!(target, Target::Gesture(_)) {

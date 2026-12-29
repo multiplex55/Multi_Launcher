@@ -680,6 +680,8 @@ impl Render for SettingsNativeWindow {
         };
         let receipt = self.receipt.clone();
         let fallback_focus = cx.focus_handle();
+        let theme_page = self.root.upgrade().is_some_and(|root| root.read(cx).settings_editor.showing_theme());
+        window.set_window_title(if theme_page { "Theme Settings" } else { NATIVE_TITLE });
         let (content, committed, transitioning, owner_focus, close_focus, jump) = self.root.upgrade().and_then(|root_entity| {
             root_entity.update(cx, |root, cx| {
                 if !root.settings_host.native_view_current(
@@ -822,7 +824,8 @@ impl Render for SettingsNativeWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("Settings").text_size(px(metrics.heading_text_size)))
+                    .child(Label::new(if theme_page { "Theme Settings" } else { "Settings" })
+                        .text_size(px(metrics.heading_text_size)))
                     .child(dock_button)
                     .child(close_button),
             )
@@ -1412,7 +1415,7 @@ impl RootWindow {
                         return;
                     }
                     let Some(root_entity) = root.upgrade() else { return; };
-                    let navigation = root_entity.update(app, |root, _| {
+                    let navigation = root_entity.update(app, |root, cx| {
                         if !root.settings_popup_reentry_current(
                             &receipt,
                             root_window_id,
@@ -1424,6 +1427,9 @@ impl RootWindow {
                             false,
                         ) {
                             return None;
+                        }
+                        if !matches!(&entry, PopupEntry::Theme) {
+                            root.return_to_general_settings(popup_window, cx);
                         }
                         if matches!(&entry, PopupEntry::ResetNavigation | PopupEntry::Search(_)) {
                             root.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -1534,7 +1540,10 @@ impl RootWindow {
             navigation_id: navigation.entity_id(),
             navigation_epoch,
             navigation_query: expected_navigation_query,
-            initial_focus: navigation.read(cx).filter_focus_handle(cx),
+            initial_focus: if self.settings_editor.showing_theme() {
+                let Some(theme) = self.settings_theme.as_ref() else { return false; };
+                theme.read(cx).editor_focus()
+            } else { navigation.read(cx).filter_focus_handle(cx) },
             search_epoch,
             entry_epoch: self.settings_entry_epoch.current(),
             focus_epoch: self.settings_focus_intent_epoch,
@@ -2857,6 +2866,12 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.settings_editor.showing_theme() && !matches!(slot, InputSlot::ThemeHex | InputSlot::ThemeName) {
+            let Some(theme) = self.settings_theme.as_ref() else { return false; };
+            let focus = theme.read(cx).editor_focus();
+            focus.focus(window, cx);
+            return focus.is_focused(window);
+        }
         let Some(control) = controls.iter().find(|control| control.slot == slot) else {
             return false;
         };
