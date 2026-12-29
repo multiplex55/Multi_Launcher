@@ -13,6 +13,15 @@ fn settings_initial_height(available_height: f32) -> f32 {
     (available_height * 0.5).clamp(MIN_HEIGHT, 720.0)
 }
 
+fn settings_query_parking_allowed<T: PartialEq>(
+    outgoing: Option<&T>,
+    current: Option<&T>,
+    committed: bool,
+    blocked: bool,
+) -> bool {
+    committed && !blocked && outgoing.is_some_and(|owner| current.is_none_or(|focus| focus == owner))
+}
+
 fn destination_native_window_current(
     target: Target,
     native: NativeWindow,
@@ -1724,6 +1733,11 @@ impl RootWindow {
             return;
         }
         let focus = self.settings_transfer_focus(&source_controls, window, cx);
+        let launcher = window.window_handle();
+        let launcher_view = cx.entity().clone();
+        let outgoing_focus = window.focused(cx).filter(|_| {
+            self.paste_settings_return.is_none() && self.settings_popup_content_owns_focus(window, cx)
+        });
         let Some(receipt) = self.settings_host.begin(
             source.clone(),
             Target::Popout,
@@ -2011,7 +2025,7 @@ impl RootWindow {
                     .map_err(|error| tracing::warn!(%error, "could not observe Settings native geometry"))
                     .ok()
                 });
-            let committed = root.update(cx, |root, cx| {
+            let committed = update_kit_window_content(launcher, &launcher_view, cx, |root, window, cx| {
                 if !root.settings_transition_source_current(&receipt, source_window, cx)
                     || !native_window_is_valid(native)
                     || current_foreground_identity() != Some(native.identity)
@@ -2020,7 +2034,7 @@ impl RootWindow {
                 {
                     return Err("Settings host changed before the native window could commit.".to_owned());
                 }
-                root.commit_settings_host_transition(
+                let result = root.commit_settings_host_transition(
                     &receipt,
                     candidate_window,
                     candidate_window.window_id(),
@@ -2029,7 +2043,22 @@ impl RootWindow {
                     Some(candidate_receipt.clone()),
                     geometry,
                     cx,
-                )
+                );
+                // The outgoing filter or button otherwise remains the inactive
+                // launcher's focus target after its Settings subtree unmounts.
+                // Change only GPUI's local handle, never the foreground window.
+                let blocked = root.paste_settings_return.is_some()
+                    || window.has_active_prompt()
+                    || !root.gesture_query_destination_available(window, cx)
+                    || current_foreground_identity() != Some(native.identity);
+                #[cfg(windows)]
+                let blocked = blocked || root.root_visibility.has_current_visibility_request();
+                if settings_query_parking_allowed(
+                    outgoing_focus.as_ref(), window.focused(cx).as_ref(), result.is_ok(), blocked,
+                ) {
+                    root.query.focus_handle(cx).focus(window, cx);
+                }
+                result
             }).unwrap_or_else(|_| Err("Launcher closed before Settings could commit its native host.".to_owned()));
             if committed.is_err() {
                 let _ = root.update(cx, |root, cx| {
@@ -2973,6 +3002,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn settings_query_parking_requires_committed_owned_transfer_and_no_blocker() {
+        use super::settings_query_parking_allowed as park;
+        let filter = Some(&1);
+        let popout_button = Some(&2);
+        for outgoing in [filter, popout_button] {
+            assert!(park(outgoing, outgoing, true, false));
+            assert!(park(outgoing, None, true, false));
+            assert!(!park(outgoing, Some(&3), true, false));
+            assert!(!park(outgoing, outgoing, false, false));
+            assert!(!park(outgoing, outgoing, true, true));
+        }
+        assert!(!park(None, filter, true, false));
+        assert!(!park::<u8>(None, None, true, false));
+    }
+
     #[::core::prelude::v1::test]
     fn native_settings_factory_height_uses_the_source_viewport_bounds() {
         use super::{settings_initial_height, DEFAULT_WIDTH, MIN_HEIGHT};

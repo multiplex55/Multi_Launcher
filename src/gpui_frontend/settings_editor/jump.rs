@@ -12,6 +12,7 @@ pub(in crate::gpui_frontend) enum Role {
     Section(MainSection),
     Theme,
     UtilityPicker,
+    UtilityChoice(usize, &'static str),
     UtilityReset,
     UtilityRetry,
     Field(MainSection, u16, TargetKind),
@@ -24,6 +25,10 @@ pub(in crate::gpui_frontend) enum Role {
 }
 
 impl Role {
+    fn in_scope(self, picker_open: bool) -> bool {
+        matches!(self, Self::UtilityChoice(..)) == picker_open
+    }
+
     fn suppresses_held_activation(self) -> bool {
         match self {
             Self::Filter => false,
@@ -42,6 +47,9 @@ impl Role {
             Self::Filter => return ("filter".into(), TextEntry, SECTION_STRIDE),
             Self::ExpandAll(true) => ("expand-all", 2),
             Self::ExpandAll(false) => ("collapse-all", 3),
+            Self::UtilityChoice(index, key) => {
+                return (format!("utility-choice-{key}"), TargetKind::Selectable, index as u64);
+            }
             Self::Section(section) => {
                 let rank = if let Some(top) = section.top_level() {
                     Stock::ALL
@@ -94,6 +102,7 @@ impl Role {
 struct Scope {
     disclosure: u64,
     utility_revision: u64,
+    picker_open: bool,
     visibility: u64,
     present: [bool; MainSection::ORDER.len()],
 }
@@ -105,6 +114,7 @@ pub(in crate::gpui_frontend) struct PanelJump {
     core: Rc<RefCell<scoped_jump::ScopedJump>>,
     draft: Rc<RefCell<JumpGeometryDraft>>,
     buttons: Rc<[(Role, FocusHandle)]>,
+    utility_options: Rc<[FocusHandle]>,
     bindings: Rc<RefCell<Vec<(Role, FocusHandle)>>>,
 }
 
@@ -125,6 +135,9 @@ impl PanelJump {
         focus: FocusHandle,
         app: &App,
     ) -> AnyElement {
+        if !role.in_scope(self.scope.picker_open) {
+            return element.into_any_element();
+        }
         let (name, kind, order) = role.spec();
         self.bindings.borrow_mut().push((role, focus));
         self.core.borrow().wrap(
@@ -143,7 +156,7 @@ impl PanelJump {
             && self.shell.is_current(&root.settings_editor)
             && root.settings_editor.host.matches(&self.shell)
             && !root.settings_editor.attached_collapsed()
-            && !root.settings_editor.utility_size_picker_open
+            && self.scope.picker_open == root.settings_editor.utility_picker_visible()
             && self.scope.utility_revision == root.settings_editor.utility_size_revision
             && self.scope.disclosure == root.settings_editor.disclosure_revision()
             && self.scope.visibility
@@ -194,11 +207,22 @@ pub(super) fn button(
     let Some(jump) = jump else {
         return button.into_any_element();
     };
-    let focus = jump.focus(role);
+    let focus = if let Role::UtilityChoice(index, _) = role {
+        let Some(focus) = jump.utility_options.get(index) else {
+            return button.into_any_element();
+        };
+        focus.clone()
+    } else {
+        jump.focus(role)
+    };
     jump.wrap(button.track_focus(&focus), role, focus, app)
 }
 
 impl SettingsEditorState {
+    fn utility_picker_visible(&self) -> bool {
+        self.utility_size_picker_open && self.section_expanded(MainSection::LauncherWindow)
+    }
+
     pub(in crate::gpui_frontend) fn panel_jump(&self) -> Option<PanelJump> {
         self.jump.clone()
     }
@@ -224,7 +248,6 @@ impl RootWindow {
         if busy
             || editor.showing_theme()
             || editor.attached_collapsed()
-            || editor.utility_size_picker_open
             || !self.search_jump_mode.enabled()
         {
             return (None, None);
@@ -232,6 +255,7 @@ impl RootWindow {
         let scope = Scope {
             disclosure: editor.disclosure_revision(),
             utility_revision: editor.utility_size_revision,
+            picker_open: editor.utility_picker_visible(),
             visibility: self
                 .root_visibility
                 .request_revision
@@ -239,6 +263,15 @@ impl RootWindow {
             present,
         };
         let previous = previous.filter(|jump| shell.matches_exact(&jump.shell));
+        // Keep the trigger's handle across scope changes. Allocate the long
+        // option list only while expanded, in the same order used by render.
+        let utility_options = if scope.picker_open {
+            previous.as_ref().filter(|jump| jump.scope.picker_open)
+                .map(|jump| jump.utility_options.clone())
+                .unwrap_or_else(|| utility_size_choices().map(|_| cx.focus_handle()).collect())
+        } else {
+            Rc::default()
+        };
         let buttons = previous
             .as_ref()
             .map(|jump| jump.buttons.clone())
@@ -291,6 +324,7 @@ impl RootWindow {
             core: core.clone(),
             draft: draft.clone(),
             buttons,
+            utility_options,
             bindings: Default::default(),
         };
         let slot = core.borrow().frame.clone();
@@ -342,11 +376,12 @@ impl RootWindow {
         if receipt.held
             && matches!(receipt.virtual_key, 0x0d | 0x20)
             && receipt.modifiers == Modifiers::default()
-            && jump
-                .bindings
-                .borrow()
-                .iter()
-                .any(|(role, focus)| role.suppresses_held_activation() && focus.is_focused(window))
+            && ((jump.scope.picker_open && jump.focus(Role::UtilityPicker).is_focused(window))
+                || jump
+                    .bindings
+                    .borrow()
+                    .iter()
+                    .any(|(role, focus)| role.suppresses_held_activation() && focus.is_focused(window)))
         {
             return true;
         }
@@ -514,6 +549,27 @@ mod tests {
         assert!(roles[3].suppresses_held_activation());
         assert!(!roles[5].suppresses_held_activation());
         assert!(!Role::Filter.suppresses_held_activation());
+    }
+
+    #[::core::prelude::v1::test]
+    fn utility_picker_jump_isolates_options_and_keeps_catalog_order() {
+        let mut ids = std::collections::HashSet::new();
+        for (index, choice) in utility_size_choices().enumerate() {
+            let role = Role::UtilityChoice(index, choice.key);
+            assert!(role.in_scope(true));
+            assert!(!role.in_scope(false));
+            assert!(role.suppresses_held_activation());
+            let (id, kind, order) = role.spec();
+            assert!(ids.insert(id));
+            assert_eq!(kind, TargetKind::Selectable);
+            assert_eq!(order, index as u64);
+        }
+        assert!(!ids.is_empty());
+        for role in [Role::UtilityPicker, Role::UtilityReset, Role::UtilityRetry, Role::Dock,
+            Role::Filter, Role::Theme, Role::Field(MainSection::LauncherWindow, 1, TargetKind::Checkbox)] {
+            assert!(!role.in_scope(true));
+            assert!(role.in_scope(false));
+        }
     }
 
     #[::core::prelude::v1::test]

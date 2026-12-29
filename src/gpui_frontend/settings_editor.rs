@@ -1277,6 +1277,9 @@ impl RootWindow {
                 if !self.settings_editor.utility_size_picker_open { return; }
                 self.settings_editor.utility_size_selected = Some(key);
                 self.settings_editor.utility_size_picker_open = false;
+                if let Some(jump) = self.settings_editor.panel_jump() {
+                    jump.focus(jump::Role::UtilityPicker).focus(window, cx);
+                }
                 self.settings_editor.utility_size_revision = self.settings_editor.utility_size_revision.wrapping_add(1);
                 self.settings_editor.utility_size_error = None;
             }
@@ -1353,12 +1356,13 @@ impl RenderOnce for UtilitySizesSection {
                 let key = UtilityToolKey::parse(choice.key).ok()?;
                 let root = self.root.clone();
                 let origin = self.origin.clone();
-                Some(Button::new(("settings-utility-size-choice", index)).small().label(choice.label)
+                let option = Button::new(("settings-utility-size-choice", index)).small().label(choice.label)
                     .on_click(move |_, window, app| {
                         if let Some(root) = root.upgrade() {
                             let _ = root.update(app, |root, cx| root.utility_sizes_action(&origin, UtilitySizesAction::Select(key), window, cx));
                         }
-                    }))
+                    });
+                Some(jump::button(&self.jump, jump::Role::UtilityChoice(index, choice.key), app, option))
             });
             section = section.child(div().id("settings-utility-size-choices").flex().flex_col()
                 .items_start().max_h(px(220.0)).overflow_y_scroll()
