@@ -16,9 +16,28 @@ pub(super) struct Prompt {
     selected: u64,
     revision: Arc<()>,
     mount: utility_mount::MountReceipt,
+    macro_name: String,
+    macro_description: String,
     debug: bool,
     subset: MkInvocationSubset,
     fields: Vec<Field>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn guidance(default: Option<&MkValue>) -> String {
+    let value = match default {
+        None => return "Required • no default".into(),
+        Some(MkValue::String(value)) => format!("{value:?}"),
+        Some(MkValue::Number(value)) => value.to_string(),
+        Some(MkValue::Boolean(value)) => value.to_string(),
+        Some(MkValue::Point(point)) => format!("({}, {})", point.x, point.y),
+        Some(MkValue::Null) => "null".into(),
+    };
+    format!("Default: {value}")
+}
+
+fn choice_id(parameter: u64, index: usize) -> String {
+    format!("invocation-choice-{parameter}-{index}")
 }
 
 fn current_token(current: Option<&Arc<()>>, expected: &Arc<()>) -> bool {
@@ -82,7 +101,8 @@ impl Prompt {
         let mut values = MkInvocationValues::new();
         let mut parameters = Vec::with_capacity(self.fields.len());
         for field in &self.fields {
-            values.insert(field.parameter.id, field.value(cx)?);
+            values.insert(field.parameter.id, field.value(cx)
+                .map_err(|error| format!("{}: {error}", field.parameter.name))?);
             parameters.push(field.parameter.clone());
         }
         prepare_parameters(&parameters, &[], &values)
@@ -99,10 +119,25 @@ impl Manager {
         window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else { return; };
         let id = item.id;
+        let macro_name = item.name.clone();
+        let macro_description = item.description.clone();
         let parameters = item.signature.parameters.clone();
-        let fields = parameters.into_iter().map(|parameter| Field::new(parameter, window, cx)).collect();
+        let fields: Vec<_> = parameters.into_iter().map(|parameter| Field::new(parameter, window, cx)).collect();
+        let token = Arc::new(());
+        let subscriptions = fields.iter()
+            .flat_map(|field| std::iter::once(&field.input).chain(field.y.iter()))
+            .map(|input| {
+                let token = token.clone();
+                cx.subscribe(input, move |view, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change | InputEvent::Blur)
+                        && view.invocation_token_current(&token)
+                    {
+                        cx.notify();
+                    }
+                })
+            }).collect();
         self.invocation_parameters = Some(Prompt {
-            token: Arc::new(()),
+            token, macro_name, macro_description, _subscriptions: subscriptions,
             selected: id, revision: self.draft.revision().clone(), mount: self.mount.clone(),
             debug, subset, fields,
         });
@@ -110,10 +145,10 @@ impl Manager {
     }
 
     fn browse_invocation_parameter(&mut self, token: Arc<()>, id: multi_launcher::mkmacro::MkSignatureId,
-        folder: bool, cx: &mut Context<Self>) {
+        folder: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.invocation_token_current(&token) { return; }
         let Some(prompt) = self.invocation_parameters.as_ref() else { return; };
-        if !prompt.mount.is_current() { return; }
+        if !prompt.current(self, window) { return; }
         let host = self.host;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: !folder, directories: folder, multiple: false,
@@ -153,7 +188,7 @@ impl Manager {
         }
         let values = match prompt.values(cx) {
             Ok(values) => values,
-            Err(error) => { self.status = Some(error); cx.notify(); return; }
+            Err(_) => { cx.notify(); return; } // Inline validation follows the current inputs.
         };
         let prompt = self.invocation_parameters.take().unwrap();
         self.status = None;
@@ -168,11 +203,12 @@ impl Manager {
         let token = prompt.token.clone();
         let fields = prompt.fields.iter().map(|field| {
             let id = field.parameter.id.0;
-            let mut row = div().id(("invocation-parameter", id)).flex().flex_col().gap_1()
+            let mut row = div().id(("invocation-parameter", id)).flex().flex_col().flex_shrink_0().gap_1()
                 .child(Label::new(format!("{} ({})", field.parameter.name, field.parameter.value_type.label())));
             if !field.parameter.description.is_empty() {
                 row = row.child(Label::new(field.parameter.description.clone()));
             }
+            row = row.child(Label::new(guidance(field.parameter.default_value.as_ref())));
             let choices = match &field.parameter.input_kind {
                 MkParameterInputKind::Choice(options) => Some(options.clone()),
                 _ if field.parameter.value_type == MkValueType::Boolean => Some(vec!["true".into(), "false".into()]),
@@ -180,18 +216,24 @@ impl Manager {
             };
             if let Some(choices) = choices {
                 let input = field.input.clone();
+                let current = input.read(cx).value().to_string();
                 for (index, choice) in choices.into_iter().enumerate() {
                     let value = choice.clone();
                     let input = input.clone();
                     let token = token.clone();
-                    row = row.child(Button::new(("invocation-choice", index)).label(choice).small()
+                    row = row.child(Button::new(choice_id(id, index)).selected(current == choice).label(choice).small()
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.invocation_token_current(&token) { return; }
+                            if !view.invocation_token_current(&token)
+                                || !view.invocation_parameters.as_ref().is_some_and(|prompt| prompt.current(view, window))
+                            { return; }
                             input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
                             cx.notify();
                         })));
                 }
-                row.child(Label::new(field.input.read(cx).value().to_string()))
+                if matches!(field.parameter.input_kind, MkParameterInputKind::Choice(_)) {
+                    row = row.child(Label::new("Choose one of the configured options."));
+                }
+                row.child(Label::new(if current.is_empty() { "Choose an option…".to_owned() } else { current }))
             } else {
                 row = row.child(Input::new(&field.input).small().aria_label(field.parameter.name.clone()));
                 if let Some(y) = &field.y {
@@ -201,8 +243,10 @@ impl Manager {
                     let folder = field.parameter.input_kind == MkParameterInputKind::Folder;
                     let parameter = field.parameter.id;
                     let token = token.clone();
-                    row = row.child(Button::new(("invocation-browse", id)).label("Browse…").small()
-                        .on_click(cx.listener(move |view, _, _, cx| view.browse_invocation_parameter(token.clone(), parameter, folder, cx))));
+                    row = row.child(Button::new(("invocation-browse", id))
+                        .label(if folder { "Browse for folder…" } else { "Browse for file…" }).small()
+                        .on_click(cx.listener(move |view, _, window, cx| view.browse_invocation_parameter(token.clone(), parameter, folder, window, cx))))
+                        .child(Label::new("Enter a path or choose one. Choosing a path does not run the macro."));
                 }
                 row
             }
@@ -214,7 +258,10 @@ impl Manager {
         div().id("mkmacro-invocation-parameters").flex().flex_col().size_full().gap_2().p_2()
             .child(Label::new("Macro parameters"))
             .child(div().id("mkmacro-invocation-fields").flex().flex_col().gap_2()
-                .min_h(px(0.)).overflow_y_scroll().children(fields))
+                .min_h(px(0.)).flex_1().overflow_y_scroll()
+                .child(Label::new(prompt.macro_name.clone()).font_weight(FontWeight::SEMIBOLD))
+                .when(!prompt.macro_description.is_empty(), |list| list.child(Label::new(prompt.macro_description.clone())))
+                .children(fields))
             .children(validation.map(|error| Label::new(error).text_color(cx.theme().danger)))
             .children(self.status.clone().map(|error| Label::new(error).text_color(cx.theme().danger)))
             .child(div().flex().gap_2()
@@ -236,6 +283,66 @@ impl Manager {
 mod tests {
     use super::current_token;
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn invocation_parameter_guidance_distinguishes_required_and_typed_defaults() {
+        use super::{guidance, MkPoint, MkValue};
+        assert_eq!(guidance(None), "Required • no default");
+        assert_eq!(guidance(Some(&MkValue::String(String::new()))), "Default: \"\"");
+        assert_eq!(guidance(Some(&MkValue::String("項目\nλ".into()))), "Default: \"項目\\nλ\"");
+        assert_eq!(guidance(Some(&MkValue::Number(1.25))), "Default: 1.25");
+        assert_eq!(guidance(Some(&MkValue::Boolean(false))), "Default: false");
+        assert_eq!(guidance(Some(&MkValue::Point(MkPoint { x: -3, y: 7 }))), "Default: (-3, 7)");
+        assert_ne!(super::choice_id(1, 23), super::choice_id(12, 3));
+        assert_ne!(super::choice_id(1, 0), super::choice_id(2, 0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invocation_parameter_run_revalidates_choice_and_both_point_coordinates() {
+        use super::*;
+        use multi_launcher::mkmacro::MkSignatureId;
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, _) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Host)).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            let owner = utility_mount::MountOwner::default();
+            let mode = Field::new(MkMacroParameter {
+                id: MkSignatureId(1), name: "mode".into(), description: String::new(),
+                value_type: MkValueType::String, default_value: None,
+                input_kind: MkParameterInputKind::Choice(vec!["blue".into(), "red".into()]),
+            }, window, cx);
+            let position = Field::new(MkMacroParameter {
+                id: MkSignatureId(2), name: "position".into(), description: String::new(),
+                value_type: MkValueType::Point, default_value: None,
+                input_kind: MkParameterInputKind::Text,
+            }, window, cx);
+            let prompt = Prompt {
+                token: Arc::new(()), selected: 1, revision: Arc::new(()), mount: owner.attach(),
+                macro_name: "Paint".into(), macro_description: String::new(),
+                debug: false, subset: MkInvocationSubset::Whole, fields: vec![mode, position],
+                _subscriptions: Vec::new(),
+            };
+            assert!(prompt.values(cx).is_err());
+            prompt.fields[0].input.update(cx, |input, cx| input.set_value("blue", window, cx));
+            assert!(prompt.values(cx).is_ok());
+            for coordinate in [&prompt.fields[1].input, prompt.fields[1].y.as_ref().unwrap()] {
+                coordinate.update(cx, |input, cx| input.set_value("-", window, cx));
+                assert!(prompt.values(cx).unwrap_err().contains("position"));
+                coordinate.update(cx, |input, cx| input.set_value("-7", window, cx));
+                assert!(prompt.values(cx).is_ok());
+            }
+            assert_eq!(prompt.values(cx).unwrap()[&MkSignatureId(2)], MkValue::Point(MkPoint { x: -7, y: -7 }));
+        });
+    }
 
     #[test]
     fn stale_prompt_callbacks_cannot_claim_a_successor() {

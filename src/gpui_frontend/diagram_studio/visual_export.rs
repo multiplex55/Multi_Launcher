@@ -135,7 +135,7 @@ impl DiagramStudio {
         if mermaid {
             let source_mount = mount.clone();
             let source_identity = identity.clone();
-            controls = controls.child(Button::new("diagram-export-mermaid-source").label("Export Mermaid source…")
+            controls = controls.child(self.jump.button(Button::new("diagram-export-mermaid-source").label("Export Mermaid source…")
                 .disabled(locked || self.source.read(cx).has_active_composition())
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if studio.mount.matches(&source_mount) && studio.identity == source_identity && !studio.busy() && !studio.pending()
@@ -144,13 +144,14 @@ impl DiagramStudio {
                     {
                         studio.start_export(DiagramExportFormat::Mermaid, window, cx);
                     }
-                })));
+                })), "export-source", "Export Mermaid source", 19, !locked && !self.source.read(cx).has_active_composition(), cx));
         }
         let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
         let owner = cx.weak_entity();
         let menu_id = if mermaid { "diagram-rendered-mermaid-export" } else { "diagram-visual-export" };
-        controls = controls.child(Button::new(menu_id).label("Export image")
-            .disabled(locked || mermaid && self.source.read(cx).has_active_composition())
+        let enabled = !locked && !(mermaid && self.source.read(cx).has_active_composition());
+        let menu = self.jump.bind(Button::new(menu_id).label("Export image"), "export-image", enabled, cx)
+            .disabled(!enabled)
             .dropdown_menu(move |mut menu, _, _| {
                 let choices = [
                     ("Export SVG…", Choice::Export(DiagramExportFormat::Svg)),
@@ -204,7 +205,8 @@ impl DiagramStudio {
                     }));
                 }
                 menu
-            }));
+            });
+        controls = controls.child(self.jump.wrap(menu, "export-image", "Export image", 20, enabled, cx));
         if !locked && !mermaid {
             controls = controls.child(ColorPicker::new(&self.visual_export.color)
                 .label("Custom background").accessibility_label("Custom image export background"));

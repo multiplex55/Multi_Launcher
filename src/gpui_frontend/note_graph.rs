@@ -1,5 +1,6 @@
 //! Note Graph uses the shared graph model and layout.
 use super::*;
+use gpui_kit::EntityInputHandler;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::NoteGraph;
@@ -157,6 +158,24 @@ impl GraphDrag {
     }
 }
 
+fn ranked_notes(query: &str, notes: &[Note]) -> Vec<usize> {
+    use fuzzy_matcher::FuzzyMatcher as _;
+    let query = query.trim();
+    if query.is_empty() { return Vec::new(); }
+    let matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
+    let mut scored: Vec<_> = notes.iter().enumerate().filter_map(|(index, note)| {
+        let score = [&note.title, &note.slug].into_iter().chain(note.alias.iter())
+            .filter_map(|value| matcher.fuzzy_match(value, query)).max()?;
+        Some((std::cmp::Reverse(score), note.title.to_lowercase(), index))
+    }).collect();
+    scored.sort_unstable();
+    scored.into_iter().take(8).map(|(_, _, index)| index).collect()
+}
+
+fn second_click(count: usize, previous: Option<&str>, id: &str) -> bool {
+    count == 2 && previous == Some(id)
+}
+
 fn drag_allowed(button: Option<MouseButton>, current: bool) -> bool {
     button == Some(MouseButton::Left) && current
 }
@@ -214,6 +233,8 @@ pub(super) struct View {
     details: bool,
     camera: Camera,
     drag: Option<GraphDrag>,
+    last_click: Option<String>,
+    double_click: bool,
     drag_watch: Option<(Rc<()>, gpui::Subscription)>,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     search: Entity<InputState>,
@@ -222,7 +243,9 @@ pub(super) struct View {
     layout_inputs: [Entity<InputState>; 5],
     layout_error: Option<String>,
     settle_frames: u16,
-    search_results: Vec<String>,
+    search_results: Vec<usize>,
+    search_query: String,
+    _search_changes: gpui::Subscription,
     pending_center: bool,
     error: Option<String>,
 }
@@ -348,6 +371,14 @@ impl View {
         let request = args.clone();
         let depth = args.depth.unwrap_or(1).clamp(1, 3);
         let layout_fields = graph_settings_fields(&settings);
+        let search = cx.new(|cx| InputState::new(window, cx));
+        let changes = cx.subscribe(&search, |view, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.search_query = input.read(cx).value().to_string();
+                view.search_results = ranked_notes(&view.search_query, &view.notes);
+                cx.notify();
+            }
+        });
         Self {
             open: true,
             owner,
@@ -371,9 +402,13 @@ impl View {
             details: true,
             camera: Camera::default(),
             drag: None,
+            last_click: None,
+            double_click: false,
             drag_watch: None,
             bounds: Rc::new(Cell::new(None)),
-            search: cx.new(|cx| InputState::new(window, cx)),
+            search,
+            search_query: String::new(),
+            _search_changes: changes,
             include: cx.new(|cx| InputState::new(window, cx)),
             exclude: cx.new(|cx| InputState::new(window, cx)),
             layout_inputs: std::array::from_fn(|i| cx.new(|cx| InputState::new(window, cx).default_value(layout_fields[i].clone()))),
@@ -422,6 +457,8 @@ impl View {
         self.cancel_drag();
     }
     pub(super) fn cancel_drag(&mut self) {
+        self.last_click = None;
+        self.double_click = false;
         self.drag = None;
         self.drag_watch = None;
     }
@@ -457,15 +494,23 @@ impl View {
         }
         cx.notify();
     }
-    fn finish_drag(&mut self, position: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    fn finish_drag(&mut self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.is_none() { return; }
         let current = self.drag_current(window);
-        let inside = self.bounds.get().is_some_and(|rect| rect.contains(&position));
+        let inside = self.bounds.get().is_some_and(|rect| {
+            let p = centered_pointer(position, rect);
+            rect.contains(&position) && matches!(&self.drag, Some(GraphDrag::Node { start, .. })
+                if (p[0] - start[0]).hypot(p[1] - start[1]) <= 0.5)
+        });
         let drag = self.drag.take();
         self.drag_watch = None;
         if let Some(id) = drag.and_then(|drag| drag.click_target(current, inside))
             && self.engine.layout.nodes.contains_key(&id) {
-            self.choose(id, false, cx);
+            self.last_click = Some(id.clone());
+            self.select(id.clone(), false);
+            if self.double_click && let Some(version) = self.version {
+                self.request_open(&self.mount, &id, version, window, cx);
+            }
         }
         cx.notify();
     }
@@ -474,8 +519,10 @@ impl View {
         if self.version != Some(version) {
             match note::note_cache_snapshot_with_version() {
                 Ok((version, notes)) => {
+                    self.cancel_drag();
                     self.version = Some(version);
                     self.notes = notes;
+                    self.search_results = ranked_notes(&self.search_query, &self.notes);
                     self.error = None;
                 }
                 Err(error) => {
@@ -510,7 +557,8 @@ impl View {
             ..Default::default()
         };
         if self.engine.rebuild_if_needed(&notes, version, &filter) {
-            self.cancel_drag();
+            // A local selection changes the root between the two clicks.
+            if self.drag.is_some() { self.cancel_drag(); }
             self.settle_frames = 120;
         }
         if self.pending_center {
@@ -848,6 +896,7 @@ impl Render for View {
         .w_full()
         .h_full();
         let hit_nodes = primitives.clone();
+        let canvas_version = self.version;
         let down_bounds = bounds.clone();
         let graph = div()
             .id("note-graph-canvas")
@@ -859,8 +908,12 @@ impl Render for View {
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     if !view.floating_mount_is_current(render_mount) || !view.settings_edit_current(window, cx) { return; }
-                    if !view.drag_current(window) { view.cancel_drag(); return; }
+                    if !view.drag_current(window) || view.version != canvas_version
+                        || canvas_version != Some(note::note_version())
+                    { view.cancel_drag(); return; }
+                    let previous = view.last_click.take();
                     view.cancel_drag();
+                    view.focus.focus(window, cx);
                     let Some(rect) = down_bounds.get() else {
                         return;
                     };
@@ -876,6 +929,7 @@ impl Render for View {
                         })
                         .min_by(|a, b| a.0.total_cmp(&b.0));
                     if let Some((_, id, position)) = hit {
+                        view.double_click = second_click(event.click_count as usize, previous.as_deref(), &id);
                         view.drag = Some(node_drag(view.camera, id, position, p));
                     } else {
                         view.selected = None;
@@ -911,11 +965,55 @@ impl Render for View {
                     cx.notify();
                 })));
         if let Some(error) = &self.layout_error { layout_controls = layout_controls.child(Label::new(error.clone())); }
+        let search_version = self.version;
+        let mut results = div().id("graph-search-results").max_h(px(110.)).overflow_y_scroll().flex().flex_col();
+        for &index in &self.search_results {
+            let note = &self.notes[index];
+            let slug = note.slug.clone();
+            let label = match &note.alias {
+                Some(alias) => format!("{} ({alias}) [{slug}]", note.title),
+                None => format!("{} [{slug}]", note.title),
+            };
+            results = results.child(Button::new(format!("graph-result-{index}"))
+                .label(label).flex_shrink_0()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.floating_mount_is_current(render_mount) && view.settings_edit_current(window, cx)
+                        && view.version == search_version && search_version == Some(note::note_version())
+                        && view.search_results.contains(&index)
+                    {
+                        view.choose(slug.clone(), true, cx);
+                    }
+                })));
+        }
         let mut panel =
             div()
                 .id("note-graph")
                 .key_context("NoteGraphPane")
                 .track_focus(&self.focus)
+                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "enter" || event.keystroke.modifiers != Modifiers::default()
+                        || !view.floating_mount_is_current(render_mount) || !view.settings_edit_current(window, cx)
+                    { return; }
+                    let search = view.search.focus_handle(cx).is_focused(window);
+                    if !search && !view.focus.is_focused(window) { return; }
+                    if search && view.search.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if event.is_held || view.drag.is_some() || view.version != search_version
+                        || search_version != Some(note::note_version()) { return; }
+                    let Some(version) = search_version else { return; };
+                    if search {
+                        let Some(&index) = view.search_results.first() else { return; };
+                        view.select(view.notes[index].slug.clone(), true);
+                        view.refresh();
+                        cx.notify();
+                    }
+                    if let Some(id) = &view.selected {
+                        view.request_open(&view.mount, id, version, window, cx);
+                    }
+                }))
                 .min_h_0()
                 .min_w_0()
                 .h_full()
@@ -982,43 +1080,10 @@ impl Render for View {
                     div()
                         .flex()
                         .gap_2()
+                        .child(Label::new("Search"))
                         .child(Input::new(&self.search).aria_label("Search graph notes"))
-                        .child(
-                            Button::new("graph-find")
-                                .label("Search")
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
-                                    let query = v.search.read(cx).value().to_string();
-                                    if !query.trim().is_empty() {
-                                        use fuzzy_matcher::FuzzyMatcher as _;
-                                        let matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
-                                        let mut results: Vec<_> = v
-                                            .notes
-                                            .iter()
-                                            .filter_map(|n| {
-                                                [&n.title, &n.slug]
-                                                    .into_iter()
-                                                    .chain(n.alias.iter())
-                                                    .filter_map(|s| {
-                                                        matcher.fuzzy_match(s, query.trim())
-                                                    })
-                                                    .max()
-                                                    .map(|score| (score, n.slug.clone()))
-                                            })
-                                            .collect();
-                                        results.sort_by(|a, b| {
-                                            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-                                        });
-                                        v.search_results =
-                                            results.into_iter().take(8).map(|(_, id)| id).collect();
-                                        cx.notify();
-                                    } else {
-                                        v.search_results.clear();
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
                 )
+                .when(!self.search_results.is_empty(), |panel| panel.child(results))
                 .child(
                     div()
                         .flex()
@@ -1114,18 +1179,6 @@ impl Render for View {
                 )
                 .child(layout_controls)
                 .child(graph);
-        for id in &self.search_results {
-            if let Some(note) = self.notes.iter().find(|n| &n.slug == id) {
-                let target = id.clone();
-                panel = panel.child(
-                    Button::new(format!("graph-result-{id}"))
-                        .label(format!("{} [{id}]", note.title))
-                        .on_click(
-                            cx.listener(move |v, _, window, cx| { if v.floating_mount_is_current(render_mount) && v.settings_edit_current(window, cx) { v.choose(target.clone(), true, cx); } }),
-                        ),
-                );
-            }
-        }
         for (include, tags) in [
             (true, &self.settings.include_tags),
             (false, &self.settings.exclude_tags),
@@ -1660,6 +1713,36 @@ mod tests {
         let other = utility_mount::MountOwner::default().attach();
         assert!(!old.matches(&other));
     }
+    #[::core::prelude::v1::test]
+    fn live_search_matches_unicode_aliases_orders_title_ties_and_limits_results() {
+        let mut notes: Vec<_> = (0..10).map(|i| Note {
+            title: format!("Zulu {i}"),
+            slug: format!("slug-{i}"),
+            alias: Some("東京".into()),
+            path: PathBuf::from(format!("{i}.md")),
+            content: String::new(),
+            tags: Vec::new(),
+            links: Vec::new(),
+            aliases: Vec::new(),
+            entity_refs: Vec::new(),
+        }).collect();
+        notes[9].title = "alpha".into();
+        assert_eq!(ranked_notes(" 東京 ", &notes), vec![9, 0, 1, 2, 3, 4, 5, 6]);
+        assert!(ranked_notes("  ", &notes).is_empty());
+        notes[9].alias = None;
+        assert_eq!(ranked_notes("東京", &notes), (0..8).collect::<Vec<_>>());
+        assert_eq!(ranked_notes("slug-9", &notes), vec![9]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn graph_double_click_requires_a_completed_first_click_on_the_same_node() {
+        assert!(!second_click(1, Some("a"), "a"));
+        assert!(!second_click(2, None, "a"));
+        assert!(!second_click(2, Some("b"), "a"));
+        assert!(second_click(2, Some("a"), "a"));
+        assert!(!second_click(3, Some("a"), "a"));
+    }
+
     #[::core::prelude::v1::test]
     fn open_requires_unique_visible_note_at_original_version() {
         let note = Note {

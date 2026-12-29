@@ -1,5 +1,18 @@
 //! Retained, read-only File Lock Inspector.
 mod actions;
+mod jump;
+use gpui_kit::component::ActiveTheme as _;
+
+fn incomplete_process_data(processes: &[multi_launcher::file_lock::FileLockProcess]) -> bool {
+    processes.iter().any(|process| process.executable_path.is_none()
+        || (process.application_name.is_empty() && process.service_name.is_empty()))
+}
+
+impl ProcessKey {
+    fn jump_name(self) -> String {
+        format!("process/{}/{}/{}", self.generation, self.pid, self.created)
+    }
+}
 mod floating;
 pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 use super::*;
@@ -95,6 +108,8 @@ pub(super) struct FileLockView {
     action_blur: Option<Subscription>,
     action_activation: Option<Subscription>,
     action_escape_waiting: bool,
+    jump: Option<std::rc::Rc<std::cell::RefCell<jump::Panel>>>,
+    toolbar_focus: [FocusHandle; 5],
     copy_focus: FocusHandle,
     reveal_focus: FocusHandle,
     focus: FocusHandle,
@@ -133,6 +148,7 @@ impl FileLockView {
         Self { open: true, root, host: window.window_handle(), native, visibility, admission,
             owner, mount, popout: false, rehosting: false, staging: false, presentation_error: None, geometry_error: None, session, wake, selected_file: None, submitted: None, selected: None, picker: false,
             picker_attempt: 0, permit: None, action_lease: None, action_pending: false, action_blur: None, action_activation: None, action_escape_waiting: false,
+            jump: None, toolbar_focus: std::array::from_fn(|_| cx.focus_handle()),
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(),
             process_keys: Vec::new(), process_focus: Vec::new(),
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), choose_focus: cx.focus_handle(), rows_scroll: ScrollHandle::new(), message: None }
@@ -142,6 +158,8 @@ impl FileLockView {
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
         self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle();
+        self.jump = None;
+        self.toolbar_focus = std::array::from_fn(|_| cx.focus_handle());
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle();
         self.process_keys.clear();
         self.process_focus.clear();
@@ -320,7 +338,7 @@ impl Drop for FileLockView {
 }
 
 impl Render for FileLockView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.session.view(); let generation = view.generation();
         let submitted = submission_current(self.submitted.as_ref(), self.selected_file.as_ref(), generation);
         let current_inspection = view.inspection().filter(|inspection| submitted && view.inspection_is_current()
@@ -329,7 +347,10 @@ impl Render for FileLockView {
         let path = self.selected_file.clone();
         let target = !self.popout; let rehost_mount = self.mount.clone();
         let shortcut_mount = self.mount.clone();
-        let mut panel = div().id("file-lock-pane").key_context("FileLockPane").track_focus(&self.focus)
+        let (jump, publisher) = self.prepare_jump(&view, cx);
+        let ready = !self.host_close_blocked();
+        let inspect_enabled = ready && !view.is_busy() && path.is_some();
+        let mut panel = div().relative().id("file-lock-pane").key_context("FileLockPane").track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !window.default_prevented() && shortcut_mount.is_current() && shortcut_mount.matches(&view.mount)
                     && event.keystroke.key == "w" && event.keystroke.modifiers == (Modifiers { control: true, ..Modifiers::default() })
@@ -354,25 +375,27 @@ impl Render for FileLockView {
             })).flex().flex_col().gap_2().w_full().p_3()
             .when(self.popout, |panel| panel.child(Label::new("File Lock Inspector")))
             .child(div().flex().flex_wrap().items_center().gap_2()
-                .child(Button::new("file-lock-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.action_pending)
+                .child(jump.button(Button::new("file-lock-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.current(window, cx) { view.request_rehost(target, cx); }
-                    })))
-                .child(Button::new("file-lock-choose").label("Choose file").tab_stop(true).track_focus(&self.choose_focus).disabled(self.picker || self.action_pending)
+                    })),
+                    "presentation", if self.popout { "Dock" } else { "Pop Out" }, 0, &self.toolbar_focus[0], ready, cx))
+                .child(jump.button(Button::new("file-lock-choose").label("Choose file")
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
-                    }) }))
-                .child(Button::new("file-lock-inspect").label("Inspect")
-                    .disabled(self.picker || self.action_pending || view.is_busy() || path.is_none())
+                    }) }),
+                    "choose", "Choose file", 1, &self.choose_focus, ready, cx))
+                .child(jump.button(Button::new("file-lock-inspect").label("Inspect")
                     .on_click({ let mount = mount.clone(); let path = path.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && let Some(path) = path.clone() { view.inspect(path, generation, window, cx); }
-                    }) }))
-                .child(Button::new("file-lock-refresh").label("Refresh")
-                    .disabled(self.picker || self.action_pending || view.is_busy() || path.is_none())
+                    }) }),
+                    "inspect", "Inspect", 2, &self.toolbar_focus[1], inspect_enabled, cx))
+                .child(jump.button(Button::new("file-lock-refresh").label("Refresh")
                     .on_click({ let mount = mount.clone(); let path = path.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && let Some(path) = path.clone() { view.inspect(path, generation, window, cx); }
-                    }) }))
-                .child(Button::new("file-lock-cancel").label("Cancel").disabled(!view.is_busy() || self.action_pending)
+                    }) }),
+                    "refresh", "Refresh", 3, &self.toolbar_focus[2], inspect_enabled, cx))
+                .child(jump.button(Button::new("file-lock-cancel").label("Cancel")
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation && view.current(window, cx) {
                             if view.session.cancel().unwrap_or(false) {
@@ -383,11 +406,14 @@ impl Render for FileLockView {
                             }
                             view.selected = None; cx.notify();
                         }
-                    }) }))
-                .child(actions::copy_snapshot_button(self, current_inspection.clone(), generation, cx))
-                .when(self.popout, |toolbar| toolbar.child(Button::new("file-lock-close").label("Close").on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                    }) }),
+                    "cancel", "Cancel", 4, &self.toolbar_focus[3], ready && view.is_busy(), cx))
+                .child(actions::copy_snapshot_button(&jump, self, current_inspection.clone(), generation, cx))
+                .when(self.popout, |toolbar| toolbar.child(jump.button(Button::new("file-lock-close").label("Close")
+                    .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.close(window, cx); }
-                }) }))));
+                }) }),
+                    "close", "Close", 7, &self.toolbar_focus[4], ready, cx))));
         if let Some(path) = &self.selected_file {
             panel = panel.child(Label::new(format!("Selected file: {}", path.display())));
         }
@@ -415,9 +441,20 @@ impl Render for FileLockView {
             self.rows_scroll.scroll_to_item(0);
         }
         if let Some(inspection) = current_inspection {
-            panel = panel.child(actions::report_actions(self, inspection.clone(), generation, cx));
+            panel = panel.child(actions::report_actions(&jump, self, inspection.clone(), generation, cx));
             if inspection.reports_no_processes() { panel = panel.child(Label::new("Windows reported no processes using this file.")); }
-            let mut rows = div().id("file-lock-processes").flex().flex_col().gap_1().max_h(px(300.0)).overflow_y_scroll().track_scroll(&self.rows_scroll);
+            if incomplete_process_data(&inspection.processes) {
+                panel = panel.child(Label::new("Some process details are unavailable; reported rows are retained.")
+                    .text_color(cx.theme().warning).w_full().min_w(px(0.)).whitespace_normal());
+            }
+            let height = if self.popout { f32::from(window.viewport_size().height) } else {
+                self.root.upgrade().and_then(|root| {
+                    let root = root.read(cx);
+                    let available = root.root_body_viewport.unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+                    root.floating_workspace.fitted_rect(FLOATING_KEY, DEFAULT_SIZE, available)
+                }).map_or(DEFAULT_SIZE.height, |rect| rect.fitted.height)
+            };
+            let mut rows = div().id("file-lock-processes").flex().flex_col().gap_1().max_h(px((height - 220.).max(72.))).overflow_y_scroll().track_scroll(&self.rows_scroll);
             for (position, (process, &key)) in inspection.processes.iter().zip(&self.process_keys).enumerate() {
                 let label = if !process.application_name.is_empty() { process.application_name.clone() }
                     else if !process.service_name.is_empty() { process.service_name.clone() } else { "Process details unavailable".into() };
@@ -428,7 +465,7 @@ impl Render for FileLockView {
                 let key_inspection = inspection.clone();
                 let focus = &self.process_focus[position];
                 let key_focus = focus.clone();
-                rows = rows.child(div().flex().flex_col().flex_shrink_0().gap_1().min_w(px(0.0))
+                rows = rows.child(div().id(("file-lock-row", position)).flex().flex_col().flex_shrink_0().gap_1().min_w(px(0.0))
                     .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                         if window.default_prevented() || event.keystroke.modifiers != Modifiers::default()
                             || !key_focus.is_focused(window) { return; }
@@ -440,11 +477,10 @@ impl Render for FileLockView {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(Button::new(SharedString::from(format!("file-lock-process-{}-{}", key.pid, key.created)))
-                    .track_focus(focus)
+                    .child(jump.button(Button::new(SharedString::from(key.jump_name()))
                     .label(format!("PID {} · {}", key.pid, label)).tab_stop(true).selected(self.selected == Some(key)).on_click(cx.listener(move |view, _, window, cx| {
                         view.select_process(&issued, &click_inspection, key, position, 0, window, cx);
-                    })))
+                    })), &key.jump_name(), &label, 8 + position as u64, focus, ready, cx))
                     .child(Label::new(format!("Started {} · FILETIME {}", process_start(key.created), key.created))
                         .w_full().min_w(px(0.0)).whitespace_normal())
                     .when(!process.service_name.is_empty(), |row| row.child(
@@ -458,7 +494,7 @@ impl Render for FileLockView {
                     .w_full().min_w(px(0.0)).whitespace_normal());
             }
         }
-        panel
+        panel.children(publisher)
     }
 }
 
@@ -592,8 +628,23 @@ mod tests {
         owner.retire(); assert!(!attempt_current(&mount, 1, 1, true, true));
     }
     #[test]
+    fn incomplete_process_warning_includes_missing_provenance_and_unnamed_rows() {
+        let mut row = multi_launcher::file_lock::FileLockProcess { process_id: 1, creation_filetime: 2,
+            application_name: String::new(), service_name: "service".into(), executable_path: Some("service.exe".into()) };
+        assert!(!super::incomplete_process_data(&[]));
+        assert!(!super::incomplete_process_data(std::slice::from_ref(&row)));
+        let good = row.clone();
+        row.service_name.clear();
+        assert!(super::incomplete_process_data(&[good.clone(), row.clone()]));
+        row.application_name = "application".into();
+        row.executable_path = None;
+        assert!(super::incomplete_process_data(&[good, row]));
+    }
+    #[::core::prelude::v1::test]
     fn process_identity_requires_generation_and_creation_time() {
         let row = ProcessKey { generation: 3, pid: 40, created: 55 };
+        assert_ne!(row.jump_name(), (ProcessKey { generation: 4, ..row }).jump_name());
+        assert_ne!(row.jump_name(), (ProcessKey { created: 56, ..row }).jump_name());
         assert_ne!(row, ProcessKey { generation: 4, ..row });
         assert_ne!(row, ProcessKey { created: 56, ..row });
     }

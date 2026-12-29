@@ -11,6 +11,27 @@ use multi_launcher::xml_toolkit_session::{XmlDetailIntent, XmlDetailStatus, XmlT
 use multi_launcher::xml_tree_model::{self, TreeRowIdentity};
 use std::{cell::RefCell, rc::Rc};
 
+const GAP: f32 = 8.;
+pub(super) const ROW_HEIGHT: f32 = 32.;
+
+pub(super) fn pane_heights(remaining: f32) -> (f32, f32) {
+    // The outer workspace can scroll when even one row and its details won't fit.
+    let available = remaining.max(ROW_HEIGHT + GAP + 110.);
+    let details = (available * 0.35).clamp(110., 240.);
+    (available - details - GAP, details)
+}
+
+#[cfg(test)]
+mod tests {
+    #[::core::prelude::v1::test]
+    fn tree_panes_follow_remaining_space_and_keep_a_row_reachable() {
+        assert_eq!(super::pane_heights(0.), (32., 110.));
+        assert_eq!(super::pane_heights(200.), (82., 110.));
+        assert_eq!(super::pane_heights(400.), (252., 140.));
+        assert_eq!(super::pane_heights(900.), (652., 240.));
+    }
+}
+
 pub(super) fn render(
     view: &mut XmlWorkspace,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
@@ -30,6 +51,7 @@ pub(super) fn render(
     let row_draft = draft.clone();
     let epoch = view.tree_jump_epoch();
     let enabled = Scope::new(view).accepts_tree(epoch);
+    let (tree_height, detail_height) = pane_heights(view.tree_available);
     let rows = gpui_kit::uniform_list(
         "xml-tree-rows",
         view.tree.row_count(),
@@ -93,7 +115,7 @@ pub(super) fn render(
                     let mut row = div()
                         .id(SharedString::from(format!("xml-row-{id}")))
                         .w_full()
-                        .h(px(32.0))
+                        .h(px(ROW_HEIGHT))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -180,14 +202,15 @@ pub(super) fn render(
         },
     )
     .track_scroll(&view.tree_scroll)
-    .h(px(220.0))
+    .h(px(tree_height))
     .w_full();
     let mut panel = div()
         .id("xml-tree-panel")
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap_2();
+        .gap(px(GAP));
     panel = match &snapshot.tree {
         XmlTreeStatus::Empty => panel.child("Enter XML source to browse its tree."),
         XmlTreeStatus::Pending => panel.child("Parsing XML tree…"),
@@ -196,7 +219,7 @@ pub(super) fn render(
             multi_launcher::xml_source::xml_error_message(error)
         )),
         XmlTreeStatus::Ready(projection) => {
-            let mut panel = panel.child(rows);
+            let mut panel = panel.child(view.measured_list(rows, cx));
             if let Some(limit) = projection.truncated {
                 panel = panel.child(match limit {
                     XmlTreeProjectionLimit::NodeCount => "Tree projection reached its node limit.",
@@ -220,7 +243,7 @@ pub(super) fn render(
     };
     let mut detail = div()
         .id("xml-tree-detail")
-        .max_h(px(240.0))
+        .max_h(px(detail_height))
         .overflow_y_scroll()
         .flex()
         .flex_col()

@@ -988,18 +988,35 @@ pub fn save_template(name: &str, content: &str) -> anyhow::Result<()> {
 }
 
 pub fn delete_template(name: &str) -> anyhow::Result<()> {
+    delete_template_inner(name, None).map(|_| ())
+}
+
+/// Returns false when the reviewed file disappeared or its contents changed.
+pub fn delete_template_if_unchanged(name: &str, reviewed: &str) -> anyhow::Result<bool> {
+    delete_template_inner(name, Some(reviewed))
+}
+
+fn delete_template_inner(name: &str, reviewed: Option<&str>) -> anyhow::Result<bool> {
     let name = validate_template_name(name)?.to_string();
     let path = template_path(&name)?;
     let _mutation = TEMPLATE_MUTATION_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("note template mutation lock poisoned"))?;
-    if path.exists() {
+    if let Some(expected) = reviewed {
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes == expected.as_bytes() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        std::fs::remove_file(path)?;
+    } else if path.exists() {
         std::fs::remove_file(path)?;
     }
     if let Ok(mut templates) = TEMPLATE_CACHE.lock() {
         templates.remove(&name);
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn notes_dir() -> PathBuf {
@@ -4819,6 +4836,21 @@ mod tests {
             delete_template(" meeting ").unwrap();
             assert_eq!(list_templates().unwrap(), Vec::<String>::new());
             assert!(!dir.join("meeting.md").exists());
+        });
+    }
+
+    #[test]
+    fn note_template_checked_delete_refuses_changed_and_missing_preimages() {
+        with_template_dir(|dir| {
+            save_template("meeting", "first").unwrap();
+            let path = dir.join("meeting.md");
+            std::fs::write(&path, "other").unwrap();
+            assert!(!delete_template_if_unchanged("meeting", "first").unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "other");
+            assert_eq!(get_template("meeting").as_deref(), Some("first"));
+            assert!(delete_template_if_unchanged("meeting", "other").unwrap());
+            assert!(!delete_template_if_unchanged("meeting", "other").unwrap());
+            assert!(get_template("meeting").is_none());
         });
     }
 

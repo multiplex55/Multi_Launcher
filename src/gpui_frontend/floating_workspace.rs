@@ -16,6 +16,7 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum FloatingWindowKey {
+    Help(super::help_frames::Kind),
     Calendar,
     CalendarChild,
     HashGenerator,
@@ -233,7 +234,7 @@ fn fills_client_on_oversize(key: FloatingWindowKey) -> bool {
 pub(super) fn has_client_size_cap(key: FloatingWindowKey) -> bool {
     use FloatingWindowKey::*;
     fills_client_on_oversize(key)
-        || matches!(key, QrGenerator | NoteGraph | AppEditor | AppEditorForm(_) | FolderBookmarkForm(_))
+        || matches!(key, Help(_) | QrGenerator | NoteGraph | AppEditor | AppEditorForm(_) | FolderBookmarkForm(_))
 }
 
 /// Keep the full request for a click, an outward drag against the cap or a

@@ -1,6 +1,7 @@
 //! Attached, passive Hot Folder rule authoring. Only explicit Save calls the store.
 use super::*;
 mod history;
+mod jump;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     commands::HotFolderCommand,
@@ -80,6 +81,7 @@ enum Intent {
 }
 
 struct Editor {
+    edits: u64,
     mode: EditorMode,
     expected_revision: u64,
     rule: HotFolderRule,
@@ -154,6 +156,7 @@ impl Editor {
             })
         };
         let mut editor = Self {
+            edits: 0,
             mode,
             expected_revision,
             name: field(128usize, rule.name.clone()),
@@ -176,7 +179,10 @@ impl Editor {
                 if matches!(event, InputEvent::Change) && view.editor.as_ref().is_some_and(|editor|
                     [&editor.name, &editor.prefix, &editor.suffix, &editor.glob, &editor.extensions,
                      &editor.interval, &editor.observations, &editor.timeout].into_iter().any(|field| *field == source)) {
-                    if let Some(editor) = &mut view.editor { editor.sample_result = None; }
+                    if let Some(editor) = &mut view.editor {
+                        editor.sample_result = None;
+                        editor.edits = editor.edits.wrapping_add(1);
+                    }
                     cx.notify();
                 }
             }));
@@ -619,6 +625,9 @@ fn chosen_path(
 }
 
 pub(super) struct HotFolderView {
+    jump: jump::Paint,
+    body_scroll: ScrollHandle,
+    rules_scroll: ScrollHandle,
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
@@ -683,6 +692,7 @@ impl HotFolderView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
+            jump: Default::default(), body_scroll: ScrollHandle::new(), rules_scroll: ScrollHandle::new(),
             open: true,
             root,
             admission,
@@ -1011,6 +1021,8 @@ impl HotFolderView {
             Some((target.selected_action.label.clone(), action))
         }).collect();
         self.macro_picker = None;
+        // Choice indexes only identify targets inside this exact picker snapshot.
+        self.jump = Default::default();
         self.launcher_picker = Some(LauncherPicker { receipt, snapshot, choices });
         cx.notify();
     }
@@ -1309,14 +1321,23 @@ impl HotFolderView {
         label: &'static str,
         intent: Intent,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> AnyElement {
         let receipt = self.receipt();
-        Button::new(id)
+        let button = Button::new(id)
             .small()
             .label(label)
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.act(receipt, intent, window, cx);
-            }))
+            }));
+        let button = if matches!(intent, Intent::Choose) {
+            button.accessibility_label("Choose watched directory")
+        } else { button };
+        let enabled = match intent {
+            Intent::Save => self.jump.can_save(),
+            Intent::TestSample => self.editor.as_ref().is_some_and(|editor| editor.sample.is_some()),
+            _ => true,
+        };
+        self.jump.button(button, id, label, enabled, cx)
     }
 }
 
@@ -1403,6 +1424,13 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
 
 impl Render for HotFolderView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.prepare_jump(cx);
+        self.render_panel(cx).children(publisher)
+    }
+}
+
+impl HotFolderView {
+    fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + ParentElement + use<> {
         let mut body = div()
             .id("hotfolder-body")
             .role(Role::Group)
@@ -1416,6 +1444,7 @@ impl Render for HotFolderView {
             .min_h(px(0.))
             .min_w(px(0.))
             .p_2()
+            .track_scroll(&self.body_scroll)
             .overflow_y_scroll();
         match self.pending {
             Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…").id("hf-waiting")),
@@ -1446,8 +1475,8 @@ impl Render for HotFolderView {
                 .child(Label::new(format!("Action: {:?}", preview.rule.action)).id("hf-enable-action"))
                 .when_some(path_notice, |body, notice| body.child(Label::new(notice).id("hf-enable-notice").w_full().whitespace_normal()))
                 .child(div().flex().gap_1()
-                    .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
-                    .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
+                    .child(self.jump.button(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))), "hotfolder-confirm-enable", "Confirm Enable", self.snapshot.as_ref().is_some_and(|s| s.revision == preview.expected_revision), cx))
+                    .child(self.jump.button(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx))), "hotfolder-cancel-enable", "Cancel", true, cx)));
         }
         if self.clear_confirmation.is_some() {
             return body.child(self.clear_history_panel(cx));
@@ -1455,25 +1484,25 @@ impl Render for HotFolderView {
         if let Some(confirmation) = &self.delete_confirmation {
             let receipt = self.receipt();
             let can_confirm = self.snapshot.as_ref().and_then(|s| reviewed_delete(confirmation, receipt, s, true)).is_some();
-            let confirm = Button::new("hotfolder-confirm-delete").small().label("Confirm Delete")
-                .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, true, window, cx)));
+            let confirm = self.jump.button(Button::new("hotfolder-confirm-delete").small().label("Confirm Delete")
+                .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, true, window, cx))), "hotfolder-confirm-delete", "Confirm Delete", can_confirm, cx);
             return body
                 .child(Label::new(format!("Delete rule {:?}?", confirmation.name)).id("hf-delete-name"))
                 .child(Label::new("Only the rule will be deleted. Watched files are untouched.").id("hf-delete-explanation"))
                 .when(!can_confirm, |body| body.child(Label::new("Cancel and reload to review the current rules.").id("hf-delete-stale")))
                 .child(div().flex().gap_1()
                     .when(can_confirm, |row| row.child(confirm))
-                    .child(Button::new("hotfolder-cancel-delete").small().label("Cancel")
-                        .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, false, window, cx)))));
+                    .child(self.jump.button(Button::new("hotfolder-cancel-delete").small().label("Cancel")
+                        .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, false, window, cx))), "hotfolder-cancel-delete", "Cancel", true, cx)));
         }
         if self.editor.is_none() {
             let mut bar = div().flex().gap_1().flex_shrink_0();
             if self.paused && self.snapshot.is_some() {
                 let receipt = self.receipt();
-                bar = bar.child(Button::new("hotfolder-resume").small().label("Resume Hot Folder").on_click(cx.listener(move |view, _, window, cx| view.resume(receipt, window, cx))));
+                bar = bar.child(self.jump.button(Button::new("hotfolder-resume").small().label("Resume Hot Folder").on_click(cx.listener(move |view, _, window, cx| view.resume(receipt, window, cx))), "hotfolder-resume", "Resume Hot Folder", true, cx));
             } else if self.snapshot.is_some() {
                 let receipt = self.receipt();
-                bar = bar.child(Button::new("hotfolder-pause").small().label("Pause Hot Folder").on_click(cx.listener(move |view, _, window, cx| view.pause(receipt, window, cx))));
+                bar = bar.child(self.jump.button(Button::new("hotfolder-pause").small().label("Pause Hot Folder").on_click(cx.listener(move |view, _, window, cx| view.pause(receipt, window, cx))), "hotfolder-pause", "Pause Hot Folder", true, cx));
             }
             if self
                 .snapshot
@@ -1488,8 +1517,8 @@ impl Render for HotFolderView {
                 let receipt = self.receipt();
                 let revision = snapshot.revision;
                 let id = rule.id.clone();
-                bar = bar.child(Button::new("hotfolder-undo-delete").small().label("Undo Delete")
-                    .on_click(cx.listener(move |view, _, window, cx| view.undo_delete(receipt, revision, id.clone(), window, cx))));
+                bar = bar.child(self.jump.button(Button::new("hotfolder-undo-delete").small().label("Undo Delete")
+                    .on_click(cx.listener(move |view, _, window, cx| view.undo_delete(receipt, revision, id.clone(), window, cx))), "hotfolder-undo-delete", "Undo Delete", true, cx));
             }
             body = body.child(bar.child(self.button(
                 "hotfolder-reload",
@@ -1519,29 +1548,28 @@ impl Render for HotFolderView {
                 })
                 .child(
                     div().flex_shrink_0().child(
-                        self.button("hotfolder-path", "Choose directory…", Intent::Choose, cx)
-                            .accessibility_label("Choose watched directory"),
+                        self.button("hotfolder-path", "Choose directory…", Intent::Choose, cx),
                     ),
                 );
-            let input = |field: &Entity<InputState>, label: &'static str| {
+            let input = |field: &Entity<InputState>, label: &'static str, cx: &App| {
                 row(
                     label,
                     div()
                         .max_w(px(280.))
-                        .child(Input::new(field).aria_label(label)),
+                        .child(self.jump.input(field, label, cx)),
                 )
             };
             let stale = self.snapshot.as_ref().is_none_or(|s| s.revision != editor.expected_revision || s.is_write_blocked());
             let receipt = self.receipt();
             let change = |id: &'static str, label: &'static str, change: EditorChange, cx: &mut Context<Self>| {
-                Button::new(id).small().label(label).on_click(cx.listener(move |view, _, window, cx| {
+                self.jump.button(Button::new(id).small().label(label).on_click(cx.listener(move |view, _, window, cx| {
                     view.editor_change(receipt, change, window, cx);
-                }))
+                })), id, label, true, cx)
             };
             let draft = editor.draft(cx);
             let mut form = body
                 .child(Label::new(if editor.mode == EditorMode::New { "New disabled rule" } else { "Edit rule · saving disables it" }).id("hf-draft-heading"))
-                .child(input(&editor.name, "Rule name"))
+                .child(input(&editor.name, "Rule name", cx))
                 .child(row("Watched directory", watched))
                 .child(row("Trigger", div().flex().gap_1()
                     .child(change("hf-new-trigger", if editor.rule.trigger == RuleTrigger::NewFile { "✓ New file" } else { "New file" }, EditorChange::Trigger(RuleTrigger::NewFile), cx))
@@ -1549,47 +1577,49 @@ impl Render for HotFolderView {
                 .child(row("Scope", div().flex().flex_wrap().gap_1()
                     .child(change("hf-subfolders", if editor.rule.include_subfolders { "✓ Include subfolders" } else { "Include subfolders" }, EditorChange::Subfolders, cx))
                     .child(change("hf-temporary", if editor.rule.include_temporary_files { "✓ Include temporary files" } else { "Include temporary files" }, EditorChange::Temporary, cx))))
-                .child(input(&editor.glob, "Filename glob (* and ?)"))
-                .child(input(&editor.extensions, "Extensions (comma separated)"))
-                .child(input(&editor.interval, "Settle interval (ms)"))
-                .child(input(&editor.observations, "Stable observations"))
-                .child(input(&editor.timeout, "Settle timeout (ms)"))
+                .child(input(&editor.glob, "Filename glob (* and ?)", cx))
+                .child(input(&editor.extensions, "Extensions (comma separated)", cx))
+                .child(input(&editor.interval, "Settle interval (ms)", cx))
+                .child(input(&editor.observations, "Stable observations", cx))
+                .child(input(&editor.timeout, "Settle timeout (ms)", cx))
                 .child(row("Action", div().flex().flex_wrap().gap_1()
                     .child(change("hf-copy", if matches!(editor.rule.action, RuleAction::Copy { .. }) { "✓ Copy" } else { "Copy" }, EditorChange::Action(NativeActionChoice::Copy), cx))
                     .child(change("hf-move", if matches!(editor.rule.action, RuleAction::Move { .. }) { "✓ Move" } else { "Move" }, EditorChange::Action(NativeActionChoice::Move), cx))
                     .child(change("hf-rename", if matches!(editor.rule.action, RuleAction::Rename { .. }) { "✓ Rename" } else { "Rename" }, EditorChange::Action(NativeActionChoice::Rename), cx))));
-            form = form.child(Button::new("hf-select-macro").small().label("Choose MkMacro…")
-                .on_click(cx.listener(move |view, _, window, cx| view.open_macro_picker(receipt, window, cx))));
-            form = form.child(Button::new("hf-select-launcher").small().label("Choose saved application…")
-                .on_click(cx.listener(move |view, _, window, cx| view.open_launcher_picker(receipt, window, cx))));
+            form = form.child(self.jump.button(Button::new("hf-select-macro").small().label("Choose MkMacro…")
+                .on_click(cx.listener(move |view, _, window, cx| view.open_macro_picker(receipt, window, cx))), "hf-select-macro", "Choose MkMacro…", true, cx));
+            form = form.child(self.jump.button(Button::new("hf-select-launcher").small().label("Choose saved application…")
+                .on_click(cx.listener(move |view, _, window, cx| view.open_launcher_picker(receipt, window, cx))), "hf-select-launcher", "Choose saved application…", true, cx));
             if let Some(picker) = &self.launcher_picker {
+                let launcher_current = self.launcher_current(cx);
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
                     if picker.choices.is_empty() { form = form.child(Label::new("No saved local applications available.").id("hf-empty-launchers")); }
                     for (index, (name, action)) in picker.choices.iter().enumerate() {
                         let action = action.clone();
-                        form = form.child(Button::new(SharedString::from(format!("hf-launcher-choice-{index}")))
+                        form = form.child(self.jump.button(Button::new(SharedString::from(format!("hf-launcher-choice-{index}")))
                             .small().label(name.clone()).on_click(cx.listener(move |view, _, window, cx| {
                                 view.select_launcher(picker_receipt, action.clone(), window, cx);
-                            })));
+                            })), &format!("hf-launcher-choice-{index}"), name, launcher_current, cx));
                     }
                 }
             }
             if let Some(picker) = &self.macro_picker {
+                let macros_current = self.macros_current(cx);
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
                     if picker.choices.is_empty() { form = form.child(Label::new("No unattended MkMacros available.").id("hf-empty-macros")); }
                     for (index, (name, action)) in picker.choices.iter().enumerate() {
                         let action = action.clone();
-                        form = form.child(Button::new(SharedString::from(format!("hf-macro-choice-{index}")))
+                        form = form.child(self.jump.button(Button::new(SharedString::from(format!("hf-macro-choice-{index}")))
                             .small().label(name.clone()).on_click(cx.listener(move |view, _, window, cx| {
                                 view.select_macro(picker_receipt, action.clone(), window, cx);
-                            })));
+                            })), &format!("hf-macro-choice-{index}"), name, macros_current, cx));
                     }
                 }
             }
             if matches!(editor.rule.action, RuleAction::Rename { .. }) {
-                form = form.child(input(&editor.prefix, "Rename prefix")).child(input(&editor.suffix, "Rename suffix"));
+                form = form.child(input(&editor.prefix, "Rename prefix", cx)).child(input(&editor.suffix, "Rename suffix", cx));
             } else if let RuleAction::Copy { destination } | RuleAction::Move { destination } = &editor.rule.action {
                 form = form.child(row("Destination", div().flex().flex_wrap().gap_1()
                     .child(directory_label(destination.display().to_string()).id("hf-draft-destination"))
@@ -1657,6 +1687,7 @@ impl Render for HotFolderView {
                     .flex_col()
                     .flex_shrink_0()
                     .max_h(px(220.))
+                    .track_scroll(&self.rules_scroll)
                     .overflow_y_scroll()
                     .children(snapshot.rules.iter().map(|rule| {
                         let receipt = self.receipt();
@@ -1666,12 +1697,12 @@ impl Render for HotFolderView {
                         let edit_id = id.clone();
                         let delete_id = id.clone();
                         div().child(rule_row(rule)).child(div().flex().gap_1()
-                            .child(Button::new(SharedString::from(format!("hotfolder-toggle-{}", rule.id.as_str()))).small().label(if enabled { "Disable" } else { "Enable" })
-                                .on_click(cx.listener(move |view, _, window, cx| view.rule_action(receipt, revision, id.clone(), enabled, window, cx))))
-                            .child(Button::new(SharedString::from(format!("hotfolder-edit-{}", rule.id.as_str()))).small().label("Edit")
-                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, edit_id.clone(), true, window, cx))))
-                            .child(Button::new(SharedString::from(format!("hotfolder-delete-{}", rule.id.as_str()))).small().label("Delete")
-                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, delete_id.clone(), false, window, cx)))))
+                            .child(self.jump.button(Button::new(SharedString::from(format!("hotfolder-toggle-{}", rule.id.as_str()))).small().label(if enabled { "Disable" } else { "Enable" })
+                                .on_click(cx.listener(move |view, _, window, cx| view.rule_action(receipt, revision, id.clone(), enabled, window, cx))), &format!("hotfolder-toggle-{}", rule.id.as_str()), if enabled { "Disable" } else { "Enable" }, !snapshot.is_write_blocked(), cx))
+                            .child(self.jump.button(Button::new(SharedString::from(format!("hotfolder-edit-{}", rule.id.as_str()))).small().label("Edit")
+                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, edit_id.clone(), true, window, cx))), &format!("hotfolder-edit-{}", rule.id.as_str()), "Edit", !snapshot.is_write_blocked(), cx))
+                            .child(self.jump.button(Button::new(SharedString::from(format!("hotfolder-delete-{}", rule.id.as_str()))).small().label("Delete")
+                                .on_click(cx.listener(move |view, _, window, cx| view.begin_edit_or_delete(receipt, revision, delete_id.clone(), false, window, cx))), &format!("hotfolder-delete-{}", rule.id.as_str()), "Delete", !snapshot.is_write_blocked(), cx)))
                     })),
             );
         }
@@ -2512,6 +2543,7 @@ mod tests {
             editor.extensions.update(cx, |input, cx| input.set_value(extensions.join(", "), window, cx));
             assert_eq!(editor.draft(cx).filter.extensions, extensions);
             HotFolderView {
+                jump: Default::default(), body_scroll: super::ScrollHandle::new(), rules_scroll: super::ScrollHandle::new(),
                 open: true, mount: MountIdentity { generation: 1, session_epoch: 1 },
                 resize_focus: cx.focus_handle(), focus: cx.focus_handle(), root: WeakEntity::new_invalid(),
                 admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,

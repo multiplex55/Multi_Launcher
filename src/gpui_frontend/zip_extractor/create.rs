@@ -57,6 +57,7 @@ fn inspectable(id: impl Into<ElementId>, text: String, error: Option<Hsla>) -> i
 }
 
 pub(super) struct Draft {
+    pub(super) edits: u64,
     editors: HashMap<CreationMemberId, MemberEditor>,
     dirty: HashSet<CreationMemberId>,
     scroll: gpui_kit::UniformListScrollHandle,
@@ -66,6 +67,7 @@ pub(super) struct Draft {
 impl Default for Draft {
     fn default() -> Self {
         Self {
+            edits: 0,
             editors: HashMap::new(),
             dirty: HashSet::new(),
             scroll: Default::default(),
@@ -98,6 +100,7 @@ fn subscribe_member(
     cx.subscribe(input, move |view, source, event: &InputEvent, cx| {
         if !matches!(event, InputEvent::Change) || !view.open { return; }
         let Some(editor) = view.create_draft.editors.get(&id).filter(|editor| editor.input == source) else { return; };
+        view.create_draft.edits = view.create_draft.edits.wrapping_add(1);
         if editor.input.read(cx).value() == editor.applied {
             view.create_draft.dirty.remove(&id);
         } else {
@@ -108,6 +111,14 @@ fn subscribe_member(
 }
 
 impl Draft {
+    pub(super) fn scroll_offsets(&self) -> (Pixels, Pixels) {
+        (self.body_scroll.offset().y, self.scroll.0.borrow().base_handle.offset().y)
+    }
+
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.editors.values().any(|editor| editor.input.read(cx).has_active_composition())
+    }
+
     fn editor(
         &mut self,
         member: &CreationMember,
@@ -251,6 +262,7 @@ impl ZipExtractorView {
         let first = first_issues(&issues);
         let danger = cx.theme().danger;
         let basis = CreateMount { view: cx.weak_entity(), mount: self.mount.clone(), epoch: self.mode_epoch, revision: snapshot.revision };
+        let paint = self.jump.clone();
         gpui_kit::uniform_list("zip-create-members", members.len(), move |range, window, app| {
             let count = range.len();
             let vacant_rows = || (0..count).map(|_| div().w_full().h(px(62.0)).into_any_element()).collect::<Vec<_>>();
@@ -266,15 +278,19 @@ impl ZipExtractorView {
                     let editor = view.create_draft.editor(member, window, cx);
                     let text = editor.input.read(cx).value();
                     let dirty = text != editor.applied;
+                    let order = 20 + index as u64 * 3;
                     let source = source_caption(member.kind, &member.source_path, member.size);
                     let issue = first.get(&id).and_then(|&index| issues.get(index));
                     Some(div().id(("zip-create-row", id.0)).w_full().h(px(62.0)).flex().flex_col().gap_1()
                         .child(inspectable(("zip-create-source", id.0), source, None))
                         .child(div().flex().items_center().gap_1()
-                            .child(div().w(px(260.0)).max_w_full().child(Input::new(&editor.input)
-                                .aria_label(SharedString::from(format!("Archive path for member {}", id.0))).disabled(disabled)))
-                            .child(basis.member_button(id, "Apply", disabled || !dirty, Some(text)))
-                            .child(basis.member_button(id, "Remove", disabled, None))
+                            .child(div().w(px(260.0)).max_w_full().child(paint.field(Input::new(&editor.input)
+                                .aria_label(SharedString::from(format!("Archive path for member {}", id.0))).disabled(disabled),
+                                format!("input/member/{}", id.0), "Archive member path", order, editor.input.focus_handle(cx), disabled, cx)))
+                            .child(paint.button(basis.member_button(id, "Apply", disabled || !dirty, Some(text)),
+                                &format!("apply/{}", id.0), "Apply", order + 1, !disabled && dirty, cx))
+                            .child(paint.button(basis.member_button(id, "Remove", disabled, None),
+                                &format!("remove/{}", id.0), "Remove", order + 2, !disabled, cx))
                             .when_some(issue, |row, issue| row.child(inspectable(
                                 ("zip-create-issue", id.0), issue_detail(issue, id), Some(danger),
                             ))))

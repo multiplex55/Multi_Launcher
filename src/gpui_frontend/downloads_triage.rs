@@ -1,4 +1,6 @@
-//! Retained, read-only Downloads scan pane.
+//! Retained Downloads scan and checked review actions.
+mod host;
+use host::{Presentation, Handoff};
 use super::*;
 use multi_launcher::downloads_triage::{ExtractionHistory, Row};
 use gpui_kit::base::Selectable;
@@ -253,6 +255,7 @@ pub(super) struct InspectSource {
     pub(super) host: AnyWindowHandle,
     pub(super) native: NativeWindow,
     pub(super) root_revision: u64,
+    pub(super) popout: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,6 +299,7 @@ fn inspect_selection_current(
 
 pub(super) struct DownloadsTriageView {
     pub open: bool,
+    presentation: Presentation,
     root: WeakEntity<RootWindow>,
     profile: AppDataRoot,
     admission: Arc<RestartAdmission>,
@@ -310,6 +314,7 @@ pub(super) struct DownloadsTriageView {
     zip_error: Option<String>,
     generation: u64,
     cancellation: Option<ScanCancellation>,
+    changing_root: bool,
     scan: Option<Arc<Scan>>,
     // Indices belong to this immutable scan only. Retire them with the scan.
     verified_pairs: BTreeSet<(usize, usize)>,
@@ -345,6 +350,7 @@ impl DownloadsTriageView {
     ) -> Self {
         Self {
             open: false,
+            presentation: Presentation::default(),
             root,
             profile,
             admission,
@@ -359,6 +365,7 @@ impl DownloadsTriageView {
             zip_error: None,
             generation: 0,
             cancellation: None,
+            changing_root: false,
             scan: None,
             verified_pairs: BTreeSet::new(),
             suggestion: None,
@@ -386,21 +393,31 @@ impl DownloadsTriageView {
     }
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_none() {
-            let search = cx.new(|cx| InputState::new(window, cx));
-            self._search_subscription = Some(cx.subscribe(&search, |view: &mut Self, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.query_text = input.read(cx).value().to_string();
-                    view.set_page(0);
-                    cx.notify();
-                }
-            }));
-            self.search = Some(search);
-        }
         if !self.open {
+            self.presentation.attach(window);
+            self.bind_search(None, window, cx);
             self.open = true;
             self.refresh(cx);
         }
+        self.focus_host(window, cx);
+        cx.notify();
+    }
+
+    fn bind_search(&mut self, existing: Option<Entity<InputState>>, window: &mut Window, cx: &mut Context<Self>) {
+        let search = existing.unwrap_or_else(|| cx.new(|cx| InputState::new(window, cx).default_value(self.query_text.clone())));
+        let mount = self.presentation.mount.clone();
+        self._search_subscription = Some(cx.subscribe(&search, move |view: &mut Self, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && mount.is_current()
+                && !view.presentation.rehosting && view.search.as_ref() == Some(&input) {
+                view.query_text = input.read(cx).value().to_string();
+                view.set_page(0);
+                cx.notify();
+            }
+        }));
+        self.search = Some(search);
+    }
+
+    fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cancellation.is_some() {
             self.focus.focus(window, cx);
         } else {
@@ -410,7 +427,7 @@ impl DownloadsTriageView {
     }
 
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.open && self.focus.contains_focused(window, cx)
+        self.open && self.presentation.host == Some(window.window_handle()) && self.focus.contains_focused(window, cx)
     }
 
     fn retire_inspect(&mut self) {
@@ -481,7 +498,7 @@ impl DownloadsTriageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.receipt_is_current(receipt, owner) {
+        if !self.receipt_is_current(receipt, owner) || self.presentation.host != Some(window.window_handle()) {
             return false;
         }
         self.inspect_focus.focus(window, cx);
@@ -524,12 +541,10 @@ impl DownloadsTriageView {
         };
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
-        let Some(native) = state.native_window else { return; };
+        let Some(native) = self.current_native(state, window) else { return; };
+        let popout = self.presentation.popout;
         let host = window.window_handle();
-        if state.root_window.is_none_or(|window| window.window_id() != host.window_id())
-            || current_foreground_identity() != Some(native.identity)
-        { return; }
-        let issued = InspectSource {
+        let issued = InspectSource { popout,
             mount: self.inspect_owner.attach(), host, native,
             root_revision: state.root_visibility.request_revision.load(Ordering::Acquire),
         };
@@ -547,9 +562,7 @@ impl DownloadsTriageView {
         let source = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let (result, permit) = task.await;
-            let Ok(Some(handle)) = root.update(cx, |root, _| root.root_window) else {
-                return;
-            };
+            let handle = issued.host;
             let Some(root_view) = root.upgrade() else {
                 return;
             };
@@ -593,14 +606,12 @@ impl DownloadsTriageView {
         let Some(permit) = self.admission.admit() else { return; };
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
-        let Some(native) = state.native_window else { return; };
+        let Some(native) = self.current_native(state, window) else { return; };
+        let popout = self.presentation.popout;
         let host = window.window_handle();
         let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
         let visibility = state.root_visibility.clone();
-        if !state.root_window.is_some_and(|root| root.window_id() == host.window_id())
-            || current_foreground_identity() != Some(native.identity)
-            || !json_utility::native_host_current(&visibility, revision, Some(native), false)
-        { return; }
+
         let mount = self.inspect_owner.attach();
         let cancel = ScanCancellation::new();
         self.inspect_cancel = Some(cancel.clone());
@@ -616,7 +627,7 @@ impl DownloadsTriageView {
             let current = || !worker_cancel.is_cancelled() && worker_mount.is_current()
                 && !admission.is_fenced()
                 && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&worker_visibility, revision, Some(native), false);
+                && json_utility::native_host_current(&worker_visibility, revision, Some(native), popout);
             let result = (|| -> anyhow::Result<(String, Option<bool>)> {
                 anyhow::ensure!(current(), "Selection changed.");
                 match action {
@@ -653,11 +664,12 @@ impl DownloadsTriageView {
                 }
                 let host_current = view.root.upgrade().is_some_and(|root| {
                     let root = root.read(cx);
-                    root.native_window == Some(native)
+                    view.presentation.tracks(root, host, native)
                         && current_foreground_identity() == Some(native.identity)
-                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                        && json_utility::native_host_current(&root.root_visibility, revision, Some(native), popout)
                 });
-                if host_current && window.is_window_active() && view.inspect_focus.is_focused(window) {
+                if host_current && checked_native_window(window).ok().flatten() == Some(native)
+                    && window.is_window_active() && view.inspect_focus.is_focused(window) {
                     view.inspect_error = Some(match result {
                         Ok((message, identical)) => {
                             if let Some(identical) = identical {
@@ -683,13 +695,11 @@ impl DownloadsTriageView {
         let Some(permit) = self.admission.admit() else { return; };
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
-        let Some(native) = state.native_window else { return; };
+        let Some(native) = self.current_native(state, window) else { return; };
+        let popout = self.presentation.popout;
         let host = window.window_handle();
         let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
-        if state.root_window.is_none_or(|root| root.window_id() != host.window_id())
-            || current_foreground_identity() != Some(native.identity)
-            || !json_utility::native_host_current(&state.root_visibility, revision, Some(native), false)
-        { return; }
+
         let mount = self.inspect_owner.attach();
         let cancel = ScanCancellation::new();
         self.inspect_cancel = Some(cancel.clone());
@@ -710,20 +720,25 @@ impl DownloadsTriageView {
         let root = self.root.clone();
         cx.spawn(async move |_, cx| {
             let result = task.await;
-            let Ok(Some(_)) = root.update(cx, |root, _| root.root_window) else { return; };
+
             let Some(source) = source.upgrade() else { return; };
             let Some(root) = root.upgrade() else { return; };
             let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
                 if !mount.is_current() || cancel.is_cancelled() { return; }
                 let current = root.downloads_triage.as_ref().is_some_and(|view| view.entity_id() == receipt.owner)
-                    && root.native_window == Some(native)
+                    && source.read(cx).presentation.tracks(root, host, native)
+                    && checked_native_window(window).ok().flatten() == Some(native)
                     && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                    && json_utility::native_host_current(&root.root_visibility, revision, Some(native), popout)
                     && window.is_window_active() && inspect_modal_clear(window, cx)
                     && source.read(cx).inspect_focus.is_focused(window)
                     && source.read(cx).review_is_current(&receipt, source.entity_id());
                 source.update(cx, |view, cx| { view.inspect_cancel = None; cx.notify(); });
                 if !current { return; }
+                if popout && result.is_ok() {
+                    root.dispatch_downloads_handoff(Handoff::Transfer(receipt, moving), window, cx);
+                    return;
+                }
                 let outcome = result.map_err(|error| error.to_string()).and_then(|()| {
                     let suggestion = source.read(cx).suggestion.clone();
                     root.open_downloads_transfer(receipt.entries.clone(), moving, suggestion, window, cx)
@@ -737,6 +752,7 @@ impl DownloadsTriageView {
     }
 
     fn retire(&mut self) {
+        self.changing_root = false;
         self.retire_inspect();
         self.recycle_selected.clear();
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -753,6 +769,9 @@ impl DownloadsTriageView {
 
     pub fn shutdown(&mut self) {
         self.open = false;
+        self.presentation.retire();
+        self._search_subscription = None;
+        self.search = None;
         self.restore_selection.clear();
         if let Some(cancel) = &self.mutation {
             cancel.cancel();
@@ -764,6 +783,13 @@ impl DownloadsTriageView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation.rehosting { return; }
+        if self.presentation.popout {
+            if !self.busy_for_move(cx) {
+                window.remove_window();
+            }
+            return;
+        }
         self.shutdown();
         let _ = self.root.update(cx, |root, cx| {
             root.root_scroll
@@ -791,6 +817,7 @@ impl DownloadsTriageView {
         let cancellation = ScanCancellation::new();
         let worker_cancel = cancellation.clone();
         self.cancellation = Some(cancellation);
+        self.changing_root = root.is_some();
         self.status = "Scanning Downloads…".into();
         let generation = self.generation;
         let profile = self.profile.clone();
@@ -812,6 +839,7 @@ impl DownloadsTriageView {
                     return;
                 }
                 this.cancellation = None;
+                this.changing_root = false;
                 match result {
                     Ok(scan) => {
                         this.recycle_selected = restored_selection(&scan, &std::mem::take(&mut this.restore_selection));
@@ -1147,18 +1175,19 @@ impl DownloadsTriageView {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window).ok().flatten() else {
-            self.status = "Activate the launcher before choosing a folder.".into();
+            self.status = "Activate Downloads Triage before choosing a folder.".into();
             cx.notify();
             return;
         };
         let Some(root) = self.root.upgrade() else { return; };
         let root = root.read(cx);
-        if root.native_window != Some(native) {
+        let popout = self.presentation.popout;
+        if self.current_native(root, window) != Some(native) {
             return;
         }
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        if !json_utility::native_host_current(&visibility, revision, Some(native), false) {
+        if !json_utility::native_host_current(&visibility, revision, Some(native), popout) {
             return;
         }
         let Some(permit) = self.admission.admit() else { return; };
@@ -1172,7 +1201,7 @@ impl DownloadsTriageView {
         let task = cx.background_executor().spawn(async move {
             if !worker_lease.load(Ordering::Acquire) || admission.is_fenced()
                 || current_foreground_identity() != Some(native.identity)
-                || !json_utility::native_host_current(&worker_visibility, revision, Some(native), false)
+                || !json_utility::native_host_current(&worker_visibility, revision, Some(native), popout)
             {
                 return None;
             }
@@ -1187,11 +1216,12 @@ impl DownloadsTriageView {
             let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                 let current = view.accepts_generation(generation) && !view.admission.is_fenced()
                     && window.is_window_active() && inspect_modal_clear(window, cx)
+                    && checked_native_window(window).ok().flatten() == Some(native)
                     && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                    && json_utility::native_host_current(&visibility, revision, Some(native), popout)
                     && view.root.upgrade().is_some_and(|root| {
                         let root = root.read(cx);
-                        root.native_window == Some(native)
+                        view.presentation.tracks(root, host, native)
                             && root.downloads_triage.as_ref().is_some_and(|v| v.entity_id() == cx.entity_id())
                     });
                 if let Some(path) = take_picker_result(&mut view.picker, &lease, current, result) {
@@ -1241,7 +1271,10 @@ impl Drop for DownloadsTriageView {
 }
 
 impl Render for DownloadsTriageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open || self.presentation.host != Some(window.window_handle()) {
+            return Empty.into_any_element();
+        }
         let generation = self.generation;
         let inspect_receipt = self
             .inspect_cancel
@@ -1306,7 +1339,7 @@ impl Render for DownloadsTriageView {
                         .label(row.entry().leaf().as_os_str().to_string_lossy().into_owned())
                         .tab_stop(true)
                         .selected(self.recycle_selected.contains(&index))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(self.host_listener(cx, move |this, _, _, cx| {
                             this.select_row(index, generation, cx);
                         }));
                         let marked = self.recycle_selected.contains(&index);
@@ -1315,7 +1348,7 @@ impl Render for DownloadsTriageView {
                                 .label(if marked { "✓" } else { "+" })
                                 .accessibility_label(format!("Select Downloads entry: {}", row.entry().path().display()))
                                 .selected(marked)
-                                .on_click(cx.listener(move |view, _, _, cx| view.toggle_recycle(index, generation, cx))))
+                                .on_click(self.host_listener(cx, move |view, _, _, cx| view.toggle_recycle(index, generation, cx))))
                             .child(button);
                         div()
                             .id(SharedString::from(format!("downloads-review-row-{generation}-{index}")))
@@ -1337,7 +1370,12 @@ impl Render for DownloadsTriageView {
             .gap_2()
             .w_full()
             .p_3()
+            .when(self.presentation.popout, |pane| pane.size_full().overflow_y_scroll())
             .child(Label::new("Downloads Triage"))
+            .child(Button::new("downloads-presentation").label(if self.presentation.popout { "Dock" } else { "Pop Out" })
+                .disabled(self.presentation.rehosting || self.busy_for_move(cx))
+                .on_click(self.host_listener(cx, |view, _, window, cx| view.request_rehost(window, cx))))
+            .children(self.presentation.error.clone().map(Label::new))
             .child(
                 div()
                     .flex()
@@ -1346,28 +1384,28 @@ impl Render for DownloadsTriageView {
                     .child(Button::new("downloads-triage-root").label("Choose root…").tab_stop(true)
                         .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
                             || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
-                        .on_click(cx.listener(|view, _, window, cx| view.choose_folder(FolderChoice::Root, window, cx))))
+                        .on_click(self.host_listener(cx, |view, _, window, cx| view.choose_folder(FolderChoice::Root, window, cx))))
                     .child(Button::new("downloads-triage-windows-root").label("Use Windows Downloads").tab_stop(true)
                         .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_with_root(Some(None), cx))))
+                        .on_click(self.host_listener(cx, |view, _, _, cx| view.refresh_with_root(Some(None), cx))))
                     .child(
                         Button::new("downloads-triage-refresh")
                             .track_focus(&self.refresh_focus)
                             .tab_stop(true)
                             .label("Refresh")
                             .disabled(self.cancellation.is_some() || self.picker.is_some() || self.mutation.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                            .on_click(self.host_listener(cx, |this, _, _, cx| this.refresh(cx))),
                     )
                     .child(Button::new("downloads-triage-suggestion").label("Set destination suggestion…").tab_stop(true)
                         .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
                             || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
-                        .on_click(cx.listener(|view, _, window, cx| view.choose_folder(FolderChoice::Suggestion, window, cx))))
+                        .on_click(self.host_listener(cx, |view, _, window, cx| view.choose_folder(FolderChoice::Suggestion, window, cx))))
                     .child(
                         Button::new("downloads-triage-cancel")
                             .tab_stop(true)
                             .label(if self.mutation.is_some() { "Cancel update" } else { "Cancel scan" })
                             .disabled(self.cancellation.is_none() && self.mutation.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                            .on_click(self.host_listener(cx, |this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
                         Button::new("downloads-triage-inspect")
@@ -1375,7 +1413,7 @@ impl Render for DownloadsTriageView {
                             .tab_stop(true)
                             .label("Inspect")
                             .disabled(inspect_receipt.is_none())
-                            .on_click(cx.listener({
+                            .on_click(self.host_listener(cx, {
                                 let receipt = inspect_receipt.clone();
                                 move |this, _, window, cx| {
                                     if let Some(receipt) = receipt.clone() {
@@ -1390,7 +1428,7 @@ impl Render for DownloadsTriageView {
                             .tab_stop(true)
                             .label("Extract ZIP…")
                             .disabled(zip_receipt.is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(self.host_listener(cx, move |this, _, window, cx| {
                                 if let Some(receipt) = zip_receipt.clone() {
                                     this.extract_zip(receipt, window, cx);
                                 }
@@ -1400,7 +1438,7 @@ impl Render for DownloadsTriageView {
                         Button::new("downloads-triage-close")
                             .tab_stop(true)
                             .label("Close")
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                            .on_click(self.host_listener(cx, |this, _, window, cx| this.close(window, cx))),
                     ),
             )
             .child(
@@ -1414,7 +1452,7 @@ impl Render for DownloadsTriageView {
                             .filter(|receipt| entry_action_allowed(action, &receipt.entries));
                         Button::new(id).label(label).tab_stop(true)
                             .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| {
+                            .on_click(self.host_listener(cx, move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
                                     view.entry_action(receipt, action, window, cx);
                                 }
@@ -1427,7 +1465,7 @@ impl Render for DownloadsTriageView {
                         let receipt = review_receipt.clone().filter(|receipt| !receipt.entries.is_empty());
                         Button::new(id).label(label).tab_stop(true)
                             .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| {
+                            .on_click(self.host_listener(cx, move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
                                     view.transfer_selection(receipt, moving, window, cx);
                                 }
@@ -1437,10 +1475,10 @@ impl Render for DownloadsTriageView {
                         .disabled(self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
                             || self.inspect_cancel.is_some()
                             || recycle_page_count(self.recycle_selected.len()).is_none())
-                        .on_click(cx.listener(|view, _, window, cx| view.review_recycle(window, cx))))
+                        .on_click(self.host_listener(cx, |view, _, window, cx| view.review_recycle(window, cx))))
                     .child(Button::new("downloads-triage-reviewed").label("Mark reviewed").tab_stop(true)
                         .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
-                        .on_click(cx.listener({
+                        .on_click(self.host_listener(cx, {
                             let receipt = review_receipt.clone();
                             move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
@@ -1450,7 +1488,7 @@ impl Render for DownloadsTriageView {
                         })))
                     .child(Button::new("downloads-triage-unreviewed").label("Mark unreviewed").tab_stop(true)
                         .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
-                        .on_click(cx.listener({
+                        .on_click(self.host_listener(cx, {
                             let receipt = review_receipt.clone();
                             move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
@@ -1460,7 +1498,7 @@ impl Render for DownloadsTriageView {
                         })))
                     .child(Button::new("downloads-triage-rename").label("Rename…").tab_stop(true)
                         .disabled(inspect_receipt.is_none() || self.mutation.is_some())
-                        .on_click(cx.listener({
+                        .on_click(self.host_listener(cx, {
                             let receipt = inspect_receipt.clone();
                             move |view, _, window, cx| {
                                 if let Some(receipt) = receipt.clone() {
@@ -1481,30 +1519,30 @@ impl Render for DownloadsTriageView {
                     .children(paths)
                     .child(div().flex().gap_2()
                         .child(Button::new("downloads-recycle-prev").label("Previous").disabled(page == 0)
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
                                 if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
                                     current.page = current.page.saturating_sub(1);
                                     cx.notify();
                                 }
                             })))
                         .child(Button::new("downloads-recycle-next").label("Next").disabled(page + 1 >= pages)
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
                                 if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
                                     current.page = (current.page + 1).min(pages - 1);
                                     cx.notify();
                                 }
                             })))
                         .child(Button::new("downloads-recycle-cancel").label("Cancel")
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
                                 if view.recycle_confirmation.as_ref().is_some_and(|c| c.revision == revision) {
                                     view.recycle_confirmation = None;
                                     cx.notify();
                                 }
                             })))
                         .child(Button::new("downloads-recycle-confirm").label("Send to Recycle Bin")
-                            .on_click(cx.listener(move |view, _, window, cx| view.confirm_recycle(revision, window, cx)))))
+                            .on_click(self.host_listener(cx, move |view, _, window, cx| view.confirm_recycle(revision, window, cx)))))
             }))
-            .children(self.rename_edit.as_ref().map(|(receipt, input)| {
+            .children(self.rename_edit.as_ref().filter(|_| !self.presentation.rehosting).map(|(receipt, input)| {
                 let receipt = receipt.clone();
                 let input = input.clone();
                 let confirm_input = input.clone();
@@ -1513,24 +1551,24 @@ impl Render for DownloadsTriageView {
                     .child(Label::new(format!("Rename {} to", receipt.entry.path().display())))
                     .child(Input::new(&input).aria_label("New name"))
                     .child(Button::new("downloads-triage-confirm-rename").label("Confirm rename").tab_stop(true)
-                        .on_click(cx.listener(move |view, _, window, cx| {
+                        .on_click(self.host_listener(cx, move |view, _, window, cx| {
                             view.confirm_rename(receipt.clone(), confirm_input.clone(), window, cx);
                         })))
                     .child(Button::new("downloads-triage-cancel-rename").label("Cancel rename").tab_stop(true)
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
                             view.cancel_rename(&cancel_input, cx);
                         })))
             }))
             .child(Label::new(self.status.clone()).id("downloads-triage-status"))
             .children(self.mutation_notice.as_ref().map(|notice| Label::new(notice.clone())))
-            .children(self.search.as_ref().map(|search| Input::new(search).aria_label("Search names")))
+            .children(self.search.as_ref().filter(|_| !self.presentation.rehosting).map(|search| Input::new(search).aria_label("Search names")))
             .child(div().flex().flex_wrap().gap_2().children([
                 (Filter::All, "All"), (Filter::Unreviewed, "Unreviewed"), (Filter::Reviewed, "Reviewed"),
                 (Filter::Incomplete, "Possibly incomplete"), (Filter::Large, "Large"),
                 (Filter::Installer, "Old installers"), (Filter::Archive, "Archives"), (Filter::SameSize, "Same-size suspects"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
                 Button::new(SharedString::from(format!("downloads-filter-{id}"))).label(label).selected(self.filter == value)
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
                         view.filter = value;
                         view.set_page(0);
                         cx.notify();
@@ -1540,7 +1578,7 @@ impl Render for DownloadsTriageView {
                 (Group::Type, "Type"), (Group::Modified, "Modified age"), (Group::Size, "Size"), (Group::Origin, "Origin"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
                 Button::new(SharedString::from(format!("downloads-group-{id}"))).label(label).selected(self.group == value)
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
                         view.group = value;
                         view.set_page(0);
                         cx.notify();
@@ -1550,7 +1588,7 @@ impl Render for DownloadsTriageView {
                 (RowSort::Name, "Name"), (RowSort::Modified, "Most recently modified"), (RowSort::Size, "Largest"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
                 Button::new(SharedString::from(format!("downloads-sort-{id}"))).label(label).selected(self.sort == value)
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
                         view.sort = value;
                         view.set_page(0);
                         cx.notify();
@@ -1590,7 +1628,7 @@ impl Render for DownloadsTriageView {
                                 .tab_stop(true)
                                 .label("Previous page")
                                 .disabled(self.page == 0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
                                     if this.accepts_generation(generation) && this.page > 0 {
                                         this.set_page(this.page - 1);
                                         cx.notify();
@@ -1607,7 +1645,7 @@ impl Render for DownloadsTriageView {
                                 .tab_stop(true)
                                 .label("Next page")
                             .disabled(end >= count)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
                                     if this.accepts_generation(generation)
                                         && (this.page + 1).saturating_mul(PAGE_SIZE) < this.rows().len()
                                     {
@@ -1640,7 +1678,7 @@ impl Render for DownloadsTriageView {
                                 .tab_stop(true)
                                 .label("Previous skipped page")
                                 .disabled(self.skipped_page == 0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
                                     if this.accepts_generation(generation) && this.skipped_page > 0
                                     {
                                         this.skipped_page -= 1;
@@ -1658,7 +1696,7 @@ impl Render for DownloadsTriageView {
                                 .tab_stop(true)
                                 .label("Next skipped page")
                                 .disabled(skipped_end >= skipped_count)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
                                     let count =
                                         this.scan.as_ref().map_or(0, |scan| scan.skipped().len());
                                     if this.accepts_generation(generation)
@@ -1676,7 +1714,7 @@ impl Render for DownloadsTriageView {
                     "downloads-triage-skipped-{}",
                     skipped_start + index
                 )))
-            }))
+            })).into_any_element()
     }
 }
 
@@ -1685,6 +1723,9 @@ impl RootWindow {
         self.downloads_triage.as_ref().is_some_and(|view| {
             let current = view.read(cx);
             current.inspect_cancel.is_none() && current.receipt_is_current(receipt, view.entity_id()) && is_zip(&receipt.entry)
+                && current.presentation.host.zip(current.presentation.native).is_some_and(|(host, native)| {
+                    current.presentation.tracks(self, host, native) && checked_hash_popup_visible(native)
+                })
         })
     }
 
@@ -1693,8 +1734,12 @@ impl RootWindow {
         let Some(view) = self.downloads_triage.clone() else { return; };
         let triage = view.read(cx);
         if !triage.zip_focus.is_focused(window)
-            || self.root_window.is_none_or(|root| root.window_id() != window.window_handle().window_id())
+            || triage.current_native(self, window).is_none()
         {
+            return;
+        }
+        if triage.presentation.popout {
+            self.dispatch_downloads_handoff(Handoff::Zip(receipt), window, cx);
             return;
         }
         let suggestion = triage.suggestion.clone();
@@ -1713,17 +1758,19 @@ impl RootWindow {
         let source = &origin.source;
         if !source.mount.is_current() || self.restart_admission.is_fenced()
             || self.action_sheet.is_some() || self.context_favorite_popup.is_some()
-            || self.native_window != Some(source.native)
-            || !self.root_window.is_some_and(|host| host.window_id() == source.host.window_id())
+            || !self.downloads_triage.as_ref().is_some_and(|view| view.read(cx).presentation.tracks(self, source.host, source.native))
             || current_foreground_identity() != Some(foreground)
-            || !json_utility::native_host_current(&self.root_visibility, source.root_revision, Some(source.native), false)
+            || !(if source.popout { checked_hash_popup_visible(source.native) } else {
+                json_utility::native_host_current(&self.root_visibility, source.root_revision, Some(source.native), false)
+            })
             || origin.receipt.entry.metadata().kind != EntryKind::Directory
             || origin.receipt.entry.path() != origin.target.as_path()
         { return false; }
         let Some(view) = self.downloads_triage.clone() else { return false; };
         view.read(cx).receipt_is_current(&origin.receipt, view.entity_id())
             && source.host.update(cx, |_, window, app| {
-                inspect_modal_clear(window, app) && view.read(app).inspect_is_focused(window)
+                checked_native_window(window).ok().flatten() == Some(source.native)
+                    && inspect_modal_clear(window, app) && view.read(app).inspect_is_focused(window)
             }).unwrap_or(false)
     }
 
@@ -1752,15 +1799,15 @@ impl RootWindow {
             return;
         }
         let current = issued.mount.is_current()
-            && self.native_window == Some(issued.native)
+            && view.read(cx).presentation.tracks(self, issued.host, issued.native)
             && issued.host.window_id() == window.window_handle().window_id()
             && inspect_modal_clear(window, cx)
-            && self.root_window.is_some_and(|root| root.window_id() == issued.host.window_id())
+            && checked_native_window(window).ok().flatten() == Some(issued.native)
             && window.is_window_active()
             && self.action_sheet.is_none()
             && self.context_favorite_popup.is_none()
             && native_window_is_valid(issued.native)
-            && json_utility::native_host_current(&self.root_visibility, issued.root_revision, Some(issued.native), false)
+            && json_utility::native_host_current(&self.root_visibility, issued.root_revision, Some(issued.native), issued.popout)
             && current_foreground_identity() == Some(issued.native.identity)
             && !self.restart_admission.is_fenced()
             && view.read(cx).inspect_is_focused(window)
@@ -1787,6 +1834,10 @@ impl RootWindow {
             }
             Ok(InspectTarget::Hash(path)) => path,
         };
+        if issued.popout {
+            self.dispatch_downloads_handoff(Handoff::Hash(receipt, path, operation), window, cx);
+            return;
+        }
         let outcome = self.open_hash_generator_window(
             HashOpenIntent::File(path),
             operation,

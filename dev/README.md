@@ -311,7 +311,7 @@ Use one Cargo operation at a time in the shared checkout. Only the coordinator r
 & .\dev\track_b\mux.ps1 -LibraryOnly -Filter 'test(snooze_checked_)'
 ~~~
 
-The preset uses six build jobs inside one invocation. Nextest test threads retain their configured limits. It scopes `CARGO_PROFILE_FAST_DEV_DEBUG=0` to the command, preserves incremental compilation, unwinding, debug assertions and overflow checks, and restores the calling environment. Use ordinary fast-dev when line tables are needed and dev for full debugging. Keep release and other workstations unchanged.
+The preset uses six build jobs inside one invocation. Nextest retains its configured test thread limits and uses `--no-fail-fast` to collect failures across the selected screens in one run. A failed test still fails the command. The preset scopes `CARGO_PROFILE_FAST_DEV_DEBUG=0` to the command, preserves incremental compilation, unwinding, debug assertions and overflow checks, and restores the calling environment. Use ordinary fast-dev when line tables are needed and dev for full debugging. Keep release and other workstations unchanged.
 
 The launcher uses `cargo rustc --locked --profile fast-dev --bin multi_launcher -j 6` with the active MSVC sysroot's `rust-lld.exe` and `-Clinker-flavor=lld-link` after `--`. Only the final binary gets the linker flags. Cargo's artifact message must identify the stable executable. Nextest uses the ordinary linker and `--build-jobs 6`. Add an integration target only for a relevant contract. Keep the same debug override and job count for such commands. Avoid changing global rustflags, deleting target or alternating symbol profiles during a batch.
 

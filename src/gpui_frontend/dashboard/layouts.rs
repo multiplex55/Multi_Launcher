@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::common::persistence::LoadState;
 use multi_launcher::dashboard::widgets::{layout_health_counts, LayoutsConfig, RefreshMode};
 use multi_launcher::plugins::layout::{dashboard_restore_receipt, dashboard_dry_run_receipt, dashboard_remove_receipt,
-    dashboard_edit_receipt, LayoutCommandReceipt, LayoutOperation};
+    dashboard_edit_receipt, LayoutCommandReceipt};
 use multi_launcher::plugins::layouts_storage::{self, CheckedLayoutEdit, Layout, LayoutMatch, LayoutStore};
 use multi_launcher::windows_layout::{collect_layout_windows, LayoutWindowOptions};
 use std::{path::PathBuf, time::{Duration, Instant}};
@@ -129,6 +129,16 @@ impl State {
         scheduled.into_iter().chain(version_check).min()
     }
 }
+fn create_slot_current(snapshot: &Snapshot, generation: u64, id: &SlotIdentity) -> bool {
+    snapshot.generation == generation && snapshot.slots.iter().any(|slot| {
+        &slot.identity == id && matches!(&slot.widget, Widget::Layouts { valid: true, .. })
+    })
+}
+
+fn new_layout_outcome() -> CommandOutcome {
+    CommandOutcome::query("layout save ".to_owned())
+}
+
 fn wait(config: &LayoutsConfig, clock: &Clock, now: Instant) -> Option<Duration> {
     let secs = |v: f32, min: f32| Duration::from_secs_f32(if v.is_finite() { v.clamp(min, 31_536_000.0) } else { min });
     let interval = secs(config.refresh_interval_secs, 1.0);
@@ -581,7 +591,7 @@ impl RootWindow {
         let Widget::Layouts { config, valid } = &slot.widget else { return tile.into_any_element(); };
         if !valid { return tile.child(Label::new("Invalid Layouts settings.")).into_any_element(); }
         let id = slot.identity.clone(); let refresh = id.clone();
-        tile = tile.child(Button::new(SharedString::from(format!("layouts-refresh-{id:?}"))).small().label("Refresh")
+        let refresh_button = Button::new(SharedString::from(format!("layouts-refresh-{id:?}"))).small().label("Refresh")
             .on_click(cx.listener(move |root, _, window, cx| {
                 if !window.has_active_dialog(cx) && !window.has_active_prompt() && root.dashboard_action_current(generation, &refresh, epoch, revision, window, cx) {
                     if let Some(clock) = root.dashboard_ui.layouts.clocks.get_mut(&refresh) { clock.requested = true; }
@@ -589,7 +599,27 @@ impl RootWindow {
                     if let Some(snapshot) = root.dashboard_source.snapshot() { root.drive_dashboard_layouts(&snapshot, true, cx); }
                     root.dashboard_tick(cx); cx.notify();
                 }
-            })));
+            }));
+        let create = id.clone();
+        let source = self.dashboard_source.clone();
+        let create_button = Button::new(SharedString::from(format!("layouts-create-{id:?}")))
+            .small().tab_stop(true).label("Create new")
+            .disabled(self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.files.pending())
+            .on_click(cx.listener(move |root, _, window, cx| {
+                if window.has_active_dialog(cx) || window.has_active_prompt()
+                    || !Arc::ptr_eq(&source, &root.dashboard_source)
+                    || !root.dashboard_action_current(generation, &create, epoch, revision, window, cx)
+                    || root.dashboard_ui.layouts.write.is_some() || root.dashboard_ui.layouts.files.pending()
+                    || root.dashboard_ui.layouts.drafts.values().any(|draft| draft.composing(cx))
+                    || !source.claim(|snapshot| create_slot_current(snapshot, generation, &create))
+                { return; }
+                let Some(permit) = root.restart_admission.admit() else { return; };
+                if let Err(error) = root.apply_query_set_outcome(new_layout_outcome(), permit, window, cx) {
+                    root.launcher_search_error = Some(error);
+                    cx.notify();
+                }
+            }));
+        tile = tile.child(div().flex().flex_wrap().items_center().gap_1().child(refresh_button).child(create_button));
         if let Some(draft) = self.dashboard_ui.layouts.drafts.get(&id) {
             let draft_id = draft.id.clone(); let draft_revision = draft.revision;
             let slot_id = id.clone();
@@ -722,6 +752,58 @@ impl RootWindow {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[::core::prelude::v1::test]
+    fn create_new_needs_no_manual_refresh_and_only_prefills_search() {
+        let id = |occurrence| SlotIdentity::Id {
+            id: "layouts".into(), widget: "layouts".into(), occurrence,
+        };
+        let config = multi_launcher::dashboard::config::DashboardConfig::default();
+        let (slots, warnings) = multi_launcher::dashboard::layout::normalize_slots(
+            &config, &WidgetRegistry::with_defaults(),
+        );
+        let mut snapshot = Snapshot {
+            generation: 4,
+            layout: DashboardLayout { config, slots, warnings },
+            slots: vec![Slot {
+                identity: id(0),
+                widget: Widget::Layouts {
+                    config: LayoutsConfig { refresh_mode: RefreshMode::Manual, ..Default::default() },
+                    valid: true,
+                },
+                overflow: OverflowMode::Clip, row: 0, col: 0, col_span: 1, row_span: 1,
+            }],
+            pinned_favorites: None, pinned_favorites_stamp: None,
+        };
+        assert!(create_slot_current(&snapshot, 4, &id(0)));
+        assert!(!create_slot_current(&snapshot, 3, &id(0)));
+        assert!(!create_slot_current(&snapshot, 4, &id(1)));
+        snapshot.slots.clear();
+        assert!(!create_slot_current(&snapshot, 4, &id(0)));
+        let outcome = new_layout_outcome();
+        assert_eq!(query_set_outcome_text(&outcome), Some("layout save "));
+        assert!(outcome.focus && outcome.move_cursor_end && outcome.activate_first_result.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn leaving_empty_layouts_for_search_preserves_dirty_draft_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layouts.json");
+        let projection = project_with(path.clone(), false, 0, || vec![]).unwrap();
+        assert!(projection.rows.is_empty());
+        let id = SlotIdentity::Id { id: "layouts".into(), widget: "layouts".into(), occurrence: 0 };
+        let baseline: Layout = serde_json::from_str(r#"{"name":"Work"}"#).unwrap();
+        let mut state = State::default();
+        state.drafts.insert(id.clone(), Draft {
+            id: Arc::new(()), path: path.clone(), resolved: path.clone(),
+            value: baseline.clone(), baseline, revision: 1, fields: None, rename_text: "Pending".into(),
+        });
+        assert_eq!(query_set_outcome_text(&new_layout_outcome()), Some("layout save "));
+        state.retire();
+        assert!(state.drafts[&id].dirty());
+        assert_eq!(state.drafts[&id].rename_text, "Pending");
+        assert!(state.write.is_none() && !path.exists());
+    }
 
     #[::core::prelude::v1::test]
     fn old_settlement_cannot_retire_replacement_publication() {

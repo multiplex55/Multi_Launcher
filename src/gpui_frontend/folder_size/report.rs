@@ -8,6 +8,35 @@ use multi_launcher::folder_size::{FolderSizeEntryKind, FolderSizeIssueKind, Fold
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { Table, Treemap, Both }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct JumpScope {
+    key: Option<ProjectionKey>,
+    directory: Option<(u64, usize)>,
+    selected: Option<(u64, usize)>,
+    filter: KindFilter,
+    sort: (SortColumn, SortDirection),
+    mode: Mode,
+    width: u32,
+    details_open: bool,
+    menu_serial: u64,
+}
+
+impl ReportUi {
+    pub(super) fn jump_scope(&self) -> JumpScope {
+        JumpScope {
+            key: self.report.projection().map(|p| p.key()),
+            directory: self.report.directory(),
+            selected: self.report.selected(),
+            filter: self.report.filter(),
+            sort: (self.report.sort_column(), self.report.sort_direction()),
+            mode: self.mode,
+            width: self.width.to_bits(),
+            details_open: self.details_open,
+            menu_serial: self.menu_serial,
+        }
+    }
+}
+
 pub(super) struct ReportUi {
     pub(super) report: FolderSizeReport,
     mode: Mode,
@@ -99,6 +128,24 @@ mod tests {
         assert_eq!(issue_lines(&[], false), (Vec::new(), None));
     }
 
+    #[::core::prelude::v1::test]
+    fn unicode_row_tooltips_preserve_the_complete_path_name_and_status() {
+        let name = "📦–東京–é.txt";
+        let path = std::path::Path::new("目录").join("資料".repeat(100)).join(name);
+        let status = "Skipped: unsupported identity";
+        assert_eq!(super::row_tooltip(name, Some(&path), status),
+            format!("{name}\n{}\n{status}", path.display()));
+        assert_eq!(super::row_tooltip(name, None, status), format!("{name}\n{status}"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tile_limit_and_clipped_rectangles_both_contribute_to_table_fallback() {
+        assert_eq!(super::unmounted_tiles(512, 512), 0);
+        assert_eq!(super::unmounted_tiles(550, 540), 38);
+        assert_eq!(super::unmounted_tiles(550, 500), 50);
+        assert_eq!(super::unmounted_tiles(550, 0), 550);
+    }
+
     #[test]
     fn tile_focus_cache_keeps_only_mounted_rows() {
         let mut handles = [(1, "one"), (2, "two"), (3, "three")].into_iter().collect();
@@ -132,6 +179,9 @@ mod tests {
         assert!(publication.is_current(key));
         let row = ui.report.visible_rows().unwrap()[0];
         assert!(ui.report.select(key.generation(), row));
+        let before_sort = ui.jump_scope();
+        ui.report.set_sort(ui.report.sort_column());
+        assert_ne!(before_sort, ui.jump_scope());
         for mode in [Mode::Treemap, Mode::Both, Mode::Table] {
             ui.mode = mode;
             assert_eq!(ui.report.selected(), Some((key.generation(), row)));
@@ -162,7 +212,9 @@ mod tests {
         ui.activate_row(next.generation(), child, false);
         assert_eq!(ui.report.selected(), Some((next.generation(), child)));
         assert_eq!(ui.report.directory(), None);
+        let before_drill = ui.jump_scope();
         ui.activate_row(next.generation(), child, true);
+        assert_ne!(before_drill, ui.jump_scope());
         assert_eq!(ui.report.directory(), Some((next.generation(), child)));
         session.close();
     }
@@ -228,43 +280,44 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
         return div().child("Waiting for scan results.").into_any_element();
     };
     let mut controls = div().flex().flex_wrap().gap_1();
-    for (mode, label) in [(Mode::Table, "Table"), (Mode::Treemap, "Treemap"), (Mode::Both, "Both")] {
+    for (position, (mode, label)) in [(Mode::Table, "Table"), (Mode::Treemap, "Treemap"), (Mode::Both, "Both")].into_iter().enumerate() {
         let issued = receipt.clone();
-        controls = controls.child(Button::new(SharedString::from(format!("folder-size-mode-{label}"))).label(label)
+        controls = controls.child(view.paint.button(Button::new(SharedString::from(format!("folder-size-mode-{label}"))).label(label)
             .selected(view.report_ui.mode == mode).on_click(cx.listener(move |view, _, window, cx| {
                 if issued.current(view, window, cx) { view.report_ui.mode = mode; cx.notify(); }
-            })));
+            })), label, label, 10 + position as u64, true, cx));
     }
-    for (filter, label) in [(KindFilter::All, "All"), (KindFilter::Files, "Files"), (KindFilter::Folders, "Folders")] {
+    for (position, (filter, label)) in [(KindFilter::All, "All"), (KindFilter::Files, "Files"), (KindFilter::Folders, "Folders")].into_iter().enumerate() {
         let issued = receipt.clone();
-        controls = controls.child(Button::new(SharedString::from(format!("folder-size-filter-{label}"))).label(label)
+        controls = controls.child(view.paint.button(Button::new(SharedString::from(format!("folder-size-filter-{label}"))).label(label)
             .selected(view.report_ui.report.filter() == filter).on_click(cx.listener(move |view, _, window, cx| {
                 if issued.current(view, window, cx) { view.report_ui.report.set_filter(filter); cx.notify(); }
-            })));
+            })), label, label, 13 + position as u64, true, cx));
     }
     let selected = view.report_ui.report.selected();
     let can_open = selected.is_some_and(|(generation, index)| generation == receipt.key.generation()
         && view.report_ui.report.visible_rows().is_some_and(|rows| rows.contains(&index))
         && view.report_ui.report.projection().and_then(|p| p.row(index)).is_some_and(|r| r.kind() == FolderSizeEntryKind::Directory));
     let issued = receipt.clone();
-    controls = controls.child(Button::new("folder-size-open-directory").label("Open folder").disabled(!can_open)
+    controls = controls.child(view.paint.button(Button::new("folder-size-open-directory").label("Open folder").disabled(!can_open)
         .on_click(cx.listener(move |view, _, window, cx| {
             if let Some((generation, index)) = selected
                 && issued.row_current(view, index, window, cx)
                 && view.report_ui.report.selected() == Some((generation, index)) {
                 view.report_ui.report.drill(generation, index); cx.notify();
             }
-        })));
+        })), "open", "Open folder", 16, can_open, cx));
     let issued = receipt.clone();
-    controls = controls.child(Button::new("folder-size-up").label("Up").disabled(receipt.directory.is_none())
+    controls = controls.child(view.paint.button(Button::new("folder-size-up").label("Up").disabled(receipt.directory.is_none())
         .on_click(cx.listener(move |view, _, window, cx| {
             if issued.current(view, window, cx) && let Some((generation, index)) = issued.directory {
                 view.report_ui.report.up(generation, index); cx.notify();
             }
-        })));
-    let panel = div().flex().flex_col().gap_2().child(controls)
-        .child(Label::new(view.report_ui.report.directory_path().or_else(|| view.report_root.as_ref().map(|r| r.as_path()))
-            .map_or_else(String::new, |p| p.display().to_string())));
+        })), "up", "Up", 17, receipt.directory.is_some(), cx));
+    let directory = view.report_ui.report.directory_path().or_else(|| view.report_root.as_ref().map(|r| r.as_path()))
+        .map_or_else(String::new, |p| p.display().to_string());
+    let panel = div().flex().flex_col().gap_2().min_w(px(0.0)).child(controls)
+        .child(path_label("folder-size-directory", directory));
     let menu = render_row_menu(view, window, cx);
     let both = view.report_ui.mode == Mode::Both;
     let mut outputs = div().flex().flex_wrap().items_start().gap_3().w_full().min_w(px(0.0));
@@ -316,13 +369,13 @@ fn render_details(view: &FolderSizeView, cx: &mut Context<FolderSizeView>, recei
     };
     let issued = receipt.clone();
     let mut section = div().flex().flex_col().gap_1().child(
-        Button::new("folder-size-scan-details").label(if view.report_ui.details_open { "Hide scan details" } else { "Scan details" })
+        view.paint.button(Button::new("folder-size-scan-details").label(if view.report_ui.details_open { "Hide scan details" } else { "Scan details" })
             .on_click(cx.listener(move |view, _, window, cx| {
                 if issued.current(view, window, cx) && view.session.publication_guard().is_current(issued.key) {
                     view.report_ui.details_open = !view.report_ui.details_open;
                     cx.notify();
                 }
-            })));
+            })), "details", "Scan details", 18, true, cx));
     if view.report_ui.details_open {
         let counts = projection.counts();
         let mut body = div().id("folder-size-scan-details-body").flex().flex_col().gap_1()
@@ -408,7 +461,7 @@ fn render_table(
     both: bool,
 ) -> AnyElement {
     let mut headings = div().flex().items_center().gap_1().w_full();
-    for (column, label) in [(SortColumn::Name, "Name"), (SortColumn::Type, "Type"), (SortColumn::Size, "Logical size"), (SortColumn::Share, "Share"), (SortColumn::Status, "Status")] {
+    for (position, (column, label)) in [(SortColumn::Name, "Name"), (SortColumn::Type, "Type"), (SortColumn::Size, "Logical size"), (SortColumn::Share, "Share"), (SortColumn::Status, "Status")].into_iter().enumerate() {
         let issued = receipt.clone();
         let suffix = if view.report_ui.report.sort_column() == column {
             if view.report_ui.report.sort_direction() == SortDirection::Ascending { " ↑" } else { " ↓" }
@@ -417,7 +470,7 @@ fn render_table(
             .on_click(cx.listener(move |view, _, window, cx| {
                 if issued.current(view, window, cx) { view.report_ui.report.set_sort(column); cx.notify(); }
             }));
-        let cell = div().overflow_hidden().child(button);
+        let cell = div().overflow_hidden().child(view.paint.button(button, label, label, 20 + position as u64, true, cx));
         headings = headings.child(match column {
             SortColumn::Name => cell.flex_1().min_w(px(0.0)),
             SortColumn::Type => cell.w(px(80.0)),
@@ -436,9 +489,10 @@ fn render_table(
         scroll.reset_with_uniform_height(rows.len(), px(32.0));
         scroll.scroll_to(offset);
     }
-    let list = gpui_kit::list(scroll.clone(), move |position, _, _| {
+    let paint = view.paint.clone();
+    let list = gpui_kit::list(scroll.clone(), move |position, _, app| {
         rows.get(position)
-            .and_then(|&index| render_table_row(&projection, &owner, &issued, selected, index))
+            .and_then(|&index| render_table_row(&projection, &owner, &issued, selected, index, &paint, position, app))
             .unwrap_or_else(|| Empty.into_any_element())
     }).h(px(260.0)).w_full();
     let keyboard = receipt.clone();
@@ -479,6 +533,9 @@ fn render_table_row(
     receipt: &Receipt,
     selected: Option<(u64, usize)>,
     index: usize,
+    paint: &jump::Paint,
+    position: usize,
+    app: &mut App,
 ) -> Option<AnyElement> {
     let row = projection.row(index)?;
     let (bytes, share) = row.measurement(projection.total_logical_bytes());
@@ -498,17 +555,46 @@ fn render_table_row(
     let menu = Button::new(SharedString::from(format!("folder-size-row-menu-{index}"))).label("…")
         .on_click(move |event, window, app| { let _ = menu_owner.update(app, |view, cx|
             view.open_row_menu(menu_receipt.clone(), index, event.position(), window, cx)); });
+    let name = paint.button(name.w_full(), &format!("row/{index}"), row.name(), 100 + position as u64 * 2, true, app);
+    let menu = paint.button(menu, &format!("menu/{index}"), "Row actions", 101 + position as u64 * 2, true, app);
+    let source = projection.clone();
+    let fallback = row.name().to_owned();
+    let status = row_status(row);
     Some(div().id(SharedString::from(format!("folder-size-report-row-{index}"))).flex().items_center().gap_1().w_full().h(px(32.0))
+        .tooltip(move |_, cx| {
+            let text = row_tooltip(&fallback, source.path_at(index).as_deref(), &status);
+            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text)).into()
+        })
         .on_mouse_down(MouseButton::Right, move |event, window, app| {
             let _ = right_owner.update(app, |view, cx| view.open_row_menu(right_receipt.clone(), index, event.position, window, cx));
             app.stop_propagation();
         })
-        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().flex().child(name).child(menu))
+        .child(div().flex_1().min_w(px(0.0)).overflow_hidden().flex().child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name)).child(div().flex_shrink_0().child(menu)))
         .child(div().w(px(80.0)).overflow_hidden().child(Label::new(kind)))
         .child(div().w(px(112.0)).overflow_hidden().child(Label::new(bytes.map_or_else(|| "—".into(), format_bytes))))
         .child(div().w(px(75.0)).overflow_hidden().child(Label::new(share.map_or_else(|| "—".into(), |n| format!("{n:.1}%")))))
         .child(div().w(px(170.0)).overflow_hidden().child(Label::new(row_status(row))))
         .into_any_element())
+}
+
+pub(super) fn path_label(id: &'static str, path: String) -> AnyElement {
+    div().id(id).w_full().min_w(px(0.0)).overflow_hidden()
+        .child(Label::new(path.clone()).truncate().max_w_full())
+        .tooltip(move |_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(path.clone())).into())
+        .into_any_element()
+}
+
+fn row_tooltip(name: &str, path: Option<&std::path::Path>, status: &str) -> String {
+    match path {
+        Some(path) => format!("{name}\n{}\n{status}", path.display()),
+        None => format!("{name}\n{status}"),
+    }
+}
+
+const MAX_TILES: usize = 512;
+
+fn unmounted_tiles(total: usize, eligible: usize) -> usize {
+    total.saturating_sub(eligible.min(MAX_TILES))
 }
 
 #[inline(never)]
@@ -525,8 +611,8 @@ fn render_treemap(
     let layout = (width > 0.0).then(|| view.report_ui.report.treemap(width as f64, height as f64)).flatten();
     let mut area = div().id("folder-size-treemap").relative().w_full().h(px(height)).overflow_hidden();
     let mut summary = String::new();
+    let mut offer_table = false;
     if let Some(layout) = layout {
-        const MAX_TILES: usize = 512;
         if view.report_ui.tile_generation != Some(receipt.key.generation()) {
             view.report_ui.tile_generation = Some(receipt.key.generation());
             view.report_ui.tile_focus.clear();
@@ -535,10 +621,12 @@ fn render_treemap(
         let mounted = layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0)
             .take(MAX_TILES).map(|tile| tile.row).collect::<HashSet<_>>();
         retain_mounted_focus(&mut view.report_ui.tile_focus, &mounted);
+        let hidden = unmounted_tiles(layout.tiles.len(), eligible);
+        offer_table = !both && (hidden > 0 || layout.zero_count + layout.unknown_count + layout.omitted_count > 0);
         summary = format!("{} zero · {} unknown · {} skipped · {} incomplete · {} not shown",
             layout.zero_count, layout.unknown_count, layout.omitted_count, layout.provisional_count,
-            layout.tiles.len().saturating_sub(eligible.min(MAX_TILES)));
-        for tile in layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0).take(MAX_TILES) {
+            hidden);
+        for (position, tile) in layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0).take(MAX_TILES).enumerate() {
             let index = tile.row;
             let Some(projection) = view.report_ui.report.projection().cloned() else { continue; };
             let Some(row) = projection.row(index) else { continue; };
@@ -550,20 +638,19 @@ fn render_treemap(
             let detail = format!("{kind} · {} · {}{}", row_status(row), format_bytes(tile.bytes),
                 if tile.provisional { " (provisional subtotal)" } else { "" });
             let fallback = label.clone();
+            let tile_name = label.clone();
             let color = if selected == Some((issued.key.generation(), index)) { 0x3979a5 } else { 0x466273 };
             let label_visible = tile.rect.width >= 80.0 && tile.rect.height >= 32.0;
             let focus = view.report_ui.tile_focus.entry(index).or_insert_with(|| cx.focus_handle()).clone();
             let focused = focus.is_focused(window);
             let click_focus = focus.clone();
             let key_focus = focus.clone();
-            area = area.child(div().id(SharedString::from(format!("folder-size-tile-{index}"))).absolute()
-                .left(px(tile.rect.x as f32)).top(px(tile.rect.y as f32))
+            let body = div().id(SharedString::from(format!("folder-size-tile-{index}")))
                 .w(px(tile.rect.width as f32)).h(px(tile.rect.height as f32))
                 .track_focus(&focus).tab_stop(true).role(Role::Button).aria_label(label.clone())
                 .tooltip(move |_, cx| {
-                    let path = projection.path_at(index).map(|p| p.display().to_string())
-                        .unwrap_or_else(|| fallback.clone());
-                    cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(format!("{path}\n{detail}"))).into()
+                    let text = row_tooltip(&fallback, projection.path_at(index).as_deref(), &detail);
+                    cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text)).into()
                 })
                 .overflow_hidden().bg(rgb(color)).when(label_visible, |tile| tile.child(Label::new(label)))
                 .when(focused, |tile| tile.border_1().border_color(rgb(0xffffff)))
@@ -588,7 +675,12 @@ fn render_treemap(
                         view.report_ui.activate_row(issued.key.generation(), index, event.click_count() == 2);
                         cx.notify();
                     }
-                })));
+                }));
+            let body = if tile.rect.width >= 48.0 && tile.rect.height >= 24.0 {
+                view.paint.tracked(body, &format!("tile/{index}"), &tile_name, 1_000_000_000 + position as u64, &focus, cx)
+            } else { body.into_any_element() };
+            area = area.child(div().absolute().left(px(tile.rect.x as f32)).top(px(tile.rect.y as f32))
+                .w(px(tile.rect.width as f32)).h(px(tile.rect.height as f32)).overflow_hidden().child(body));
         }
     } else {
         view.report_ui.tile_focus.clear();
@@ -612,5 +704,17 @@ fn render_treemap(
         .when(!both, |treemap| treemap.w_full())
         .child(area)
         .child(Label::new(summary))
+        .when(offer_table, |pane| {
+            let issued = receipt.clone();
+            let button = Button::new("folder-size-show-table").label("Show all entries in table")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if issued.current(view, window, cx) {
+                        view.report_ui.mode = Mode::Table;
+                        view.table_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                }));
+            pane.child(view.paint.button(button, "show-table", "Show all entries in table", 2_000_000_000, true, cx))
+        })
         .into_any_element()
 }

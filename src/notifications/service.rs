@@ -44,6 +44,7 @@ pub(crate) enum InboxCommand {
     ClearWindowsApp(String),
     ClearAll,
     Settings(Settings),
+    CheckedSettings { base: Settings, draft: Settings },
     /// The exact currently displayed record, checked again on the worker.
     CreateTodo {
         expected: Record,
@@ -294,6 +295,10 @@ fn bounded_command(command: &InboxCommand) -> bool {
         | InboxCommand::Dismiss(id) => bounded_id(id),
         InboxCommand::ClearWindowsApp(app) => !app.is_empty() && app.len() <= 512,
         InboxCommand::Settings(settings) => settings.valid(),
+        InboxCommand::CheckedSettings { base, draft } => base.valid() && draft.valid()
+            && base.external_enabled == draft.external_enabled
+            && base.retain_external_text == draft.retain_external_text
+            && base.persist_external == draft.persist_external,
         InboxCommand::Snooze { expected, minutes } => {
             bounded_id(&expected.id) && matches!(minutes, 5 | 10 | 15)
         }
@@ -519,16 +524,22 @@ fn run(
                 }
             }
             Some(Message::Command(request, command)) => {
+                let calendar_snooze = matches!(&command, InboxCommand::Snooze {
+                    expected: Record { id: FactId::Calendar { .. }, .. }, ..
+                });
                 let outcome = match command {
                     InboxCommand::WindowsAction { expected, action } => {
                         apply_windows_action(&store, &mut windows, &expected, action)
                     }
-                    _ => apply_command(&mut store, &profile, calendar.as_mut(), command),
+                    _ => apply_command(&mut store, &profile, &mut calendar, command),
                 };
                 if outcome == InboxCommandOutcome::StoreFailed {
                     persistence = PersistenceStatus::WriteFailed;
                 }
                 if outcome == InboxCommandOutcome::Snoozed {
+                    if calendar_snooze {
+                        shared.calendar_enabled.store(true, Ordering::Release);
+                    }
                     shared.calendar_dirty.store(true, Ordering::Release);
                 }
                 if receipts.len() == RECEIPT_LIMIT {
@@ -595,7 +606,7 @@ fn prune_due(
 fn apply_command(
     store: &mut InboxStore,
     profile: &AppDataRoot,
-    calendar: Option<&mut CalendarInboxReminders>,
+    calendar: &mut Option<CalendarInboxReminders>,
     command: InboxCommand,
 ) -> InboxCommandOutcome {
     use InboxCommandOutcome as O;
@@ -630,11 +641,16 @@ fn apply_command(
                     FactId::Timer { .. } => {
                         crate::plugins::timer::snooze_inbox_timer(&ticket, duration).map(|_| ())
                     }
-                    FactId::Calendar { .. } => calendar
-                        .ok_or_else(|| anyhow::anyhow!("Calendar reminders are unavailable."))
-                        .and_then(|owner| {
-                            owner.snooze(&ticket, duration, chrono::Local::now().naive_local())
-                        }),
+                    FactId::Calendar { .. } => {
+                        // Opening the owner is read-only. A refused or stale command
+                        // must never start periodic Calendar ingestion.
+                        if calendar.is_none() {
+                            *calendar = CalendarInboxReminders::open(profile).ok();
+                        }
+                        calendar.as_mut()
+                            .ok_or_else(|| anyhow::anyhow!("Calendar reminders are unavailable."))
+                            .and_then(|owner| owner.snooze(&ticket, duration, chrono::Local::now().naive_local()))
+                    }
                     _ => Err(anyhow::anyhow!("Only a current reminder can be deferred.")),
                 };
                 if result.is_ok() {
@@ -692,7 +708,8 @@ fn apply_command(
                     inbox.clear_all();
                     O::Applied
                 }
-                InboxCommand::Settings(settings) => {
+                InboxCommand::CheckedSettings { base, .. } if inbox.settings() != &base => O::Stale,
+                InboxCommand::Settings(settings) | InboxCommand::CheckedSettings { draft: settings, .. } => {
                     if inbox.set_settings(settings, now()).is_ok() {
                         O::Applied
                     } else {
@@ -872,6 +889,24 @@ mod tests {
     }
 
     #[test]
+    fn notification_inbox_service_checks_settings_base_at_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(directory.path());
+        let mut service = InboxService::start(profile, Arc::new(|| {})).unwrap();
+        let base = Settings::default();
+        let mut newer = base.clone();
+        newer.retention_days = 30;
+        service.submit(InboxCommand::Settings(newer.clone())).unwrap();
+        let mut draft = base.clone();
+        draft.max_records = 12;
+        let request = service.submit(InboxCommand::CheckedSettings { base, draft }).unwrap();
+        let snapshot = wait_for(&service, |s| s.receipts.iter().any(|r| r.request == request));
+        assert_eq!(snapshot.inbox.settings(), &newer);
+        assert!(snapshot.receipts.iter().any(|r| r.request == request && r.outcome == InboxCommandOutcome::Stale));
+        service.shutdown();
+    }
+
+    #[test]
     fn notification_inbox_service_commits_actual_calendar_facts_before_delivery() {
         let directory = tempfile::tempdir().unwrap();
         let profile = AppDataRoot::from_path(directory.path());
@@ -899,6 +934,22 @@ mod tests {
         let raw_history =
             std::fs::read_to_string(directory.path().join(super::super::HISTORY_FILE)).unwrap();
         assert!(!raw_history.contains("PRIVATE_EVENT_SENTINEL"));
+
+        // A fresh worker has no running Calendar owner. An old record must
+        // fail without activating collection. Only an exact snooze starts it.
+        let mut service = InboxService::start(profile.clone(), Arc::new(|| {})).unwrap();
+        let expected = history.inbox().records()[0].clone();
+        let mut stale = expected.clone();
+        stale.read = !stale.read;
+        let refused = service.submit(InboxCommand::Snooze { expected: stale, minutes: 5 }).unwrap();
+        let snapshot = wait_for(&service, |s| s.receipts.iter().any(|r| r.request == refused));
+        assert!(snapshot.receipts.iter().any(|r| r.request == refused && r.outcome == InboxCommandOutcome::Stale));
+        assert!(!service.shared.calendar_enabled.load(Ordering::Acquire));
+        let request = service.submit(InboxCommand::Snooze { expected, minutes: 10 }).unwrap();
+        let snapshot = wait_for(&service, |s| s.receipts.iter().any(|r| r.request == request));
+        assert!(snapshot.receipts.iter().any(|r| r.request == request && r.outcome == InboxCommandOutcome::Snoozed));
+        assert!(service.shared.calendar_enabled.load(Ordering::Acquire));
+        service.shutdown();
     }
 
     #[test]

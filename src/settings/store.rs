@@ -601,6 +601,41 @@ impl Settings {
         claim(&settings, &read)
     }
 
+    pub(crate) fn save_programmer_inspector_checked(
+        path: &Path,
+        baseline: super::ProgrammerInspectorPreferences,
+        desired: super::ProgrammerInspectorPreferences,
+        token: &SettingsBooleanSaveToken,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(desired.grouping <= 128, "Group digits must be between 0 and 128.");
+        anyhow::ensure!(token.mark_waiting_for_settings(), "Inspector preference save canceled.");
+        let _transaction = transaction_guard();
+        let source = read_exact_bytes(path)?;
+        let settings = parse_effective_settings(path, &source)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        if !current() { token.request_cancel(); }
+        anyhow::ensure!(!token.is_canceled(), "Inspector preference save canceled.");
+        if settings.programmer_inspector == desired {
+            return Ok(());
+        }
+        anyhow::ensure!(settings.programmer_inspector == baseline, "Inspector preferences changed. Reload before editing.");
+        // Empty and legacy positional stores use effective defaults or their validated typed value.
+        let mut root = match serde_json::from_slice::<RawSettingsObject>(&source) {
+            Ok(root) => root,
+            Err(_) => raw_object(raw_value(&settings)?.as_ref())?,
+        };
+        let patched = raw_object_with_replacements(root.get("programmer_inspector").map(Box::as_ref), &desired)?;
+        root.insert("programmer_inspector".into(), patched);
+        if !current() { token.request_cancel(); }
+        anyhow::ensure!(token.begin_irrevocable_commit(), "Inspector preference save canceled.");
+        save_json_atomic(path, &root)?;
+        let committed = parse_effective_settings(path, &std::fs::read(path)?)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        anyhow::ensure!(committed.programmer_inspector == desired, "Inspector preference verification failed.");
+        Ok(())
+    }
+
     /// Persist every close-owned value in one atomic transaction while
     /// retaining raw JSON for all unrelated Settings values.
     pub(crate) fn save_launcher_close_preferences(

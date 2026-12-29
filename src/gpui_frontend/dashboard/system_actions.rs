@@ -14,6 +14,13 @@ struct Publication {
     requested: bool,
 }
 
+impl Publication {
+    fn owns_row(&self, index: usize, lease: &Arc<AtomicBool>, actions: &Arc<[Action]>, claimed: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.lease, lease) && Arc::ptr_eq(&self.actions, actions)
+            && self.claims.get(index).is_some_and(|claim| Arc::ptr_eq(claim, claimed))
+    }
+}
+
 fn canonical_command(actions: &[Action], index: usize) -> Option<SystemCommand> {
     if SystemPlugin.search("sys").as_slice() != actions { return None; }
     super::super::system_search::current_row("sys", actions.get(index)?, None, None)
@@ -125,14 +132,28 @@ impl Origin {
             }
         }
     }
-    pub(in crate::gpui_frontend) fn current_ui(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn jump_metadata(&self) -> (String, String, usize) {
+        let action = &self.actions[self.index];
+        let occurrence = self.actions[..self.index].iter().filter(|previous|
+            previous.action == action.action && previous.args == action.args && previous.label == action.label
+        ).count();
+        let local = multi_launcher::dashboard::widgets::jump_action_identity(
+            action, None, Some(&action.label), None, occurrence);
+        (local, action.label.clone(), self.index)
+    }
+    pub(super) fn jump_current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        !self.claimed.load(Ordering::Acquire) && self.published_current(root, window, cx)
+    }
+    fn published_current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         Arc::ptr_eq(&self.source, &root.dashboard_source) && self.current() && root.system_membership_enabled()
-            && !window.has_active_dialog(cx) && !window.has_active_prompt()
-            && !root.root_menu_or_dialog_open(&window.context_stack())
             && root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
             && root.dashboard_ui.system_actions.slots.get(&self.slot).is_some_and(|p|
-                Arc::ptr_eq(&p.lease, &self.lease) && Arc::ptr_eq(&p.actions, &self.actions)
-                    && p.claims.get(self.index).is_some_and(|claim| Arc::ptr_eq(claim, &self.claimed)))
+                p.owns_row(self.index, &self.lease, &self.actions, &self.claimed))
+    }
+    pub(in crate::gpui_frontend) fn current_ui(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
+        self.published_current(root, window, cx)
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && !root.root_menu_or_dialog_open(&window.context_stack())
     }
 }
 
@@ -142,10 +163,11 @@ impl RootWindow {
         let enabled = self.system_membership_enabled();
         self.dashboard_ui.system_actions.drive(&snapshot.slots, snapshot.generation, visible, enabled, Instant::now());
     }
-    pub(super) fn dashboard_system_actions_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn dashboard_system_actions_tile(&mut self, slot: &Slot, generation: u64, epoch: u64, revision: u64,
+        jump: Option<DashboardJumpDraft>, cx: &Context<Self>) -> AnyElement {
         let id = slot.identity.clone();
         let refresh = id.clone();
-        let mut tile = div().flex().flex_col().gap_1().child(Button::new(SharedString::from(format!("dashboard-system-actions-refresh-{id:?}"))).small().label("Refresh")
+        let refresh_button = Button::new(SharedString::from(format!("dashboard-system-actions-refresh-{id:?}"))).small().label("Refresh")
             .on_click(cx.listener(move |root, _, window, cx| {
                 if !window.has_active_dialog(cx) && !window.has_active_prompt()
                     && root.dashboard_action_current(generation, &refresh, epoch, revision, window, cx) {
@@ -153,7 +175,9 @@ impl RootWindow {
                     if let Some(snapshot) = root.dashboard_source.snapshot() { root.drive_dashboard_system_actions(&snapshot, true); }
                     root.dashboard_tick(cx); cx.notify();
                 }
-            })));
+            }));
+        let mut tile = div().flex().flex_col().gap_1().child(self.dashboard_ui.pinned_commands.wrap_card_control(
+            refresh_button, &id, pinned_commands::CardControl::Refresh, jump.clone(), cx));
         let Some(publication) = self.dashboard_ui.system_actions.slots.get(&id) else {
             return tile.child(Label::new("System plugin not available.")).into_any_element();
         };
@@ -162,9 +186,13 @@ impl RootWindow {
             let origin = Origin { slot: id.clone(), generation, epoch, revision, index,
                 actions: publication.actions.clone(), source: self.dashboard_source.clone(),
                 lease: publication.lease.clone(), claimed: publication.claims[index].clone() };
-            tile = tile.child(Button::new(SharedString::from(format!("dashboard-system-action-{id:?}-{index}"))).small()
-                .label(action.label.clone()).disabled(origin.claimed.load(Ordering::Acquire))
-                .on_click(cx.listener(move |root, _, window, cx| root.start_dashboard_system(origin.clone(), window, cx))));
+            let disabled = origin.claimed.load(Ordering::Acquire);
+            let target = pinned_commands::CardControl::System(origin.clone());
+            let button = Button::new(SharedString::from(format!("dashboard-system-action-{id:?}-{index}"))).small()
+                .label(action.label.clone()).disabled(disabled)
+                .on_click(cx.listener(move |root, _, window, cx| root.start_dashboard_system(origin.clone(), window, cx)));
+            tile = tile.child(self.dashboard_ui.pinned_commands.wrap_card_control(
+                button, &id, target, jump.clone().filter(|_| !disabled), cx));
         }
         tile.into_any_element()
     }
@@ -178,6 +206,28 @@ mod tests {
         Slot { identity: SlotIdentity::Id { id: id.into(), widget: "system".into(), occurrence: 0 },
             widget: Widget::SystemActions { config: SystemConfig { refresh_mode: mode, ..Default::default() }, valid: true },
             overflow: Default::default(), row: 0, col: 0, row_span: 1, col_span: 1 }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_jump_rejects_replaced_system_publication_and_settled_claim() {
+        let now = Instant::now();
+        let slots = [slot("system-jump", RefreshMode::Auto)];
+        let mut schedule = Schedule::default();
+        schedule.drive(&slots, 1, true, true, now);
+        let key = &slots[0].identity;
+        let page = schedule.slots.get_mut(key).unwrap();
+        let lease = page.lease.clone();
+        let actions = page.actions.clone();
+        let claim = page.claims[0].clone();
+        assert!(page.owns_row(0, &lease, &actions, &claim));
+        assert!(!page.owns_row(1, &lease, &actions, &claim));
+        assert!(!claim.load(Ordering::Acquire));
+        page.claims[0] = Arc::new(AtomicBool::new(false));
+        assert!(!page.owns_row(0, &lease, &actions, &claim));
+        let replacement = page.claims[0].clone();
+        schedule.request(key);
+        schedule.drive(&slots, 1, true, true, now + Duration::from_secs(1));
+        assert!(!schedule.slots[key].owns_row(0, &lease, &actions, &replacement));
     }
 
     #[::core::prelude::v1::test]

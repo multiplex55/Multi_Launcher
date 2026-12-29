@@ -279,22 +279,21 @@ impl BetweenPresenter {
     pub(super) fn render_schedule(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some((fields, draft)) = self.session.lock().ok()
             .map(|s| (s.extra.fields.clone(), s.extra.schedule.clone())) else { return Empty.into_any_element(); };
-        let mut body = div().flex().flex_col().gap_2().p_2().w_full()
-            .child(self.studio_mode_buttons(cx))
+        let mut body = div().flex().flex_col().gap_2().w_full().min_w_0()
             .child(Label::new("Schedule preview"))
             .child(Label::new("Preview local-time occurrences without creating events."));
         for (index, id, label) in [
             (8, "studio-schedule-date", "First date"), (9, "studio-schedule-time", "First time"),
             (10, "studio-schedule-zone", "Time zone"), (11, "studio-schedule-count", "Count (1–32)"),
         ] {
-            body = body.child(input_row(id, label, &self.extra.fields[index]));
+            body = body.child(input_row(&self.jump, cx, id, label, &self.extra.fields[index]));
         }
         if let Ok(zones) = multi_launcher::date_arithmetic::search_time_zones(&fields[10], 5) {
             for zone in zones {
                 let name = zone.name().to_owned();
                 let expected = fields[10].clone();
                 let owner = cx.weak_entity();
-                body = body.child(Button::new(format!("studio-schedule-zone-{name}")).small()
+                body = body.child(self.jump.button(&format!("studio-schedule-zone-{name}"), Button::new(format!("studio-schedule-zone-{name}")).small()
                     .label(name.clone()).on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             view.extra_change(Mode::Schedule, window, cx, |extra| {
@@ -304,12 +303,12 @@ impl BetweenPresenter {
                             });
                             view.sync_extra_inputs(usize::MAX, window, cx);
                         });
-                    }));
+                    }), cx));
             }
         }
         for (cadence, label) in [(ScheduleCadence::Daily, "Daily"), (ScheduleCadence::Weekly, "Weekly")] {
             let owner = cx.weak_entity();
-            body = body.child(Button::new(format!("studio-schedule-{label}")).small()
+            body = body.child(self.jump.button(&format!("studio-schedule-{label}"), Button::new(format!("studio-schedule-{label}")).small()
                 .label(if draft.cadence == cadence { format!("✓ {label}") } else { label.into() })
                 .on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| view.extra_change(Mode::Schedule, window, cx, |extra| {
@@ -318,7 +317,7 @@ impl BetweenPresenter {
                             extra.schedule.clear_selection();
                         }
                     }));
-                }));
+                }), cx));
         }
         match draft.occurrences(&fields) {
             Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
@@ -327,20 +326,20 @@ impl BetweenPresenter {
                     let owner = cx.weak_entity();
                     let index = row.index;
                     let revision = draft.revision;
-                    body = body.child(Button::new(format!("studio-schedule-row-{index}")).small()
+                    body = body.child(self.jump.button(&format!("studio-schedule-row-{index}"), Button::new(format!("studio-schedule-row-{index}")).small()
                         .label(format!("{} {} · {} · {}", if draft.selected == Some(index) { "✓" } else { "" }, index + 1, row.requested_local, resolution_summary(&row.resolution)))
                         .on_click(move |_, window, app| {
                             let _ = owner.update(app, |view, cx| view.extra_change(Mode::Schedule, window, cx, |extra| {
                                 if extra.schedule.revision == revision { extra.schedule.select(index); }
                             }));
-                        }));
+                        }), cx));
                 }
                 if let Some(row) = draft.selected.and_then(|index| rows.get(index))
                     && let LocalResolution::Ambiguous { earlier, later, .. } = &row.resolution {
                     for (choice, value) in [(FoldChoice::Earlier, earlier), (FoldChoice::Later, later)] {
                         let owner = cx.weak_entity();
                         let revision = draft.revision;
-                        body = body.child(Button::new(format!("studio-schedule-fold-{choice:?}")).small()
+                        body = body.child(self.jump.button(&format!("studio-schedule-fold-{choice:?}"), Button::new(format!("studio-schedule-fold-{choice:?}")).small()
                             .label(format!("{choice:?} · {}", value.display_label()))
                             .on_click(move |_, window, app| {
                                 let _ = owner.update(app, |view, cx| view.extra_change(Mode::Schedule, window, cx, |extra| {
@@ -349,7 +348,7 @@ impl BetweenPresenter {
                                         extra.schedule.revision = extra.schedule.revision.wrapping_add(1);
                                     }
                                 }));
-                            }));
+                            }), cx));
                     }
                 }
                 if draft.selected.is_some() {
@@ -359,7 +358,7 @@ impl BetweenPresenter {
                             let text = value.display_label();
                             body = body.child(Label::new(text.clone()));
                             let owner = cx.weak_entity();
-                            body = body.child(Button::new("studio-schedule-copy").small().label("Copy selected occurrence")
+                            body = body.child(self.jump.button("studio-schedule-copy", Button::new("studio-schedule-copy").small().label("Copy selected occurrence")
                                 .on_click(move |_, window, app| {
                                     let _ = owner.update(app, |view, cx| {
                                         if !view.current(window, cx) { return; }
@@ -371,14 +370,14 @@ impl BetweenPresenter {
                                         }
                                         cx.notify();
                                     });
-                                }));
+                                }), cx));
                             match minute_local(value.instant_utc) {
                                 Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
                                 Ok(local) => {
                                     body = body.child(Label::new(format!("Calendar local time · {local}")));
                                     let owner = cx.weak_entity();
                                     let revision = draft.revision;
-                                    body = body.child(Button::new("studio-schedule-calendar").small().label("Prepare unsaved calendar entry")
+                                    body = body.child(self.jump.button("studio-schedule-calendar", Button::new("studio-schedule-calendar").small().label("Prepare unsaved calendar entry")
                                         .on_click(move |_, window, app| {
                                             let _ = owner.update(app, |view, cx| {
                                                 if !view.current(window, cx) { return; }
@@ -400,7 +399,7 @@ impl BetweenPresenter {
                                                     });
                                                 });
                                             });
-                                        }));
+                                        }), cx));
                                 }
                             }
                         }
@@ -411,7 +410,7 @@ impl BetweenPresenter {
         if let Some(error) = self.session.lock().ok().and_then(|s| s.extra.error.clone()) {
             body = body.child(Label::new(error).text_color(cx.theme().danger));
         }
-        div().size_full().min_h_0().min_w_0().overflow_y_scrollbar().child(body).into_any_element()
+        body.into_any_element()
     }
 }
 

@@ -30,6 +30,7 @@ pub(super) struct Session {
     revision: u64,
     was_visible: bool,
     restore_idle_toolbar: bool,
+    replacement_requested: bool,
     parking: Option<LauncherParkingTransaction<ScreenDrawGeneration>>,
     ready: bool,
     closing: bool,
@@ -90,6 +91,8 @@ impl DeferredRecovery {
 pub(super) enum ToolbarDisposition {
     /// The previous idle toolbar is visible again. Refresh its controls.
     Idle(Mount),
+    /// The previous driver has retired. Re-enter the normal Start admission once.
+    Replace(Mount),
     /// The host must remove only this exact checked GPUI window.
     Retire(Mount),
     /// A replacement or already retired mount receives no effects.
@@ -371,7 +374,7 @@ impl RootWindow {
                         cx.notify();
                     }
                     let diagnostic = match &progress {
-                        Progress::Finished { diagnostic, .. } => {
+                        Progress::Finished { toolbar, diagnostic } => {
                             #[cfg(windows)]
                             if root.screen_draw_host.take_deferred_recovery(mount)
                                 && let Some((_, native)) = mount
@@ -385,6 +388,12 @@ impl RootWindow {
                             }
                             if root.restart_status.as_deref() == Some(WAIT) {
                                 root.restart_status = None;
+                            }
+                            if let ToolbarDisposition::Replace(source) = toolbar
+                                && diagnostic.is_none()
+                                && let Err(error) = root.begin_screen_draw_replacement(*source, window, cx)
+                            {
+                                root.launcher_search_error = Some(error);
                             }
                             cx.notify();
                             diagnostic.as_ref()
@@ -419,6 +428,25 @@ impl RootWindow {
         })
         .detach();
         Ok(())
+    }
+
+    fn begin_screen_draw_replacement(
+        &mut self,
+        toolbar: Mount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.screen_draw_host.checked_mount(cx)? != Some(toolbar) {
+            return Err("The Screen Draw toolbar changed before replacement.".into());
+        }
+        // Restoration can return focus to the launcher. In either case use
+        // the ordinary foreground, parking and admission checks for that owner.
+        let source = if current_foreground_identity() == Some(toolbar.1.identity) {
+            Some(toolbar)
+        } else {
+            None
+        };
+        self.begin_screen_draw(source, window, cx)
     }
 
     /// Also check the GPUI operations that can own the desktop before a
@@ -555,6 +583,7 @@ impl Session {
             revision,
             was_visible,
             restore_idle_toolbar,
+            replacement_requested: false,
             parking: None,
             ready: false,
             closing: false,
@@ -598,13 +627,20 @@ impl Session {
             || !owners_match(exclusive_owners(), true)
             || controller.state().generation() != Some(generation)
             || matches!(action, SessionAction::Live(mode, _) if controller.runtime_state().map(|s| s.mode) != Some(mode))
+            || matches!(action, SessionAction::Live(_, LiveAction::Palette(_, ink))
+                if controller.runtime_state().map(|s| s.color) != Some(ink))
             || !action.allowed(controller.state(), controller.export_in_flight())
         {
             return Err("The Screen Draw action is no longer available.".into());
         }
         self.sync_toolbar(controller, Some(toolbar))?;
         match action {
+            SessionAction::Discard(_) => {
+                self.discard_to_idle();
+                return Ok(());
+            }
             SessionAction::Live(_, action) => match action {
+                LiveAction::Palette(_, color) => controller.set_color(color),
                 LiveAction::Tool(tool) => controller.set_tool(tool),
                 LiveAction::Color(color) => controller.set_color(color),
                 LiveAction::Thickness(value) => controller.set_thickness(value),
@@ -752,7 +788,17 @@ impl Session {
         (self.generation, self.wake.clone())
     }
 
+    fn discard_to_idle(&mut self) {
+        // Keep this driver's generation until SessionClosed and restoration.
+        // The replacement must acquire its own parking and admission.
+        self.replacement_requested = true;
+        self.restore_idle_toolbar = true;
+        self.ready = false;
+        self.stop();
+    }
+
     pub(super) fn request_close(&mut self) {
+        self.replacement_requested = false;
         self.restore_idle_toolbar = false;
         if self.retired {
             // A fresh user request may retry an exhausted cleanup budget.
@@ -779,6 +825,7 @@ impl Session {
         if !self.retired || expected != self.generation {
             return Progress::Stale;
         }
+        self.replacement_requested = false;
         // Native restoration can fail transiently during a window transition.
         // Stop scheduling timers after this short sequence. The retained
         // driver still accepts Close, root visibility and quit notifications.
@@ -891,6 +938,7 @@ impl Session {
             ToolbarDisposition::Detached
         } else if self.restore_idle_toolbar
             && !self.ready
+            && !self.admission.is_fenced()
             && root == Some(self.root)
             && self.current_intent()
         {
@@ -898,6 +946,16 @@ impl Session {
         } else {
             ToolbarDisposition::Retire(self.toolbar)
         }
+    }
+
+    fn take_replacement(&mut self, disposition: ToolbarDisposition, success: bool) -> ToolbarDisposition {
+        if std::mem::take(&mut self.replacement_requested)
+            && success && self.retired && self.closing && !self.admission.is_fenced()
+            && self.current_intent() && disposition == ToolbarDisposition::Idle(self.toolbar)
+        {
+            return ToolbarDisposition::Replace(self.toolbar);
+        }
+        disposition
     }
 
     fn retire(
@@ -932,7 +990,8 @@ impl Session {
             controller.open_toolbar();
         }
         Progress::Finished {
-            toolbar: disposition,
+            toolbar: self.take_replacement(disposition, diagnostic.is_none()
+                && matches!(controller.state(), ScreenDrawState::NoSession)),
             diagnostic,
         }
     }
@@ -1013,6 +1072,11 @@ impl Session {
             Arc::new(move || wake.notify()),
         );
         diagnostic = poll.diagnostic.or(diagnostic);
+        if diagnostic.is_some() || root != Some(self.root) || toolbar != Some(self.toolbar)
+            || self.admission.is_fenced() || !self.current_intent()
+        {
+            self.replacement_requested = false;
+        }
         if self.closing
             && !controller.export_in_flight()
             && matches!(
@@ -1308,6 +1372,7 @@ mod tests {
             revision: 0,
             was_visible: true,
             restore_idle_toolbar: false,
+            replacement_requested: false,
             parking: None,
             ready: true,
             closing: true,
@@ -1322,6 +1387,10 @@ mod tests {
             editor: None,
         };
         let (_, wake) = session.driver();
+        assert!(session.apply_action(generation, mount(2),
+            super::SessionAction::Discard(multi_launcher::screen_draw::ScreenDrawMode::Finish),
+            &mut controller).is_err());
+        assert!(!session.restore_idle_toolbar);
         assert!(matches!(
             session.recovery_failed(stale, None, "stale".into()),
             Progress::Stale
@@ -1399,6 +1468,7 @@ mod tests {
             revision,
             was_visible,
             restore_idle_toolbar: true,
+            replacement_requested: false,
             parking: None,
             ready: false,
             closing: false,
@@ -1420,6 +1490,20 @@ mod tests {
             (2, 3)
         );
         assert!(session.take_editor(Some(mount(1))).is_none());
+        let discard = super::SessionAction::Discard(multi_launcher::screen_draw::ScreenDrawMode::Drawing);
+        session.ready = true;
+        session.restore_idle_toolbar = false;
+        assert!(session.apply_action(first, mount(2), discard, &mut controller).is_err());
+        assert!(!session.closing);
+        session.discard_to_idle();
+        assert!(session.closing && !session.ready);
+        assert_eq!(session.driver().0, generation);
+        assert_eq!(admission.pending_effects(), 1);
+        assert!(session.apply_action(generation, mount(2), discard, &mut controller).is_err());
+        assert_eq!(
+            session.toolbar_disposition(Some(mount(3)), Some(mount(2))),
+            ToolbarDisposition::Retire(mount(2))
+        );
         assert_eq!(
             session.toolbar_disposition(Some(mount(1)), Some(mount(2))),
             ToolbarDisposition::Idle(mount(2))
@@ -1428,6 +1512,22 @@ mod tests {
             session.toolbar_disposition(Some(mount(1)), Some(mount(3))),
             ToolbarDisposition::Detached
         );
+        // Simulate SessionClosed without creating a real native worker.
+        session.retired = true;
+        let idle = || ToolbarDisposition::Idle(mount(2));
+        assert_eq!(session.take_replacement(idle(), true), ToolbarDisposition::Replace(mount(2)));
+        assert_eq!(session.take_replacement(idle(), true), idle());
+        session.discard_to_idle();
+        assert_eq!(session.take_replacement(idle(), false), idle());
+        assert_eq!(session.take_replacement(idle(), true), idle());
+        session.discard_to_idle();
+        assert_eq!(session.take_replacement(ToolbarDisposition::Detached, true), ToolbarDisposition::Detached);
+        assert_eq!(session.take_replacement(idle(), true), idle());
+        session.discard_to_idle();
+        session.request_close();
+        assert_eq!(session.take_replacement(idle(), true), idle());
+        session.discard_to_idle();
+        session.retired = false;
         visibility.set_visible(false);
         visibility.set_visible(true);
         assert!(!session.current_intent());
@@ -1442,6 +1542,7 @@ mod tests {
         assert_eq!(controller.state().generation(), Some(generation));
         assert!(controller.cancel_capture_startup(first).is_err());
         session.request_close();
+        assert!(!session.restore_idle_toolbar);
         assert!(matches!(
             session.poll(generation, &mut controller, None, None),
             Progress::Finished {

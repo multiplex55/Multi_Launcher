@@ -601,16 +601,29 @@ fn update_todos_with_save(
     mutate: impl FnOnce(&mut Vec<TodoEntry>) -> anyhow::Result<bool>,
     save: impl FnOnce(&str, &[TodoEntry]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<TodoEntry>> {
+    transact_todos(path, true, mutate, save)
+}
+
+fn transact_todos(
+    path: &str,
+    publish_legacy: bool,
+    mutate: impl FnOnce(&mut Vec<TodoEntry>) -> anyhow::Result<bool>,
+    save: impl FnOnce(&str, &[TodoEntry]) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<TodoEntry>> {
     // Publication below touches the lazy process cache. Initialize it before
     // taking the store lock so its startup load cannot recursively acquire it.
-    Lazy::force(&TODO_DATA);
+    if publish_legacy {
+        Lazy::force(&TODO_DATA);
+    }
     let _transaction = todo_transaction_guard();
     let (mut todos, migrated) = load_todos_for_update(path)?;
     let changed = mutate(&mut todos)?;
     let ids_added = ensure_todo_ids(&mut todos);
     if changed || migrated || ids_added {
         save(path, &todos)?;
-        publish_todo_snapshot(todos.clone());
+        if publish_legacy {
+            publish_todo_snapshot(todos.clone());
+        }
     }
     Ok(todos)
 }
@@ -684,9 +697,23 @@ fn new_todo_entry(
     }
 }
 
+// The process cache watches the working directory. Its initializer can write
+// migrations, so even the first access must be scoped to that directory.
+fn is_legacy_todo_store(path: &Path) -> bool {
+    if path == Path::new(TODO_FILE) {
+        return true;
+    }
+    path.file_name() == Some(std::ffi::OsStr::new(TODO_FILE))
+        && matches!(
+            (path.parent().and_then(|dir| dir.canonicalize().ok()), Path::new(".").canonicalize()),
+            (Some(parent), Ok(cwd)) if parent == cwd
+        )
+}
+
 /// Atomically record a deterministic task from one Inbox fact.
 pub(crate) fn insert_notification_task(path: &str, id: &str, text: String) -> anyhow::Result<()> {
-    update_todos(path, move |todos| {
+    let publish_legacy = is_legacy_todo_store(Path::new(path));
+    transact_todos(path, publish_legacy, move |todos| {
         if todos.iter().any(|todo| todo.id == id) {
             return Ok(false);
         }
@@ -699,7 +726,7 @@ pub(crate) fn insert_notification_task(path: &str, id: &str, text: String) -> an
             entity_refs: Vec::new(),
         });
         Ok(true)
-    })?;
+    }, |path, todos| save_json_atomic(path, todos).map_err(Into::into))?;
     Ok(())
 }
 
@@ -1719,6 +1746,48 @@ mod tests {
         assert!(set_tags(unreadable, 0, &[]).is_err());
         assert!(clear_done(unreadable).is_err());
         assert!(save_todos(unreadable, &[persistence_todo("new", "replacement")]).is_err());
+    }
+
+    #[test]
+    fn notification_task_isolates_profile_and_synchronizes_legacy_store() {
+        const CHILD: &str = "ML_TODO_PROFILE_TEST_DIRECTORY";
+        let Some(scratch) = std::env::var_os(CHILD) else {
+            let scratch = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "plugins::todo::tests::notification_task_isolates_profile_and_synchronizes_legacy_store", "--nocapture"])
+                .current_dir(scratch.path())
+                .env(CHILD, scratch.path())
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        let cwd = Path::new(".").canonicalize().unwrap();
+        assert_eq!(cwd, Path::new(&scratch).canonicalize().unwrap());
+        let original = br#"[{"text":"legacy","done":false}]"#;
+        {
+            use std::io::Write;
+            std::fs::File::create_new(TODO_FILE).unwrap().write_all(original).unwrap();
+        }
+        let profile = tempfile::tempdir_in(&cwd).unwrap();
+        let location = profile.path().join(TODO_FILE);
+        let path = location.to_str().unwrap();
+        insert_notification_task(path, "private", "private".into()).unwrap();
+        assert_eq!(std::fs::read(TODO_FILE).unwrap(), original);
+        assert!(Lazy::get(&TODO_DATA).is_none());
+        assert_eq!(load_todos(path).unwrap()[0].id, "private");
+
+        let legacy = cwd.join(TODO_FILE);
+        insert_notification_task(legacy.to_str().unwrap(), "local", "local".into()).unwrap();
+        let snapshot = TODO_DATA.read().unwrap().clone();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[1].id, "local");
+        let version = todo_version();
+        insert_notification_task(path, "other", "other".into()).unwrap();
+        assert_eq!(*TODO_DATA.read().unwrap(), snapshot);
+        assert_eq!(todo_version(), version);
+        assert_eq!(load_todos(path).unwrap().len(), 2);
     }
 
     #[test]

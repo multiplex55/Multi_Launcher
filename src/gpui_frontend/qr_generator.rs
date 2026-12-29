@@ -21,6 +21,7 @@ use std::{
 #[path = "qr_generator/clipboard.rs"]
 mod clipboard;
 mod host;
+mod jump;
 
 pub(super) const TITLE: &str = "QR Generator";
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -383,6 +384,7 @@ pub(super) struct QrGeneratorView {
     preview: QrPreviewCache,
     correction: QrErrorCorrection,
     advanced_open: bool,
+    jump: Option<jump::Panel>,
     feedback: Option<QrFeedback>,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
@@ -439,6 +441,7 @@ impl QrGeneratorView {
             },
             correction: QrErrorCorrection::default(),
             advanced_open: false,
+            jump: None,
             feedback: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -452,6 +455,7 @@ impl QrGeneratorView {
         cx: &mut Context<Self>,
     ) -> MountIdentity {
         self.revoke_save();
+        self.jump = None;
         // An existing native shell owns a geometry subscription to this mount.
         // Reset its invocation without orphaning that subscription.
         if !self.popout {
@@ -578,6 +582,7 @@ impl QrGeneratorView {
             return false;
         }
         self.revoke_save();
+        self.jump = None;
         self.mount_owner.retire();
         self.open = false;
         self.popout = false;
@@ -696,6 +701,8 @@ impl Render for QrGeneratorView {
             QrPreviewStatus::Ready => None,
         };
         let issued = Invocation { mount, serial: self.invocation };
+        let publisher = self.prepare_jump(window, cx);
+        let panel = self.jump.as_ref();
         let save_png = cx.listener(move |view, _, window, cx| {
             if view.accepts_action(issued, window)
                 && let Some(request) = view.begin_save()
@@ -713,6 +720,7 @@ impl Render for QrGeneratorView {
         });
         let body = div()
             .id("qr-generator-body")
+            .key_context("QrGeneratorPane")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
@@ -733,22 +741,22 @@ impl Render for QrGeneratorView {
                     }
                 },
             )))
-            .child(Button::new("qr-generator-presentation").small()
+            .child(jump::button(panel, Button::new("qr-generator-presentation").small()
                 .label(if self.popout { "Dock" } else { "Pop Out" })
                 .disabled(!self.ready_to_move(cx))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.accepts_action(issued, window) { view.request_rehost(window, cx); }
-                })))
+                })), "presentation", if self.popout { "Dock" } else { "Pop Out" }, cx))
             .children(self.host_error.clone().map(|error| Label::new(error).text_color(cx.theme().danger)))
             .child(Label::new("Text or URL"))
             .child(
-                Textarea::new(&editor)
+                jump::source(panel, Textarea::new(&editor)
                     .readonly(self.rehosting)
                     .h(px(132.0))
                     .flex_shrink_0()
                     .w_full()
                     .min_w(px(0.0))
-                    .aria_label("Text or URL"),
+                    .aria_label("Text or URL"), cx),
             )
             .child(
                 div()
@@ -756,7 +764,7 @@ impl Render for QrGeneratorView {
                     .flex_shrink_0()
                     .gap_2()
                     .child(
-                        Button::new("qr-generator-paste")
+                        jump::button(panel, Button::new("qr-generator-paste")
                             .small()
                             .label("Paste")
                             .disabled(self.clipboard_operation.is_some())
@@ -764,10 +772,10 @@ impl Render for QrGeneratorView {
                                 if view.accepts_action(issued, window) {
                                     view.start_clipboard(mount, clipboard::Action::Paste, window, cx);
                                 }
-                            })),
+                            })), "paste", "Paste text", cx),
                     )
                     .child(
-                        Button::new("qr-generator-copy-text")
+                        jump::button(panel, Button::new("qr-generator-copy-text")
                             .small()
                             .label("Copy Text")
                             .disabled(self.clipboard_operation.is_some() || metadata.character_count == 0)
@@ -775,7 +783,7 @@ impl Render for QrGeneratorView {
                                 if view.accepts_action(issued, window) {
                                     view.start_clipboard(mount, clipboard::Action::CopyText, window, cx);
                                 }
-                            })),
+                            })), "copy-text", "Copy text", cx),
                     ),
             )
             .child(Label::new(format!(
@@ -784,7 +792,7 @@ impl Render for QrGeneratorView {
             )))
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(cx.theme().border))
             .child(
-                Button::new("qr-generator-advanced")
+                jump::button(panel, Button::new("qr-generator-advanced")
                     .small()
                     .ghost()
                     .self_start()
@@ -794,7 +802,7 @@ impl Render for QrGeneratorView {
                             view.advanced_open = !view.advanced_open;
                             cx.notify();
                         }
-                    })),
+                    })), "advanced", "Advanced", cx),
             )
             .when(advanced, |body| {
                 body.child(
@@ -805,7 +813,7 @@ impl Render for QrGeneratorView {
                     .min_w(px(0.0))
                     .whitespace_normal(),
                 )
-                .child(correction_selector(correction, issued, cx))
+                .child(correction_selector(correction, issued, panel, cx))
             })
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(cx.theme().border))
             .child(
@@ -854,20 +862,20 @@ impl Render for QrGeneratorView {
                     .flex_shrink_0()
                     .gap_2()
                     .child(
-                        Button::new("qr-generator-copy-qr")
+                        jump::button(panel, Button::new("qr-generator-copy-qr")
                             .label("Copy QR")
                             .disabled(status != QrPreviewStatus::Ready || self.clipboard_operation.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.accepts_action(issued, window) {
                                     view.start_clipboard(mount, clipboard::Action::CopyQr, window, cx);
                                 }
-                            })),
+                            })), "copy-qr", "Copy QR", cx),
                     )
                     .child(
-                        Button::new("qr-generator-save-png")
+                        jump::button(panel, Button::new("qr-generator-save-png")
                             .label(if save_pending { "Choosing…" } else { "Save PNG" })
                             .disabled(status != QrPreviewStatus::Ready || save_pending)
-                            .on_click(save_png),
+                            .on_click(save_png), "save-png", "Save PNG", cx),
                     ),
             )
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(cx.theme().border))
@@ -880,7 +888,7 @@ impl Render for QrGeneratorView {
                     .whitespace_normal()
             }))
             .child(
-                Button::new("qr-generator-close")
+                jump::button(panel, Button::new("qr-generator-close")
                     .label("Close")
                     .self_start()
                     .flex_shrink_0()
@@ -888,8 +896,9 @@ impl Render for QrGeneratorView {
                         let _ = root.update(app, |root, cx| {
                             root.close_issued_qr(view_id, issued, window, cx);
                         });
-                    }),
-            );
+                    }), "close", "Close", cx),
+            )
+            .children(publisher);
         body.into_any_element()
     }
 }
@@ -920,6 +929,7 @@ fn mount_identity(receipt: &utility_mount::MountReceipt) -> MountIdentity {
 fn correction_selector(
     selected: QrErrorCorrection,
     issued: Invocation,
+    panel: Option<&jump::Panel>,
     cx: &mut Context<QrGeneratorView>,
 ) -> impl IntoElement {
     let mut row = div().flex().flex_wrap().gap_1();
@@ -930,7 +940,7 @@ fn correction_selector(
         QrErrorCorrection::High,
     ] {
         row = row.child(
-            Button::new(format!("qr-generator-correction-{level:?}"))
+            jump::button(panel, Button::new(format!("qr-generator-correction-{level:?}"))
                 .small()
                 .label(level.label())
                 .selected(selected == level)
@@ -942,7 +952,7 @@ fn correction_selector(
                         view.feedback = None;
                         cx.notify();
                     }
-                })),
+                })), &format!("correction/{level:?}"), &format!("Error correction {}", level.label()), cx),
         );
     }
     row
@@ -1063,6 +1073,7 @@ pub(super) fn render_frame(
             body,
         )
         .track_focus(&focus)
+        .key_context("QrGeneratorPane")
         .capture_action(cx.listener({
             let view = view.clone();
             move |root, _: &gpui_kit::base::input::Escape, window, cx| {

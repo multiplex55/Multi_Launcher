@@ -1,6 +1,7 @@
 //! Retained Windows ZIP catalog and extraction preview.
 mod floating;
 mod layout;
+mod jump;
 mod create;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
 use super::*;
@@ -164,6 +165,7 @@ pub(super) struct ZipExtractorView {
     create_draft: create::Draft,
     mode: Mode,
     mode_epoch: u64,
+    jump: jump::Paint,
     permit: Option<EffectPermit>,
     source: Option<PathBuf>,
     suggestion_source: Option<PathBuf>,
@@ -198,7 +200,7 @@ impl ZipExtractorView {
             open: true, root, native, popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             mount, admission, host, visibility, owner, session: ArchiveExtractSession::new(profile),
             creation: ArchiveCreateSession::default(), create_draft: create::Draft::default(),
-            mode: Mode::Extract, mode_epoch: 0,
+            mode: Mode::Extract, mode_epoch: 0, jump: Default::default(),
             permit: None, source: None, suggestion_source: None, destination: None, acknowledged: None,
             inputs: new_inputs(window, cx, "".into(), "".into()),
             input_host: host.window_id(), prepared: None, subscriptions: Vec::new(), focus: cx.focus_handle(),
@@ -248,6 +250,7 @@ impl ZipExtractorView {
         self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
     }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.jump = Default::default();
         self.mount = self.owner.attach();
         self.host = host;
         self.native = native;
@@ -300,6 +303,7 @@ impl ZipExtractorView {
             && (self.popout || self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
     }
     pub(super) fn shutdown(&mut self) {
+        self.jump = Default::default();
         self.owner.retire();
         self.open = false;
         self.finish_rehost(false);
@@ -716,7 +720,7 @@ mod tests {
     use std::{fs, io::{Read, Write}, os::windows::ffi::OsStrExt, path::PathBuf, thread, time::{Duration, Instant, SystemTime}};
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-    fn settle(session: &mut ArchiveExtractSession) {
+    pub(super) fn settle(session: &mut ArchiveExtractSession) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while session.busy() {
             assert!(Instant::now() < deadline, "ZIP preparation worker did not retire");
@@ -725,7 +729,7 @@ mod tests {
         }
     }
 
-    fn archive_fixture() -> (tempfile::TempDir, PathBuf) {
+    pub(super) fn archive_fixture() -> (tempfile::TempDir, PathBuf) {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("sample.zip");
         let mut zip = ZipWriter::new(fs::File::create(&source).unwrap());
@@ -735,6 +739,34 @@ mod tests {
         }
         zip.finish().unwrap();
         (fixture, source)
+    }
+
+    #[::core::prelude::v1::test]
+    fn zip_jump_duplicate_names_keep_physical_identity_across_filter_and_sort() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("duplicates.zip");
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for path in ["b.txt", "a.txt", "c.txt"] {
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+        }
+        // ZipWriter rejects duplicates. Rename both equal-length local and central records.
+        let mut bytes = zip.finish().unwrap().into_inner();
+        for index in 0..=bytes.len() - 5 {
+            if &bytes[index..index + 5] == b"c.txt" { bytes[index] = b'a'; }
+        }
+        fs::write(&source, bytes).unwrap();
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open(source).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot().catalog.unwrap();
+        let mut rows = super::CatalogRows::default();
+        let names = |indexes: &[usize]| indexes.iter().map(|&i| super::jump::entry_name(catalog.entries()[i].id())).collect::<Vec<_>>();
+        let original = names(&rows.update(&catalog, "", false));
+        assert_ne!(original[1], original[2]);
+        assert_eq!(names(&rows.update(&catalog, "A.", false)), original[1..]);
+        assert_eq!(names(&rows.update(&catalog, "", true)), [original[1].clone(), original[2].clone(), original[0].clone()]);
+        session.close();
     }
 
     #[test]

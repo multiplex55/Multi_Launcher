@@ -194,6 +194,7 @@ mod json_jump;
 mod table_jump;
 mod scoped_jump;
 mod xml_jump;
+mod help_frames;
 mod hotkey_directory;
 mod utility_host;
 mod utility_mount;
@@ -1769,15 +1770,15 @@ impl RenderOnce for LauncherPinnedButton {
 
 #[derive(IntoElement)]
 struct ToastLogViewerPanel {
+    mount: floating_workspace::MountIdentity,
     root: WeakEntity<RootWindow>,
     rows: Vec<String>,
     reading: bool,
     status: Option<String>,
     width: f32,
+    height: f32,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
-    owner_focus_handle: FocusHandle,
-    close_focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -1801,7 +1802,7 @@ fn root_menu_open_change(
 }
 
 impl RenderOnce for ToastLogViewerPanel {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let status = if self.reading {
             Some("Refreshing Toast Log…".to_owned())
         } else {
@@ -1809,20 +1810,17 @@ impl RenderOnce for ToastLogViewerPanel {
         };
         let metrics = self.metrics;
         let footer_height = metrics.row_min_height + 2.0 * metrics.button_padding_y;
-        let reserved_height = 2.0 * metrics.window_padding
-            + 2.0 * metrics.panel_padding
-            + metrics.heading_text_size.max(metrics.line_height)
+        let reserved_height = 2.0 * metrics.panel_padding
             + metrics.line_height
             + footer_height
-            + 3.0 * metrics.item_spacing_y;
+            + 2.0 * metrics.item_spacing_y;
         let body_height =
-            toast_log_viewport_body_height(window.viewport_size().height.as_f32(), reserved_height);
+            help_frame_body_height(self.height, reserved_height);
         let refresh_root = self.root.clone();
         let close_root = self.root;
+        let mount = self.mount;
         div()
             .id("toast-log-viewer")
-            .track_focus(&self.owner_focus_handle)
-            .key_context("ToastLogViewer")
             .flex()
             .flex_col()
             .gap_y(px(self.metrics.item_spacing_y))
@@ -1834,11 +1832,6 @@ impl RenderOnce for ToastLogViewerPanel {
             .text_color(appearance::to_hsla(self.palette.primary_text))
             .text_size(px(self.metrics.body_text_size))
             .line_height(px(self.metrics.line_height))
-            .child(
-                Label::new("Toast Log")
-                    .text_size(px(metrics.heading_text_size))
-                    .line_height(px(metrics.line_height)),
-            )
             .child(
                 div()
                     .id("toast-log-lines")
@@ -1878,18 +1871,21 @@ impl RenderOnce for ToastLogViewerPanel {
                             .tab_stop(true)
                             .on_click(move |_, _, app| {
                                 let _ = refresh_root.update(app, |root, cx| {
-                                    root.refresh_toast_log(cx);
+                                    if root.help_mount_is_current(help_frames::Kind::Toast, mount) {
+                                        root.refresh_toast_log(cx);
+                                    }
                                 });
                             }),
                     )
                     .child(
-                        Button::new("toast-log-close")
+                        Button::new("toast-log-footer-close")
                             .label("Close")
                             .tab_stop(true)
-                            .track_focus(&self.close_focus_handle)
                             .on_click(move |_, window, app| {
                                 let _ = close_root.update(app, |root, cx| {
-                                    root.close_toast_log_viewer(window, cx, true);
+                                    if root.help_mount_is_current(help_frames::Kind::Toast, mount) {
+                                        root.close_toast_log_viewer(window, cx, true);
+                                    }
                                 });
                             }),
                     ),
@@ -1899,6 +1895,7 @@ impl RenderOnce for ToastLogViewerPanel {
 
 #[derive(IntoElement)]
 struct CommandHelpPanel {
+    mount: floating_workspace::MountIdentity,
     root: WeakEntity<RootWindow>,
     providers: Arc<[CommandHelpProvider]>,
     filter_state: Entity<InputState>,
@@ -1907,10 +1904,9 @@ struct CommandHelpPanel {
     saving: bool,
     status: Option<String>,
     width: f32,
+    height: f32,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
-    owner_focus_handle: FocusHandle,
-    close_focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -1929,18 +1925,17 @@ impl RenderOnce for CommandHelpPanel {
             self.palette.success
         };
         // The default Kit Input and Button are each two rems tall. Reserve
-        // the message slot before any receipt so it cannot shift Close.
+        // the message slot before any receipt so the list stays stable.
         let control_height = 2.0 * window.rem_size().as_f32();
         let status_height = 2.0 * metrics.line_height;
-        let reserved_height = 2.0 * metrics.window_padding
-            + 2.0 * metrics.panel_padding
+        let reserved_height = 2.0 * metrics.panel_padding
             + metrics.heading_text_size.max(metrics.line_height)
             + metrics.line_height.max(18.0)
-            + 2.0 * control_height
+            + control_height
             + status_height
-            + 5.0 * metrics.item_spacing_y;
-        let body_height = command_help_viewport_body_height(
-            window.viewport_size().height.as_f32(),
+            + 4.0 * metrics.item_spacing_y;
+        let body_height = help_frame_body_height(
+            self.height,
             reserved_height,
         );
         let filtered = self
@@ -1958,14 +1953,17 @@ impl RenderOnce for CommandHelpPanel {
             .collect::<Vec<_>>();
         let filter_is_empty = self.filter.is_empty();
 
-        let checkbox_root = self.root.clone();
+        let checkbox_root = self.root;
+        let mount = self.mount;
         let show_examples = Checkbox::new("command-help-show-examples")
             .checked(self.show_examples)
             .disabled(self.saving)
             .accessibility_label("Show examples")
             .on_change(move |state, _, _, app| {
                 let _ = checkbox_root.update(app, |root, cx| {
-                    root.begin_command_help_save(state == CheckboxState::Checked, cx);
+                    if root.help_mount_is_current(help_frames::Kind::Command, mount) {
+                        root.begin_command_help_save(state == CheckboxState::Checked, cx);
+                    }
                 });
             })
             .child(
@@ -2052,11 +2050,8 @@ impl RenderOnce for CommandHelpPanel {
             .children((filtered.is_empty() && !filter_is_empty)
                 .then(|| Label::new("No commands match the filter.")));
 
-        let close_root = self.root;
         div()
             .id("command-help")
-            .track_focus(&self.owner_focus_handle)
-            .key_context("CommandHelp")
             .flex()
             .flex_col()
             .gap_y(px(metrics.item_spacing_y))
@@ -2071,7 +2066,7 @@ impl RenderOnce for CommandHelpPanel {
             .child(
                 Label::new("Available commands")
                     .text_size(px(metrics.heading_text_size))
-                    .line_height(px(metrics.line_height)),
+                    .line_height(px(metrics.heading_text_size.max(metrics.line_height))),
             )
             .child(show_examples)
             .child(
@@ -2098,24 +2093,11 @@ impl RenderOnce for CommandHelpPanel {
                         }),
                 ),
             )
-            .child(
-                Button::new("command-help-close")
-                    .label("Close")
-                    .disabled(self.saving)
-                    .tab_stop(true)
-                    .track_focus(&self.close_focus_handle)
-                    .on_click(move |_, window, app| {
-                        let _ = close_root.update(app, |root, cx| {
-                            root.close_command_help(window, cx, true);
-                        });
-                    }),
-            )
     }
 }
 
 #[derive(IntoElement)]
 struct QuickHelpPanel {
-    root: WeakEntity<RootWindow>,
     providers: Arc<[QuickHelpProvider]>,
     filter_state: Entity<InputState>,
     filter: String,
@@ -2124,10 +2106,9 @@ struct QuickHelpPanel {
     sequence_starts: Arc<[String]>,
     status: Option<String>,
     width: f32,
+    height: f32,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
-    owner_focus_handle: FocusHandle,
-    close_focus_handle: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -2139,15 +2120,12 @@ impl RenderOnce for QuickHelpPanel {
             .status
             .as_ref()
             .map_or(0.0, |_| 3.0 * metrics.line_height.max(18.0));
-        let reserved_height = 2.0 * metrics.window_padding
-            + 2.0 * metrics.panel_padding
-            + metrics.heading_text_size.max(metrics.line_height)
-            + control_height
+        let reserved_height = 2.0 * metrics.panel_padding
             + control_height
             + status_height
-            + 5.0 * metrics.item_spacing_y;
-        let body_height = quick_help_viewport_body_height(
-            window.viewport_size().height.as_f32(),
+            + 2.0 * metrics.item_spacing_y;
+        let body_height = help_frame_body_height(
+            self.height,
             reserved_height,
         );
         let filter_is_empty = self.filter.is_empty();
@@ -2263,11 +2241,8 @@ impl RenderOnce for QuickHelpPanel {
             };
         }
 
-        let close_root = self.root;
         div()
             .id("quick-help")
-            .track_focus(&self.owner_focus_handle)
-            .key_context("QuickHelp")
             .flex()
             .flex_col()
             .gap_y(px(metrics.item_spacing_y))
@@ -2279,11 +2254,6 @@ impl RenderOnce for QuickHelpPanel {
             .text_color(appearance::to_hsla(self.palette.primary_text))
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height))
-            .child(
-                Label::new("Quick Help Overlay")
-                    .text_size(px(metrics.heading_text_size))
-                    .line_height(px(metrics.line_height)),
-            )
             .child(
                 div()
                     .flex()
@@ -2305,17 +2275,6 @@ impl RenderOnce for QuickHelpPanel {
                             .w_full()
                     }),
                 ),
-            )
-            .child(
-                Button::new("quick-help-close")
-                    .label("Close")
-                    .tab_stop(true)
-                    .track_focus(&self.close_focus_handle)
-                    .on_click(move |_, window, app| {
-                        let _ = close_root.update(app, |root, cx| {
-                            root.close_quick_help(window, cx, true);
-                        });
-                    }),
             )
     }
 }
@@ -3360,6 +3319,7 @@ struct RootWindow {
     plugin_membership_startup_safe: bool,
     plugin_membership_uncertain: bool,
     shell_editor: shell_commands::Host,
+    help_frames: help_frames::Frames,
     command_help: CommandHelpState,
     command_help_filter: Entity<InputState>,
     quick_help: QuickHelpState,
@@ -3368,7 +3328,6 @@ struct RootWindow {
     pending_help_filter_sync: Option<(HelpFilterPeer, String)>,
     quick_help_shortcut_diagnostic: Option<String>,
     quick_help_return_focus: Option<FocusHandle>,
-    quick_help_return_scroll_offset: Option<Point<Pixels>>,
     quick_help_owner_focus_handle: FocusHandle,
     quick_help_close_focus_handle: FocusHandle,
     quick_help_scroll: ScrollHandle,
@@ -3390,7 +3349,6 @@ struct RootWindow {
     toast_log_external_open_error: Option<String>,
     toast_log_viewer: ToastLogViewerState,
     toast_log_return_focus: Option<FocusHandle>,
-    toast_log_return_scroll_offset: Option<Point<Pixels>>,
     toast_log_focus_handle: FocusHandle,
     toast_log_owner_focus_handle: FocusHandle,
     toast_log_scroll: ScrollHandle,
@@ -3409,7 +3367,6 @@ struct RootWindow {
     command_help_close_focus_handle: FocusHandle,
     command_help_scroll: ScrollHandle,
     command_help_return_focus: Option<FocusHandle>,
-    command_help_return_scroll_offset: Option<Point<Pixels>>,
     settings_return_focus: Option<FocusHandle>,
     paste_settings_return: Option<paste_sequences::PlaybackSettingsOrigin>,
     native_window: Option<NativeWindow>,
@@ -3654,6 +3611,10 @@ struct RootWindow {
     mkmacro_region_overlay: std::cell::OnceCell<multi_launcher::gui::mkmacro_dialog::visual_capture_workflow::RegionAuthoringOverlay>,
     #[cfg(windows)]
     downloads_triage: Option<Entity<downloads_triage::DownloadsTriageView>>,
+    #[cfg(windows)]
+    downloads_triage_popup: Option<utility_mount::UtilityPopup>,
+    #[cfg(windows)]
+    downloads_triage_retiring: Vec<RetiringHashWindow>,
     app_data_root: multi_launcher::platform::app_data::AppDataRoot,
     placement_preferences: Arc<Mutex<root_placement::RootPlacement>>,
     file_search_settings: multi_launcher::file_search::settings::FileSearchSettings,
@@ -4524,10 +4485,6 @@ impl DockedHashResizePayload {
     }
 }
 
-fn launcher_column_width(viewport_width: f32, window_padding: f32, scale: f32) -> f32 {
-    launcher_search_width(viewport_width, window_padding, scale).min(520.0)
-}
-
 fn launcher_search_width(viewport_width: f32, window_padding: f32, scale: f32) -> f32 {
     let available = ((viewport_width * scale).floor() / scale
         - 2.0 * launcher_snapped_length(window_padding, scale))
@@ -4863,6 +4820,13 @@ fn is_windows_file_utility(key: floating_workspace::FloatingWindowKey) -> bool {
     { matches!(key, zip_extractor::FLOATING_KEY | file_operations_center::KEY) }
     #[cfg(not(windows))]
     { let _ = key; false }
+}
+
+fn is_downloads_kind(kind: utility_mount::UtilityKind) -> bool {
+    #[cfg(windows)]
+    { kind == utility_mount::UtilityKind::DownloadsTriage }
+    #[cfg(not(windows))]
+    { let _ = kind; false }
 }
 
 fn is_zip_extractor_kind(kind: utility_mount::UtilityKind) -> bool {
@@ -5377,16 +5341,8 @@ fn root_menu_close_should_restore_focus(
         && window_is_active
 }
 
-fn toast_log_viewport_body_height(viewport_height: f32, reserved_height: f32) -> f32 {
-    (viewport_height - reserved_height).clamp(0.0, 240.0)
-}
-
-fn command_help_viewport_body_height(viewport_height: f32, reserved_height: f32) -> f32 {
-    (viewport_height - reserved_height).clamp(0.0, 280.0)
-}
-
-fn quick_help_viewport_body_height(viewport_height: f32, reserved_height: f32) -> f32 {
-    (viewport_height - reserved_height).clamp(0.0, 280.0)
+fn help_frame_body_height(available: f32, reserved: f32) -> f32 {
+    (available - reserved).max(0.0)
 }
 
 fn settings_return_focus_is_still_owned(
@@ -5397,16 +5353,21 @@ fn settings_return_focus_is_still_owned(
 }
 
 const ROOT_SCROLL_SEARCH_ITEM: usize = 0;
-const ROOT_SCROLL_AFTER_SEARCH: usize = 1;
-
-fn quick_help_root_scroll_item_index(
-    toast_log_open: bool,
-    command_help_open: bool,
-) -> usize {
-    ROOT_SCROLL_AFTER_SEARCH
-        + usize::from(toast_log_open)
-        + usize::from(command_help_open)
+// Only children of root_scroll have a slot. Floating frames and native
+// utility windows must never shift another pane's scroll destination.
+#[derive(Clone, Copy)]
+struct InlinePaneSlots {
+    downloads: usize,
+    activity: usize,
+    clipboard: usize,
 }
+
+fn inline_pane_slots(downloads_attached: bool, activity_open: bool) -> InlinePaneSlots {
+    let downloads = ROOT_SCROLL_SEARCH_ITEM + 1;
+    let activity = downloads + usize::from(downloads_attached);
+    InlinePaneSlots { downloads, activity, clipboard: activity + usize::from(activity_open) }
+}
+
 
 const LINKING_GUIDE_FILTER: &str = "todo note cal @note: @todo:";
 const SETTINGS_FOOTER_WAIT: &str = "Wait for Settings to finish saving.";
@@ -5500,6 +5461,8 @@ enum RootCloseBlocker {
     DateTimeStudio,
     QrGenerator,
     PasswordGenerator,
+    #[cfg(windows)]
+    DownloadsTriage,
     ColorPick,
     CoordinatePick,
     Ocr,
@@ -6863,8 +6826,8 @@ async fn restore_root_search_focus_after_hash_close(
                     if let Some(view) = root.downloads_triage.clone().filter(|view| view.entity_id() == receipt.owner) {
                         if may_leave_focus || view.read(cx).inspect_is_focused(window) {
                             let restored = view.update(cx, |view, cx| view.restore_receipt_focus(&receipt, cx.entity_id(), window, cx));
-                            if restored {
-                                let index = root.file_search_scroll_item();
+                            if restored && view.read(cx).attached() {
+                                let index = root.inline_slots(cx).downloads;
                                 root.root_scroll.scroll_to_top_of_item(index);
                             }
                             restored
@@ -7465,6 +7428,7 @@ impl RootWindow {
         self.floating_workspace.is_mounted(key, mount)
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
+                floating_workspace::FloatingWindowKey::Help(kind) => self.help_mount_is_current(kind, mount),
                 qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
                     .is_some_and(|view| view.read(cx).is_attached(mount)),
                 table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
@@ -7869,6 +7833,7 @@ impl RootWindow {
                 volume_host::KEY => self.focus_volume(false, window, cx),
                 cpu_list::KEY => self.focus_cpu_list(false, window, cx),
                 data_health_host::KEY => self.focus_data_health(false, window, cx),
+                floating_workspace::FloatingWindowKey::Help(kind) => self.focus_help_frame(kind, window, cx),
                 qr_generator::FLOATING_KEY => {
                     if let Some(view) = &self.qr_generator_view {
                         view.update(cx, |view, cx| view.focus(mount, window, cx));
@@ -8117,7 +8082,8 @@ impl RootWindow {
     ) {
         if (!matches!(
             key,
-            qr_generator::FLOATING_KEY
+            floating_workspace::FloatingWindowKey::Help(_)
+                | qr_generator::FLOATING_KEY
                 | table_utility::FLOATING_KEY
                 | convert_panel::KEY
                 | date_time_studio::KEY
@@ -8202,6 +8168,7 @@ impl RootWindow {
             volume_host::KEY => self.focus_volume(false, window, cx),
             cpu_list::KEY => self.focus_cpu_list(false, window, cx),
             data_health_host::KEY => self.focus_data_health(false, window, cx),
+            floating_workspace::FloatingWindowKey::Help(kind) => self.focus_help_frame(kind, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| {
@@ -8914,6 +8881,7 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::Help(kind) => self.focus_help_pointer(kind, payload.capture.kind, window, cx),
             qr_generator::FLOATING_KEY => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -9398,6 +9366,7 @@ impl RootWindow {
                 data_health_host::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, data_health_host::DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::Help(kind) => Some(self.help_size_policy(kind)),
             qr_generator::FLOATING_KEY => Some((
                 qr_generator::MIN_SIZE,
                 qr_generator::MAX_SIZE,
@@ -9558,6 +9527,7 @@ impl RootWindow {
             snippet_fill::KEY => self.snippet_fill.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
+            floating_workspace::FloatingWindowKey::Help(kind) => self.help_resize_focused(kind, window),
             qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
@@ -9810,6 +9780,7 @@ impl RootWindow {
             | xml_utility::KEY
             | regex_tester::floating::KEY
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+            | floating_workspace::FloatingWindowKey::Help(_)
             | qr_generator::FLOATING_KEY
             | table_utility::FLOATING_KEY
             | convert_panel::KEY
@@ -9875,6 +9846,7 @@ impl RootWindow {
             Some(volume_host::KEY) => self.focus_volume(false, window, cx),
             Some(cpu_list::KEY) => self.focus_cpu_list(false, window, cx),
             Some(data_health_host::KEY) => self.focus_data_health(false, window, cx),
+            Some(floating_workspace::FloatingWindowKey::Help(kind)) => self.focus_help_frame(kind, window, cx),
             Some(qr_generator::FLOATING_KEY) => {
                 if let Some(view) = &self.qr_generator_view {
                     view.update(cx, |view, cx| view.focus(view.mount, window, cx));
@@ -11147,6 +11119,8 @@ impl RootWindow {
         self.drain_duplicate_finder_geometry(cx, false);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, false);
+        #[cfg(windows)]
+        self.drain_host_geometry::<downloads_triage::DownloadsTriageView>(cx, false);
         self.drain_file_preview_geometry(cx, false);
         self.drain_clipboard_native_geometry(cx, false);
         self.drain_clipboard_modify_geometry(cx, false);
@@ -11391,6 +11365,16 @@ impl RootWindow {
                 child_windows.push(popup.window);
                 if let Some(native) = popup.native { native_windows.push(native); }
                 else if cfg!(windows) { return Err(format!("{title} has no checked native handle.")); }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.blocks_downloads_root_close(cx) {
+                return Err("Downloads Triage is busy or changing presentation.".into());
+            }
+            if let Some(popup) = &self.downloads_triage_popup {
+                child_windows.push(popup.window);
+                native_windows.push(popup.native.ok_or_else(|| "Downloads Triage has no checked native handle.".to_owned())?);
             }
         }
         if self.blocks_qr_root_close(cx) {
@@ -12168,6 +12152,8 @@ impl RootWindow {
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, true);
+        #[cfg(windows)]
+        self.drain_host_geometry::<downloads_triage::DownloadsTriageView>(cx, true);
         self.drain_file_preview_geometry(cx, true);
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
@@ -12205,7 +12191,7 @@ impl RootWindow {
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.xml_view { view.update(cx, |view, cx| view.shutdown(cx)); }
         #[cfg(windows)]
-        if let Some(view) = self.downloads_triage.clone() { view.update(cx, |view, _| view.shutdown()); }
+        <downloads_triage::DownloadsTriageView as utility_host::HostedUtility>::retire(self, cx);
         self.coordinate_hud_probe_closing
             .store(true, Ordering::Release);
         self.coordinate_hud_probe_status = "Closing GPUI services for the egui restart…".to_owned();
@@ -12523,17 +12509,12 @@ impl RootWindow {
         .detach();
     }
 
-    fn toast_log_viewer_scroll_item(&self) -> usize {
-        ROOT_SCROLL_AFTER_SEARCH
-    }
-
     fn open_toast_log_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.toast_log_viewer.open {
             if self.help_menu_open {
                 self.root_menu_action_routed_focus = true;
             }
-            self.root_scroll
-                .scroll_to_top_of_item(self.toast_log_viewer_scroll_item());
+            self.raise_help_frame(help_frames::Kind::Toast, window, cx);
             self.toast_log_focus_handle.focus(window, cx);
             cx.notify();
             return;
@@ -12546,7 +12527,6 @@ impl RootWindow {
             .root_menu_previous_focus
             .clone()
             .unwrap_or_else(|| self.query.focus_handle(cx));
-        let return_scroll_offset = self.root_scroll.offset();
         let Some(receipt) = self.toast_log_viewer.open() else {
             return;
         };
@@ -12556,9 +12536,7 @@ impl RootWindow {
         }
         self.toast_log_scroll.set_offset(point(px(0.0), px(0.0)));
         self.toast_log_return_focus = Some(return_focus);
-        self.toast_log_return_scroll_offset = Some(return_scroll_offset);
-        self.root_scroll
-            .scroll_to_top_of_item(self.toast_log_viewer_scroll_item());
+        self.raise_help_frame(help_frames::Kind::Toast, window, cx);
         self.toast_log_focus_handle.focus(window, cx);
         self.start_toast_log_read(receipt, cx);
         cx.notify();
@@ -12607,21 +12585,18 @@ impl RootWindow {
             return;
         }
         panel_stack::retire(&mut self.panel_stack, Panel::ToastLogDialog);
+        self.unmount_help_frame(help_frames::Kind::Toast);
         let restore_origin = restore_origin
             && self
                 .toast_log_owner_focus_handle
                 .contains_focused(window, cx)
             && !self.restart_admission.is_fenced();
         let return_focus = self.toast_log_return_focus.take();
-        let return_scroll_offset = self.toast_log_return_scroll_offset.take();
         if restore_origin {
             let return_focus_is_live = return_focus
                 .as_ref()
                 .is_some_and(|focus| self.focus_handle.contains(focus, window));
             if return_focus_is_live {
-                if let Some(offset) = return_scroll_offset {
-                    self.root_scroll.set_offset(offset);
-                }
                 if let Some(focus) = return_focus {
                     focus.focus(window, cx);
                 }
@@ -12632,15 +12607,7 @@ impl RootWindow {
             }
         }
         self.toast_log_return_focus = None;
-        self.toast_log_return_scroll_offset = None;
         cx.notify();
-    }
-
-    fn quick_help_scroll_item(&self) -> usize {
-        quick_help_root_scroll_item_index(
-            self.toast_log_viewer.open,
-            self.command_help.open,
-        )
     }
 
     fn quick_help_focus_change_allowed(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -12717,8 +12684,7 @@ impl RootWindow {
                 self.root_menu_action_routed_focus = true;
             }
             if take_focus {
-                self.root_scroll
-                    .scroll_to_top_of_item(self.quick_help_scroll_item());
+                self.raise_help_frame(help_frames::Kind::Quick, window, cx);
                 self.quick_help_filter
                     .focus_handle(cx)
                     .focus(window, cx);
@@ -12741,13 +12707,11 @@ impl RootWindow {
         panel_stack::promote(&mut self.panel_stack, Panel::HelpOverlay);
         self.fresh_search_enter = None;
         self.quick_help_return_focus = return_focus;
-        self.quick_help_return_scroll_offset = Some(self.root_scroll.offset());
         if take_focus && origin == QuickHelpOpenOrigin::Menu && self.help_menu_open {
             self.root_menu_action_routed_focus = true;
         }
         if take_focus {
-            self.root_scroll
-                .scroll_to_top_of_item(self.quick_help_scroll_item());
+            self.raise_help_frame(help_frames::Kind::Quick, window, cx);
             self.quick_help_filter
                 .focus_handle(cx)
                 .focus(window, cx);
@@ -12787,16 +12751,13 @@ impl RootWindow {
             && self.quick_help_focus_change_allowed(window, cx);
         self.quick_help.open = false;
         panel_stack::retire(&mut self.panel_stack, Panel::HelpOverlay);
+        self.unmount_help_frame(help_frames::Kind::Quick);
         let return_focus = self.quick_help_return_focus.take();
-        let return_scroll_offset = self.quick_help_return_scroll_offset.take();
         if restore_origin {
             let return_focus_is_live = return_focus
                 .as_ref()
                 .is_some_and(|focus| self.focus_handle.contains(focus, window));
             if return_focus_is_live {
-                if let Some(offset) = return_scroll_offset {
-                    self.root_scroll.set_offset(offset);
-                }
                 if let Some(focus) = return_focus {
                     focus.focus(window, cx);
                 }
@@ -12807,10 +12768,6 @@ impl RootWindow {
             }
         }
         cx.notify();
-    }
-
-    fn command_help_scroll_item(&self) -> usize {
-        ROOT_SCROLL_AFTER_SEARCH + usize::from(self.toast_log_viewer.open)
     }
 
     fn open_command_help(
@@ -12835,8 +12792,7 @@ impl RootWindow {
             if origin == CommandHelpOpenOrigin::Menu && self.help_menu_open {
                 self.root_menu_action_routed_focus = true;
             }
-            self.root_scroll
-                .scroll_to_top_of_item(self.command_help_scroll_item());
+            self.raise_help_frame(help_frames::Kind::Command, window, cx);
             self.command_help_filter
                 .focus_handle(cx)
                 .focus(window, cx);
@@ -12859,13 +12815,11 @@ impl RootWindow {
         panel_stack::promote(&mut self.panel_stack, Panel::HelpWindow);
         self.command_help.status = None;
         self.command_help_return_focus = Some(return_focus);
-        self.command_help_return_scroll_offset = Some(self.root_scroll.offset());
         if origin == CommandHelpOpenOrigin::Menu && self.help_menu_open {
             self.root_menu_action_routed_focus = true;
         }
         self.fresh_search_enter = None;
-        self.root_scroll
-            .scroll_to_top_of_item(self.command_help_scroll_item());
+        self.raise_help_frame(help_frames::Kind::Command, window, cx);
         self.command_help_filter
             .focus_handle(cx)
             .focus(window, cx);
@@ -12901,16 +12855,13 @@ impl RootWindow {
             return;
         }
         panel_stack::retire(&mut self.panel_stack, Panel::HelpWindow);
+        self.unmount_help_frame(help_frames::Kind::Command);
         let return_focus = self.command_help_return_focus.take();
-        let return_scroll_offset = self.command_help_return_scroll_offset.take();
         if restore_origin {
             let return_focus_is_live = return_focus
                 .as_ref()
                 .is_some_and(|focus| self.focus_handle.contains(focus, window));
             if return_focus_is_live {
-                if let Some(offset) = return_scroll_offset {
-                    self.root_scroll.set_offset(offset);
-                }
                 if let Some(focus) = return_focus {
                     focus.focus(window, cx);
                 }
@@ -12921,7 +12872,6 @@ impl RootWindow {
             }
         } else {
             self.command_help_return_focus = None;
-            self.command_help_return_scroll_offset = None;
         }
         cx.notify();
     }
@@ -14946,6 +14896,7 @@ impl RootWindow {
     #[cfg(windows)]
     fn open_downloads_triage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(_permit) = self.restart_admission.admit() else { return; };
+        if self.reopen_downloads_popup(window, cx) { return; }
         let view = if let Some(view) = &self.downloads_triage {
             view.clone()
         } else {
@@ -14957,7 +14908,8 @@ impl RootWindow {
             view
         };
         view.update(cx, |view, cx| view.show(window, cx));
-        let index = self.file_search_scroll_item();
+        self.restore_downloads_presentation(window, cx);
+        let index = self.inline_slots(cx).downloads;
         self.root_scroll.scroll_to_top_of_item(index);
         self.query_history.reset();
         cx.notify();
@@ -15537,8 +15489,12 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn file_search_scroll_item(&self) -> usize {
-        self.quick_help_scroll_item() + usize::from(self.quick_help.open)
+    fn inline_slots(&self, cx: &App) -> InlinePaneSlots {
+        #[cfg(windows)]
+        let downloads_attached = self.downloads_triage.as_ref().is_some_and(|v| v.read(cx).attached());
+        #[cfg(not(windows))]
+        let downloads_attached = false;
+        inline_pane_slots(downloads_attached, self.activity_view.as_ref().is_some_and(|v| v.read(cx).open))
     }
 
     fn claim_search_command_epoch(&mut self) -> u64 {
@@ -19632,6 +19588,8 @@ impl RootWindow {
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::PasswordGenerator) => { self.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); }
             Some(RootCloseBlocker::QrGenerator) => { self.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); }
+            #[cfg(windows)]
+            Some(RootCloseBlocker::DownloadsTriage) => { self.restart_status = Some("Wait for Downloads Triage to finish the current operation.".into()); }
             Some(RootCloseBlocker::DateTimeStudio) => { self.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); }
             Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ScreenRecorderSetup) => { self.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); }
@@ -19759,6 +19717,13 @@ impl RootWindow {
         { false }
     }
 
+    fn downloads_has_native_windows(&self) -> bool {
+        #[cfg(windows)]
+        { self.downloads_triage_popup.is_some() || !self.downloads_triage_retiring.is_empty() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn zip_extractor_has_native_windows(&self) -> bool {
         #[cfg(windows)]
         { self.zip_extractor_popup.is_some() || !self.zip_extractor_retiring.is_empty() }
@@ -19791,6 +19756,9 @@ impl RootWindow {
             || self.diff_host.popup.is_some()
             || self.calendar_host.popup.is_some()
             || self.calendar_child_host.popup.is_some()
+            || self.qr_generator_popup.is_some() || !self.qr_generator_retiring.is_empty()
+            || self.password_generator.popup.is_some() || !self.password_generator.retiring.is_empty()
+            || self.downloads_has_native_windows()
             || self.brightness.active()
             || self.volume.active()
             || self.data_health.staging()
@@ -19976,6 +19944,8 @@ impl RootWindow {
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, true);
+        #[cfg(windows)]
+        self.drain_host_geometry::<downloads_triage::DownloadsTriageView>(cx, true);
         self.drain_file_preview_geometry(cx, true);
         self.paste_playback.retire(&self.invocation);
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
@@ -20081,6 +20051,11 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
         if let Some(popup) = self.date_time_studio.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         self.date_time_studio.retire();
+        #[cfg(windows)]
+        {
+            <downloads_triage::DownloadsTriageView as utility_host::HostedUtility>::retire(self, cx);
+            retiring_search.append(&mut self.downloads_triage_retiring);
+        }
         retiring_search.append(&mut self.qr_generator_retiring);
         retiring_search.append(&mut self.password_generator.retiring);
         retiring_search.extend(std::mem::take(&mut self.table_utility_retiring));
@@ -20206,6 +20181,8 @@ impl RootWindow {
         if self.screen_recorder.blocks_close(cx) { return Some(RootCloseBlocker::ScreenRecorderSetup); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
         if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Some(RootCloseBlocker::DateTimeStudio); }
+        #[cfg(windows)]
+        if self.blocks_downloads_root_close(cx) { return Some(RootCloseBlocker::DownloadsTriage); }
         if self.blocks_qr_root_close(cx) { return Some(RootCloseBlocker::QrGenerator); }
         if self.password_host_busy(cx) { return Some(RootCloseBlocker::PasswordGenerator); }
         if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
@@ -20606,11 +20583,6 @@ impl Render for RootWindow {
                 None
             }
         });
-        let root_controls_width = launcher_column_width(
-            window.viewport_size().width.as_f32(),
-            metrics.window_padding,
-            scale,
-        );
         let search_width = launcher_search_width(
             window.viewport_size().width.as_f32(), metrics.window_padding, scale,
         );
@@ -21142,49 +21114,53 @@ impl Render for RootWindow {
                 movement, resize, focused, metrics, palette, cx,
             )
         });
-        let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
-            root: cx.entity().downgrade(),
-            rows: self.toast_log_viewer.rows.clone(),
-            reading: self.toast_log_viewer.pending.is_some(),
-            status: self.toast_log_viewer.status.clone(),
-            width: root_controls_width,
-            metrics,
-            palette,
-            owner_focus_handle: self.toast_log_owner_focus_handle.clone(),
-            close_focus_handle: self.toast_log_focus_handle.clone(),
-            scroll: self.toast_log_scroll.clone(),
-        });
-        let command_help_panel = self.command_help.open.then(|| CommandHelpPanel {
-            root: cx.entity().downgrade(),
-            providers: self.search_catalog.command_help_display(),
-            filter_state: self.command_help_filter.clone(),
-            filter: self.command_help_filter.read(cx).value().to_string(),
-            show_examples: self.command_help.show_examples,
-            saving: self.command_help.pending.is_some(),
-            status: self.command_help.status.clone(),
-            width: root_controls_width,
-            metrics,
-            palette,
-            owner_focus_handle: self.command_help_owner_focus_handle.clone(),
-            close_focus_handle: self.command_help_close_focus_handle.clone(),
-            scroll: self.command_help_scroll.clone(),
-        });
-        let quick_help_panel = self.quick_help.open.then(|| QuickHelpPanel {
-            root: cx.entity().downgrade(),
-            providers: Arc::clone(&self.search_catalog.quick_help_providers),
-            filter_state: self.quick_help_filter.clone(),
-            filter: self.quick_help_filter.read(cx).value().to_string(),
-            hotkeys: Arc::clone(&self.quick_help_hotkeys),
-            paste_sequence_summary: self.quick_help_paste_sequence_summary.clone(),
-            sequence_starts: Arc::clone(&self.quick_help_sequence_starts),
-            status: self.quick_help_shortcut_diagnostic.clone(),
-            width: root_controls_width,
-            metrics,
-            palette,
-            owner_focus_handle: self.quick_help_owner_focus_handle.clone(),
-            close_focus_handle: self.quick_help_close_focus_handle.clone(),
-            scroll: self.quick_help_scroll.clone(),
-        });
+        let mut toast_log_viewer_panel = self.render_help_frame(
+            help_frames::Kind::Toast, metrics, palette, cx, |root, mount, width, height, cx| ToastLogViewerPanel {
+                mount,
+                root: cx.entity().downgrade(),
+                rows: root.toast_log_viewer.rows.clone(),
+                reading: root.toast_log_viewer.pending.is_some(),
+                status: root.toast_log_viewer.status.clone(),
+                width,
+                height,
+                metrics,
+                palette,
+                scroll: root.toast_log_scroll.clone(),
+            }.into_any_element(),
+        );
+        let mut command_help_panel = self.render_help_frame(
+            help_frames::Kind::Command, metrics, palette, cx, |root, mount, width, height, cx| CommandHelpPanel {
+                mount,
+                root: cx.entity().downgrade(),
+                providers: root.search_catalog.command_help_display(),
+                filter_state: root.command_help_filter.clone(),
+                filter: root.command_help_filter.read(cx).value().to_string(),
+                show_examples: root.command_help.show_examples,
+                saving: root.command_help.pending.is_some(),
+                status: root.command_help.status.clone(),
+                width,
+                height,
+                metrics,
+                palette,
+                scroll: root.command_help_scroll.clone(),
+            }.into_any_element(),
+        );
+        let mut quick_help_panel = self.render_help_frame(
+            help_frames::Kind::Quick, metrics, palette, cx, |root, _, width, height, cx| QuickHelpPanel {
+                providers: Arc::clone(&root.search_catalog.quick_help_providers),
+                filter_state: root.quick_help_filter.clone(),
+                filter: root.quick_help_filter.read(cx).value().to_string(),
+                hotkeys: Arc::clone(&root.quick_help_hotkeys),
+                paste_sequence_summary: root.quick_help_paste_sequence_summary.clone(),
+                sequence_starts: Arc::clone(&root.quick_help_sequence_starts),
+                status: root.quick_help_shortcut_diagnostic.clone(),
+                width,
+                height,
+                metrics,
+                palette,
+                scroll: root.quick_help_scroll.clone(),
+            }.into_any_element(),
+        );
         let header = div()
             .flex().flex_col().flex_shrink_0().w_full()
             .text_color(appearance::to_hsla(palette.primary_text))
@@ -21584,29 +21560,8 @@ impl Render for RootWindow {
             .overflow_y_scroll().items_center().justify_start()
             .track_scroll(&self.root_scroll)
             .child(search_body);
-        if let Some(toast_log_viewer_panel) = toast_log_viewer_panel {
-            root_scroll = root_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .child(toast_log_viewer_panel),
-            );
-        }
-        if let Some(command_help_panel) = command_help_panel {
-            root_scroll = root_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .child(command_help_panel),
-            );
-        }
-        if let Some(quick_help_panel) = quick_help_panel {
-            root_scroll = root_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .child(quick_help_panel),
-            );
-        }
         #[cfg(windows)]
-        if let Some(view) = self.downloads_triage.as_ref().filter(|view| view.read(cx).open) {
+        if let Some(view) = self.downloads_triage.as_ref().filter(|view| view.read(cx).attached()) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
         if let Some(view) = self.activity_view.as_ref().filter(|view| view.read(cx).open) {
@@ -21670,6 +21625,9 @@ impl Render for RootWindow {
             || floating_mkmacro_catalog.is_some()
             || floating_mkmacro_action.is_some()
             || floating_file_preview_frame.is_some()
+            || quick_help_panel.is_some()
+            || command_help_panel.is_some()
+            || toast_log_viewer_panel.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -21794,6 +21752,17 @@ impl Render for RootWindow {
                 && let Some(frame) = self.render_note_form(id, window, cx, metrics, palette)
             {
                 workspace = workspace.child(frame);
+                continue;
+            }
+            if let floating_workspace::FloatingWindowKey::Help(kind) = key {
+                let frame = match kind {
+                    help_frames::Kind::Quick => quick_help_panel.take(),
+                    help_frames::Kind::Command => command_help_panel.take(),
+                    help_frames::Kind::Toast => toast_log_viewer_panel.take(),
+                };
+                if let Some(frame) = frame {
+                    workspace = workspace.child(frame);
+                }
                 continue;
             }
             if key == floating_workspace::FloatingWindowKey::CalculationDependencies
@@ -23608,6 +23577,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 !view.popout && view.host == window && view.accepts_mount(receipt)
             }),
+            #[cfg(windows)]
+            utility_mount::UtilityKind::DownloadsTriage => self.downloads_triage.as_ref().is_some_and(|view| {
+                view.read(cx).accepts_dock(receipt, window)
+            }),
             utility_mount::UtilityKind::QrGenerator => self.qr_generator_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_attached(view.mount) && view.host == window && view.accepts_mount(receipt)
@@ -25002,6 +24975,8 @@ pub(crate) fn run_foundation_window(
                     root.drain_duplicate_finder_geometry(cx, true);
                     #[cfg(windows)]
                     root.drain_zip_extractor_geometry(cx, true);
+                    #[cfg(windows)]
+                    root.drain_host_geometry::<downloads_triage::DownloadsTriageView>(cx, true);
                     root.drain_file_preview_geometry(cx, true);
                     root.paste_playback.retire(&root.invocation);
                     if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
@@ -25050,7 +25025,10 @@ pub(crate) fn run_foundation_window(
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
                     #[cfg(windows)]
-                    if let Some(view) = root.downloads_triage.clone() { view.update(cx, |view, _| view.shutdown()); }
+                    {
+                        <downloads_triage::DownloadsTriageView as utility_host::HostedUtility>::retire(root, cx);
+                        table_windows.append(&mut root.downloads_triage_retiring);
+                    }
                     root.drain_hash_native_geometry(cx, true);
                 });
             }
@@ -25300,6 +25278,7 @@ pub(crate) fn run_foundation_window(
                 plugin_membership_startup_safe: initial_plugin_dirs.as_ref().is_none_or(Vec::is_empty),
                 plugin_membership_uncertain: false,
                 shell_editor: shell_commands::Host::default(),
+                help_frames: Default::default(),
                 command_help: command_help_for_root,
                 command_help_filter,
                 quick_help: QuickHelpState::default(),
@@ -25308,7 +25287,6 @@ pub(crate) fn run_foundation_window(
                 pending_help_filter_sync: None,
                 quick_help_shortcut_diagnostic: quick_help_diagnostic_for_root,
                 quick_help_return_focus: None,
-                quick_help_return_scroll_offset: None,
                 quick_help_owner_focus_handle,
                 quick_help_close_focus_handle,
                 quick_help_scroll: ScrollHandle::new(),
@@ -25331,7 +25309,6 @@ pub(crate) fn run_foundation_window(
                 toast_log_external_open_error: None,
                 toast_log_viewer: ToastLogViewerState::default(),
                 toast_log_return_focus: None,
-                toast_log_return_scroll_offset: None,
                 toast_log_focus_handle,
                 toast_log_owner_focus_handle,
                 toast_log_scroll: ScrollHandle::new(),
@@ -25350,7 +25327,6 @@ pub(crate) fn run_foundation_window(
                 command_help_close_focus_handle,
                 command_help_scroll: ScrollHandle::new(),
                 command_help_return_focus: None,
-                command_help_return_scroll_offset: None,
                 settings_return_focus: None,
                 paste_settings_return: None,
                 native_window: None,
@@ -25599,6 +25575,10 @@ pub(crate) fn run_foundation_window(
                 mkmacro_region_overlay: Default::default(),
                 #[cfg(windows)]
                 downloads_triage: None,
+                #[cfg(windows)]
+                downloads_triage_popup: None,
+                #[cfg(windows)]
+                downloads_triage_retiring: Vec::new(),
                 app_data_root: app_data_root.clone(),
                 placement_preferences: placement_for_root.clone(),
                 file_search_settings: file_search_settings.clone(),
@@ -26220,6 +26200,8 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::PasswordGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::QrGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); cx.notify(); }); false }
+                    #[cfg(windows)]
+                    Some(RootCloseBlocker::DownloadsTriage) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Downloads Triage to finish the current operation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DateTimeStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TableUtility) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenRecorderSetup) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); cx.notify(); }); false }
@@ -26467,6 +26449,8 @@ pub(crate) fn run_foundation_window(
                         root.drain_duplicate_finder_geometry(cx, false);
                         #[cfg(windows)]
                         root.drain_zip_extractor_geometry(cx, false);
+                        #[cfg(windows)]
+                        root.drain_host_geometry::<downloads_triage::DownloadsTriageView>(cx, false);
                         root.drain_file_preview_geometry(cx, false);
                         root.drain_clipboard_native_geometry(cx, false);
                         root.drain_clipboard_modify_geometry(cx, false);
@@ -27407,6 +27391,7 @@ pub(crate) fn run_foundation_window(
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
                                 let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
                                 let password_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasswordGenerator).map(|(receipt, _)| receipt.clone());
+                                let downloads_receipt = utility.filter(|(_, kind)| is_downloads_kind(*kind)).map(|(receipt, _)| receipt.clone());
                                 let qr_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QrGenerator).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let screen_recorder_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ScreenRecorderSetup).map(|(receipt, _)| receipt.clone());
@@ -27714,6 +27699,13 @@ pub(crate) fn run_foundation_window(
                                         && root.floating_workspace.raise(password_generator::KEY) {
                                         root.focus_password_generator(false, window, cx);
                                         utility_focus_delivered = root.password_generator.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)) && receipt.is_current() && root.floating_workspace.is_mounted(password_generator::KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = downloads_receipt {
+                                    search_focus_selected = false;
+                                    #[cfg(windows)]
+                                    {
+                                        utility_focus_delivered = root.focus_downloads_dock(&receipt, window, cx);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = qr_receipt {
@@ -28296,6 +28288,12 @@ pub(crate) fn run_foundation_window(
                                             || root.xml_view.as_ref().is_some_and(|view| {
                                                 view.read(app).transfer_anchor_is_focused(window)
                                             }))
+                                        && (!is_downloads_kind(*kind) || {
+                                            #[cfg(windows)]
+                                            { root.downloads_triage.as_ref().is_some_and(|view| view.read(app).dock_anchor_is_focused(window)) }
+                                            #[cfg(not(windows))]
+                                            { false }
+                                        })
                                         && (*kind != utility_mount::UtilityKind::QrGenerator
                                             || root.qr_generator_view.as_ref().is_some_and(|view| {
                                                 view.read(app).dock_anchor_is_focused(window)
@@ -29464,7 +29462,7 @@ mod tests {
         hash_picker_result_is_current,
         bounds_are_contained_by, clipped_jump_geometry, is_fresh_plain_search_enter,
         keyboard_docked_resize_preview,
-        launcher_column_width, launcher_result_activation_is_current, launcher_result_grid_geometry,
+        launcher_result_activation_is_current, launcher_result_grid_geometry,
         launcher_result_grid_row_id, launcher_result_row_id,
         parse_installed_search_invocation,
         physical_keypad_selection_move, pointer_docked_resize_preview, query_set_outcome_text,
@@ -29476,17 +29474,16 @@ mod tests {
         clear_stale_settings_restart_status, clear_toast_log_open_pending_status,
         command_help_escape_capture_should_close,
         quick_help_escape_capture_should_close, quick_help_event_targets_visible_revision,
-        quick_help_focus_change_is_allowed, quick_help_viewport_body_height,
+        quick_help_focus_change_is_allowed,
         QuickHelpFocusBlockers, GPUI_BOUND_KEYS,
-        gpui_key_bindings, quick_help_hotkey_lines, quick_help_root_scroll_item_index,
-        command_help_viewport_body_height,
+        gpui_key_bindings, quick_help_hotkey_lines,
+        help_frame_body_height,
         settings_menu_close_needs_trigger_focus, settings_return_focus_is_still_owned,
         root_close_blocker,
         SETTINGS_DIRTY_RESTART_STATUS,
         TOAST_LOG_OPEN_PENDING_STATUS,
         single_line_history_queries,
         supported_launcher_search_actions,
-        toast_log_viewport_body_height,
     };
     use gpui_kit::{Bounds, KeyContext, Pixels, point, px};
     use multi_launcher::{
@@ -33503,9 +33500,9 @@ mod tests {
 
     #[test]
     fn command_help_body_height_stays_within_the_available_viewport() {
-        assert_eq!(command_help_viewport_body_height(100.0, 140.0), 0.0);
-        assert_eq!(command_help_viewport_body_height(260.0, 140.0), 120.0);
-        assert_eq!(command_help_viewport_body_height(900.0, 140.0), 280.0);
+        assert_eq!(help_frame_body_height(100.0, 140.0), 0.0);
+        assert_eq!(help_frame_body_height(260.0, 140.0), 120.0);
+        assert_eq!(help_frame_body_height(900.0, 140.0), 760.0);
     }
 
     #[test]
@@ -34937,14 +34934,21 @@ mod tests {
             QuickHelpFocusBlockers::default(),
             true
         ));
-        assert_eq!(quick_help_viewport_body_height(500.0, 160.0), 280.0);
-        assert_eq!(quick_help_viewport_body_height(220.0, 160.0), 60.0);
+        assert_eq!(help_frame_body_height(500.0, 160.0), 340.0);
+        assert_eq!(help_frame_body_height(220.0, 160.0), 60.0);
     }
 
     #[test]
-    fn quick_help_scroll_anchor_tracks_only_inline_root_panels() {
-        assert_eq!(quick_help_root_scroll_item_index(false, false), 1);
-        assert_eq!(quick_help_root_scroll_item_index(true, true), 3);
+    fn quick_help_frames_leave_the_first_inline_slot_after_search() {
+        for (downloads, activity, expected) in [
+            (false, false, (1, 1, 1)),
+            (false, true, (1, 1, 2)),
+            (true, false, (1, 2, 2)),
+            (true, true, (1, 2, 3)),
+        ] {
+            let slots = super::inline_pane_slots(downloads, activity);
+            assert_eq!((slots.downloads, slots.activity, slots.clipboard), expected);
+        }
     }
 
     #[test]
@@ -34971,10 +34975,10 @@ mod tests {
     }
 
     #[test]
-    fn toast_log_body_height_reserves_footer_and_caps_at_240_pixels() {
-        assert_eq!(toast_log_viewport_body_height(171.0, 112.0), 59.0);
-        assert_eq!(toast_log_viewport_body_height(500.0, 112.0), 240.0);
-        assert_eq!(toast_log_viewport_body_height(100.0, 112.0), 0.0);
+    fn toast_log_body_height_reserves_footer_and_grows_with_frame() {
+        assert_eq!(help_frame_body_height(171.0, 112.0), 59.0);
+        assert_eq!(help_frame_body_height(500.0, 112.0), 388.0);
+        assert_eq!(help_frame_body_height(100.0, 112.0), 0.0);
     }
 
     #[test]
@@ -35302,15 +35306,14 @@ mod tests {
 
     #[test]
     fn launcher_column_width_fits_viewport_padding() {
-        assert_eq!(launcher_column_width(800.0, 12.0, 1.0), 520.0);
-        assert_eq!(launcher_column_width(544.0, 12.0, 1.0), 520.0);
-        assert_eq!(launcher_column_width(400.0, 12.0, 1.0), 376.0);
-        assert_eq!(launcher_column_width(20.0, 12.0, 1.0), 1.0);
-        assert_eq!(launcher_column_width(400.0, 8.0, 1.2), 460.0 / 1.2);
-        assert_eq!(launcher_column_width(800.0, 8.0, 1.2), 520.0);
-        assert_eq!(launcher_column_width(10.0, 8.0, 1.2), 1.0 / 1.2);
-        assert_eq!(super::launcher_search_width(800.0, 12.0, 1.0), 776.0);
-        assert_eq!(super::launcher_search_width(400.0, 12.0, 1.0), 376.0);
+        use super::launcher_search_width;
+        assert_eq!(launcher_search_width(800.0, 12.0, 1.0), 776.0);
+        assert_eq!(launcher_search_width(544.0, 12.0, 1.0), 520.0);
+        assert_eq!(launcher_search_width(400.0, 12.0, 1.0), 376.0);
+        assert_eq!(launcher_search_width(20.0, 12.0, 1.0), 1.0);
+        assert_eq!(launcher_search_width(400.0, 8.0, 1.2), 460.0 / 1.2);
+        assert_eq!(launcher_search_width(800.0, 8.0, 1.2), 940.0 / 1.2);
+        assert_eq!(launcher_search_width(10.0, 8.0, 1.2), 1.0 / 1.2);
     }
 
     #[test]

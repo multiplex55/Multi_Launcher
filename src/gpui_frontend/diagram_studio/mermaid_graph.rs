@@ -6,7 +6,6 @@ use multi_launcher::diagram::{
 };
 use std::collections::BTreeSet;
 use super::preview_camera::{NodeDragAnchor, PaintedMapping};
-use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{Sizable as _, button::ButtonVariants as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -689,20 +688,24 @@ impl DiagramStudio {
             let checked = selected == Some(&element);
             (GraphChoice::Select(Some(element.clone())), element.label(), checked)
         }));
-        controls.child(Button::new("diagram-mermaid-add-node").label("Add node")
-            .disabled(locked || graph.nodes.len() >= MAX_DIAGRAM_NODES)
-            .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_node(&add_receipt, window, cx))))
-            .child(Button::new("diagram-mermaid-add-edge").label("Add edge")
-                .disabled(locked || default_edge_operation(graph).is_none())
-                .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_edge(&edge_receipt, window, cx))))
-            .child(Button::new("diagram-mermaid-add-group").label("Add group")
-                .disabled(locked || graph.groups.len() >= MAX_DIAGRAM_GROUPS)
-                .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))))
-            .child(Button::new("diagram-mermaid-remove-selection").label("Remove selection")
-                .disabled(locked || selected.is_none())
-                .on_click(cx.listener(move |studio, _, window, cx| studio.remove_mermaid_selection(&remove_receipt, window, cx))))
-            .child(Button::new("diagram-mermaid-auto-layout").label("Auto-layout").disabled(locked)
-                .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))))
+        let action = |button: Button, id, label, order, enabled: bool| {
+            self.jump.button(button.label(label).disabled(!enabled), id, label, order, enabled, cx)
+        };
+        controls.child(action(Button::new("diagram-mermaid-add-node")
+            .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_node(&add_receipt, window, cx))),
+            "node", "Add node", 5, !locked && graph.nodes.len() < MAX_DIAGRAM_NODES))
+            .child(action(Button::new("diagram-mermaid-add-edge")
+                .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_edge(&edge_receipt, window, cx))),
+                "edge", "Add edge", 6, !locked && default_edge_operation(graph).is_some()))
+            .child(action(Button::new("diagram-mermaid-add-group")
+                .on_click(cx.listener(move |studio, _, window, cx| studio.add_mermaid_group(&group_receipt, window, cx))),
+                "group", "Add group", 7, !locked && graph.groups.len() < MAX_DIAGRAM_GROUPS))
+            .child(action(Button::new("diagram-mermaid-remove-selection")
+                .on_click(cx.listener(move |studio, _, window, cx| studio.remove_mermaid_selection(&remove_receipt, window, cx))),
+                "remove", "Remove selection", 8, !locked && selected.is_some()))
+            .child(action(Button::new("diagram-mermaid-auto-layout")
+                .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))),
+                "layout", "Auto-layout", 9, !locked))
             .child(self.graph_picker("diagram-mermaid-direction", format!("Direction: {}", graph.direction.as_mermaid()),
                 directions, receipt.clone(), None, locked, cx))
             .child(self.graph_picker("diagram-mermaid-select-element", selected.map_or("Selection: None".into(), GraphElement::label),
@@ -713,7 +716,14 @@ impl DiagramStudio {
         receipt: GraphReceipt, draft_token: Option<Rc<()>>, locked: bool, cx: &Context<Self>,
     ) -> impl IntoElement {
         let owner = cx.weak_entity();
-        Button::new(id).label(label).disabled(locked).dropdown_menu(move |mut menu, _, _| {
+        let order = match id {
+            "diagram-mermaid-direction" => 10,
+            "diagram-mermaid-select-element" => 11,
+            "diagram-mermaid-node-shape" | "diagram-mermaid-edge-from" => 110,
+            _ => 111,
+        };
+        let menu = self.jump.bind(Button::new(id).label(label.clone()).disabled(locked), id, !locked, cx)
+            .dropdown_menu(move |mut menu, _, _| {
             for (choice, label, checked) in &rows {
                 let selected = choice.clone();
                 let owner = owner.clone();
@@ -768,7 +778,8 @@ impl DiagramStudio {
                     }));
             }
             menu
-        })
+        });
+        self.jump.wrap(menu, id, &label, order, !locked, cx)
     }
 
     fn current_graph_draft(&mut self, token: Option<&Rc<()>>, revision: u64) -> Option<&mut GraphDraft> {

@@ -256,8 +256,10 @@ pub(in crate::gpui_frontend) struct Pane {
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
+    notification_preview: Option<Rc<()>>,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
+    _notify_description_observer: Option<Subscription>,
     click_matcher_observers: Vec<Subscription>,
     _launcher_query_observer: Option<Subscription>,
     _process_arguments_observer: Option<Subscription>,
@@ -407,8 +409,10 @@ impl Pane {
             repeat_form_menu_epoch: Default::default(),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
+            notification_preview: None,
             filter: None,
             _filter_observer: None,
+            _notify_description_observer: None,
             click_matcher_observers: Vec::new(),
             _launcher_query_observer: None,
             _process_arguments_observer: None,
@@ -538,6 +542,7 @@ impl Pane {
         ) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
+        pane._notify_description_observer = notify::observe_description(&payload, text.as_ref(), cx);
         if let Some(index) = payload.clipboard_observed_field() {
             pane._filter_observer = Some(cx.observe(&fields[index], |_, _, cx| cx.notify()));
         }
@@ -1555,11 +1560,13 @@ impl Pane {
                     .into_iter()
                     .filter_map(|(index, heading)| {
                         let logic = heading == "Logic";
-                        let end_if = logic && ["end if", "end condition block", "condition", "logic"]
-                            .iter().any(|text| text.contains(query.as_str()));
-                        let end_repeat = logic && repeat_form::repeat_catalog_matches(&query, true);
-                        let end_while = logic && repeat_form::while_catalog_matches(&query, true);
-                        let show_else = logic && else_authoring::catalog_matches(&query);
+                        let end_if = logic && action_draft::catalog_matches("End If", &query);
+                        let end_repeat = logic && (action_draft::catalog_matches("End Repeat", &query)
+                            || repeat_form::repeat_catalog_matches(&query, true));
+                        let end_while = logic && (action_draft::catalog_matches("End While", &query)
+                            || repeat_form::while_catalog_matches(&query, true));
+                        let show_else = logic && (action_draft::catalog_matches("Else", &query)
+                            || else_authoring::catalog_matches(&query));
                         let visual_presets = if heading == "Visual" {
                             action_draft::VisualWaitPreset::ALL.into_iter()
                                 .filter(|preset| preset.matches_query(&query)).collect::<Vec<_>>()
@@ -1572,11 +1579,11 @@ impl Pane {
                         let actions = action_draft::Kind::ALL
                             .into_iter()
                             .filter(|kind| kind.category() == heading
-                                && match kind {
+                                && (kind.matches_query(&query) || match kind {
                                     action_draft::Kind::Repeat => repeat_form::repeat_catalog_matches(&query, false),
                                     action_draft::Kind::While => repeat_form::while_catalog_matches(&query, false),
-                                    _ => kind.matches_query(&query),
-                                })
+                                    _ => false,
+                                }))
                             .collect::<Vec<_>>();
                         if actions.is_empty() && visual_presets.is_empty() && !end_if && !end_repeat && !end_while && !show_else {
                             return None;

@@ -1,5 +1,7 @@
 //! Retained sensitivity table companion for the current Calculation Pad.
 use super::*;
+#[path = "calculation_pad_sensitivity_jump.rs"]
+mod sensitivity_jump;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::{
     DocumentId, DocumentIncarnation, LineId, LiteralInput, Sampling, SensitivityBasis,
@@ -153,6 +155,7 @@ impl CalculationPadView {
             SensitivityView::new(
                 root.downgrade(),
                 pad,
+                root.read(cx).search_jump_mode.fresh(),
                 runtime,
                 host,
                 origin.native,
@@ -197,6 +200,7 @@ struct Ticket {
 }
 
 pub(in crate::gpui_frontend) struct SensitivityView {
+    jump: sensitivity_jump::Jump,
     root: WeakEntity<RootWindow>,
     pad: WeakEntity<CalculationPadView>,
     _observe: Subscription,
@@ -226,6 +230,7 @@ impl SensitivityView {
     fn new(
         root: WeakEntity<RootWindow>,
         pad: Entity<CalculationPadView>,
+        controller: JumpModeController,
         runtime: Runtime,
         host: AnyWindowHandle,
         native: NativeWindow,
@@ -246,11 +251,13 @@ impl SensitivityView {
             view.revision = view.revision.wrapping_add(1);
             cx.notify();
         });
-        let inputs = (0..11)
+        let inputs: Vec<_> = (0..11)
             .map(|_| cx.new(|cx| InputState::new(window, cx)))
             .collect();
         let owner = utility_mount::MountOwner::default();
+        let focus = cx.focus_handle();
         Self {
+            jump: sensitivity_jump::Jump::new(controller, &focus, &inputs, window, cx),
             root,
             pad: pad.downgrade(),
             _observe: observer,
@@ -264,7 +271,7 @@ impl SensitivityView {
             owner,
             pending: None,
             revision: 0,
-            focus: cx.focus_handle(),
+            focus,
             resize_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             runtime,
@@ -363,6 +370,7 @@ impl SensitivityView {
             })
             .collect();
         self.mount = self.owner.attach();
+        self.jump.rebind(&self.focus, &self.inputs, window, cx);
         self.host = window.window_handle();
         self.identity = checked_native_window(window).ok().flatten();
         self.native = native;
@@ -1151,18 +1159,22 @@ impl Render for SensitivityView {
             mount: self.mount.clone(),
             revision: self.revision,
         };
+        let publisher = self.begin_jump(&ticket, window, cx);
         let button = |id: &'static str, label: String, action: Action| {
             let ticket = ticket.clone();
-            Button::new(id)
+            let enabled = self.jump_enabled(&action, cx);
+            let button = Button::new(id)
                 .small()
-                .label(label)
+                .label(label.clone())
                 .disabled(self.pending.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(action.clone(), &ticket, window, cx)
-                }))
+                }));
+            self.jump.button(button, id, &label, enabled, cx)
         };
         let mut body = div()
             .id("sensitivity-body")
+            .key_context("CalculationSensitivity")
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -1198,7 +1210,7 @@ impl Render for SensitivityView {
             }
         }));
         if self.runtime.identity.is_none() {
-            return body.child(
+            return body.children(publisher).child(
                 Label::new("Open a Calculation Pad to use sensitivity tables.")
                     .id("sensitivity-unavailable"),
             );
@@ -1209,7 +1221,7 @@ impl Render for SensitivityView {
                 body = body.child(Label::new("Choose an eligible literal input to begin."));
             }
             if let Some(error) = &self.error { body = body.child(Label::new(error.clone())); }
-            return body;
+            return body.children(publisher);
         }
         body = body.child(button("sensitivity-remove", "Remove table definition".into(), Action::Remove));
         let input = resolve_input(&self.runtime.inputs, self.selected_input.as_ref())
@@ -1243,12 +1255,12 @@ impl Render for SensitivityView {
                 let id = *id;
                 let name = input.name.clone();
                 body = body.child(
-                    Button::new(("sensitivity-input-choice", id.get()))
+                    self.jump.button(Button::new(("sensitivity-input-choice", id.get()))
                         .small()
                         .label(format!("{} · line {}", name, input.line + 1))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.apply(Action::PickInput(id, name.clone()), &ticket, window, cx);
-                        })),
+                        })), &format!("input/{}", id.get()), &input.name, true, cx),
                 );
             }
         }
@@ -1271,10 +1283,10 @@ impl Render for SensitivityView {
                     .items_center()
                     .child(Label::new(label).id(("sensitivity-sampling-label", i)))
                     .child(
-                        Input::new(&self.inputs[i])
+                        self.jump.input(Input::new(&self.inputs[i])
                             .small()
                             .w(px(120.))
-                            .aria_label(label),
+                            .aria_label(label), i, label, &self.inputs[i], cx),
                     ),
             );
         }
@@ -1291,12 +1303,12 @@ impl Render for SensitivityView {
                 let name = name.clone();
                 let action_name = name.clone();
                 body = body.child(
-                    Button::new(("sensitivity-watch-choice", index))
+                    self.jump.button(Button::new(("sensitivity-watch-choice", index))
                         .small()
                         .label(name)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.apply(Action::PickWatch(action_name.clone()), &ticket, window, cx);
-                        })),
+                        })), &format!("watch/{index}"), &self.runtime.watches[index], true, cx),
                 );
             }
         }
@@ -1306,10 +1318,10 @@ impl Render for SensitivityView {
                 .gap_1()
                 .child(Label::new(format!("Output {}", i - 2)).id(("sensitivity-output-label", i)))
                 .child(
-                    Input::new(&self.inputs[i])
+                    self.jump.input(Input::new(&self.inputs[i])
                         .small()
                         .w(px(160.))
-                        .aria_label(format!("Output {}", i - 2)),
+                        .aria_label(format!("Output {}", i - 2)), i, &format!("Output {}", i - 2), &self.inputs[i], cx),
                 );
             body = body.child(row);
         }
@@ -1400,7 +1412,7 @@ impl Render for SensitivityView {
                         .map_or(0, |t| t.rows.len().min(10)) as f32)),
             );
         }
-        body
+        body.children(publisher)
     }
 }
 impl RootWindow {
@@ -1715,6 +1727,7 @@ impl RootWindow {
                 content,
             )
             .track_focus(&focus)
+            .key_context("CalculationSensitivity")
             .when(collapsed, |frame| {
                 frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape"

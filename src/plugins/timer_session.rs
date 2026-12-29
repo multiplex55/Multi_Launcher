@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::notifications::{
     Category, Content, FactId, InboxCommand, InboxCommandOutcome, InboxService, InboxServiceSnapshot, Source,
-    PersistenceStatus, Record, SubmitError,
+    PersistenceStatus, Record, RelatedItem, Settings, Status, SubmitError,
 };
 use crate::platform::app_data::AppDataRoot;
 use crate::plugins::timer::{self, ACTIVE_TIMERS};
@@ -157,9 +157,142 @@ impl InboxClearTarget {
 }
 
 #[derive(Debug)]
-pub struct InboxClearRequest {
+pub struct InboxWriteRequest {
     session: [u8; 16],
     request: u64,
+}
+
+pub type InboxClearRequest = InboxWriteRequest;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InboxWriteOutcome {
+    Local(InboxReadOutcome),
+    Rejected,
+    TodoCreated,
+    TodoFailed,
+    Snoozed,
+    SnoozeFailed,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct InboxAction {
+    session: [u8; 16],
+    record: Record,
+    minutes: Option<u8>,
+}
+
+impl InboxAction {
+    pub fn matches_selection(&self, selected: Option<&InboxFactId>) -> bool {
+        selected.is_some_and(|id| id.session == self.session && id.fact == self.record.id)
+    }
+
+    fn command(&self, snapshot: &InboxSnapshot) -> Option<InboxCommand> {
+        let row = snapshot.record(&InboxFactId { session: self.session, fact: self.record.id.clone() })?;
+        if row.record != &self.record { return None; }
+        Some(match self.minutes {
+            None => InboxCommand::CreateTodo { expected: self.record.clone() },
+            Some(minutes) => {
+                row.snooze(minutes)?;
+                InboxCommand::Snooze { expected: self.record.clone(), minutes }
+            }
+        })
+    }
+}
+
+impl InboxRecord<'_> {
+    pub fn create_todo(&self) -> InboxAction {
+        InboxAction { session: self.session, record: self.record.clone(), minutes: None }
+    }
+
+    pub fn snooze(&self, minutes: u8) -> Option<InboxAction> {
+        if !matches!(minutes, 5 | 10 | 15) || self.record.status == Status::SourceRemoved
+            || !matches!(&self.record.related, Some(RelatedItem::Timer { .. } | RelatedItem::Calendar { .. })) {
+            return None;
+        }
+        Some(InboxAction { minutes: Some(minutes), ..self.create_todo() })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct InboxPreferences {
+    session: [u8; 16],
+    base: Settings,
+    draft: Settings,
+}
+
+impl InboxPreferences {
+    pub fn current(&self, snapshot: &InboxSnapshot) -> bool {
+        self.session == snapshot.session && &self.base == snapshot.published.inbox.settings()
+    }
+    pub fn days(&self) -> u16 { self.draft.retention_days }
+    pub fn maximum(&self) -> u16 { self.draft.max_records }
+    pub fn set_limits(&mut self, days: u16, maximum: u16) -> bool {
+        self.draft.retention_days = days;
+        self.draft.max_records = maximum;
+        self.draft.valid()
+    }
+    pub fn source_flags(&self, source: InboxSource) -> (bool, bool) {
+        (self.draft.muted.contains(&source.0), self.draft.excluded.contains(&source.0))
+    }
+    pub fn app_flags(&self, app: &str) -> (bool, bool) {
+        (self.draft.muted_apps.contains(app), self.draft.excluded_apps.contains(app))
+    }
+    pub fn toggle_source(&mut self, source: InboxSource, exclude: bool) {
+        let set = if exclude { &mut self.draft.excluded } else { &mut self.draft.muted };
+        if !set.remove(&source.0) { set.insert(source.0); }
+    }
+    pub fn toggle_app(&mut self, app: &str, exclude: bool) {
+        let set = if exclude { &mut self.draft.excluded_apps } else { &mut self.draft.muted_apps };
+        if !set.remove(app) { set.insert(app.to_owned()); }
+    }
+}
+
+impl InboxSnapshot {
+    pub fn preferences(&self) -> InboxPreferences {
+        let base = self.published.inbox.settings().clone();
+        InboxPreferences { session: self.session, draft: base.clone(), base }
+    }
+    pub fn write_outcome(&self, pending: &InboxWriteRequest) -> Option<InboxWriteOutcome> {
+        use InboxWriteOutcome as W;
+        if pending.session == self.session && let Some(receipt) = self.published.receipts.iter().find(|r| r.request == pending.request) {
+            match receipt.outcome {
+                InboxCommandOutcome::Invalid => return Some(W::Rejected),
+                InboxCommandOutcome::TodoCreated => return Some(W::TodoCreated),
+                InboxCommandOutcome::TodoFailed => return Some(W::TodoFailed),
+                InboxCommandOutcome::Snoozed => return Some(W::Snoozed),
+                InboxCommandOutcome::SnoozeFailed => return Some(W::SnoozeFailed),
+                _ => {}
+            }
+        }
+        self.clear_outcome(pending).map(W::Local)
+    }
+}
+
+impl TimerSession {
+    pub fn submit_inbox_action(&self, action: &InboxAction) -> Result<InboxWriteRequest, String> {
+        self.submit_checked_inbox(|snapshot| action.command(snapshot))
+    }
+
+    pub fn apply_inbox_preferences(&self, settings: &InboxPreferences) -> Result<InboxWriteRequest, String> {
+        self.submit_checked_inbox(|snapshot| (settings.current(snapshot) && settings.draft.valid())
+            .then(|| InboxCommand::CheckedSettings { base: settings.base.clone(), draft: settings.draft.clone() }))
+    }
+
+    fn submit_checked_inbox(&self, command: impl FnOnce(&InboxSnapshot) -> Option<InboxCommand>) -> Result<InboxWriteRequest, String> {
+        let inbox = self.inbox.try_lock().map_err(|_| "Inbox is busy.")?;
+        let inbox = inbox.as_ref().ok_or("Inbox is closed.")?;
+        let snapshot = InboxSnapshot { session: self.session, published: inbox.try_snapshot().ok_or("Inbox is busy.")? };
+        if snapshot.persistence() == InboxPersistence::Loading { return Err("Inbox is loading.".into()); }
+        let command = command(&snapshot).ok_or("The notification or Inbox settings changed.")?;
+
+        let request = inbox.submit(command).map_err(|error| match error {
+            SubmitError::Full => "Inbox is busy.",
+            SubmitError::Closed => "Inbox is closed.",
+            SubmitError::Invalid => "Invalid Inbox change.",
+            SubmitError::Exhausted => "Inbox request limit reached.",
+        })?;
+        Ok(InboxWriteRequest { session: self.session, request })
+    }
 }
 
 impl InboxRecord<'_> {
@@ -389,7 +522,7 @@ impl InboxSnapshot {
 pub struct TimerSession {
     session: [u8; 16],
     alarm_path: String,
-    owned: Mutex<Option<HashSet<u64>>>,
+    owned: timer::SessionTimerIds,
     inbox: Mutex<Option<InboxService>>,
     restore_started: AtomicBool,
 }
@@ -413,7 +546,8 @@ impl TimerSession {
                 return Err(error.to_string());
             }
         };
-        if !timer::attach_gpui_timer_inbox(inbox.publisher(), session, wake, alarm_path.clone()) {
+        let owned = Arc::new(Mutex::new(Some(HashSet::new())));
+        if !timer::attach_gpui_timer_inbox(inbox.publisher(), session, wake, alarm_path.clone(), owned.clone()) {
             let _ = inbox.shutdown_checked();
             timer::release_gpui_timer(session);
             return Err("Timer notifications already have an owner".into());
@@ -421,7 +555,7 @@ impl TimerSession {
         Ok(Self {
             session,
             alarm_path,
-            owned: Mutex::new(Some(HashSet::new())),
+            owned,
             inbox: Mutex::new(Some(inbox)),
             restore_started: AtomicBool::new(false),
         })
@@ -683,6 +817,7 @@ impl TimerSession {
         if let Some(ids) = owned.take() {
             timer::detach_gpui_timer_inbox(self.session, &ids.into_iter().collect::<Vec<_>>());
         }
+        drop(owned); // A queued snooze must be able to observe retirement before the worker joins.
         let result = if let Some(mut inbox) = self
             .inbox
             .lock()
@@ -729,6 +864,114 @@ mod tests {
         let generation = timer::session_heap_generation_for_test(id).unwrap();
         timer::fire_session_timer_for_test(id, generation);
         wait_for_inbox(session, |snapshot| snapshot.records().len() == 1)
+    }
+
+    #[test]
+    fn inbox_worker_actions_check_record_session_and_own_snoozed_timer() {
+        use super::{InboxWriteOutcome as Outcome, InboxRecord, RelatedItem, Status};
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        let snapshot = completed_timer_inbox(&session);
+        let row = snapshot.records().next().unwrap();
+        let old = row.create_todo();
+        assert!(old.matches_selection(Some(&row.id())));
+        assert!(!old.matches_selection(None));
+        for minutes in [5, 10, 15] { assert!(row.snooze(minutes).is_some()); }
+        for minutes in [0, 6, 20] { assert!(row.snooze(minutes).is_none()); }
+        let mut sample = row.record.clone();
+        sample.related = None;
+        assert!(InboxRecord { record: &sample, ..row }.snooze(5).is_none());
+        sample.related = Some(RelatedItem::Calendar { calendar: [1; 16], event: "sample".into(), occurrence: 1 });
+        assert!(InboxRecord { record: &sample, ..row }.snooze(15).is_some());
+        sample.status = Status::SourceRemoved;
+        assert!(InboxRecord { record: &sample, ..row }.snooze(15).is_none());
+
+        let mark = session.set_inbox_read(&row.id(), true).unwrap();
+        let changed = wait_for_inbox(&session, |s| s.read_outcome(&mark).is_some());
+        assert!(session.submit_inbox_action(&old).is_err());
+        assert!(session.submit_inbox_action(&row.snooze(5).unwrap()).is_err());
+        let current = changed.record(&row.id()).unwrap();
+        let todo = session.submit_inbox_action(&current.create_todo()).unwrap();
+        let after = wait_for_inbox(&session, |s| s.write_outcome(&todo).is_some());
+        assert_eq!(after.write_outcome(&todo), Some(Outcome::TodoCreated));
+        let snooze = after.record(&row.id()).unwrap().snooze(10).unwrap();
+        let request = session.submit_inbox_action(&snooze).unwrap();
+        let after = wait_for_inbox(&session, |s| s.write_outcome(&request).is_some());
+        assert_eq!(after.write_outcome(&request), Some(Outcome::Snoozed));
+        let rows = session.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "local timer");
+        assert!((590..=600).contains(&rows[0].remaining.as_secs()));
+        session.shutdown().unwrap();
+        assert!(!timer::ACTIVE_TIMERS.lock().unwrap().contains_key(&rows[0].id));
+        let reopened = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let fresh = wait_for_inbox(&reopened, |s| s.persistence() != InboxPersistence::Loading);
+        assert_eq!(fresh.write_outcome(&request), Some(Outcome::Local(InboxReadOutcome::Stale)));
+        assert!(reopened.submit_inbox_action(&snooze).is_err());
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn inbox_alarm_snooze_uses_session_profile_and_survives_restart() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        session.restore_alarms().unwrap();
+        let id = session.start_alarm("1d 12:00", "snoozed alarm", "None").unwrap();
+        timer::fire_session_timer_for_test(id, timer::session_heap_generation_for_test(id).unwrap());
+        let snapshot = wait_for_inbox(&session, |s| s.records().len() == 1);
+        let action = snapshot.records().next().unwrap().snooze(15).unwrap();
+        let request = session.submit_inbox_action(&action).unwrap();
+        let after = wait_for_inbox(&session, |s| s.write_outcome(&request).is_some());
+        assert_eq!(after.write_outcome(&request), Some(super::InboxWriteOutcome::Snoozed));
+        assert_eq!(session.rows().len(), 1);
+        session.shutdown().unwrap();
+        let restored = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        restored.restore_alarms().unwrap();
+        let rows = restored.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "snoozed alarm");
+        assert_eq!(rows[0].kind, super::TimerKind::Alarm);
+        restored.shutdown().unwrap();
+    }
+
+    #[test]
+    fn inbox_settings_validate_limits_preserve_external_flags_and_reject_old_draft() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        let session = TimerSession::start(root.clone(), Arc::new(|| {})).unwrap();
+        let snapshot = completed_timer_inbox(&session);
+        let source = snapshot.records().next().unwrap().source();
+        let mut draft = snapshot.preferences();
+        for (days, maximum) in [(0, 1), (91, 1), (7, 0), (7, 5001)] {
+            assert!(!draft.set_limits(days, maximum));
+            assert!(session.apply_inbox_preferences(&draft).is_err());
+        }
+        assert!(draft.set_limits(1, 1));
+        assert!(draft.set_limits(90, 5000));
+        draft.toggle_source(source, false);
+        draft.toggle_app("Example.App", true);
+        let request = session.apply_inbox_preferences(&draft).unwrap();
+        let after = wait_for_inbox(&session, |s| s.write_outcome(&request).is_some());
+        assert_eq!(after.write_outcome(&request), Some(super::InboxWriteOutcome::Local(InboxReadOutcome::Applied)));
+        let saved = after.preferences();
+        assert_eq!(saved.draft, draft.draft);
+        assert_eq!(saved.source_flags(source), (true, false));
+        assert_eq!(saved.app_flags("Example.App"), (false, true));
+        assert_eq!(saved.draft.external_enabled, draft.base.external_enabled);
+        assert_eq!(saved.draft.retain_external_text, draft.base.retain_external_text);
+        assert_eq!(saved.draft.persist_external, draft.base.persist_external);
+        assert!(session.apply_inbox_preferences(&draft).is_err());
+        session.shutdown().unwrap();
+        let reopened = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        let fresh = wait_for_inbox(&reopened, |s| s.persistence() != InboxPersistence::Loading);
+        assert_eq!(fresh.preferences().draft, saved.draft);
+        assert!(reopened.apply_inbox_preferences(&saved).is_err());
+        reopened.shutdown().unwrap();
     }
 
     #[test]

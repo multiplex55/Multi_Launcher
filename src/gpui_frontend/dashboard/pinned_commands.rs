@@ -10,7 +10,16 @@ pub(in crate::gpui_frontend) type Draft = Rc<RefCell<JumpGeometryDraft>>;
 const SEARCH_ORDER: u64 = u64::MAX;
 
 #[derive(Clone)]
+pub(super) enum CardControl {
+    Refresh,
+    Media(super::now_playing::Origin, &'static str, usize),
+    Clean(super::recycle_bin::Origin),
+    System(super::system_actions::Origin),
+}
+
+#[derive(Clone)]
 enum JumpOrigin {
+    Control(SlotIdentity, JumpScope, CardControl),
     Pin(Origin),
     Result(super::pinned_query_results::Target),
     Recent(super::recent_commands::JumpRow),
@@ -40,6 +49,14 @@ struct QuickToolOrigin {
 impl JumpOrigin {
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         match self {
+            Self::Control(slot, scope, control) => match control {
+                CardControl::Refresh => root.dashboard_action_current(
+                    scope.generation, slot, scope.epoch, scope.revision, window, cx,
+                ),
+                CardControl::Media(origin, ..) => origin.jump_current(root, window, cx),
+                CardControl::Clean(origin) => origin.available() && origin.action_current(root, window, cx),
+                CardControl::System(origin) => origin.jump_current(root, window, cx),
+            },
             Self::Pin(origin) => origin.current(root, window, cx) && origin.activation(root).is_some(),
             Self::Result(target) => target.current(root, window, cx),
             Self::Recent(row) => row.current(root, window, cx),
@@ -206,6 +223,28 @@ pub(super) struct UiState {
 }
 
 impl UiState {
+    pub(super) fn wrap_card_control(
+        &mut self, button: Button, slot: &SlotIdentity, control: CardControl,
+        draft: Option<Draft>, cx: &App,
+    ) -> AnyElement {
+        let Some(draft) = draft else { return button.into_any_element(); };
+        let Some(state) = self.jump.as_mut().filter(|state| state.core.generation == draft.borrow().generation)
+            else { return button.into_any_element(); };
+        let (layer, local, label, order) = match &control {
+            CardControl::Refresh => ("header", "refresh".to_owned(), "Refresh".to_owned(), 0),
+            CardControl::Clean(_) => ("body", "recycle-bin:clean".to_owned(), "Clean".to_owned(), 0),
+            CardControl::Media(origin, caption, order) =>
+                ("body", origin.action().action, (*caption).to_owned(), *order),
+            CardControl::System(origin) => {
+                let (local, label, order) = origin.jump_metadata();
+                ("body", local, label, order)
+            }
+        };
+        let name = stock_target_name(slot, layer, &local);
+        let origin = JumpOrigin::Control(slot.clone(), state.scope, control);
+        state.command_button(button, name, &label, order, origin, draft, cx)
+    }
+
     pub(super) fn wrap_scratchpad_button(
         &mut self, button: Button, target: super::scratchpad::Target, draft: Draft, cx: &App,
     ) -> AnyElement {
@@ -784,7 +823,7 @@ impl RootWindow {
             || state.rows.values().any(|(origin, row_focus)| match origin {
                 JumpOrigin::Todo(target) => (*row_focus == focus || target.card_focused(&focus))
                     && target.current(self, window, cx),
-                JumpOrigin::Recent(_) | JumpOrigin::History(_) | JumpOrigin::HistoryFilter(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
+                JumpOrigin::Control(..) | JumpOrigin::Recent(_) | JumpOrigin::History(_) | JumpOrigin::HistoryFilter(_) | JumpOrigin::Pin(_) | JumpOrigin::Result(_)
                 | JumpOrigin::Timer(_) | JumpOrigin::Tempfile(_) | JumpOrigin::Calendar(_) | JumpOrigin::Scratchpad(_) => *row_focus == focus
                     && origin.current(self, window, cx),
                 _ => *row_focus == focus,
@@ -1172,6 +1211,40 @@ mod tests {
         assert_eq!(painted_target(Some(&frame), 42, &rows, &first), None);
         assert_eq!(painted_target(Some(&frame), 42, &rows, &other_slot), None);
         assert_eq!(painted_target(Some(&frame), 43, &rows, &duplicate), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_jump_card_controls_require_visible_geometry_and_exact_slot_occurrence() {
+        use super::{SlotIdentity, TargetKind, painted_target, scoped_jump, stock_target_name};
+        use crate::gpui_frontend::{JumpGeometryDraft, JumpTargetGeometry};
+        use gpui_kit::{Bounds, point, px, size};
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::launcher::jump_mode::TargetMetadata;
+        let target = |occurrence, layer, local| {
+            let slot = SlotIdentity::Id { id: "bin".into(), widget: "recycle_bin".into(), occurrence };
+            scoped_jump::target_id("dashboard-pinned", 4, stock_target_name(&slot, layer, local))
+        };
+        let first = target(0, "body", "recycle-bin:clean");
+        let duplicate = target(1, "body", "recycle-bin:clean");
+        let refresh = target(0, "header", "refresh");
+        assert_ne!(first, duplicate);
+        let mut draft = JumpGeometryDraft::new(4);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(120.), px(32.)));
+        for (id, label, height) in [(&first, "Clean", 1.), (&duplicate, "Clean", 32.), (&refresh, "Refresh", 32.)] {
+            let mut visible_bounds = bounds;
+            visible_bounds.size.height = px(height);
+            draft.targets.push(JumpTargetGeometry {
+                metadata: TargetMetadata::new(id.clone(), label, TargetKind::Button, 0),
+                bounds, visible_bounds,
+            });
+        }
+        let frame = draft.finish(None, &[], &Default::default(),
+            resolve_theme(&Default::default(), SystemAppearance::Dark).metrics);
+        let rows = std::collections::HashMap::from([(first.clone(), 0), (duplicate.clone(), 1), (refresh.clone(), 2)]);
+        assert_eq!(painted_target(Some(&frame), 4, &rows, &first), None);
+        assert_eq!(painted_target(Some(&frame), 4, &rows, &duplicate), Some(1));
+        assert_eq!(painted_target(Some(&frame), 4, &rows, &refresh), Some(2));
+        assert_eq!(painted_target(Some(&frame), 5, &rows, &refresh), None);
     }
 
     #[test]

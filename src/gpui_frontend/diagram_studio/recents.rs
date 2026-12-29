@@ -483,7 +483,7 @@ impl DiagramStudio {
         let mount = self.mount.clone();
         let host = self.host.window_id();
         let native = self.native;
-        Button::new("diagram-recent-toggle").label(if self.recents.expanded { "Recent diagrams ▾" } else { "Recent diagrams ▸" })
+        self.jump.button(Button::new("diagram-recent-toggle").label(if self.recents.expanded { "Recent diagrams ▾" } else { "Recent diagrams ▸" })
             .disabled(locked).on_click(cx.listener(move |studio, _, window, cx| {
                 if !mount.is_current() || !studio.mount.matches(&mount) || studio.host.window_id() != host
                     || window.window_handle().window_id() != host || studio.native != native
@@ -495,7 +495,7 @@ impl DiagramStudio {
                     cx.background_executor().spawn(async move { service.process(); }).detach();
                 }
                 cx.notify();
-            }))
+            })), "recent", "Recent diagrams", 4, !locked, cx)
     }
 
     pub(super) fn recent_diagrams_panel(&self, locked: bool, cx: &Context<Self>) -> Option<impl IntoElement> {

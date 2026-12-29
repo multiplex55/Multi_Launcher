@@ -1,4 +1,42 @@
 use super::*;
+use multi_launcher::gui::mkmacro_dialog::action_catalog;
+
+// Keep the GPUI palette order and typed actions independent of descriptor order.
+// Index the visible stock metadata once, rather than rebuilding it for each row.
+fn catalog_descriptor(name: &str) -> Option<&'static action_catalog::ActionDescriptor> {
+    static VISIBLE: std::sync::LazyLock<std::collections::HashMap<&'static str, action_catalog::ActionDescriptor>> =
+        std::sync::LazyLock::new(|| action_catalog::visible_descriptors()
+            .map(|descriptor| (descriptor.name, descriptor)).collect());
+    VISIBLE.get(name)
+}
+
+pub(super) fn catalog_matches(name: &str, query: &str) -> bool {
+    catalog_descriptor(name).is_some_and(|descriptor| action_catalog::matches(descriptor, query))
+}
+
+#[cfg(test)]
+mod catalog_search_tests {
+    use super::{Kind, VisualWaitPreset, catalog_descriptor};
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_catalog_matches_stock_descriptions_and_preserves_presets() {
+        let hits = Kind::ALL.into_iter().filter(|kind| kind.matches_query("percentage of PIXELS"))
+            .collect::<Vec<_>>();
+        assert_eq!(hits, [Kind::WaitForVisualChange]);
+        assert!(Kind::Press.matches_query("keyboard & TEXT"));
+        assert!(!Kind::WaitForVisualChange.matches_query("keyboard & TEXT"));
+        for kind in Kind::ALL {
+            let descriptor = catalog_descriptor(kind.name()).expect("missing visible action");
+            assert!(kind.matches_query(descriptor.description), "{}", kind.name());
+        }
+        for preset in VisualWaitPreset::ALL {
+            let descriptor = catalog_descriptor(preset.name()).expect("missing visual preset");
+            assert!(preset.matches_query(descriptor.description), "{}", preset.name());
+            assert!(preset.matches_query("VISUAL"));
+            assert!(!preset.matches_query("percentage of PIXELS"));
+        }
+    }
+}
 
 #[cfg(test)]
 mod image_action_tests {
@@ -155,7 +193,7 @@ impl VisualWaitPreset {
     }
 
     pub(super) fn matches_query(self, query: &str) -> bool {
-        self.name().to_ascii_lowercase().contains(query)
+        catalog_matches(self.name(), query)
             || (matches!(self, Self::Text(_)) && "ocr".contains(query))
     }
 
@@ -899,7 +937,8 @@ impl Kind {
         }
     }
     pub fn matches_query(self, query: &str) -> bool {
-        self.name().to_ascii_lowercase().contains(query)
+        catalog_matches(self.name(), query)
+            // Keep existing GPUI aliases in addition to stock search terms.
             || (self.is_desktop() && ["desktop", "workspace"].iter().any(|term| term.contains(query)))
             || (self == Self::DesktopCreate && ["create", "new"].iter().any(|term| term.contains(query)))
             || (self == Self::DesktopLeft && ["left", "previous"].iter().any(|term| term.contains(query)))

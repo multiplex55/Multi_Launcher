@@ -53,16 +53,29 @@ impl ZipExtractorView {
         (&selection.entries, &selection.folders)
     }
 
-    pub(super) fn control<F>(&self, id: &'static str, label: &'static str, disabled: bool, cx: &mut Context<Self>, run: F) -> Button
+    pub(super) fn control<F>(&self, id: &'static str, label: &'static str, disabled: bool, cx: &mut Context<Self>, run: F) -> AnyElement
     where F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static {
         let mount = self.mount.clone();
         let epoch = self.mode_epoch;
-        Button::new(id).label(label).small().disabled(disabled)
+        let button = Button::new(id).label(label).small().disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) && view.mode_epoch == epoch && view.current(window, cx) {
                     run(view, window, cx);
                 }
-            }))
+            }));
+        let button = match (id, self.mode) {
+            ("zip-mode-extract", Mode::Extract) | ("zip-mode-create", Mode::Create) => button.primary(),
+            _ => button,
+        };
+        let order = match id {
+            "zip-rehost" => 0, "zip-mode-extract" => 1, "zip-mode-create" => 2,
+            "zip-choose" | "zip-create-files" => 3, "zip-reload" | "zip-create-folder" => 4,
+            "zip-select-all" | "zip-create-output" => 5, "zip-clear-selection" | "zip-create-validate" => 6,
+            "zip-destination-choose" | "zip-create-start" => 7, "zip-create-cancel" => 8,
+            "zip-sort" => 10, "zip-confirm-extract" => 13, "zip-preview" => 14, "zip-cancel" => 15,
+            _ => 16,
+        };
+        self.jump.button(button, id, label, order, !disabled, cx)
     }
 
     fn render_catalog(
@@ -80,7 +93,8 @@ impl ZipExtractorView {
         let view = cx.weak_entity();
         let revision = snapshot.revision;
         let epoch = self.mode_epoch;
-        gpui_kit::uniform_list("zip-catalog-rows", visible.len(), move |range, _, _| {
+        let paint = self.jump.clone();
+        gpui_kit::uniform_list("zip-catalog-rows", visible.len(), move |range, _, app| {
             range.filter_map(|index| {
                 let entry = catalog.entries().get(*visible.get(index)?)?;
                 let id = entry.id();
@@ -111,13 +125,14 @@ impl ZipExtractorView {
                             cx.notify();
                         });
                     });
+                let checkbox = paint.checkbox(checkbox, jump::entry_name(id), "Select archive entry", 20 + index as u64, disabled, app);
                 Some(div().id(("zip-entry", ordinal)).h(px(30.0)).w_full().flex().items_center().gap_2()
                     .child(div().flex().flex_1().min_w(px(0.0)).child(checkbox))
                     .child(Label::new(format!("{} bytes", entry.uncompressed_size())).flex_shrink_0())
                     .child(Label::new(entry_support_label(entry)).truncate().max_w(px(260.0)))
                     .into_any_element())
             }).collect::<Vec<_>>()
-        }).track_scroll(&self.catalog_scroll).w_full().h(px(250.0)).into_any_element()
+        }).track_scroll(&self.catalog_scroll).w_full().h_full().into_any_element()
     }
 }
 
@@ -173,10 +188,12 @@ impl ZipExtractorView {
             .child(div().flex().items_center().flex_wrap().gap_1()
                 .child(self.control("zip-destination-choose", "Choose destination…", idle_controls_locked, cx, |view, window, cx| view.choose(Picker::Destination, window, cx)))
                 .when(inputs_here, |row| row.child(div().w(px(360.0)).max_w_full()
-                    .child(Input::new(&self.inputs.destination).aria_label("Destination folder").disabled(locked || writing)))))
+                    .child(self.jump.field(Input::new(&self.inputs.destination).aria_label("Destination folder").disabled(locked || writing),
+                        "input/destination".into(), "Destination folder", 8, self.inputs.destination.focus_handle(cx), locked || writing, cx)))))
             .child(div().border_t_1().border_color(border))
             .when(inputs_here, |body| body.child(div().w(px(280.0)).max_w_full()
-                .child(Input::new(&self.inputs.filter).aria_label("Filter catalog names").disabled(locked))));
+                .child(self.jump.field(Input::new(&self.inputs.filter).aria_label("Filter catalog names").disabled(locked),
+                        "input/filter".into(), "Filter catalog names", 9, self.inputs.filter.focus_handle(cx), locked, cx))));
         let catalog_rows = snapshot.catalog.as_ref().map(|catalog| {
             let input = self.inputs.filter.read(cx).value();
             let budget = input.as_str().floor_char_boundary(MAX_FILTER_BYTES.min(input.len()));
@@ -305,13 +322,13 @@ impl ZipExtractorView {
                 .child(Label::new("Preview").font_semibold())
                 .child(Label::new(format!("{} outputs: {} files, {} folders", preview.outputs.len(), preview.file_count, preview.directory_count)))
                 .child(Label::new(format!("Destination: {}", preview.destination_path.display())))
-                .child(output_viewport)
+                .child(self.jump.field(output_viewport, "output".into(), "Planned ZIP output paths", 11, self.output_focus.clone(), false, cx))
                 .child(Label::new(format!("Declared output: {} · actual limits: {} per file, {} total",
                     format_bytes(preview.declared_output_bytes), format_bytes(preview.captured_policy.max_actual_entry_output_bytes),
                     format_bytes(preview.captured_policy.max_actual_total_output_bytes))))
                 .when(preview.captured_policy.no_overwrite, |preview| preview.child(Label::new("Existing files are left unchanged.")))
                 .when(preview.requires_destination_confirmation, |preview| preview.child(Label::new("This destination requires explicit confirmation.")))
-                .child(acknowledge)
+                .child(self.jump.checkbox(acknowledge, "review".into(), acknowledgement_label, 12, idle_controls_locked, cx))
                 .child(div().flex().child(self.control("zip-confirm-extract", "Confirm and extract", idle_controls_locked || !reviewed,
                     cx, move |view, _, cx| view.begin_extract(preview_id, cx)))));
         }
@@ -338,7 +355,8 @@ impl ZipExtractorView {
                 .when(report.cleanup_failed, |report| report.child(Label::new("An incomplete staging file could not be cleaned up."))));
         }
         if let (Some(catalog), Some(visible)) = (snapshot.catalog.clone(), catalog_rows) {
-            body = body.child(div().flex_shrink_0().child(self.render_catalog(&snapshot, catalog, visible, idle_controls_locked, cx)));
+            body = body.child(div().flex_grow(1.).flex_shrink_0().h(px(30.)).w_full()
+                .child(self.render_catalog(&snapshot, catalog, visible, idle_controls_locked, cx)));
         }
         body.into_any_element()
     }
@@ -367,13 +385,10 @@ impl RenderOnce for ModeBody {
 impl Render for ZipExtractorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.rehosting || self.picker.is_some();
+        let publisher = self.prepare_jump(cx);
         let mode_locked = locked || self.operation_busy();
         let extract_tab = self.control("zip-mode-extract", "Extract", mode_locked, cx, |view, _, cx| view.set_mode(Mode::Extract, cx));
         let create_tab = self.control("zip-mode-create", "Create", mode_locked, cx, |view, _, cx| view.set_mode(Mode::Create, cx));
-        let (extract_tab, create_tab) = match self.mode {
-            Mode::Extract => (extract_tab.primary(), create_tab),
-            Mode::Create => (extract_tab, create_tab.primary()),
-        };
         let mount = self.mount.clone();
         div().id("zip-extractor-pane").role(Role::Group).aria_label("ZIP Extractor").key_context("ZipExtractorPane")
             .track_focus(&self.focus).size_full().flex().flex_col().min_h(px(0.0)).min_w(px(0.0)).gap_2().p_2()
@@ -401,5 +416,6 @@ impl Render for ZipExtractorView {
                 locked, cx, |view, window, cx| view.request_rehost(window, cx))))
             .child(div().flex().gap_1().flex_shrink_0().child(extract_tab).child(create_tab))
             .child(ModeBody { owner: cx.weak_entity() })
+            .children(publisher)
     }
 }

@@ -116,6 +116,7 @@ fn captured_pan_current(pan: Option<&VisualPan>, capture: &Rc<Cell<bool>>, recei
 }
 
 pub(in crate::gpui_frontend) struct Viewer {
+    jump: jump::Jump,
     parent: WeakEntity<DiagramStudio>,
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
@@ -775,6 +776,7 @@ impl Viewer {
             pan: None,
             minimap: None,
             status: String::new(),
+            jump: jump::Jump::default(),
             locked: false,
         };
         view.copy_preview(studio);
@@ -1066,12 +1068,38 @@ impl utility_host::HostedUtility for Viewer {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl Viewer {
+    fn jump_scope(&self, cx: &App) -> Option<jump::Scope> {
+        if !self.open || self.locked || self.rehosting || !self.receipt.child.is_current() || !self.receipt.parent.is_current()
+            || self.minimap.is_some() || self.pan.is_some() { return None; }
+        Some(jump::Scope {
+            mount: self.receipt.child.generation(), host: self.host.window_id(), popout: self.popout,
+            document: self.receipt.document.clone(), mode: ViewMode::Visual, viewer: None,
+            pending: false, dirty: false,
+            visibility: self.root.upgrade()?.read(cx).root_visibility.request_revision.load(Ordering::Acquire),
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn handle_viewer_jump(&mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let allowed = self.focus.contains_focused(window, cx) && self.input_current(&self.receipt, window, cx);
+        let scope = self.jump_scope(cx);
+        self.jump.key(scope, allowed, receipt, &self.root, window, cx)
+    }
+}
+
 impl Render for Viewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scope = self.jump_scope(cx);
+        let publisher = self.jump.begin("diagram-viewer", scope, &self.root, cx, |viewer| &mut viewer.jump, Self::owns_focus);
         let zoom = if self.visual.is_some() { self.visual_zoom() as f32 } else { self.camera.zoom(self.viewport, self.frame.as_ref()) };
-        let button = |id: &'static str, label: &'static str, camera: Option<Camera>| {
+        let button = |order, id: &'static str, label: &'static str, camera: Option<Camera>| {
             let receipt = self.receipt();
-            Button::new(id)
+            let hint = match id {
+                "diagram-viewer-minus" => "Zoom out",
+                "diagram-viewer-plus" => "Zoom in",
+                _ => label,
+            };
+            self.jump.button(Button::new(id)
                 .label(label)
                 .disabled(self.locked)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -1091,7 +1119,7 @@ impl Render for Viewer {
                             let _ = root.update(app, |root, cx| root.close_diagram_viewer(&receipt, window, cx));
                         });
                     }
-                }))
+                })), id, hint, order, !self.locked, cx)
         };
         let rehost_receipt = self.receipt();
         let presentation = Button::new("diagram-viewer-presentation")
@@ -1106,25 +1134,25 @@ impl Render for Viewer {
             .items_center()
             .gap_1()
             .child(Label::new("Diagram Viewer"))
-            .child(presentation)
+            .child(self.jump.button(presentation, "presentation", if self.popout { "Dock" } else { "Pop Out" }, 0, !self.locked && !self.rehosting, cx))
             .child(button(
-                "diagram-viewer-minus",
+                1, "diagram-viewer-minus",
                 "−",
                 Some(self.step_camera(zoom, 1. / 1.2)),
             ))
             .child(Label::new(format!("{:.0}%", zoom * 100.)))
             .child(button(
-                "diagram-viewer-plus",
+                2, "diagram-viewer-plus",
                 "+",
                 Some(self.step_camera(zoom, 1.2)),
             ))
-            .child(button("diagram-viewer-fit", "Fit", Some(Camera::Fit)))
+            .child(button(3, "diagram-viewer-fit", "Fit", Some(Camera::Fit)))
             .child(button(
-                "diagram-viewer-reset",
+                4, "diagram-viewer-reset",
                 "100%",
                 Some(Camera::Manual(1.)),
             ))
-            .child(button("diagram-viewer-close", "Close viewer", None));
+            .child(button(5, "diagram-viewer-close", "Close viewer", None));
         let owner = cx.weak_entity();
         let receipt = self.receipt();
         let viewport = self.viewport;
@@ -1350,10 +1378,12 @@ impl Render for Viewer {
             .p_2()
             .gap_1()
             .track_focus(&self.focus)
+            .key_context("DiagramViewerPane")
             .child(toolbar)
             .child(Label::new(self.status.clone()))
             .when_some(self.notice.clone(), |view, notice| view.child(Label::new(notice)))
             .child(pane)
+            .children(publisher)
     }
 }
 

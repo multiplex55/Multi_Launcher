@@ -1,4 +1,5 @@
 //! Unused Note Assets inventory shared by Launcher Search and Quick Notes.
+mod jump;
 use super::utility_host::HostedUtility;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
@@ -152,6 +153,8 @@ fn render_inventory(
         !view.selected.is_empty(),
         rehost,
         close,
+        view.attached.as_ref().map(|state| &state.jump),
+        app,
     );
     div()
         .flex()
@@ -184,6 +187,7 @@ fn render_inventory_list(
     pending: bool,
     app: &App,
 ) -> AnyElement {
+    let jump = view.attached.as_ref().map(|state| &state.jump);
     let theme = app.theme();
     let ring = theme.ring;
     let mut list = div()
@@ -193,65 +197,71 @@ fn render_inventory_list(
         .gap_1()
         .when(view.attached.is_some(), |list| list.flex_1().min_h(px(0.0)))
         .when(view.attached.is_none(), |list| list.max_h(px(250.0)))
+        .when_some(jump, |list, jump| list.track_scroll(&jump.scroll))
         .overflow_y_scroll();
     if pending && view.names.is_empty() {
         list = list.child(Label::new("Scanning note assets…"));
     } else if view.names.is_empty() && view.message.is_none() {
         list = list.child(Label::new("No unused assets found"));
     }
-    for name in &view.names {
+    for (index, name) in view.names.iter().enumerate() {
         let target = assets.downgrade();
         let name = name.clone();
         let checked = view.selected.contains(&name);
-        list = list.child(
-            Checkbox::new(SharedString::from(format!("unused-note-asset-{name}")))
-                .accessibility_label(format!("Select {name}"))
-                .checked(checked)
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .focus_visible(move |style| style.border_color(ring))
-                .disabled(pending)
-                .tab_stop(true)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            CheckboxIndicator::new()
-                                .checked(checked)
-                                .size(px(16.0))
-                                .flex_shrink_0()
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(theme.input)
-                                .when(checked, |indicator| {
-                                    indicator
-                                        .bg(theme.accent)
-                                        .text_color(theme.accent_foreground)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if checked { "✓" } else { "" }),
-                        )
-                        .child(Label::new(name.clone())),
-                )
-                .on_change(move |state, _, _, app| {
-                    let _ = target.update(app, |view, cx| {
-                        if view.pending || !view.names.contains(&name) {
-                            return;
-                        }
-                        if state == CheckboxState::Checked {
-                            view.selected.insert(name.clone());
-                        } else {
-                            view.selected.remove(&name);
-                        }
-                        cx.notify();
-                    });
-                }),
-        );
+        let row = Checkbox::new(SharedString::from(format!("unused-note-asset-{name}")))
+            .when_some(jump, |row, jump| row.track_focus(&jump.rows[index]))
+            .accessibility_label(format!("Select {name}"))
+            .flex_shrink_0()
+            .checked(checked)
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |style| style.border_color(ring))
+            .disabled(pending)
+            .tab_stop(true)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        CheckboxIndicator::new()
+                            .checked(checked)
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(theme.input)
+                            .when(checked, |indicator| {
+                                indicator
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_foreground)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .min_w(px(0.))
+                    .child(Label::new(name.clone()).min_w(px(0.)).truncate()),
+            )
+            .on_change(move |state, _, _, app| {
+                let _ = target.update(app, |view, cx| {
+                    if view.pending || !view.names.contains(&name) {
+                        return;
+                    }
+                    if state == CheckboxState::Checked {
+                        view.selected.insert(name.clone());
+                    } else {
+                        view.selected.remove(&name);
+                    }
+                    cx.notify();
+                });
+            });
+        list = list.child(match jump {
+            Some(jump) => jump.row(row, index, app),
+            None => row.into_any_element(),
+        });
     }
     list.into_any_element()
 }
@@ -264,15 +274,21 @@ fn render_inventory_footer(
     selected: bool,
     rehost: Option<Button>,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    jump: Option<&jump::Jump>,
+    app: &App,
 ) -> AnyElement {
     let delete_target = assets.clone();
     let host = host.clone();
+    let button = |button: Button, index| match jump {
+        Some(jump) => jump.button(button, index, app),
+        None => button.into_any_element(),
+    };
     div()
         .flex()
         .flex_shrink_0()
         .flex_wrap()
         .gap_2()
-        .child(
+        .child(button(
             Button::new("unused-note-assets-delete")
                 .label("Delete Selected")
                 .danger()
@@ -282,14 +298,16 @@ fn render_inventory_footer(
                         view.delete_selected(&host, window, cx);
                     });
                 }),
-        )
-        .child(
+            0,
+        ))
+        .child(button(
             Button::new("unused-note-assets-close")
                 .label("Close")
                 .disabled(pending)
                 .on_click(close),
-        )
-        .children(rehost)
+            1,
+        ))
+        .children(rehost.map(|host| button(host, 2)))
         .into_any_element()
 }
 
@@ -372,6 +390,7 @@ impl NativeBrowseOrigin {
 }
 
 struct Attached {
+    jump: jump::Jump,
     native_browse_origin: Option<NativeBrowseOrigin>,
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
@@ -515,6 +534,7 @@ impl RootWindow {
             let owner = utility_mount::MountOwner::default();
             UnusedAssets {
                 attached: Some(Attached {
+                    jump: jump::Jump::new(self.search_jump_mode.fresh(), cx),
                     native_browse_origin: None,
                     root,
                     host: window_handle,
@@ -676,12 +696,13 @@ impl RenderOnce for AttachedFrame {
 fn build_frame(
     root: &mut RootWindow,
     mount: MountIdentity,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<RootWindow>,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.unused_note_assets.clone()?;
+    let publisher = view.update(cx, |view, cx| view.prepare_jump(window, cx));
     let attached = view.read(cx).attached.as_ref()?;
     let focus = attached.focus.clone();
     let resize_focus = attached.resize_focus.clone();
@@ -761,6 +782,7 @@ fn build_frame(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .track_focus(&focus)
+        .key_context("UnusedNoteAssetsPane")
         .child(render_inventory(
             &view,
             view.read(cx),
@@ -773,6 +795,7 @@ fn build_frame(
             },
             cx,
         ))
+        .children(publisher)
         .child(floating_workspace::pointer_region(grip, resize, fitted, cx));
     Some(
         floating_workspace::floating_frame(
@@ -899,15 +922,16 @@ impl UnusedAssets {
 
 impl Render for UnusedAssets {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.mounted(window.window_handle().window_id(), true) {
+            return Empty.into_any_element();
+        }
+        let publisher = self.prepare_jump(window, cx);
         let Some(state) = self.attached.as_ref() else {
             return Empty.into_any_element();
         };
         let Some(native) = state.native else {
             return Empty.into_any_element();
         };
-        if !self.mounted(window.window_handle().window_id(), true) {
-            return Empty.into_any_element();
-        }
         let host = Host::new(
             native,
             window,
@@ -939,6 +963,7 @@ impl Render for UnusedAssets {
                 },
                 cx,
             ))
+            .children(publisher)
             .into_any_element()
     }
 }
@@ -1114,6 +1139,7 @@ impl HostedUtility for UnusedAssets {
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = &mut self.attached {
+            state.jump = jump::Jump::new(state.jump.core.controller.fresh(), cx);
             state.receipt = state.owner.attach();
             state.host = host;
             state.native = native;

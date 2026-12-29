@@ -254,12 +254,24 @@ struct TreeTarget {
     control: TreeControl,
     rendered: bool,
 }
-// Seventeen primary buttons, two targets per visible 32px row in
-// the 220px viewport including its partial edges, and two detail buttons.
-const MAX_XML_TARGETS: usize = Role::Source as usize + 2 * 8 + 2;
+// Include partial rows at both ends, two targets per tree row and two detail buttons.
+fn tree_target_capacity(height: f32) -> usize {
+    let rows = (height / super::xml_tree::ROW_HEIGHT).ceil() as usize + 1;
+    Role::Source as usize + 2 * rows + 2
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn tree_jump_reserves_both_partial_edges_after_resize() {
+    let fixed = Role::Source as usize + 2;
+    assert_eq!(tree_target_capacity(32.), fixed + 4);
+    assert_eq!(tree_target_capacity(252.), fixed + 18);
+    assert_eq!(tree_target_capacity(652.), fixed + 44);
+}
 
 const AFTER_BINDINGS: u64 = 20 + 3 * multi_launcher::xml_xpath_model::MAX_NAMESPACE_ROWS as u64;
-const MAX_FORM_TARGETS: usize = AFTER_BINDINGS as usize + 5 + 8 + 2;
+// A 280px XPath viewport can intersect ten 32px rows.
+const MAX_FORM_TARGETS: usize = AFTER_BINDINGS as usize + 5 + 10 + 2;
 
 #[derive(Clone, Copy)]
 pub(super) enum FormControl {
@@ -369,6 +381,7 @@ struct FormTarget {
 }
 
 pub(super) struct XmlJump {
+    tree_capacity: usize,
     pub result_range: RefCell<std::ops::Range<usize>>,
     forms: RefCell<std::collections::HashMap<String, FormTarget>>,
     pub tree_range: RefCell<std::ops::Range<usize>>,
@@ -403,6 +416,7 @@ impl XmlJump {
 
     pub fn new(controller: JumpModeController, cx: &mut Context<XmlWorkspace>) -> Self {
         Self {
+            tree_capacity: tree_target_capacity(0.),
             core: super::scoped_jump::ScopedJump::new("xml-toolkit", controller),
             forms: RefCell::default(),
             result_range: RefCell::new(0..0),
@@ -416,7 +430,8 @@ impl XmlJump {
     pub fn button_focus(&self, role: Role) -> &FocusHandle {
         &self.buttons[role as usize]
     }
-    pub fn begin(&mut self, scope: Scope) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+    pub fn begin(&mut self, scope: Scope, tree_height: f32) -> Option<Rc<RefCell<JumpGeometryDraft>>> {
+        self.tree_capacity = tree_target_capacity(tree_height);
         self.forms
             .get_mut()
             .retain(|_, target| std::mem::take(&mut target.rendered));
@@ -503,7 +518,7 @@ impl XmlJump {
         let (id, label, kind, order) = control.spec();
         let button = self
             .core
-            .reserve_button_hint(button, MAX_XML_TARGETS, order, app);
+            .reserve_button_hint(button, self.tree_capacity, order, app);
         let Some(scope) = self.scope.filter(|scope| scope.tree) else {
             return button.into_any_element();
         };
@@ -539,7 +554,7 @@ impl XmlJump {
                 .reserve_button_hint(button, MAX_FORM_TARGETS, AFTER_BINDINGS + 2, app)
         } else {
             self.core
-                .reserve_button_hint(button, MAX_XML_TARGETS, role.spec().3, app)
+                .reserve_button_hint(button, self.tree_capacity, role.spec().3, app)
         };
         self.wrap(button, role, draft, app)
     }

@@ -10,6 +10,7 @@ use preview::{Preview, PreviewKey, Request};
 use std::path::Path;
 
 mod floating;
+mod jump;
 mod camera_keyboard;
 mod document_templates;
 mod drawio;
@@ -157,6 +158,7 @@ enum NewKind {
 }
 
 pub(super) struct DiagramStudio {
+    jump: jump::Jump,
     pub(super) root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     pub(super) native: Option<NativeWindow>,
@@ -315,6 +317,7 @@ impl DiagramStudio {
             identity: RenderDocumentIdentity::fresh(),
             source,
             source_subscription,
+            jump: jump::Jump::default(),
             preview: Preview::default(),
             editor_camera: preview_camera::EditorCamera::default(),
             visual: visual_canvas::CanvasState::default(),
@@ -1271,6 +1274,7 @@ impl Render for DiagramStudio {
         self.reconcile_mermaid_graph();
         self.refresh_editor_camera(cx);
         let locked = self.busy() || self.pending() || self.inline_label_active() || self.visual.connector_tool_active();
+        let publisher = self.prepare_jump(cx);
         self.set_visual_properties_readonly(locked, cx);
         let is_mermaid = self
             .document
@@ -1290,7 +1294,7 @@ impl Render for DiagramStudio {
         let owner = cx.weak_entity();
         let menu_mount = self.mount.clone();
         let menu_identity = self.identity.clone();
-        let file = Button::new("diagram-studio-file")
+        let file = self.jump.bind(Button::new("diagram-studio-file"), "file", !locked, cx)
             .label("File")
             .disabled(locked)
             .dropdown_menu(move |mut menu, _, _| {
@@ -1340,7 +1344,7 @@ impl Render for DiagramStudio {
             ("Redo", true, self.document.as_ref().is_some_and(DiagramDocumentController::can_redo)),
         ];
         let edit_owner = editor.clone();
-        let edit = Button::new("diagram-studio-edit").label("Edit").disabled(locked)
+        let edit = self.jump.bind(Button::new("diagram-studio-edit"), "edit", !locked, cx).label("Edit").disabled(locked)
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, redo, available) in history {
                     let owner = edit_owner.clone();
@@ -1375,7 +1379,7 @@ impl Render for DiagramStudio {
                     studio.open_or_focus_viewer(current, window, cx);
                 }
             }));
-        let view = Button::new("diagram-studio-view").label("View").disabled(locked)
+        let view = self.jump.bind(Button::new("diagram-studio-view"), "view", !locked, cx).label("View").disabled(locked)
             .dropdown_menu(move |mut menu, _, _| {
                 for (label, action, checked) in [
                     ("Source", Some(ViewAction::Source), receipt.mode.is_source()),
@@ -1410,10 +1414,10 @@ impl Render for DiagramStudio {
             .flex()
             .flex_wrap()
             .gap_1()
-            .child(file)
-            .child(view)
-            .child(edit)
-            .when(is_mermaid || visual_document.is_some(), |row| row.child(viewer_button))
+            .child(self.jump.wrap(file, "file", "File", 0, !locked, cx))
+            .child(self.jump.wrap(view, "view", "View", 1, !locked, cx))
+            .child(self.jump.wrap(edit, "edit", "Edit", 2, !locked, cx))
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.jump.button(viewer_button, "viewer", viewer_label, 3, !locked, cx)))
             .child(self.recent_diagrams_toggle(locked, cx))
             .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
             .when_some(self.mermaid_preview_recovery_control(locked, cx), |row, control| row.child(control))
@@ -1423,28 +1427,28 @@ impl Render for DiagramStudio {
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.help_examples_menu(locked, cx)))
             .when(self.links.active().is_some(), |row| {
                 row.child(
-                    Button::new("diagram-use-in-markdown")
+                    self.jump.button(Button::new("diagram-use-in-markdown")
                         .label("Use source in Markdown")
                         .disabled(locked)
                         .on_click(cx.listener(|studio, _, window, cx| {
                             studio.return_markdown_source(window, cx);
-                        })),
+                        })), "markdown", "Use source in Markdown", 30, !locked, cx),
                 )
             })
             .child(
-                Button::new("diagram-studio-presentation")
+                self.jump.button(Button::new("diagram-studio-presentation")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .disabled(locked || self.viewer.is_some())
                     .when(self.viewer.is_some(), |button| button.tooltip("Close the viewer before moving Diagram Studio."))
                     .on_click(cx.listener(|studio, _, window, cx| {
                         studio.request_rehost(!studio.popout, window, cx)
-                    })),
+                    })), "presentation", if self.popout { "Dock" } else { "Pop Out" }, 31, !locked && self.viewer.is_none(), cx),
             )
             .child(
-                Button::new("diagram-studio-close")
+                self.jump.button(Button::new("diagram-studio-close")
                     .label("Close")
                     .disabled(locked)
-                    .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))),
+                    .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))), "close", "Close", 32, !locked, cx),
             );
         let split_enabled = is_mermaid && self.mode == ViewMode::Split;
         let split_panes = match self.split_layout(source_split::SplitSpec::SourcePreview, split_enabled, window, cx) {
@@ -1495,7 +1499,7 @@ impl Render for DiagramStudio {
                     .child(self.source_suggestions(locked, cx))
                     .child(self.mermaid_colors_panel(locked, cx))
                     .child(source_indentation::source_scope(div().flex_1().min_h_0(), cx, Self::source_indentation_action)
-                        .child(Textarea::new(&self.source).disabled(locked).h_full()));
+                        .child(self.jump.source(Textarea::new(&self.source).disabled(locked).h_full(), &self.source, !locked, cx)));
             panes = panes.child(source_pane);
             if let Some(split) = split_panes {
                 panes = panes.child(self.split_grip(source_split::SplitSpec::SourcePreview, split, split_frame.clone(), cx));
@@ -1543,6 +1547,7 @@ impl Render for DiagramStudio {
             .gap_2()
             .p_2()
             .track_focus(&self.focus)
+            .key_context("DiagramStudioPane")
             .capture_key_down(cx.listener(Self::document_shortcut))
             .child(toolbar)
             .when_some(self.recent_diagrams_panel(locked, cx), |panel, recents| panel.child(recents))
@@ -1565,8 +1570,8 @@ impl Render for DiagramStudio {
                                     ),
                                     ("diagram-dirty-cancel", "Cancel", TransitionDecision::Cancel),
                                 ]
-                                .map(|(id, label, decision)| {
-                                    Button::new(id).label(label).on_click(cx.listener(
+                                .into_iter().enumerate().map(|(order, (id, label, decision))| {
+                                    self.jump.button(Button::new(id).label(label).on_click(cx.listener(
                                         move |studio, _, window, cx| {
                                             studio.file_action(
                                                 FileAction::Resolve(decision),
@@ -1574,7 +1579,7 @@ impl Render for DiagramStudio {
                                                 cx,
                                             )
                                         },
-                                    ))
+                                    )), id, label, order as u64, true, cx)
                                 }),
                             ),
                         ),
@@ -1587,6 +1592,7 @@ impl Render for DiagramStudio {
                 panel.child(Label::new(error))
             })
             .child(panes)
+            .children(publisher)
     }
 }
 

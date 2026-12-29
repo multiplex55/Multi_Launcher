@@ -257,16 +257,16 @@ impl HotFolderView {
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("hf-confirm-clear-history")
+                        self.jump.button(Button::new("hf-confirm-clear-history")
                             .small()
                             .label("Clear Terminal History")
                             .disabled(self.clear_confirmation != Some(receipt))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.confirm_clear_history(receipt, window, cx)
-                            })),
+                            })), "hf-confirm-clear-history", "Clear Terminal History", self.clear_confirmation == Some(receipt), cx),
                     )
                     .child(
-                        Button::new("hf-keep-history")
+                        self.jump.button(Button::new("hf-keep-history")
                             .small()
                             .label("Keep History")
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -276,7 +276,7 @@ impl HotFolderView {
                                 {
                                     view.keep_history(receipt, cx);
                                 }
-                            })),
+                            })), "hf-keep-history", "Keep History", true, cx),
                     ),
             )
     }
@@ -301,28 +301,36 @@ impl HotFolderView {
                     .gap_2()
                     .child(Label::new(format!("Runtime snapshot · {state}")).id("hf-runtime-state"))
                     .child(
-                        Button::new("hotfolder-refresh-status")
-                            .small()
-                            .label("Refresh status")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if !view.current(receipt, window, cx)
-                                    || view.pending.is_some()
-                                    || window.has_active_dialog(cx)
-                                    || window.has_active_prompt()
-                                    || view.editor.is_some()
-                                    || view.preview.is_some()
-                                    || view.delete_confirmation.is_some()
-                                {
-                                    return;
-                                }
-                                let snapshot = view
-                                    .runtime
-                                    .try_lock()
-                                    .ok()
-                                    .and_then(|driver| driver.checked_snapshot().ok());
-                                view.report = snapshot.as_ref().map(RuntimeReport::from_snapshot);
-                                cx.notify();
-                            })),
+                        self.jump.button(
+                            Button::new("hotfolder-refresh-status")
+                                .small()
+                                .label("Refresh status")
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if !view.current(receipt, window, cx)
+                                        || view.pending.is_some()
+                                        || window.has_active_dialog(cx)
+                                        || window.has_active_prompt()
+                                        || view.editor.is_some()
+                                        || view.preview.is_some()
+                                        || view.delete_confirmation.is_some()
+                                    {
+                                        return;
+                                    }
+                                    let snapshot = view
+                                        .runtime
+                                        .try_lock()
+                                        .ok()
+                                        .and_then(|driver| driver.checked_snapshot().ok());
+                                    view.report =
+                                        snapshot.as_ref().map(RuntimeReport::from_snapshot);
+                                    view.jump = Default::default();
+                                    cx.notify();
+                                })),
+                            "hotfolder-refresh-status",
+                            "Refresh status",
+                            true,
+                            cx,
+                        ),
                     ),
             );
         if let Some(report) = &self.report {
@@ -344,13 +352,19 @@ impl HotFolderView {
                         .gap_2()
                         .child(Label::new("Terminal history").id("hf-history-heading"))
                         .child(
-                            Button::new("hf-clear-history")
-                                .small()
-                                .label("Clear History…")
-                                .disabled(report.terminal_ids.is_none())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.review_history(receipt, window, cx)
-                                })),
+                            self.jump.button(
+                                Button::new("hf-clear-history")
+                                    .small()
+                                    .label("Clear History…")
+                                    .disabled(report.terminal_ids.is_none())
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.review_history(receipt, window, cx)
+                                    })),
+                                "hf-clear-history",
+                                "Clear History…",
+                                report.terminal_ids.is_some(),
+                                cx,
+                            ),
                         ),
                 )
                 .child(

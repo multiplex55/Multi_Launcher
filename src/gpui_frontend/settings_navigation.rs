@@ -617,10 +617,20 @@ impl ResultPages {
 
     fn sync(&mut self, epoch: u64, rows: Vec<SearchRow>) -> bool {
         if self.epoch == epoch && self.rows == rows { return false; }
+        // A save can change availability without changing the search. Keep
+        // Enter tied to the selected catalog entry, even while it is busy.
+        let selected = self.visible().iter().find(|row| {
+            self.epoch == epoch && self.selected.as_ref() == Some(&row.0)
+        }).map(|row| (row.0.clone(), row.1.clone()));
         let page = if self.epoch == epoch { self.page } else { 0 };
         self.epoch = epoch;
         self.rows = rows;
         self.select_page(page);
+        if let Some((target, id)) = selected
+            && self.visible().iter().any(|row| row.0 == target && row.1 == id)
+        {
+            self.selected = Some(target);
+        }
         true
     }
 
@@ -1028,7 +1038,19 @@ impl SettingsNavigation {
                             return reveal_prerequisite(root, catalog, entry, cx).map(|_| SearchAvailability::RevealEnabled);
                         }
                         let busy = match section {
-                            MainSection::PasteSequences => root.settings_actions.as_ref()?.read(cx).busy(),
+                            MainSection::LauncherWindow if matches!(target, Target::Theme | Target::ThemeField(_)) => return None,
+                            MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref()?.read(cx).busy(),
+                            MainSection::ActionsFeedback | MainSection::ClipboardModify | MainSection::PasteSequences | MainSection::Notes =>
+                                root.settings_actions.as_ref()?.read(cx).busy(),
+                            MainSection::Hotkeys => root.settings_hotkey.as_ref()?.read(cx).busy(),
+                            MainSection::Dashboard => root.settings_dashboard.as_ref()?.read(cx).busy(),
+                            MainSection::Omni => root.settings_omni.as_ref()?.read(cx).busy(),
+                            MainSection::Screenshot => root.settings_screenshot.as_ref()?.read(cx).busy(),
+                            MainSection::ColorPicker => root.settings_color_picker.as_ref()?.read(cx).busy(),
+                            MainSection::VirtualDesktop => root.settings_virtual_desktop.as_ref()?.read(cx).busy(),
+                            MainSection::Network => root.settings_network.as_ref()?.read(cx).busy(),
+                            MainSection::Radial => root.settings_radial.as_ref()?.read(cx).busy(),
+                            MainSection::FileSearch => root.settings_file_search.as_ref()?.read(cx).busy(),
                             MainSection::Diff => root.settings_diff.as_ref()?.read(cx).busy(),
                             MainSection::Stopwatch => root.settings_stopwatch.as_ref()?.read(cx).busy(),
                             MainSection::Calculator => root.settings_calculator.as_ref()?.read(cx).busy(),
@@ -2103,6 +2125,26 @@ mod tests {
         assert_eq!(disabled[1].1, entry.help);
         assert_eq!(disabled.last().unwrap().1, "Enable hash_generator in Plugin Settings first");
         assert_eq!(disabled.iter().any(|line| line.0 == "synonyms"), !entry.synonyms.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_search_enter_preserves_selected_hit_across_busy_and_ready_transitions() {
+        let mut rows = settings_page_rows();
+        let mut pages = super::ResultPages::default();
+        pages.sync(1, rows.clone());
+        let selected = rows[3].0.clone();
+        pages.selected = Some(selected.clone());
+        rows[3].2 = pages.retained_busy_row(1, &rows[3].1, true).unwrap();
+        pages.sync(1, rows.clone());
+        assert_eq!(pages.selected.as_ref(), Some(&selected));
+        assert!(!pages.enabled(&selected));
+        assert!(pages.enabled(&rows[0].0));
+        rows[3].2 = SearchAvailability::Enabled;
+        pages.sync(1, rows.clone());
+        assert_eq!(pages.selected.as_ref(), Some(&selected));
+        assert!(pages.enabled(&selected));
+        pages.sync(2, rows.clone());
+        assert_eq!(pages.selected.as_ref(), Some(&rows[0].0));
     }
 
     #[test]

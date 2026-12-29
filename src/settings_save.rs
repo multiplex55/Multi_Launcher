@@ -1287,6 +1287,32 @@ impl SettingsSaveWorkerRegistry {
         Ok((receiver, token))
     }
 
+    pub fn begin_programmer_inspector_save(
+        &self,
+        settings_path: String,
+        baseline: crate::settings::ProgrammerInspectorPreferences,
+        desired: crate::settings::ProgrammerInspectorPreferences,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(Receiver<Result<(), String>>, SettingsBooleanSaveToken), String> {
+        let token = self.reserve_preference_token()?;
+        let (sender, receiver) = mpsc::channel();
+        let registry = self.clone();
+        let worker_token = token.clone();
+        if let Err(error) = self.spawn(move || {
+            let result = Settings::save_programmer_inspector_checked(
+                std::path::Path::new(&settings_path), baseline, desired, &worker_token, || current(),
+            ).map_err(|error| error.to_string());
+            let failure = result.as_ref().err().filter(|_| !worker_token.is_canceled()).cloned();
+            registry.complete_preference_token(worker_token.id(), failure);
+            let _ = sender.send(result);
+        }) {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .boolean_preference_pending.remove(&token.id());
+            return Err(format!("Could not start Inspector preference writer: {error}"));
+        }
+        Ok((receiver, token))
+    }
+
     pub fn begin_calculation_pad_source_display_read(
         &self,
         settings_path: String,
@@ -3721,6 +3747,40 @@ mod tests {
     use std::time::Instant;
 
     type TestSaveResult = (Result<SettingsSaveCompletion, String>, bool);
+
+    #[test]
+    fn programmer_inspector_worker_preserves_siblings_and_rejects_stale_saves() {
+        use crate::settings::ProgrammerInspectorPreferences as Preferences;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = serde_json::to_value(Settings::default()).unwrap();
+        settings["future"] = serde_json::json!({"untouched": true});
+        settings["programmer_inspector"]["future"] = serde_json::json!("keep");
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let registry = SettingsSaveWorkerRegistry::default();
+        let save = |baseline, desired, current: bool| {
+            let (receiver, token) = registry.begin_programmer_inspector_save(
+                path.to_string_lossy().into_owned(), baseline, desired, Arc::new(move || current),
+            ).unwrap();
+            let result = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            registry.acknowledge_boolean_preference_save(token.id());
+            result
+        };
+        let original = Preferences::default();
+        let chosen = Preferences { prefix: true, pad_to_width: true, grouping: 128 };
+        save(original, chosen, true).unwrap();
+        assert_eq!(Settings::read_current(&path).unwrap().programmer_inspector, chosen);
+        let saved = std::fs::read(&path).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(raw["future"], settings["future"]);
+        assert_eq!(raw["programmer_inspector"]["future"], "keep");
+        assert!(save(original, Preferences { grouping: 4, ..original }, true).is_err());
+        assert!(save(chosen, Preferences { grouping: 129, ..chosen }, true).is_err());
+        assert!(save(chosen, original, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        save(chosen, original, true).unwrap();
+        assert_eq!(Settings::read_current(&path).unwrap().programmer_inspector, original);
+    }
 
     #[test]
     fn settings_footer_playback_worker_returns_installation_and_retains_unverified_failures() {

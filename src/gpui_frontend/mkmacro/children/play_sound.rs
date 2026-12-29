@@ -13,6 +13,17 @@ fn sound_supported(sound: &str) -> bool {
     sound != "None" && SOUND_NAMES.contains(&sound)
 }
 
+fn preview_sound(
+    current_editor: bool,
+    expected: &str,
+    sound: &str,
+    play: impl FnOnce(&str),
+) {
+    if current_editor && sound == expected && sound_supported(sound) {
+        play(sound);
+    }
+}
+
 fn select_sound(sound: &mut String, expected: &str, selected: &'static str) -> bool {
     if sound.as_str() != expected || !sound_supported(selected) {
         return false;
@@ -36,6 +47,8 @@ impl Pane {
         let mount = self.mount.clone();
         let receipt = self.receipt;
         let draft = editor.comment.entity_id();
+        let preview_mount = mount.clone();
+        let preview_enabled = enabled && sound_supported(&sound);
         let menu_epoch = self.repeat_form_menu_epoch.clone();
         let error_color = appearance::to_hsla(appearance::current(cx).palette.error);
 
@@ -119,6 +132,33 @@ impl Pane {
                         .whitespace_normal(),
                 )
             })
+            .child(
+                Button::new("mkmacro-play-sound-preview")
+                    .label("Preview Sound")
+                    .small()
+                    .disabled(!preview_enabled)
+                    .tab_stop(preview_enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if !preview_enabled || pane.receipt != receipt
+                            || !preview_mount.is_current() || !preview_mount.matches(&pane.mount)
+                            || !pane.in_host(window) || !pane.interactive(cx)
+                            || !window.is_window_active() || window.has_active_dialog(cx)
+                            || window.has_active_prompt()
+                        {
+                            return;
+                        }
+                        if let Some(editor) = &pane.editor
+                            && let Payload::PlaySound(payload) = &editor.payload
+                        {
+                            preview_sound(
+                                editor.comment.entity_id() == draft,
+                                &sound,
+                                &payload.sound,
+                                multi_launcher::sound::play_sound,
+                            );
+                        }
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -128,6 +168,21 @@ mod tests {
     use super::{action_draft, action_edit_matches, select_sound, sound_choices, sound_supported};
     use multi_launcher::mkmacro::{MkAction, MkPlaySoundPayload};
     use multi_launcher::sound::SOUND_NAMES;
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_play_sound_preview_only_dispatches_the_live_supported_selection() {
+        let mut played = Vec::new();
+        for (current, expected, sound) in [
+            (false, "Alarm.wav", "Alarm.wav"),
+            (true, "Alarm.wav", "Alarm02.wav"),
+            (true, "None", "None"),
+            (true, "Retired.wav", "Retired.wav"),
+            (true, "Alarm07.wav", "Alarm07.wav"),
+        ] {
+            super::preview_sound(current, expected, sound, |name| played.push(name.to_owned()));
+        }
+        assert_eq!(played, ["Alarm07.wav"]);
+    }
 
     #[test]
     fn mkmacro_play_sound_catalog_uses_stock_descriptor_default_and_choices() {

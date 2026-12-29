@@ -9,16 +9,22 @@ use chrono::{Months, Weekday};
 pub(super) enum CalendarAction { Month(NaiveDate), Day(NaiveDate) }
 
 pub(super) fn calendar_grid(
+    jump: &jump::Jump, cx: &App,
     id: &'static str, label: &'static str, month: NaiveDate, selected: Option<NaiveDate>,
     apply: impl Fn(CalendarAction, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let navigate = |name: &'static str, next: Option<NaiveDate>| {
         let apply = apply.clone();
-        Button::new(format!("{id}-{name}")).small().label(name)
+        let button=Button::new(format!("{id}-{name}")).small().label(name)
             .accessibility_label(format!("{label} {name}")).disabled(next.is_none())
             .on_click(move |_, window, app| {
                 if let Some(next) = next { apply(CalendarAction::Month(next), window, app); }
-            })
+            });
+        if next.is_some() {
+            jump.button(&format!("{id}-{name}"), button, cx)
+        } else {
+            button.into_any_element()
+        }
     };
     let mut calendar = div().id(id).flex().flex_col().gap_1()
         .child(div().flex().items_center().flex_wrap().gap_1()
@@ -36,10 +42,10 @@ pub(super) fn calendar_grid(
     for day in 1..=31 {
         let Some(date) = month.with_day(day) else { break; };
         let apply = apply.clone();
-        week = week.child(Button::new(format!("{id}-day-{day}")).small()
+        week = week.child(jump.calendar_or_button(&format!("{id}-{date}"), Button::new(format!("{id}-day-{day}")).small()
             .w(px(36.)).label(day.to_string()).accessibility_label(format!("{label} {date}"))
             .when(selected == Some(date), |button| button.primary())
-            .on_click(move |_, window, app| apply(CalendarAction::Day(date), window, app)));
+            .on_click(move |_, window, app| apply(CalendarAction::Day(date), window, app)), cx));
         if (leading + day) % 7 == 0 {
             calendar = calendar.child(week);
             week = div().flex().gap_1();
@@ -289,10 +295,10 @@ impl BetweenPresenter {
 
     pub(super) fn studio_mode_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.session.lock().map(|s| s.extra.mode).unwrap_or(Mode::Between);
-        let mut row = div().flex().gap_2();
+        let mut row = div().flex().w_full().min_w_0().flex_wrap().gap_2();
         for (target, label) in [(Mode::Between, "Between"), (Mode::Offset, "Add / Subtract"), (Mode::Zones, "Time zones"), (Mode::Schedule, "Schedule preview")] {
             let owner = cx.weak_entity();
-            row = row.child(Button::new(format!("date-studio-mode-{label}")).small()
+            row = row.child(self.jump.button(&format!("date-studio-mode-{label}"), Button::new(format!("date-studio-mode-{label}")).small()
                 .label(label).on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if view.current(window, cx) && let Ok(mut session) = view.session.lock()
@@ -303,7 +309,7 @@ impl BetweenPresenter {
                         }
                         cx.notify();
                     });
-                }));
+                }), cx));
         }
         row
     }
@@ -324,18 +330,21 @@ impl BetweenPresenter {
             return None;
         }
         if mode == Mode::Schedule {
-            let mut body = div().flex().flex_col().gap_2()
+            let mut body = div().flex().flex_col().gap_2().p_2().w_full().min_w_0()
+                .child(self.studio_mode_buttons(cx))
                 .child(Label::new(format!("Frozen reference: {}", reference.format("%Y-%m-%d %H:%M:%S%.f"))))
-                .child(self.refresh_reference_button(cx));
+                .child(self.refresh_reference_button(cx))
+                .child(self.studio_help(cx));
             if self.session.lock().is_ok_and(|s| s.reference_refreshed) {
                 body = body.child(Label::new("Reference refreshed. Existing inputs are unchanged."));
             }
-            return Some(body.child(self.render_schedule(cx)).into_any_element());
+            return Some(div().size_full().min_h_0().min_w_0().overflow_y_scrollbar()
+                .child(body.child(self.render_schedule(cx))).into_any_element());
         }
         let mut body = div().flex().flex_col().gap_2().p_2().w_full()
             .child(self.studio_mode_buttons(cx))
             .child(Label::new(format!("Frozen reference: {}", reference.format("%Y-%m-%d %H:%M:%S%.f"))));
-        body = body.child(self.refresh_reference_button(cx));
+        body = body.child(self.refresh_reference_button(cx)).child(self.studio_help(cx));
         if self.session.lock().is_ok_and(|s| s.reference_refreshed) {
             body = body.child(Label::new("Reference refreshed. Existing inputs are unchanged."));
         }
@@ -344,14 +353,14 @@ impl BetweenPresenter {
         } else { &[3, 4, 5, 6] };
         let labels = ["Anchor", "Amount", "Anchor time", "Local date", "Local time", "Source zone", "Target zones (comma separated)", "Anchor date"];
         for &index in indices {
-            body = body.child(input_row(
+            body = body.child(input_row(&self.jump, cx,
                 ["studio-anchor", "studio-amount", "studio-anchor-time", "studio-zone-date", "studio-zone-time", "studio-zone-source", "studio-zone-targets", "studio-anchor-date"][index],
                 labels[index], &self.extra.fields[index],
             ));
         }
         let date_index = if mode == Mode::Offset { 7 } else { 3 };
         let owner = cx.weak_entity();
-        body = body.child(Button::new("studio-calendar-toggle").small().label("Choose date")
+        body = body.child(self.jump.button("studio-calendar-toggle", Button::new("studio-calendar-toggle").small().label("Choose date")
             .on_click(move |_, window, app| {
                 let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
                     if draft.calendar.is_some_and(|(index, _)| index == date_index) {
@@ -360,12 +369,12 @@ impl BetweenPresenter {
                         if let Some(month) = date.with_day(1) { draft.calendar = Some((date_index, month)); }
                     }
                 }));
-            }));
+            }), cx));
         if let Some((index, month)) = draft.calendar && index == date_index {
             let owner = cx.weak_entity();
             let receipt = self.mount.clone();
             let source = draft.fields[index].clone();
-            body = body.child(calendar_grid("studio-calendar", labels[index], month, parse_date(&source).ok(),
+            body = body.child(calendar_grid(&self.jump, cx, "studio-calendar", labels[index], month, parse_date(&source).ok(),
                 move |action, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if !receipt.is_current() || !receipt.matches(&view.mount) || view.composing(cx) { return; }
@@ -387,7 +396,7 @@ impl BetweenPresenter {
         }
         if mode == Mode::Offset {
             let owner = cx.weak_entity();
-            body = body.child(Button::new("studio-use-frozen-now").small().label("Use frozen now")
+            body = body.child(self.jump.button("studio-use-frozen-now", Button::new("studio-use-frozen-now").small().label("Use frozen now")
                 .on_click(move |_, window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if view.current(window, cx) && let Ok(mut session) = view.session.lock()
@@ -399,11 +408,11 @@ impl BetweenPresenter {
                         view.sync_extra_inputs(usize::MAX, window, cx);
                         cx.notify();
                     });
-                }));
+                }), cx));
             for (label, value) in [("Include local time", !draft.include_time), ("Add", false), ("Subtract", true)] {
                 let owner = cx.weak_entity();
                 let toggle_time = label == "Include local time";
-                body = body.child(Button::new(format!("studio-offset-{label}")).small().label(label)
+                body = body.child(self.jump.button(&format!("studio-offset-{label}"), Button::new(format!("studio-offset-{label}")).small().label(label)
                     .on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
                             if toggle_time { draft.include_time = value; draft.write_anchor(); } else { draft.subtract = value; }
@@ -411,29 +420,29 @@ impl BetweenPresenter {
                         if toggle_time {
                             let _ = owner.update(app, |view, cx| view.sync_extra_inputs(usize::MAX, window, cx));
                         }
-                    }));
+                    }), cx));
             }
             body = body.child(Label::new(format!("{} · {}", if draft.subtract { "Subtract" } else { "Add" },
                 if draft.include_time { "Include local time" } else { "Date only" })));
             for (unit, label) in UNITS {
                 let owner = cx.weak_entity();
-                body = body.child(Button::new(format!("studio-unit-{label}")).small()
+                body = body.child(self.jump.button(&format!("studio-unit-{label}"), Button::new(format!("studio-unit-{label}")).small()
                     .label(if unit == draft.unit { format!("✓ {label}") } else { label.into() })
                     .on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| draft.unit = unit));
-                    }));
+                    }), cx));
             }
         } else if let Ok(LocalResolution::Ambiguous { earlier, later, .. }) = draft.resolution() {
             for (choice, label) in [(FoldChoice::Earlier, earlier.display_label()), (FoldChoice::Later, later.display_label())] {
                 let owner = cx.weak_entity();
                 let source = draft.fields[3..=5].to_vec();
-                body = body.child(Button::new(format!("studio-fold-{choice:?}")).small()
+                body = body.child(self.jump.button(&format!("studio-fold-{choice:?}"), Button::new(format!("studio-fold-{choice:?}")).small()
                     .label(format!("{} {choice:?}: {label}", if draft.fold == Some(choice) { "✓" } else { "" }))
                     .on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
                             if draft.fields[3..=5] == source { draft.fold = Some(choice); }
                         }));
-                    }));
+                    }), cx));
             }
         }
         if mode == Mode::Zones {
@@ -445,7 +454,7 @@ impl BetweenPresenter {
                         let name = zone.name().to_owned();
                         let owner = cx.weak_entity();
                         let expected = draft.fields[index].clone();
-                        body = body.child(Button::new(format!("studio-zone-{index}-{name}")).small()
+                        body = body.child(self.jump.button(&format!("studio-zone-{index}-{name}"), Button::new(format!("studio-zone-{index}-{name}")).small()
                             .label(name.clone()).on_click(move |_, window, app| {
                                 let _ = owner.update(app, |view, cx| {
                                     view.extra_change(mode, window, cx, |draft| {
@@ -460,7 +469,7 @@ impl BetweenPresenter {
                                     });
                                     view.sync_extra_inputs(usize::MAX, window, cx);
                                 });
-                            }));
+                            }), cx));
                     }
                 }
             }
@@ -470,7 +479,7 @@ impl BetweenPresenter {
             Ok(text) => {
                 body = body.child(Label::new(text.clone()));
                 let owner = cx.weak_entity();
-                body = body.child(Button::new("studio-extra-copy").small().label("Copy result")
+                body = body.child(self.jump.button("studio-extra-copy", Button::new("studio-extra-copy").small().label("Copy result")
                     .on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             if !view.current(window, cx) { return; }
@@ -482,7 +491,7 @@ impl BetweenPresenter {
                             }
                             cx.notify();
                         });
-                    }));
+                    }), cx));
             }
             Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
         }

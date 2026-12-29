@@ -33,7 +33,7 @@ try {
             '-j', '6', '--', "-Clinker=$lld", '-Clinker-flavor=lld-link')
     } else {
         $arguments = @('nextest', 'run', '--locked', '--cargo-profile', 'fast-dev',
-            '--build-jobs', '6', '-p', 'multi_launcher')
+            '--build-jobs', '6', '-p', 'multi_launcher', '--no-fail-fast')
         if (!$LibraryOnly) { $arguments += @('--bin', 'multi_launcher') }
         if ($IncludeLibrary -or $LibraryOnly) { $arguments += '--lib' }
         $arguments += @('-E', $Filter)

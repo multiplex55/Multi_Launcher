@@ -180,6 +180,7 @@ impl PasswordGeneratorPresenter {
     pub(super) fn with_host_controls(
         &self,
         body: impl IntoElement,
+        publisher: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let toggle = self.mount.clone();
@@ -204,29 +205,44 @@ impl PasswordGeneratorPresenter {
                     .gap_2()
                     .p_2()
                     .child(
-                        Button::new("password-generator-transfer")
-                            .small()
-                            .label(if self.popout { "Dock" } else { "Pop Out" })
-                            .disabled(locked)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.accepts_mount(&toggle) {
-                                    view.request_rehost(window, cx);
-                                }
-                            })),
+                        self.jump.button(
+                            "presentation",
+                            if self.popout { "Dock" } else { "Pop Out" },
+                            Button::new("password-generator-transfer")
+                                .small()
+                                .label(if self.popout { "Dock" } else { "Pop Out" })
+                                .disabled(locked)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.accepts_mount(&toggle) {
+                                        view.request_rehost(window, cx);
+                                    }
+                                })),
+                            None,
+                            !locked,
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("password-generator-close")
-                            .small()
-                            .label("Close")
-                            .disabled(locked)
-                            .on_click(move |_, window, app| {
-                                let _ = root.update(app, |root, cx| {
-                                    root.close_password_generator(&close, window, cx)
-                                });
-                            }),
+                        self.jump.button(
+                            "close",
+                            "Close",
+                            Button::new("password-generator-close")
+                                .small()
+                                .label("Close")
+                                .disabled(locked)
+                                .on_click(move |_, window, app| {
+                                    let _ = root.update(app, |root, cx| {
+                                        root.close_password_generator(&close, window, cx)
+                                    });
+                                }),
+                            None,
+                            !locked,
+                            cx,
+                        ),
                     ),
             )
             .child(div().flex_1().min_h_0().min_w_0().child(body))
+            .children(publisher)
             .into_any_element()
     }
 
@@ -261,6 +277,7 @@ impl PasswordGeneratorPresenter {
             return;
         }
         self.clear_copy_guards();
+        self.jump.invalidate();
         let target = !self.popout;
         self.rehosting = true;
         self.transfer_source = Some((self.host, gesture, self.popout));
@@ -295,7 +312,9 @@ impl PasswordGeneratorPresenter {
             self.session.clone(),
             self.owner.clone(),
             mount,
+            self.jump.fresh(),
             Some(draft),
+            checked_native_window(window).ok().flatten(),
             window,
             cx,
         );

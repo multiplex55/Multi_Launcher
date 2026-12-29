@@ -87,8 +87,9 @@ impl DiagramStudio {
 
     pub(super) fn mermaid_preview_recovery_control(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let receipt = self.preview_recovery_receipt(cx)?;
-        Some(Button::new("diagram-mermaid-refresh-preview").label("Refresh preview").disabled(locked)
-            .on_click(cx.listener(move |studio, _, window, cx| studio.apply_preview_recovery(&receipt, window, cx))))
+        Some(self.jump.button(Button::new("diagram-mermaid-refresh-preview").label("Refresh preview").disabled(locked)
+            .on_click(cx.listener(move |studio, _, window, cx| studio.apply_preview_recovery(&receipt, window, cx))),
+            "refresh", "Refresh preview", 18, !locked, cx))
     }
 }
 

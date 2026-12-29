@@ -2,6 +2,10 @@
 use super::*;
 use calculation_pad::{ComparisonRequest, ComparisonResult, ComparisonResultRef, ComparisonSlot};
 
+fn comparison_label_ids(index: usize) -> [ElementId; 2] {
+    [("pad-comparison-side", index).into(), ("pad-comparison-reference", index).into()]
+}
+
 fn result_current(
     result: &ComparisonResult,
     context: &calculation_pad::ComparisonContext,
@@ -67,6 +71,12 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn comparison_side_and_reference_labels_have_distinct_accessibility_ids() {
+        let ids = (0..2).flat_map(comparison_label_ids).collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), 4);
+    }
 
     #[::core::prelude::v1::test]
     fn comparison_requires_same_context_and_inputs() {
@@ -355,11 +365,12 @@ impl CalculationPadView {
         };
         for (index, input) in inputs.iter().enumerate() {
             let selected = panel.selected[index];
+            let [side_id, reference_id] = comparison_label_ids(index);
             let mut row = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(Label::new(if index == 0 { "Left" } else { "Right" }));
+                .child(Label::new(if index == 0 { "Left" } else { "Right" }).id(side_id));
             if let Some(reference) = selected {
                 let label = self
                     .session
@@ -377,7 +388,7 @@ impl CalculationPadView {
                     })
                     .map(|index| format!("r{}", index + 1))
                     .unwrap_or_else(|| "Selected result unavailable".into());
-                row = row.child(Label::new(label)).child(
+                row = row.child(Label::new(label).id(reference_id)).child(
                     Button::new(("comparison-clear", index))
                         .label("Use expression")
                         .on_click(cx.listener(move |view, _, window, cx| {

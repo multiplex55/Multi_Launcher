@@ -75,7 +75,7 @@ fn execute(payload: Payload, backend: &impl Clipboard, current: &dyn Fn() -> boo
 }
 
 impl QrGeneratorView {
-    fn clipboard_host_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn interaction_host_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut App) -> bool {
         if window.has_active_dialog(cx) || window.has_active_prompt() {
             return false;
         }
@@ -98,7 +98,7 @@ impl QrGeneratorView {
     pub(super) fn start_clipboard(
         &mut self, mount: MountIdentity, action: Action, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if self.clipboard_operation.is_some() || !self.clipboard_host_current(mount, window, cx) {
+        if self.clipboard_operation.is_some() || !self.interaction_host_current(mount, window, cx) {
             return;
         }
         let source = self.editor.read(cx).value().to_string();
@@ -172,7 +172,7 @@ impl QrGeneratorView {
                         return;
                     }
                     let current = authority.load(Ordering::Acquire)
-                        && view.clipboard_host_current(mount, window, cx)
+                        && view.interaction_host_current(mount, window, cx)
                         && view.editor.read(cx).value().as_str() == source;
                     view.clipboard_operation = None;
                     view.clipboard_focus_guard = None;

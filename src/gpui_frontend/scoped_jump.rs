@@ -243,8 +243,18 @@ fn grip_jump_current(
 enum EditorScope {
     FileSearch,
     DuplicateFinder,
+    FolderSize,
+    FileLock,
+    #[cfg(windows)]
+    Zip,
+    Assets,
+    Qr,
+    Password,
+    DateStudio,
+    Diagram,
+    Viewer,
     Convert,
-    ConvertResize,
+    Resize,
     QuickNotes,
     TodoList,
     TodoQuickAdd,
@@ -252,21 +262,52 @@ enum EditorScope {
     CalendarChild,
     Pad,
     Reference,
+    Hotkeys,
+    ImageCompare,
+    HotFolder,
     Dependencies,
+    Charts,
+    Sensitivity,
+}
+
+// Repeats remain owned even if Jump moves focus or retires its host.
+pub(super) fn transfer_held(child: &mut JumpModeController, root: &mut JumpModeController) {
+    root.held_owned_vkeys.extend(child.held_owned_vkeys.drain());
 }
 
 fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let has = |name| context_stack_has_primary(contexts, name);
     // A child may share the Pad's window. Never fall through to the parent
     // or Dashboard when the focused child has no available Jump targets.
-    if has("ConvertPanelResize") {
-        Some(EditorScope::ConvertResize)
+    if has("ConvertPanelResize") || has("PasswordGeneratorResize") || has("DateTimeStudioResize") {
+        Some(EditorScope::Resize)
     } else if has("ConvertPanelPane") {
         Some(EditorScope::Convert)
-    } else if has("FileSearchPane") {
-        Some(EditorScope::FileSearch)
+    } else if has("DiagramViewerPane") {
+        Some(EditorScope::Viewer)
+    } else if has("DiagramStudioPane") {
+        Some(EditorScope::Diagram)
+    } else if has("DateTimeStudioPane") {
+        Some(EditorScope::DateStudio)
+    } else if has("PasswordGeneratorPane") {
+        Some(EditorScope::Password)
+    } else if has("QrGeneratorPane") {
+        Some(EditorScope::Qr)
+    } else if has("UnusedNoteAssetsPane") {
+        Some(EditorScope::Assets)
+    } else if has("ZipExtractorPane") {
+        #[cfg(not(windows))]
+        return None;
+        #[cfg(windows)]
+        Some(EditorScope::Zip)
+    } else if has("FileLockPane") {
+        Some(EditorScope::FileLock)
+    } else if has("FolderSizePane") {
+        Some(EditorScope::FolderSize)
     } else if has("DuplicateFinderPane") {
         Some(EditorScope::DuplicateFinder)
+    } else if has("FileSearchPane") {
+        Some(EditorScope::FileSearch)
     } else if has("TodoQuickAddPane") {
         Some(EditorScope::TodoQuickAdd)
     } else if has("TodoListPane") {
@@ -277,8 +318,18 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::Calendar)
     } else if has("CalculationReference") {
         Some(EditorScope::Reference)
+    } else if has("HotkeyDirectoryPane") {
+        Some(EditorScope::Hotkeys)
+    } else if has("ImageComparePane") {
+        Some(EditorScope::ImageCompare)
+    } else if has("HotFolderPane") {
+        Some(EditorScope::HotFolder)
     } else if has("CalculationDependencies") {
         Some(EditorScope::Dependencies)
+    } else if has("CalculationCharts") {
+        Some(EditorScope::Charts)
+    } else if has("CalculationSensitivity") {
+        Some(EditorScope::Sensitivity)
     } else if has("CalculationPad") || has("CalculationPadWindow") {
         Some(EditorScope::Pad)
     } else if has("QuickNotesPane") || has("QuickNotesWindow") {
@@ -286,6 +337,29 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     } else {
         None
     }
+}
+
+fn hosted_jump_view<T: utility_host::HostedUtility>(
+    root: &RootWindow,
+    view: Option<Entity<T>>,
+    contexts: &[KeyContext],
+    receipt: PhysicalKeydown,
+    window: &Window,
+    cx: &App,
+) -> Option<Entity<T>> {
+    let view = view?;
+    let state = view.read(cx);
+    let popout = state.popout();
+    if state.rehosting() || !state.mounted(window.window_handle().window_id(), popout) {
+        return None;
+    }
+    // A docked viewer can belong to a detached Diagram Studio.
+    let inside_studio = T::KIND == utility_mount::UtilityKind::DiagramViewer && !popout
+        && root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window == window.window_handle());
+    let host = if inside_studio { root.diagram_studio_popup.as_ref() } else { T::popup(root) };
+    let detached = inside_studio || popout;
+    ((detached || !root.root_menu_or_dialog_open(contexts))
+        && exact_host(root, host, detached, receipt, window)).then_some(view)
 }
 
 pub(super) fn dispatch(
@@ -402,10 +476,26 @@ pub(super) fn dispatch(
     let mut quick_notes = None;
     let mut file_search = None;
     let mut duplicates = None;
+    let mut folder_size = None;
+    let mut file_lock = None;
+    #[cfg(windows)]
+    let mut zip = None;
+    let mut assets = None;
+    let mut qr = None;
+    let mut password = None;
+    let mut date_studio = None;
+    let mut diagram = None;
+    let mut viewer = None;
     let mut convert = None;
     let mut calendar = None;
     let mut pad = None;
     let mut reference = None;
+    let mut hotkey_directory = None;
+    let mut image_compare = None;
+    let mut hotfolder = None;
+    let mut dependencies = None;
+    let mut charts = None;
+    let mut sensitivity = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -471,38 +561,60 @@ pub(super) fn dispatch(
         if let Some(scope) = editor {
             match scope {
                 EditorScope::FileSearch => {
-                    if let Some(view) = &root.file_search {
-                        let state = view.read(cx);
-                        if state.is_mounted_in(window.window_handle().window_id(), state.popout)
-                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
-                            && exact_host(root, root.file_search_popup.as_ref(), state.popout, receipt, window)
-                        {
-                            file_search = Some(view.clone());
-                        }
-                    }
+                    file_search = hosted_jump_view(root, root.file_search.clone(), contexts, receipt, window, cx);
                 }
                 EditorScope::DuplicateFinder => {
-                    if let Some(view) = &root.duplicate_finder_view {
-                        let state = view.read(cx);
-                        if state.is_mounted_in(window.window_handle().window_id(), state.popout)
-                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
-                            && exact_host(root, root.duplicate_finder_popup.as_ref(), state.popout, receipt, window)
-                        {
-                            duplicates = Some(view.clone());
-                        }
-                    }
+                    duplicates = hosted_jump_view(root, root.duplicate_finder_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::FolderSize => {
+                    folder_size = hosted_jump_view(root, root.folder_size_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::FileLock => {
+                    file_lock = hosted_jump_view(root, root.file_lock_view.clone(), contexts, receipt, window, cx);
+                }
+                #[cfg(windows)]
+                EditorScope::Zip => {
+                    zip = hosted_jump_view(root, root.zip_extractor_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Assets => {
+                    assets = hosted_jump_view(root, root.unused_note_assets.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Qr => {
+                    qr = hosted_jump_view(root, root.qr_generator_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Password => {
+                    password = hosted_jump_view(root, root.password_generator.view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::DateStudio => {
+                    date_studio = hosted_jump_view(root, root.date_time_studio.view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Diagram => {
+                    diagram = hosted_jump_view(root, root.diagram_studio.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Viewer => {
+                    viewer = hosted_jump_view(root, root.diagram_viewer(cx), contexts, receipt, window, cx);
                 }
                 EditorScope::Convert => {
                     if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
                         convert = root.convert_panel.clone();
                     }
                 }
-                EditorScope::ConvertResize => {}
+                EditorScope::Resize => {}
                 EditorScope::Reference => reference = root.reference_view(cx),
                 EditorScope::Pad => pad = root.calculation_pad_view.clone(),
                 EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
                 EditorScope::Calendar | EditorScope::CalendarChild => calendar = root.calendar_view.clone(),
-                EditorScope::Dependencies | EditorScope::TodoList | EditorScope::TodoQuickAdd => {}
+                EditorScope::Hotkeys => hotkey_directory = hosted_jump_view(root, root.hotkey_directory.clone(), contexts, receipt, window, cx),
+                EditorScope::ImageCompare => image_compare = hosted_jump_view(root, root.image_compare.view.clone(), contexts, receipt, window, cx),
+                EditorScope::HotFolder => {
+                    if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
+                        hotfolder = root.hotfolder_view.clone();
+                    }
+                }
+                EditorScope::Dependencies => dependencies = root.dependency_explorer.clone(),
+                EditorScope::Charts => charts = root.charts.clone(),
+                EditorScope::Sensitivity => sensitivity = root.sensitivity_explorer.clone(),
+                EditorScope::TodoList | EditorScope::TodoQuickAdd => {}
             }
             return false;
         }
@@ -597,6 +709,34 @@ pub(super) fn dispatch(
     if let Some(view) = duplicates {
         return view.update(app, |view, cx| view.handle_duplicate_jump(receipt, window, cx));
     }
+    if let Some(view) = folder_size {
+        return view.update(app, |view, cx| view.handle_folder_size_jump(receipt, window, cx));
+    }
+    if let Some(view) = file_lock {
+        return view.update(app, |view, cx| view.handle_file_lock_jump(receipt, window, cx));
+    }
+    #[cfg(windows)]
+    if let Some(view) = zip {
+        return view.update(app, |view, cx| view.handle_zip_jump(receipt, window, cx));
+    }
+    if let Some(view) = assets {
+        return view.update(app, |view, cx| view.handle_unused_assets_jump(receipt, window, cx));
+    }
+    if let Some(view) = qr {
+        return view.update(app, |view, cx| view.handle_qr_jump(receipt, window, cx));
+    }
+    if let Some(view) = password {
+        return view.update(app, |view, cx| view.handle_password_jump(receipt, window, cx));
+    }
+    if let Some(view) = date_studio {
+        return view.update(app, |view, cx| view.handle_date_studio_jump(receipt, window, cx));
+    }
+    if let Some(view) = diagram {
+        return view.update(app, |view, cx| view.handle_diagram_jump(receipt, window, cx));
+    }
+    if let Some(view) = viewer {
+        return view.update(app, |view, cx| view.handle_viewer_jump(receipt, window, cx));
+    }
     if let Some(view) = convert {
         return view.update(app, |view, cx| view.handle_convert_jump(receipt, window, cx));
     }
@@ -608,6 +748,24 @@ pub(super) fn dispatch(
                 view.handle_calendar_jump(receipt, window, cx)
             }
         });
+    }
+    if let Some(view) = hotkey_directory {
+        return view.update(app, |view, cx| view.handle_hotkey_directory_jump(receipt, window, cx));
+    }
+    if let Some(view) = image_compare {
+        return view.update(app, |view, cx| view.handle_image_compare_jump(receipt, window, cx));
+    }
+    if let Some(view) = hotfolder {
+        return view.update(app, |view, cx| view.handle_hotfolder_jump(receipt, window, cx));
+    }
+    if let Some(view) = dependencies {
+        return view.update(app, |view, cx| view.handle_dependencies_jump(receipt, window, cx));
+    }
+    if let Some(view) = charts {
+        return view.update(app, |view, cx| view.handle_charts_jump(receipt, window, cx));
+    }
+    if let Some(view) = sensitivity {
+        return view.update(app, |view, cx| view.handle_sensitivity_jump(receipt, window, cx));
     }
     if let Some(view) = reference {
         return view.update(app, |view, cx| view.handle_reference_jump(receipt, window, cx));
@@ -714,8 +872,19 @@ mod tests {
         };
         assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
         assert_eq!(route(&["RootWindow", "ConvertPanelPane"]), Some(Convert));
-        assert_eq!(route(&["ConvertPanelPane", "ConvertPanelResize"]), Some(ConvertResize));
-        for (pane, expected) in [("FileSearchPane", FileSearch), ("DuplicateFinderPane", DuplicateFinder)] {
+        assert_eq!(route(&["DiagramStudioPane", "DiagramViewerPane"]), Some(Viewer));
+        assert_eq!(route(&["PasswordGeneratorPane", "PasswordGeneratorResize"]), Some(Resize));
+        assert_eq!(route(&["DateTimeStudioPane", "DateTimeStudioResize"]), Some(Resize));
+        assert_eq!(route(&["ConvertPanelPane", "ConvertPanelResize"]), Some(Resize));
+        #[cfg(windows)]
+        assert_eq!(route(&["ZipExtractorPane", "Input"]), Some(Zip));
+        for (pane, expected) in [
+            ("FileSearchPane", FileSearch), ("DuplicateFinderPane", DuplicateFinder),
+            ("FolderSizePane", FolderSize), ("FileLockPane", FileLock),
+            ("UnusedNoteAssetsPane", Assets), ("QrGeneratorPane", Qr),
+            ("PasswordGeneratorPane", Password), ("DateTimeStudioPane", DateStudio),
+            ("DiagramStudioPane", Diagram), ("DiagramViewerPane", Viewer),
+        ] {
             assert_eq!(route(&[pane, "Input"]), Some(expected));
             assert_eq!(route(&["RootWindow", pane]), Some(expected));
         }
@@ -729,7 +898,12 @@ mod tests {
         assert_eq!(route(&["CalculationPadWindow", "CalculationPad"]), Some(Pad));
         assert_eq!(route(&["CalculationPad", "CalculationReference"]), Some(Reference));
         assert_eq!(route(&["CalculationReference"]), Some(Reference));
+        assert_eq!(route(&["HotkeyDirectoryPane"]), Some(Hotkeys));
+        assert_eq!(route(&["ImageComparePane"]), Some(ImageCompare));
+        assert_eq!(route(&["HotFolderPane"]), Some(HotFolder));
         assert_eq!(route(&["CalculationPadWindow", "CalculationDependencies"]), Some(Dependencies));
+        assert_eq!(route(&["CalculationPadWindow", "CalculationCharts"]), Some(Charts));
+        assert_eq!(route(&["CalculationPadWindow", "CalculationSensitivity"]), Some(Sensitivity));
     }
 
     #[test]

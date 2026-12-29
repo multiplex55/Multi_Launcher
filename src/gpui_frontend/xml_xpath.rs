@@ -67,6 +67,7 @@ fn render_header(
     let mut panel = div()
         .id("xml-xpath-panel")
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap_2()
@@ -426,10 +427,10 @@ fn render_nodes(
             .collect()
     })
     .track_scroll(&view.xpath_scroll)
-    .h(px(result_height(count)))
+    .h(px(result_height(count, view.xpath_available)))
     .flex_shrink_0()
     .w_full();
-    panel = panel.child(rows);
+    panel = panel.child(view.measured_list(rows, cx));
     if let Some(status) = view.xpath_copy_status(snapshot) {
         panel = panel.child(status);
     }
@@ -593,8 +594,8 @@ fn render_selected_node(
     panel
 }
 
-fn result_height(count: usize) -> f32 {
-    (count.min(7) as f32 * 32.).min(220.)
+fn result_height(count: usize, remaining: f32) -> f32 {
+    (count as f32 * 32.).min((remaining * 0.45).clamp(100., 280.))
 }
 
 pub(super) fn invalidate_result_scroll(scroll: &gpui_kit::UniformListScrollHandle) {
@@ -625,10 +626,13 @@ mod tests {
             (1, 32.),
             (2, 64.),
             (6, 192.),
-            (7, 220.),
-            (usize::MAX, 220.),
+            (7, 224.),
+            (usize::MAX, 280.),
         ] {
-            assert_eq!(super::result_height(count), expected);
+            assert_eq!(super::result_height(count, 900.), expected);
         }
+        assert_eq!(super::result_height(12, 400.), 180.);
+        assert_eq!(super::result_height(12, 150.), 100.);
+        assert_eq!(super::result_height(1, 150.), 32.);
     }
 }

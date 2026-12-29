@@ -25,7 +25,10 @@ struct CompletedInboxTimer {
     sound: String,
     persist: bool,
 }
+pub(crate) type SessionTimerIds = Arc<Mutex<Option<std::collections::HashSet<u64>>>>;
+
 struct TimerInboxOwner {
+    owned: Option<SessionTimerIds>,
     publisher: crate::notifications::InboxPublisher,
     session: [u8; 16],
     completed: VecDeque<CompletedInboxTimer>,
@@ -56,6 +59,7 @@ pub(crate) fn attach_inbox_timer(
             session,
             completed: VecDeque::new(),
             wake: None,
+            owned: None,
             alarm_path: None,
             alarm_error: None,
         });
@@ -76,12 +80,12 @@ pub(crate) fn release_gpui_timer(session: [u8; 16]) {
     }
 }
 
-pub(crate) fn attach_gpui_timer_inbox(publisher: crate::notifications::InboxPublisher, session: [u8; 16], wake: Arc<dyn Fn() + Send + Sync>, alarm_path: String) -> bool {
+pub(crate) fn attach_gpui_timer_inbox(publisher: crate::notifications::InboxPublisher, session: [u8; 16], wake: Arc<dyn Fn() + Send + Sync>, alarm_path: String, owned: SessionTimerIds) -> bool {
     let Ok(reservation) = TIMER_GPUI_RESERVATION.lock() else { return false; };
     if *reservation != Some(session) { return false; }
     let Ok(mut owner) = TIMER_INBOX.lock() else { return false; };
     if session == [0; 16] || owner.is_some() { return false; }
-    *owner = Some(TimerInboxOwner { publisher, session, completed: VecDeque::new(), wake: Some(wake), alarm_path: Some(alarm_path), alarm_error: None });
+    *owner = Some(TimerInboxOwner { publisher, session, owned: Some(owned), completed: VecDeque::new(), wake: Some(wake), alarm_path: Some(alarm_path), alarm_error: None });
     true
 }
 
@@ -233,12 +237,23 @@ pub(crate) fn snooze_inbox_timer(
     ticket: &crate::notifications::ActionTicket,
     duration: Duration,
 ) -> anyhow::Result<u64> {
+    // Match session shutdown's lock order. Never wait for session ownership
+    // or completion while holding the publisher lock.
+    let ids = TIMER_INBOX.lock().map_err(|_| anyhow::anyhow!("Timer state is unavailable."))?
+        .as_ref().and_then(|owner| owner.owned.clone());
+    let mut owned = ids.as_ref().map(|ids| ids.lock().map_err(|_| anyhow::anyhow!("Timer session unavailable."))).transpose()?;
+    let _completion = TIMER_COMPLETION_LOCK.lock().map_err(|_| anyhow::anyhow!("Timer completion unavailable."))?;
     let mut guard = TIMER_INBOX
         .lock()
         .map_err(|_| anyhow::anyhow!("Timer state is unavailable."))?;
     let owner = guard
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("Timer is no longer available."))?;
+    let path = match (&owner.owned, &ids) {
+        (None, None) => None,
+        (Some(current), Some(ids)) if Arc::ptr_eq(current, ids) => Some(owner.alarm_path.clone().ok_or_else(|| anyhow::anyhow!("Timer profile unavailable."))?),
+        _ => anyhow::bail!("Timer session changed."),
+    };
     snooze_owned_timer(owner, ticket, duration, |previous, duration| {
         let id = allocate_timer_id()?;
         let mut entry = timer_entry_at(
@@ -250,7 +265,17 @@ pub(crate) fn snooze_inbox_timer(
             Instant::now(),
         )?;
         entry.persist = previous.persist;
-        publish_entry(entry, previous.persist)
+        if let Some(path) = &path {
+            let ids = owned.as_deref_mut().and_then(Option::as_mut).ok_or_else(|| anyhow::anyhow!("Timer session closed."))?;
+            let mut timers = ACTIVE_TIMERS.lock().map_err(|_| anyhow::anyhow!("Timer state unavailable."))?;
+            let published = publish_entry_into_map(&mut timers, entry, previous.persist,
+                |timers, candidate| save_session_alarms(path, timers, Some(candidate), None),
+                |deadline, id, generation| TIMER_MANAGER.register(deadline, id, generation))?;
+            ids.insert(published);
+            Ok(published)
+        } else {
+            publish_entry(entry, previous.persist)
+        }
     })
 }
 
@@ -1912,7 +1937,7 @@ mod tests {
         assert!(attach_gpui_timer_inbox(service.publisher(), session, Arc::new(move || {
             assert!(!FINISHED_MESSAGES.lock().unwrap().is_empty());
             callback_wakes.fetch_add(1, Ordering::SeqCst);
-        }), temp.path().join("alarms.json").to_string_lossy().into_owned()));
+        }), temp.path().join("alarms.json").to_string_lossy().into_owned(), Arc::new(Mutex::new(Some(Default::default())))));
         queue_timer_completion("Timer finished: tea".into());
         queue_timer_completion("Timer finished: coffee".into());
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
@@ -1998,6 +2023,7 @@ mod tests {
             publisher: service.publisher(),
             session,
             wake: None,
+            owned: None,
             alarm_path: None,
             alarm_error: None,
             completed: VecDeque::from([CompletedInboxTimer {

@@ -393,8 +393,9 @@ impl DiagramStudio {
         let owner = cx.weak_entity();
         let open_owner = owner.clone();
         let mount = self.mount.clone();
-        Popover::new(SharedString::from(format!("diagram-help-popover-{}", mount.generation())))
-            .trigger(Button::new("diagram-studio-help").label("Help").disabled(locked || !available))
+        let enabled = !locked && available;
+        let popover = Popover::new(SharedString::from(format!("diagram-help-popover-{}", mount.generation())))
+            .trigger(self.jump.bind(Button::new("diagram-studio-help").label("Help").disabled(!enabled), "help", enabled, cx))
             .overlay_closable(true)
             .open(opening.is_some())
             .on_open_change(move |open, window, app| {
@@ -419,13 +420,15 @@ impl DiagramStudio {
                 let width = (viewport.width - px(32.)).max(px(80.)).min(px(480.));
                 let height = (viewport.height - px(100.)).max(px(80.)).min(px(560.));
                 help_content(opening, owner.clone(), cx.weak_entity(), width, height).into_any_element()
-            })
+            });
+        self.jump.wrap(popover, "help", "Help", 29, enabled, cx)
     }
 
     pub(super) fn template_menu(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let receipt = self.template_receipt(cx);
         let owner = cx.weak_entity();
-        Button::new("diagram-studio-templates").label("Templates").disabled(locked || receipt.is_none())
+        let enabled = !locked && receipt.is_some();
+        let menu = self.jump.bind(Button::new("diagram-studio-templates"), "templates", enabled, cx).label("Templates").disabled(!enabled)
             .dropdown_menu(move |mut menu, _, _| {
                 if let Some(receipt) = &receipt {
                     for (label, choice) in choices(receipt.kind, receipt.preset) {
@@ -446,7 +449,8 @@ impl DiagramStudio {
                     }
                 }
                 menu
-            })
+            });
+        self.jump.wrap(menu, "templates", "Templates", 28, enabled, cx)
     }
 }
 

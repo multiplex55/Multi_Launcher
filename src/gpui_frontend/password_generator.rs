@@ -6,7 +6,8 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::base::{Radio, RadioGroup};
+use multi_launcher::launcher::jump_mode::TargetKind;
 use gpui_kit::prelude::FluentBuilder as _;
 use multi_launcher::password_generator::{
     self, Capitalization, GeneratorMode, GeneratorPreferences, SecretResult, SecretResultId,
@@ -20,6 +21,7 @@ use std::sync::{
 };
 use utility_mount::MountReceipt;
 mod host;
+mod jump;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::PasswordGenerator;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -344,7 +346,7 @@ impl RootWindow {
             view.clone()
         } else {
             let (session, receipt) = self.password_generator.begin_mount();
-            let view = attach(session, self.password_generator.owner.clone(), receipt, window, cx);
+            let view = attach(session, self.password_generator.owner.clone(), receipt, self.search_jump_mode.fresh(), window, cx);
             self.password_generator.view = Some(view.clone());
             view
         };
@@ -744,11 +746,13 @@ fn attach(
     session: Arc<Mutex<PasswordSession>>,
     owner: utility_mount::MountOwner,
     mount: MountReceipt,
+    controller: JumpModeController,
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) -> Entity<PasswordGeneratorPresenter> {
     let root = cx.weak_entity();
-    cx.new(|cx| PasswordGeneratorPresenter::new(root, session, owner, mount, None, window, cx))
+    let native = checked_native_window(window).ok().flatten();
+    cx.new(|cx| PasswordGeneratorPresenter::new(root, session, owner, mount, controller, None, native, window, cx))
 }
 
 /// Retire the ephemeral result when the root confirms a true utility close.
@@ -769,6 +773,7 @@ pub(super) struct PasswordGeneratorPresenter {
     pub(super) rehosting: bool,
     transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     gesture_transfer: Option<gesture_query::GesturePasswordGeneratorReceipt>,
+    jump: jump::Jump,
     focus: FocusHandle,
     generate_focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
@@ -788,7 +793,9 @@ impl PasswordGeneratorPresenter {
         session: Arc<Mutex<PasswordSession>>,
         owner: utility_mount::MountOwner,
         mount: MountReceipt,
+        controller: JumpModeController,
         draft: Option<(String, String)>,
+        native: Option<NativeWindow>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -811,16 +818,19 @@ impl PasswordGeneratorPresenter {
                 view.edit_preferences(|_| {}, cx);
             }
         });
+        let focus = cx.focus_handle();
+        let jump = jump::Jump::new(controller, &focus, window, cx);
         Self {
             root,
             host: window.window_handle().window_id(),
-            native: checked_native_window(window).ok().flatten(),
+            native,
             owner,
             popout: false,
             rehosting: false,
             transfer_source: None,
             gesture_transfer: None,
-            focus: cx.focus_handle(),
+            focus,
+            jump,
             generate_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             session,
@@ -1081,10 +1091,12 @@ impl PasswordGeneratorPresenter {
 }
 
 impl Render for PasswordGeneratorPresenter {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(snapshot) = self.current_snapshot() else {
+            self.jump.invalidate();
             return Empty.into_any_element();
         };
+        let publisher = self.begin_jump(window, cx);
         let password_mode = snapshot.preferences.mode == GeneratorMode::Password;
         let display = result_display(&snapshot);
         let generate_label = if display.is_some() {
@@ -1093,20 +1105,17 @@ impl Render for PasswordGeneratorPresenter {
             "Generate"
         };
 
-        let mode = RadioGroup::horizontal(MODE_ID)
-            .selected_index(Some(usize::from(!password_mode)))
-            .children([
-                Radio::from("Password").gap(px(4.0)),
-                Radio::from("Passphrase").gap(px(4.0)),
-            ])
-            .on_change(cx.listener(|view, index, window, cx| {
-                let mode = if *index == 0 {
-                    GeneratorMode::Password
-                } else {
-                    GeneratorMode::Passphrase
-                };
-                view.edit_current(|preferences| preferences.mode = mode, window, cx);
-            }));
+        let mode = self.policy_choices(
+            MODE_ID,
+            "Mode",
+            snapshot.preferences.mode,
+            [
+                ("mode-password", "Password", GeneratorMode::Password),
+                ("mode-passphrase", "Passphrase", GeneratorMode::Passphrase),
+            ],
+            |preferences, value| preferences.mode = value,
+            cx,
+        );
 
         let mut body = div()
             .id(BODY_ID)
@@ -1122,40 +1131,47 @@ impl Render for PasswordGeneratorPresenter {
             .min_w(px(0.0))
             .p_2()
             .overflow_y_scroll()
+            .track_scroll(&self.jump.scroll)
             .child(mode);
 
         if password_mode {
             body = body
-                .child(policy_input_row(PASSWORD_LENGTH_ID, "Length", &self.length))
-                .child(policy_checkbox(
+                .child(self.jump.input(
+                    PASSWORD_LENGTH_ID,
+                    "Password length",
+                    &self.length,
+                    policy_input_row(PASSWORD_LENGTH_ID, "Length", &self.length),
+                    cx,
+                ))
+                .child(self.policy_checkbox(
                     PASSWORD_UPPERCASE_ID,
                     "Uppercase",
                     snapshot.preferences.password.uppercase,
                     |p, value| p.password.uppercase = value,
                     cx,
                 ))
-                .child(policy_checkbox(
+                .child(self.policy_checkbox(
                     PASSWORD_LOWERCASE_ID,
                     "Lowercase",
                     snapshot.preferences.password.lowercase,
                     |p, value| p.password.lowercase = value,
                     cx,
                 ))
-                .child(policy_checkbox(
+                .child(self.policy_checkbox(
                     PASSWORD_DIGITS_ID,
                     "Digits",
                     snapshot.preferences.password.digits,
                     |p, value| p.password.digits = value,
                     cx,
                 ))
-                .child(policy_checkbox(
+                .child(self.policy_checkbox(
                     PASSWORD_SYMBOLS_ID,
                     "Symbols",
                     snapshot.preferences.password.symbols,
                     |p, value| p.password.symbols = value,
                     cx,
                 ))
-                .child(policy_checkbox(
+                .child(self.policy_checkbox(
                     PASSWORD_EXCLUDE_AMBIGUOUS_ID,
                     "Exclude ambiguous characters",
                     snapshot.preferences.password.exclude_ambiguous,
@@ -1163,73 +1179,53 @@ impl Render for PasswordGeneratorPresenter {
                     cx,
                 ));
         } else {
-            let separator = separator_index(snapshot.preferences.passphrase.separator);
-            let capitalization =
-                capitalization_index(snapshot.preferences.passphrase.capitalization);
             body = body
-                .child(policy_input_row(
+                .child(self.jump.input(
                     PASSPHRASE_WORD_COUNT_ID,
-                    "Words",
+                    "Word count",
                     &self.word_count,
+                    policy_input_row(PASSPHRASE_WORD_COUNT_ID, "Words", &self.word_count),
+                    cx,
                 ))
                 .child(Label::new("Separator"))
-                .child(
-                    RadioGroup::horizontal(PASSPHRASE_SEPARATOR_ID)
-                        .selected_index(Some(separator))
-                        .children([
-                            Radio::from("Hyphen").gap(px(4.0)),
-                            Radio::from("Space").gap(px(4.0)),
-                            Radio::from("Underscore").gap(px(4.0)),
-                            Radio::from("Dot").gap(px(4.0)),
-                        ])
-                        .on_change(cx.listener(|view, index, window, cx| {
-                            let choices = [
-                                Separator::Hyphen,
-                                Separator::Space,
-                                Separator::Underscore,
-                                Separator::Dot,
-                            ];
-                            if let Some(&separator) = choices.get(*index) {
-                                view.edit_current(
-                                    |p| p.passphrase.separator = separator,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                )
+                .child(self.policy_choices(
+                    PASSPHRASE_SEPARATOR_ID,
+                    "Separator",
+                    snapshot.preferences.passphrase.separator,
+                    [
+                        ("separator-hyphen", "Hyphen", Separator::Hyphen),
+                        ("separator-space", "Space", Separator::Space),
+                        ("separator-underscore", "Underscore", Separator::Underscore),
+                        ("separator-dot", "Dot", Separator::Dot),
+                    ],
+                    |p, value| p.passphrase.separator = value,
+                    cx,
+                ))
                 .child(Label::new("Capitalization"))
-                .child(
-                    RadioGroup::horizontal(PASSPHRASE_CAPITALIZATION_ID)
-                        .selected_index(Some(capitalization))
-                        .children([
-                            Radio::from("Lowercase").gap(px(4.0)),
-                            Radio::from("Initial capitals").gap(px(4.0)),
-                            Radio::from("Uppercase").gap(px(4.0)),
-                        ])
-                        .on_change(cx.listener(|view, index, window, cx| {
-                            let choices = [
-                                Capitalization::Lowercase,
-                                Capitalization::InitialUppercase,
-                                Capitalization::Uppercase,
-                            ];
-                            if let Some(&capitalization) = choices.get(*index) {
-                                view.edit_current(
-                                    |p| p.passphrase.capitalization = capitalization,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(policy_checkbox(
+                .child(self.policy_choices(
+                    PASSPHRASE_CAPITALIZATION_ID,
+                    "Capitalization",
+                    snapshot.preferences.passphrase.capitalization,
+                    [
+                        ("case-lower", "Lowercase", Capitalization::Lowercase),
+                        (
+                            "case-initial",
+                            "Initial capitals",
+                            Capitalization::InitialUppercase,
+                        ),
+                        ("case-upper", "Uppercase", Capitalization::Uppercase),
+                    ],
+                    |p, value| p.passphrase.capitalization = value,
+                    cx,
+                ))
+                .child(self.policy_checkbox(
                     PASSPHRASE_SUFFIX_DIGIT_ID,
                     "Add random digit",
                     snapshot.preferences.passphrase.suffix_digit,
                     |p, value| p.passphrase.suffix_digit = value,
                     cx,
                 ))
-                .child(policy_checkbox(
+                .child(self.policy_checkbox(
                     PASSPHRASE_SUFFIX_SYMBOL_ID,
                     "Add random symbol",
                     snapshot.preferences.passphrase.suffix_symbol,
@@ -1302,52 +1298,74 @@ impl Render for PasswordGeneratorPresenter {
         let action_row = div()
             .id("password-generator-actions")
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
-            .child(generate)
+            .child(self.jump.button(
+                GENERATE_ID,
+                generate_label,
+                generate,
+                Some(&self.generate_focus),
+                snapshot.can_generate,
+                cx,
+            ))
             .child(
-                Button::new(REVEAL_ID)
-                    .label(if snapshot.revealed {
-                        "Conceal"
-                    } else {
-                        "Reveal"
-                    })
-                    .small()
-                    .compact()
-                    .disabled(display.is_none())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        let Some(ticket) = reveal_ticket.as_ref() else {
-                            return;
-                        };
-                        if !view.current_host(window, cx) {
-                            return;
-                        }
-                        let Some(_permit) = view
-                            .root
-                            .upgrade()
-                            .and_then(|root| root.read(cx).restart_admission.admit())
-                        else {
-                            return;
-                        };
-                        if let Ok(mut session) = view.session.lock()
-                            && session.accepts_ticket(ticket)
-                        {
-                            session.revealed = reveal;
-                        }
-                        cx.notify();
-                    })),
+                self.jump.button(
+                    REVEAL_ID,
+                    if reveal { "Reveal" } else { "Conceal" },
+                    Button::new(REVEAL_ID)
+                        .label(if snapshot.revealed {
+                            "Conceal"
+                        } else {
+                            "Reveal"
+                        })
+                        .small()
+                        .compact()
+                        .disabled(display.is_none())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            let Some(ticket) = reveal_ticket.as_ref() else {
+                                return;
+                            };
+                            if !view.current_host(window, cx) {
+                                return;
+                            }
+                            let Some(_permit) = view
+                                .root
+                                .upgrade()
+                                .and_then(|root| root.read(cx).restart_admission.admit())
+                            else {
+                                return;
+                            };
+                            if let Ok(mut session) = view.session.lock()
+                                && session.accepts_ticket(ticket)
+                            {
+                                session.revealed = reveal;
+                            }
+                            cx.notify();
+                        })),
+                    None,
+                    display.is_some(),
+                    cx,
+                ),
             )
             .child(
-                Button::new(COPY_ID)
-                    .label("Copy")
-                    .small()
-                    .compact()
-                    .disabled(display.is_none() || snapshot.copying)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(ticket) = copy_ticket.as_ref() {
-                            view.start_copy(ticket, window, cx);
-                        }
-                    })),
+                self.jump.button(
+                    COPY_ID,
+                    "Copy result",
+                    Button::new(COPY_ID)
+                        .label("Copy")
+                        .small()
+                        .compact()
+                        .disabled(display.is_none() || snapshot.copying)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if let Some(ticket) = copy_ticket.as_ref() {
+                                view.start_copy(ticket, window, cx);
+                            }
+                        })),
+                    None,
+                    display.is_some() && !snapshot.copying,
+                    cx,
+                ),
             );
         body = body.child(separator).child(action_row);
 
@@ -1445,7 +1463,7 @@ impl Render for PasswordGeneratorPresenter {
                 );
             }
         }
-        self.with_host_controls(body, cx)
+        self.with_host_controls(body, publisher, cx)
     }
 }
 
@@ -1505,67 +1523,149 @@ fn policy_input_row(
         )
 }
 
-fn policy_checkbox(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    edit: impl Fn(&mut GeneratorPreferences, bool) + 'static,
-    cx: &Context<PasswordGeneratorPresenter>,
-) -> Checkbox {
-    let palette = appearance::current(cx).palette;
-    let owner = cx.weak_entity();
-    Checkbox::new(id)
-        .checked(checked)
-        .on_change(move |state, _, window, app| {
-            let _ = owner.update(app, |view, cx| {
-                view.edit_current(
-                    |preferences| edit(preferences, state == CheckboxState::Checked),
-                    window,
-                    cx,
-                );
-            });
-        })
-        .accessibility_label(label)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    CheckboxIndicator::new()
-                        .checked(checked)
-                        .size(px(16.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(appearance::to_hsla(palette.control_border))
-                        .when(checked, |indicator| {
-                            indicator
-                                .bg(appearance::to_hsla(palette.accent))
-                                .text_color(appearance::to_hsla(palette.primary_text))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if checked { "✓" } else { "" }),
-                )
-                .child(Label::new(label).id(format!("{id}-label"))),
-        )
-}
-
-fn separator_index(separator: Separator) -> usize {
-    match separator {
-        Separator::Hyphen => 0,
-        Separator::Space => 1,
-        Separator::Underscore => 2,
-        Separator::Dot => 3,
+impl PasswordGeneratorPresenter {
+    fn policy_checkbox(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        edit: impl Fn(&mut GeneratorPreferences, bool) + 'static,
+        cx: &Context<PasswordGeneratorPresenter>,
+    ) -> AnyElement {
+        let palette = appearance::current(cx).palette;
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let focus = self.jump.control(id, cx);
+        let checkbox = Checkbox::new(id)
+            .track_focus(&focus)
+            .tab_stop(true)
+            .min_h(self.jump.row_height(cx))
+            .pr(self.jump.gutter(cx))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |style| style.border_color(appearance::to_hsla(palette.focus)))
+            .checked(checked)
+            .on_change(move |state, _, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if !view.accepts_mount(&mount) {
+                        return;
+                    }
+                    view.edit_current(
+                        |preferences| edit(preferences, state == CheckboxState::Checked),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .accessibility_label(label)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        CheckboxIndicator::new()
+                            .checked(checked)
+                            .size(px(16.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(appearance::to_hsla(palette.control_border))
+                            .when(checked, |indicator| {
+                                indicator
+                                    .bg(appearance::to_hsla(palette.accent))
+                                    .text_color(appearance::to_hsla(palette.primary_text))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .child(Label::new(label).id(format!("{id}-label"))),
+            );
+        self.jump
+            .wrap(id, label, TargetKind::Checkbox, focus, checkbox, cx)
     }
-}
 
-fn capitalization_index(capitalization: Capitalization) -> usize {
-    match capitalization {
-        Capitalization::Lowercase => 0,
-        Capitalization::InitialUppercase => 1,
-        Capitalization::Uppercase => 2,
+    // The styled RadioGroup replaces each child's focus handle. Keep individual
+    // base radios so Jump and keyboard activation share the same control.
+    fn policy_choices<T: Copy + Eq + 'static, const N: usize>(
+        &self,
+        id: &'static str,
+        group: &'static str,
+        selected: T,
+        choices: [(&'static str, &'static str, T); N],
+        edit: fn(&mut GeneratorPreferences, T),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let palette = appearance::current(cx).palette;
+        RadioGroup::new(id)
+            .axis(gpui::Axis::Horizontal)
+            .aria_label(group)
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .flex_shrink_0()
+            .max_w_full()
+            .children(
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (key, label, value))| {
+                        let checked = value == selected;
+                        let focus = self.jump.control(key, cx);
+                        let owner = cx.weak_entity();
+                        let mount = self.mount.clone();
+                        let radio = Radio::new(key)
+                            .checked(checked)
+                            .track_focus(&focus)
+                            .set_position(index + 1, N)
+                            .accessibility_label(label)
+                            .min_h(self.jump.row_height(cx))
+                            .pr(self.jump.gutter(cx))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .border_1()
+                            .rounded_sm()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(move |style| {
+                                style.border_color(appearance::to_hsla(palette.focus))
+                            })
+                            .child(
+                                div()
+                                    .size(px(15.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(appearance::to_hsla(palette.control_border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |ring| {
+                                        ring.child(
+                                            div()
+                                                .size(px(9.))
+                                                .rounded_full()
+                                                .bg(appearance::to_hsla(palette.accent)),
+                                        )
+                                    }),
+                            )
+                            .child(Label::new(label))
+                            .on_change(move |_, _, window, app| {
+                                let _ = owner.update(app, |view, cx| {
+                                    if view.accepts_mount(&mount) {
+                                        view.edit_current(
+                                            |preferences| edit(preferences, value),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            });
+                        self.jump
+                            .wrap(key, label, TargetKind::Selectable, focus, radio, cx)
+                    }),
+            )
+            .into_any_element()
     }
 }
 

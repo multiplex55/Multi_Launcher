@@ -9,36 +9,39 @@ fn selected_process<'a>(inspection: &'a FileLockInspection, key: ProcessKey, gen
     if key.generation != generation { return None; }
     inspection.processes.iter().find(|process| process.process_id == key.pid && process.creation_filetime == key.created)
 }
+fn can_reveal(inspection: &FileLockInspection, selected: Option<ProcessKey>, generation: u64) -> bool {
+    selected.and_then(|key| selected_process(inspection, key, generation))
+        .is_some_and(|process| process.executable_path.is_some())
+}
 fn inspection_receipt_current(issued: &Arc<FileLockInspection>, current: Option<&Arc<FileLockInspection>>,
     generation_current: bool, selected_path: Option<&PathBuf>) -> bool {
     generation_current && selected_path == Some(&issued.path)
         && current.is_some_and(|current| Arc::ptr_eq(current, issued))
 }
 
-pub(super) fn copy_snapshot_button(view: &FileLockView, inspection: Option<Arc<FileLockInspection>>, generation: u64,
+pub(super) fn copy_snapshot_button(jump: &jump::Paint, view: &FileLockView, inspection: Option<Arc<FileLockInspection>>, generation: u64,
     cx: &mut Context<FileLockView>) -> AnyElement {
     let copy_mount = view.mount.clone();
     let copy_focus = view.copy_focus.clone();
-    Button::new("file-lock-copy-snapshot").label("Copy snapshot").tab_stop(true).track_focus(&view.copy_focus)
-        .disabled(inspection.is_none() || view.action_pending || view.picker || view.rehosting)
+    let enabled = inspection.is_some() && !view.host_close_blocked();
+    jump.button(Button::new("file-lock-copy-snapshot").label("Copy snapshot")
         .on_click(cx.listener(move |view, _, window, cx| {
             if let Some(inspection) = inspection.as_ref() {
                 view.start_action(Action::Copy, inspection.clone(), generation, None, &copy_mount, copy_focus.clone(), window, cx);
             }
-        })).into_any_element()
+        })), "copy", "Copy snapshot", 5, &view.copy_focus, enabled, cx)
 }
 
-pub(super) fn report_actions(view: &FileLockView, inspection: Arc<FileLockInspection>, generation: u64,
+pub(super) fn report_actions(jump: &jump::Paint, view: &FileLockView, inspection: Arc<FileLockInspection>, generation: u64,
     cx: &mut Context<FileLockView>) -> AnyElement {
     let selected = view.selected;
-    let revealable = selected.and_then(|key| selected_process(&inspection, key, generation))
-        .is_some_and(|process| process.executable_path.is_some());
+    let revealable = can_reveal(&inspection, selected, generation);
     let reveal_mount = view.mount.clone();
     let reveal_focus = view.reveal_focus.clone();
     div().flex().flex_wrap().gap_2()
-        .child(Button::new("file-lock-reveal-executable").label("Reveal executable").tab_stop(true).track_focus(&view.reveal_focus)
-            .disabled(!revealable || view.action_pending || view.picker || view.rehosting)
-            .on_click(cx.listener(move |view, _, window, cx| view.start_action(Action::Reveal, inspection.clone(), generation, selected, &reveal_mount, reveal_focus.clone(), window, cx))))
+        .child(jump.button(Button::new("file-lock-reveal-executable").label("Reveal executable")
+            .on_click(cx.listener(move |view, _, window, cx| view.start_action(Action::Reveal, inspection.clone(), generation, selected, &reveal_mount, reveal_focus.clone(), window, cx))),
+            "reveal", "Reveal executable", 6, &view.reveal_focus, revealable && !view.host_close_blocked(), cx))
         .into_any_element()
 }
 
@@ -197,6 +200,12 @@ mod tests {
         assert!(selected_process(&result, key, 4).is_some());
         assert!(selected_process(&result, ProcessKey { created: 21, ..key }, 4).is_none());
         assert!(selected_process(&result, key, 5).is_none());
+        assert!(super::can_reveal(&result, Some(key), 4));
+        assert!(!super::can_reveal(&result, Some(key), 5));
+        assert!(!super::can_reveal(&result, Some(ProcessKey { created: 21, ..key }), 4));
+        let mut missing = (*result).clone();
+        missing.processes[0].executable_path = None;
+        assert!(!super::can_reveal(&missing, Some(key), 4));
     }
     #[test]
     fn snapshot_copy_preserves_unicode_and_rejects_late_revocation() {

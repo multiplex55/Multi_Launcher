@@ -1,4 +1,6 @@
 //! Attached Notification Inbox. The existing profile worker owns all facts and writes.
+mod commands;
+use commands::SettingsEditor;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
@@ -7,8 +9,8 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::{
     notification_inbox::NotificationInboxPlugin,
     timer_session::{
-        InboxClearRequest, InboxClearTarget, InboxFactId, InboxPersistence, InboxReadOutcome, InboxReadRequest, InboxSnapshot,
-        InboxCategory, InboxFlag, InboxSource, TimerSession,
+        InboxWriteRequest, InboxClearTarget, InboxFactId, InboxPersistence, InboxReadOutcome, InboxReadRequest, InboxSnapshot,
+        InboxCategory, InboxFlag, InboxSource, TimerSession, InboxAction, InboxPreferences, InboxWriteOutcome,
     },
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -36,15 +38,15 @@ trait DrainSource<R, C> {
     fn completed(&self, read: Option<&R>, clear: Option<&C>) -> Option<(bool, bool)>;
 }
 
-impl DrainSource<InboxReadRequest, InboxClearRequest> for Arc<TimerSession> {
-    fn completed(&self, read: Option<&InboxReadRequest>, clear: Option<&InboxClearRequest>) -> Option<(bool, bool)> {
+impl DrainSource<InboxReadRequest, InboxWriteRequest> for Arc<TimerSession> {
+    fn completed(&self, read: Option<&InboxReadRequest>, clear: Option<&InboxWriteRequest>) -> Option<(bool, bool)> {
         let snapshot = self.try_inbox_snapshot()?;
         Some((read.is_some_and(|r| snapshot.read_outcome(r).is_some()),
-            clear.is_some_and(|r| snapshot.clear_outcome(r).is_some())))
+            clear.is_some_and(|r| snapshot.write_outcome(r).is_some())))
     }
 }
 
-struct RetiredWrites<S = Arc<TimerSession>, R = InboxReadRequest, C = InboxClearRequest> {
+struct RetiredWrites<S = Arc<TimerSession>, R = InboxReadRequest, C = InboxWriteRequest> {
     session: S,
     read: Option<R>,
     clear: Option<C>,
@@ -237,7 +239,9 @@ pub(super) struct InboxView {
     pending: Option<InboxReadRequest>,
     clear: Option<ClearConfirmation>,
     clear_generation: u64,
-    clear_pending: Option<InboxClearRequest>,
+    write_pending: Option<InboxWriteRequest>,
+    settings: Option<SettingsEditor>,
+    settings_revision: u64,
     notice: Option<String>,
     filter: ReadFilter,
     filters: Filters,
@@ -249,9 +253,9 @@ pub(super) struct InboxView {
 
 impl InboxView {
     fn take_writes(&mut self) -> Option<RetiredWrites> {
-        if self.pending.is_none() && self.clear_pending.is_none() { return None; }
+        if self.pending.is_none() && self.write_pending.is_none() { return None; }
         Some(RetiredWrites {
-            session: self.session.clone(), read: self.pending.take(), clear: self.clear_pending.take(),
+            session: self.session.clone(), read: self.pending.take(), clear: self.write_pending.take(),
         })
     }
 
@@ -299,7 +303,9 @@ impl InboxView {
             pending: None,
             clear: None,
             clear_generation: 0,
-            clear_pending: None,
+            write_pending: None,
+            settings: None,
+            settings_revision: 0,
             notice: None,
             filter: ReadFilter::All,
             filters: Filters::default(),
@@ -327,10 +333,11 @@ impl InboxView {
 
     pub(super) fn retire(&mut self) {
         self.lifetime.retire();
+        self.settings = None;
         self.open = false;
         self.pending = None;
         self.clear = None;
-        self.clear_pending = None;
+        self.write_pending = None;
         self.selected = None;
         self.snapshot = None;
         self.notice = None;
@@ -340,9 +347,13 @@ impl InboxView {
         let Some(snapshot) = self.session.try_inbox_snapshot() else {
             return;
         };
-        if let Some(outcome) = self.clear_pending.as_ref().and_then(|request| snapshot.clear_outcome(request)) {
-            self.clear_pending = None;
-            self.notice = notice(outcome).map(str::to_owned);
+        if let Some(outcome) = self.write_pending.as_ref().and_then(|request| snapshot.write_outcome(request)) {
+            self.write_pending = None;
+            self.notice = commands::write_notice(outcome).map(str::to_owned);
+        }
+        if self.settings.as_ref().is_some_and(|editor| !editor.draft.current(&snapshot)) {
+            self.settings = None;
+            self.notice = Some("Inbox settings changed. Reopen settings to review them.".into());
         }
         if let Some(outcome) = self
             .pending
@@ -370,7 +381,7 @@ impl InboxView {
 
     fn clear_action_current(&self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.current_action(mount, window, cx) || !self.owns_focus(window, cx)
-            || self.pending.is_some() || self.clear_pending.is_some() { return false; }
+            || self.pending.is_some() || self.write_pending.is_some() { return false; }
         let Some(root) = self.root.upgrade() else { return false; };
         let root = root.read(cx);
         !root.restart_admission.is_fenced()
@@ -401,7 +412,7 @@ impl InboxView {
             let Some(_permit) = admission.admit() else { return; };
             if let Some(result) = admission.claim_if_unfenced(|| self.session.clear_inbox(&target)) {
                 match result {
-                    Ok(request) => { self.clear_pending = Some(request); self.notice = None; }
+                    Ok(request) => { self.write_pending = Some(request); self.notice = None; }
                     Err(error) => self.notice = Some(error),
                 }
             }
@@ -419,6 +430,7 @@ impl InboxView {
             || !window.is_window_active()
             || window.has_active_prompt()
             || window.has_active_dialog(cx)
+            || self.settings.as_ref().is_some_and(|editor| editor.composing(cx))
             || self.search.read(cx).has_active_composition()
             || self.app_filter.read(cx).has_active_composition()
         {
@@ -452,7 +464,7 @@ impl InboxView {
         cx: &mut Context<Self>,
     ) {
         if !self.current_action(mount, window, cx)
-            || self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some()
+            || self.pending.is_some() || self.write_pending.is_some() || self.clear.is_some()
             || self.selected.as_ref() != Some(id)
             || !self.owns_focus(window, cx)
         {
@@ -549,6 +561,9 @@ impl RootWindow {
                 let writes = old.update(cx, |view, _| { let writes = view.take_writes(); view.retire(); writes });
                 self.notification_inbox_retirements.track(writes);
             }
+            if self.notification_inbox_retirements.busy() {
+                return Err("A previous Inbox change is still pending. Try again shortly.".into());
+            }
             let root = cx.weak_entity();
             let view = cx.new(|cx| InboxView::new(root, session, window, cx));
             let mount = view.read(cx).mount;
@@ -621,6 +636,9 @@ impl Render for InboxView {
                     },
                 ),
             ));
+        if self.pending.is_some() || self.write_pending.is_some() {
+            pane = pane.child(Label::new("Applying Inbox change…").id("inbox-pending"));
+        }
         if let Some(message) = &self.notice {
             pane = pane.child(Label::new(message.clone()).id("inbox-notice"));
         }
@@ -801,7 +819,7 @@ impl Render for InboxView {
         );
         let all = snapshot.clear_all();
         pane = pane.child(Button::new("inbox-clear-all").small().label("Clear all locally…")
-            .disabled(self.pending.is_some() || self.clear_pending.is_some())
+            .disabled(self.pending.is_some() || self.write_pending.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.begin_clear(mount, all.clone(), window, cx);
             })));
@@ -869,13 +887,14 @@ impl Render for InboxView {
         }
         if let Some(row) = self.selected.as_ref().and_then(|id| snapshot.record(id)) {
             let id = row.id();
+            pane = pane.child(self.record_commands(row, cx));
             let source_clear = row.clear_source();
             let app_clear = row.clear_app();
             let was_read = row.read();
             let pinned = row.pinned();
             let pin_id = id.clone();
             let dismiss = row.dismiss();
-            let busy = self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some();
+            let busy = self.pending.is_some() || self.write_pending.is_some() || self.clear.is_some();
             pane = pane
                 .child(
                     div()
@@ -909,7 +928,7 @@ impl Render for InboxView {
                     Button::new("inbox-toggle-read")
                         .small()
                         .label(if was_read { "Mark unread" } else { "Mark read" })
-                        .disabled(self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some())
+                        .disabled(self.pending.is_some() || self.write_pending.is_some() || self.clear.is_some())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.toggle(mount, &id, InboxFlag::Read(was_read), window, cx);
                         })),
@@ -924,19 +943,19 @@ impl Render for InboxView {
                     }))),
             );
             pane = pane.child(Button::new("inbox-clear-source").small().label("Clear this source…")
-                .disabled(self.pending.is_some() || self.clear_pending.is_some())
+                .disabled(self.pending.is_some() || self.write_pending.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.begin_clear(mount, source_clear.clone(), window, cx);
                 })));
             if let Some(target) = app_clear {
                 pane = pane.child(Button::new("inbox-clear-app").small().label("Clear this app…")
-                    .disabled(self.pending.is_some() || self.clear_pending.is_some())
+                    .disabled(self.pending.is_some() || self.write_pending.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.begin_clear(mount, target.clone(), window, cx);
                     })));
             }
         }
-        pane.into_any_element()
+        pane.child(self.settings_controls(snapshot, cx)).into_any_element()
     }
 }
 
@@ -1161,6 +1180,7 @@ pub(super) fn handle_escape(
     let view_state = view.read(cx);
     if window.has_active_prompt()
         || !view_state.owns_focus(window, cx)
+        || view_state.settings.as_ref().is_some_and(|editor| editor.composing(cx))
         || view_state.search.read(cx).has_active_composition()
         || view_state.app_filter.read(cx).has_active_composition()
         || context_stack_has_primary(&window.context_stack(), "PopupMenu")

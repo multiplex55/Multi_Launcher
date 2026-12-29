@@ -1,5 +1,6 @@
 //! Retained Folder Size scanner backed by the shared session.
 mod report;
+mod jump;
 mod floating;
 pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 mod actions;
@@ -90,6 +91,9 @@ pub(super) struct FolderSizeView {
     report_recursive: bool,
     recursive: bool,
     pub(super) picker: bool,
+    jump: Option<std::rc::Rc<std::cell::RefCell<jump::Panel>>>,
+    paint: jump::Paint,
+    recursive_focus: FocusHandle,
     picker_attempt: u64,
     scan_permit: Option<EffectPermit>,
     effect_lease: Option<Arc<AtomicBool>>,
@@ -139,6 +143,7 @@ impl FolderSizeView {
         }).detach();
         Self { open: true, root, host: window.window_handle(), native, visibility, admission, owner, mount,
             popout: false, rehosting: false, staging: false, presentation_error: None, geometry_error: None,
+            jump: None, paint: jump::Paint::default(), recursive_focus: cx.focus_handle(),
             session, wake, root_choice: None, report_root: None, report_ui: report::ReportUi::default(), report_recursive: true, recursive: true, picker: false, picker_attempt: 0,
             scan_permit: None, effect_lease: None, effect_pending: false, effect_focus_guard: None, effect_activation_guard: None,
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(), action_anchor: cx.focus_handle(),
@@ -201,6 +206,7 @@ impl FolderSizeView {
     }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
+        self.jump = None; self.paint = jump::Paint::default(); self.recursive_focus = cx.focus_handle();
         self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle(); self.report_ui.reset_host();
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle(); self.action_anchor = cx.focus_handle();
         self.table_focus = cx.focus_handle();
@@ -310,6 +316,8 @@ impl Render for FolderSizeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_report();
         let snapshot = self.session.view();
+        let (paint, publisher) = self.prepare_jump(cx);
+        self.paint = paint;
         let show_report = self.root_choice.as_ref().is_some_and(|root| self.report_root.as_ref() == Some(root));
         let shortcut_mount = self.mount.clone();
         let mut panel = div().id("folder-size-pane").key_context("FolderSizePane").track_focus(&self.focus)
@@ -361,29 +369,29 @@ impl Render for FolderSizeView {
             }).child(div().flex().gap_2().child(CheckboxIndicator::new().checked(self.recursive)).child(Label::new("Include subfolders")));
         if let Some(error) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) { panel = panel.child(Label::new(error.clone())); }
         let target = !self.popout; let rehost_mount = self.mount.clone();
-        panel = panel.child(div().flex().child(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(div().flex().child(self.paint.button(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {
             if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.gesture_current(window, cx) { view.request_rehost(target, cx); }
-        }))));
+        })), "rehost", if self.popout { "Dock" } else { "Pop Out" }, 1, true, cx)));
         let scan_enabled = self.root_choice.is_some() && !self.picker;
         let scan_draft = draft.clone();
         let refresh_draft = draft;
         panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
-            .child(Button::new("folder-size-choose").label("Choose folder").track_focus(&self.choose_focus).tab_stop(true).disabled(self.picker)
+            .child(self.paint.tracked(Button::new("folder-size-choose").label("Choose folder").track_focus(&self.choose_focus).tab_stop(true).disabled(self.picker)
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
-                }) }))
-            .child(Button::new("folder-size-scan").label("Scan").disabled(!scan_enabled)
-                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = scan_draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
-            .child(Button::new("folder-size-refresh").label("Refresh").disabled(!scan_enabled)
-                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = refresh_draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
-            .child(Button::new("folder-size-cancel").label("Cancel").disabled(!snapshot.is_busy())
-                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation && view.gesture_current(window, cx) { let _ = view.session.cancel(); cx.notify(); } }) }))
+                }) }), "choose", "Choose folder", 2, &self.choose_focus, cx))
+            .child(self.paint.button(Button::new("folder-size-scan").label("Scan").disabled(!scan_enabled)
+                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = scan_draft.clone() { view.scan(draft, generation, window, cx); } } }) }), "scan", "Scan", 3, scan_enabled, cx))
+            .child(self.paint.button(Button::new("folder-size-refresh").label("Refresh").disabled(!scan_enabled)
+                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = refresh_draft.clone() { view.scan(draft, generation, window, cx); } } }) }), "refresh", "Refresh", 4, scan_enabled, cx))
+            .child(self.paint.button(Button::new("folder-size-cancel").label("Cancel").disabled(!snapshot.is_busy())
+                .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation && view.gesture_current(window, cx) { let _ = view.session.cancel(); cx.notify(); } }) }), "cancel", "Cancel", 5, snapshot.is_busy(), cx))
             .child(actions::toolbar(self, cx))
-            .child(recursive_toggle)
-            .child(Button::new("folder-size-close").label("Close").on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
+            .child(self.paint.tracked(recursive_toggle.track_focus(&self.recursive_focus), "recursive", "Include subfolders", 8, &self.recursive_focus, cx))
+            .child(self.paint.button(Button::new("folder-size-close").label("Close").on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) && view.gesture_current(window, cx) { view.close(window, cx); }
-            }) })));
-        panel = panel.child(Label::new(self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())));
+            }) }), "close", "Close", 9, true, cx)));
+        panel = panel.child(report::path_label("folder-size-root", self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())));
         if let Some(message) = &self.message { panel = panel.child(Label::new(message.clone())); }
         if show_report {
             panel = panel.child(Label::new(format!("{} · {}", session_status_label(snapshot.status()),
@@ -402,7 +410,7 @@ impl Render for FolderSizeView {
                 panel = panel.child(report::ReportPane::new(cx.weak_entity()));
             }
         } else if snapshot.status() == FolderSizeSessionStatus::Idle { panel = panel.child(Label::new("Choose a folder, then select Scan.")); }
-        panel
+        panel.children(publisher)
     }
 }
 impl RootWindow {
@@ -441,7 +449,7 @@ impl RootWindow {
             InheritedOrigin::FileSearch(source) => (source.native, source.popout, source.fresh, false,
                 source.folder_root().ok_or("Invalid Folder Size selection.")?),
             #[cfg(windows)]
-            InheritedOrigin::Downloads(origin) => (origin.source.native, false, origin.fresh, true, &origin.target),
+            InheritedOrigin::Downloads(origin) => (origin.source.native, origin.source.popout, origin.fresh, true, &origin.target),
         };
         if (fresh && self.folder_size_popup.is_some()) || ((fresh || require_idle)
             && self.folder_size_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))) {

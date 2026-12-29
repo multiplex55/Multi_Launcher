@@ -1,6 +1,8 @@
 //! Read-only companion for the current Pad evaluation. Its window belongs to
 //! the launcher and stays open when the document closes or the Pad is rehomed.
 use super::*;
+#[path = "calculation_pad_dependencies_jump.rs"]
+mod hints;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::{
     CalculationValue, DependencyRow, DependencySnapshot, DocumentId, DocumentIncarnation,
@@ -249,6 +251,7 @@ impl CalculationPadView {
             if inherited {
                 view.pop_out(Some(origin), cx);
             } else {
+                view.observe_dependency_jump(window, cx);
                 view.mount_workspace(cx);
                 view.focus.focus(window, cx);
             }
@@ -313,6 +316,8 @@ pub(in crate::gpui_frontend) struct Explorer {
     root: WeakEntity<RootWindow>,
     pad: WeakEntity<CalculationPadView>,
     _observe: Subscription,
+    hints: Option<Rc<RefCell<hints::Panel>>>,
+    hint_observers: Vec<Subscription>,
     host: AnyWindowHandle,
     identity: Option<NativeWindow>,
     open: bool,
@@ -363,6 +368,8 @@ impl Explorer {
             root,
             pad: pad.downgrade(),
             _observe: observer,
+            hints: None,
+            hint_observers: Vec::new(),
             host,
             identity: Some(native),
             open: true,
@@ -457,6 +464,7 @@ impl Explorer {
         self.host = window.window_handle();
         self.identity = checked_native_window(window).ok().flatten();
         self.native = native;
+        self.observe_dependency_jump(window, cx);
         self.pending = None;
         self.focus.focus(window, cx);
         self.mount_workspace(cx);
@@ -491,6 +499,8 @@ impl Explorer {
         self.retire_geometry(cx);
         let popup = self.popup();
         self.open = false;
+        self.hints = None;
+        self.hint_observers.clear();
         self.owner.retire();
         self.pending = None;
         let root = self.root.clone();
@@ -1062,6 +1072,7 @@ fn rows(
     selected: Option<LineId>,
     intent: LineIntent,
     ticket: Ticket,
+    paint: hints::Paint,
     cx: &Context<Explorer>,
 ) -> impl IntoElement + use<> {
     let owner = cx.weak_entity();
@@ -1069,7 +1080,7 @@ fn rows(
     gpui_kit::uniform_list(
         SharedString::from(format!("{group}-list")),
         count,
-        move |range, _, _| {
+        move |range, _, app| {
             range
                 .filter_map(|index| {
                     let row = graph.rows.get(*indices.get(index)?)?;
@@ -1078,21 +1089,32 @@ fn rows(
                     let ticket = ticket.clone();
                     Some(
                         div().h(px(30.)).flex().items_center().min_w_0().child(
-                            Button::new((group, line.get()))
-                                .small()
-                                .compact()
-                                .when(
-                                    intent == LineIntent::Select && selected != Some(line),
-                                    |button| button.ghost(),
-                                )
-                                .label(row_label(row))
-                                .tooltip(row.source.clone())
-                                .selected(selected == Some(line))
-                                .on_click(move |_, window, app| {
-                                    let _ = weak.update(app, |view, cx| {
-                                        view.act(Action::Line(line, intent), &ticket, window, cx)
-                                    });
-                                }),
+                            paint.button(
+                                Button::new((group, line.get()))
+                                    .small()
+                                    .compact()
+                                    .when(
+                                        intent == LineIntent::Select && selected != Some(line),
+                                        |button| button.ghost(),
+                                    )
+                                    .label(row_label(row))
+                                    .tooltip(row.source.clone())
+                                    .selected(selected == Some(line))
+                                    .on_click(move |_, window, app| {
+                                        let _ = weak.update(app, |view, cx| {
+                                            view.act(
+                                                Action::Line(line, intent),
+                                                &ticket,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                                group,
+                                &row_label(row),
+                                Some((index, line)),
+                                app,
+                            ),
                         ),
                     )
                 })
@@ -1121,8 +1143,9 @@ impl Render for Explorer {
             .line_height(px(16.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .when(self.native, |body| body.track_focus(&self.focus))
-            .key_context("CalculationDependencies")
+            .when(self.native, |body| {
+                body.track_focus(&self.focus).key_context("CalculationDependencies")
+            })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         if !self.open || self.host != window.window_handle() {
@@ -1136,6 +1159,7 @@ impl Render for Explorer {
                 .upgrade()
                 .and_then(|pad| pad.read(cx).dependency_target()),
         };
+        let (paint, publisher) = self.dependency_paint(&ticket, cx);
         let escape = ticket.clone();
         body = body.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default()
@@ -1157,12 +1181,21 @@ impl Render for Explorer {
                     cx.listener(move |view, _, window, cx| view.act(action, &ticket, window, cx)),
                 )
         };
+        let control = |id: &'static str, label: &str, action| {
+            paint.button(button(id, label, action), id, label, None, cx)
+        };
         let disclosure = |id, title: &'static str, expanded: bool, action| {
             let arrow = if expanded { "▼" } else { "▶" };
-            button(id, &format!("{arrow} {title}"), action)
-                .accessibility_label(title)
-                .ghost()
-                .px(px(4.))
+            paint.button(
+                button(id, &format!("{arrow} {title}"), action)
+                    .accessibility_label(title)
+                    .ghost()
+                    .px(px(4.)),
+                id,
+                title,
+                None,
+                cx,
+            )
         };
         let line = |id: &'static str, value: &str| {
             Label::new(value.to_owned())
@@ -1180,21 +1213,23 @@ impl Render for Explorer {
                 .flex_shrink_0()
         };
         body = body
-            .child(strip().child(button(
+            .child(strip().child(control(
                 "dependencies-host",
                 if self.native { "Dock" } else { "Pop Out" },
                 Action::Host,
             )))
-            .child(strip().child(button("dependencies-close", "Close", Action::Close)));
+            .child(strip().child(control("dependencies-close", "Close", Action::Close)));
         if let Some(message) = &self.error {
             body = body.child(line("dependency-error", message).text_color(cx.theme().danger));
         }
         let Some(graph) = &self.runtime.graph else {
             let status = line("dependency-status", self.runtime.message());
-            return body.child(status.when(
-                matches!(&self.runtime.status, EvaluationStatus::Failed(_)),
-                |status| status.text_color(cx.theme().danger),
-            ));
+            return body
+                .child(status.when(
+                    matches!(&self.runtime.status, EvaluationStatus::Failed(_)),
+                    |status| status.text_color(cx.theme().danger),
+                ))
+                .children(publisher);
         };
         if let Some(diagnostic) = &graph.diagnostic {
             body = body.child(
@@ -1225,11 +1260,12 @@ impl Render for Explorer {
                 selected.map(|row| row.id),
                 LineIntent::Select,
                 ticket.clone(),
+                paint.clone(),
                 cx,
             )));
         }
         let Some(row) = selected else {
-            return body;
+            return body.children(publisher);
         };
         body = body
             .child(line("dependency-selected", &row_label(row)).font_weight(FontWeight::SEMIBOLD));
@@ -1267,7 +1303,7 @@ impl Render for Explorer {
                 LineOutcome::Value(_) => outcome,
                 _ => outcome.text_color(cx.theme().muted_foreground),
             })
-            .child(strip().child(button(
+            .child(strip().child(control(
                 "dependency-go",
                 "Go to source",
                 Action::Line(row.id, LineIntent::Navigate),
@@ -1353,6 +1389,7 @@ impl Render for Explorer {
                         None,
                         LineIntent::Navigate,
                         ticket.clone(),
+                        paint.clone(),
                         cx,
                     )
                     .into_any_element()
@@ -1365,7 +1402,7 @@ impl Render for Explorer {
             }
             body = body.child(relations);
         }
-        body
+        body.children(publisher)
     }
 }
 impl RootWindow {
@@ -1695,7 +1732,37 @@ impl RootWindow {
                 title,
                 content,
             )
+            // Attached opening focuses the frame before any body control.
             .track_focus(&focus)
+            .key_context("CalculationDependencies")
+            .when(!collapsed, |frame| {
+                frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "escape"
+                        || event.keystroke.modifiers != Modifiers::default()
+                        || root.dependencies_mount(cx) != Some(mount)
+                    {
+                        return;
+                    }
+                    let Some(view) = root.dependency_explorer.clone() else { return };
+                    let state = view.read(cx);
+                    if !state.focus.is_focused(window) { return; }
+                    let ticket = Ticket {
+                        mount: state.mount.clone(),
+                        revision: state.revision,
+                        target: None,
+                    };
+                    cx.stop_propagation();
+                    if event.is_held { return; }
+                    // The ordinary close guard reads the root after this listener releases it.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |state, cx| {
+                            if state.focus.is_focused(window) {
+                                state.act(Action::Close, &ticket, window, cx);
+                            }
+                        });
+                    });
+                }))
+            })
             .when(collapsed, |frame| {
                 frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape"
@@ -1811,6 +1878,9 @@ mod tests {
             Selection::seed(ready.graph.as_ref().unwrap(), session.source().unwrap(), 0).unwrap();
         session.replace_source("a = 3\na * 5").unwrap();
         let mut changed = Runtime::read(&mut session);
+        let basis = ready.graph.as_ref().unwrap().basis;
+        assert!(ready.current(basis, selected.line));
+        assert!(!changed.current(basis, selected.line));
         assert_eq!(changed.status, EvaluationStatus::Outdated);
         assert!(changed.graph.is_none());
         assert_eq!(selected.retain(&changed), Some(selected));

@@ -4993,6 +4993,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::MkMacroStepSearch
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::SnippetFill
+            | floating_workspace::FloatingWindowKey::Help(_)
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
             #[cfg(windows)]
             zip_extractor::FLOATING_KEY | file_operations_center::KEY => 0,
@@ -6748,6 +6749,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MkMacroStepSearch
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::SnippetFill
+            | floating_workspace::FloatingWindowKey::Help(_)
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
             #[cfg(windows)]
             zip_extractor::FLOATING_KEY | file_operations_center::KEY => None,

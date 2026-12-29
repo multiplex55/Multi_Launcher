@@ -1809,8 +1809,10 @@ impl RootWindow {
                                 cx.notify();
                             }
                         }));
+                    let refresh = self.dashboard_ui.pinned_commands.wrap_card_control(
+                        refresh, &slot.identity, pinned_commands::CardControl::Refresh, jump.clone(), cx);
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(system_snapshot::status_tile(config, system_snapshot.as_deref(), refresh.into_any_element())));
+                        .child(system_snapshot::status_tile(config, system_snapshot.as_deref(), refresh)));
                 }
                 Widget::PluginHome { config, valid } => {
                     live_slots.insert(slot.identity.clone());
@@ -1822,13 +1824,13 @@ impl RootWindow {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_recycle_bin_tile(slot, *valid, generation, epoch, revision, cx)));
+                        .child(self.dashboard_recycle_bin_tile(slot, *valid, generation, epoch, revision, jump.clone(), cx)));
                 }
                 Widget::NowPlaying { config, valid } => {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_now_playing_tile(slot, config, *valid, generation, epoch, revision, cx)));
+                        .child(self.dashboard_now_playing_tile(slot, config, *valid, generation, epoch, revision, jump.clone(), cx)));
                 }
                 Widget::SystemControls { valid, .. } => {
                     live_slots.insert(slot.identity.clone());
@@ -1840,7 +1842,7 @@ impl RootWindow {
                     live_slots.insert(slot.identity.clone());
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(self.dashboard_system_actions_tile(slot, generation, epoch, revision, cx)));
+                        .child(self.dashboard_system_actions_tile(slot, generation, epoch, revision, jump.clone(), cx)));
                 }
                 Widget::Layouts { .. } => {
                     live_slots.insert(slot.identity.clone());

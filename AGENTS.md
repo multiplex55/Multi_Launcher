@@ -120,8 +120,9 @@ agents when useful. Reuse agents where practical and never dispatch just to
 fill capacity. Give each concurrent writer exclusive files and serialize edits
 to overlapping paths and shared contracts. The coordinator alone integrates,
 commits and pushes. Keep at most one heavy Cargo invocation and one native
-Windows desktop controller active at a time. Batch 5–10
-compatible low-risk increments per costly link where practical.
+Windows desktop controller active at a time. Follow the
+[batching policy](docs/FUNCTIONALITY_FIRST_POLICY.md#4-concurrency-and-throughput)
+across screens before committing to a costly build.
 For Codex, the active profile in `.codex/config.toml` and
 `.codex/agents/*.toml` governs model assignments, reasoning effort, service
 tier and concurrency. Select roles by responsibility and risk. Use their

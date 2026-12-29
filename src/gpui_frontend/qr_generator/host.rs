@@ -485,6 +485,7 @@ impl HostedUtility for QrGeneratorView {
         self.popout = value;
     }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value { self.jump = None; }
         self.rehosting = value;
         if !value {
             self.transfer_source = None;

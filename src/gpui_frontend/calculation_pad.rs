@@ -224,6 +224,7 @@ enum CopyTarget {
     CanonicalAll,
     Comparison { right: bool },
     Inspector,
+    InspectorBase(multi_launcher::common::numeric_base::NumericBase),
     InspectorComparison { right: bool },
     CanonicalLine(LineId),
     FormattedLine { line: LineId, revision: u64 },
@@ -667,7 +668,7 @@ fn copy_payload(
                 _ => value.canonical_result(),
             }
         }
-        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorComparison { .. } => None,
+        CopyTarget::OutputWatch { .. } | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorBase(_) | CopyTarget::InspectorComparison { .. } => None,
     }
 }
 
@@ -1034,7 +1035,7 @@ fn copy_target_format_revision(target: CopyTarget) -> Option<u64> {
     match target {
         CopyTarget::FormattedLine { revision, .. } => Some(revision),
         CopyTarget::OutputWatch { formatted: true, format_revision, .. } => Some(format_revision),
-        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorComparison { .. } | CopyTarget::OutputWatch { formatted: false, .. } => None,
+        CopyTarget::CanonicalAll | CopyTarget::CanonicalLine(_) | CopyTarget::Comparison { .. } | CopyTarget::Inspector | CopyTarget::InspectorBase(_) | CopyTarget::InspectorComparison { .. } | CopyTarget::OutputWatch { formatted: false, .. } => None,
     }
 }
 
@@ -5064,7 +5065,8 @@ impl CalculationPadView {
         };
         let text = match target {
             CopyTarget::Comparison { right } => self.comparison_text(basis, right, cx),
-            CopyTarget::Inspector => self.inspector_text(basis),
+            CopyTarget::Inspector | CopyTarget::InspectorBase(_) =>
+                self.inspector.payload(self.session.as_ref(), basis, target),
             CopyTarget::InspectorComparison { right } => self.inspector_comparison_text(basis, right, cx),
             CopyTarget::OutputWatch { id, expected_basis, formatted, .. } => {
                 let Some(value) = self.session.as_ref().and_then(|session| {
@@ -5374,6 +5376,7 @@ impl CalculationPadView {
 }
 impl Drop for CalculationPadView {
     fn drop(&mut self) {
+        self.inspector.retire_preferences();
         self.inspector.retire_file();
         self.auto_close_delimiter_gate.set(false);
         self.revoke_copy();

@@ -2330,6 +2330,7 @@ fn floating_owner_has_focus(
         return false;
     }
     match key {
+        floating_workspace::FloatingWindowKey::Help(kind) => root.help_owner(kind).contains_focused(window, cx),
         floating_workspace::FloatingWindowKey::CalculationDependencies => root.dependencies_own_focus(window, cx),
         floating_workspace::FloatingWindowKey::CalculationSensitivity => root.sensitivity_own_focus(window, cx),
         floating_workspace::FloatingWindowKey::CalculationCharts => root.charts_own_focus(window, cx),

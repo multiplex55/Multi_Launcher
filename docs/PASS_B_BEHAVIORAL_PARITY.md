@@ -13,7 +13,7 @@ After breadth-first primary coverage, make the GPUI experience function like the
 
 ## Dynamic execution method
 
-Use A lanes and proven dependencies as owner seeds. Wave and slot labels identify packages. Schedule independent comparisons, regression discovery, implementation and reviews across waves up to effective runtime capacity. Coordinator resolves actual file ownership, serializes root registration, shared host/clipboard/settings, shared file proof or test edits; cannot run competing native controllers. Do not require all earlier B waves closed where blockers unrelated. Review existing evidence first, mark retained and skip. Batch coherent 5–10 low-risk increments before link where practical. Required native/write checks immediate. Preserve existing models and settings.
+Use A lanes and proven dependencies as owner seeds. Wave and slot labels identify packages. Schedule independent comparisons, regression discovery, implementation and reviews across waves up to effective runtime capacity. Coordinator resolves actual file ownership, serializes root registration, shared host/clipboard/settings, shared file proof or test edits; cannot run competing native controllers. Do not require all earlier B waves closed where blockers unrelated. Review existing evidence first, mark retained and skip. Follow the [cross-screen batching policy](FUNCTIONALITY_FIRST_POLICY.md#4-concurrency-and-throughput). Preserve required native and write safeguards. Preserve existing models and settings.
 
 | Wave | Package 1 | Package 2 | Package 3 | Package 4 |
 |---|---|---|---|---|

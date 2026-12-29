@@ -12,9 +12,14 @@ fn controls(config: &NowPlayingConfig) -> [(MediaCommand, bool, &'static str); 4
     ]
 }
 
+fn visible_controls(config: &NowPlayingConfig) -> impl Iterator<Item = (usize, MediaCommand, &'static str)> {
+    controls(config).into_iter().enumerate().filter_map(|(order, (command, shown, caption))|
+        shown.then_some((order, command, caption)))
+}
+
 fn allows(widget: &Widget, command: MediaCommand) -> bool {
     matches!(widget, Widget::NowPlaying { config, valid: true }
-        if controls(config).iter().any(|(op, shown, _)| *op == command && *shown))
+        if visible_controls(config).any(|(_, op, _)| op == command))
 }
 
 #[derive(Default)]
@@ -58,6 +63,11 @@ impl Origin {
     pub(in crate::gpui_frontend) fn claim(&self) -> bool {
         self.current() && self.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
+    pub(super) fn jump_current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        !self.claimed.load(Ordering::Acquire)
+            && Arc::ptr_eq(&self.source, &root.dashboard_source) && self.current()
+            && root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
+    }
     pub(in crate::gpui_frontend) fn current_ui(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
         Arc::ptr_eq(&self.source, &root.dashboard_source) && self.current()
             && root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx)
@@ -67,20 +77,22 @@ impl Origin {
 
 impl RootWindow {
     pub(super) fn dashboard_now_playing_tile(&mut self, slot: &Slot, config: &NowPlayingConfig, valid: bool,
-        generation: u64, epoch: u64, revision: u64, cx: &Context<Self>) -> AnyElement {
+        generation: u64, epoch: u64, revision: u64, jump: Option<DashboardJumpDraft>, cx: &Context<Self>) -> AnyElement {
         let mut tile = div().flex().flex_wrap().gap_1();
         if !valid { return tile.child(Label::new("Invalid Now Playing settings.")).into_any_element(); }
         let lease = self.dashboard_ui.now_playing.lease(generation);
-        for (command, shown, caption) in controls(config) {
-            if !shown { continue; }
+        for (order, command, caption) in visible_controls(config) {
             let origin = Origin { source: self.dashboard_source.clone(), slot: slot.identity.clone(),
                 generation, epoch, revision, command, lease: lease.clone(), claimed: Arc::new(AtomicBool::new(false)) };
-            tile = tile.child(Button::new(SharedString::from(format!("dashboard-media-{caption}"))).small()
+            let target = pinned_commands::CardControl::Media(origin.clone(), caption, order);
+            let button = Button::new(SharedString::from(format!("dashboard-media-{caption}"))).small()
                 .label(caption).on_click(cx.listener(move |root, _, window, cx| {
                     if origin.current_ui(root, window, cx) {
                         root.start_dashboard_media(origin.clone(), window, cx);
                     }
-                })));
+                }));
+            tile = tile.child(self.dashboard_ui.pinned_commands.wrap_card_control(
+                button, &slot.identity, target, jump.clone(), cx));
         }
         tile.into_any_element()
     }
@@ -89,6 +101,15 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn dashboard_jump_hidden_media_preserves_stock_control_order() {
+        let config = NowPlayingConfig {
+            show_play: false, show_pause: true, show_prev: false, show_next: true,
+        };
+        assert_eq!(visible_controls(&config).collect::<Vec<_>>(), [
+            (1, MediaCommand::Pause, "Pause"), (3, MediaCommand::Next, "Next"),
+        ]);
+    }
     #[::core::prelude::v1::test]
     fn stock_controls_and_hidden_operations() {
         let config = NowPlayingConfig::default();

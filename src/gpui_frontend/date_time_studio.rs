@@ -8,6 +8,7 @@ use multi_launcher::date_arithmetic::{
     DateBetweenEndpoint, DateBetweenRequest, DateBetweenResult, DateValue, evaluate_between,
 };
 
+mod jump;
 mod offset_zones;
 mod schedule;
 pub(super) use schedule::ScheduleReceipt;
@@ -101,6 +102,7 @@ impl BetweenDraft {
 #[derive(Clone, Debug, PartialEq)]
 struct BetweenSession {
     reference: NaiveDateTime,
+    help_open: bool,
     reference_refreshed: bool,
     draft: BetweenDraft,
     result: Result<DateBetweenResult, String>,
@@ -138,6 +140,7 @@ impl BetweenSession {
         let result = calculate_between(&draft);
         Self {
             reference,
+            help_open: false,
             reference_refreshed: false,
             draft,
             result,
@@ -428,7 +431,8 @@ impl RootWindow {
         let (session, mount) = self.date_time_studio.begin_mount();
         let root = cx.weak_entity();
         let owner = self.date_time_studio.owner.clone();
-        let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, mount, window, cx));
+        let controller = self.search_jump_mode.fresh();
+        let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, mount, controller, window, cx));
         self.date_time_studio.view = Some(view.clone());
         if !popout {
             self.sync_date_studio_mount(cx);
@@ -503,7 +507,8 @@ impl RootWindow {
             let (session, receipt) = self.date_time_studio.begin_mount();
             let root = cx.weak_entity();
             let owner = self.date_time_studio.owner.clone();
-            let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, receipt, window, cx));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| BetweenPresenter::new(root, session, owner, receipt, controller, window, cx));
             self.date_time_studio.view = Some(view.clone());
             view
         };
@@ -635,6 +640,7 @@ impl RootWindow {
 }
 
 pub(super) struct BetweenPresenter {
+    jump: jump::Jump,
     root: WeakEntity<RootWindow>,
     pub(super) host: WindowId,
     focus: FocusHandle,
@@ -756,7 +762,7 @@ impl BetweenPresenter {
         let owns_provisional = self.rehosting && self.provisional_open.as_ref()
             .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         let mount = self.owner.attach();
-        let mut next = Self::new(self.root.clone(), self.session.clone(), self.owner.clone(), mount, window, cx);
+        let mut next = Self::new(self.root.clone(), self.session.clone(), self.owner.clone(), mount, self.jump.core.controller.fresh(), window, cx);
         next.rehosting = rehosting;
         next.transfer_source = transfer;
         next.popout = popout;
@@ -772,6 +778,7 @@ impl BetweenPresenter {
         session: Arc<Mutex<BetweenSession>>,
         owner: utility_mount::MountOwner,
         mount: utility_mount::MountReceipt,
+        controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -818,10 +825,12 @@ impl BetweenPresenter {
         });
         let extra = offset_zones::Inputs::new(&session, window, cx);
         let extra_subscriptions = extra.subscribe(window, cx);
+        let focus = cx.focus_handle();
         Self {
             root,
             host: window.window_handle().window_id(),
-            focus: cx.focus_handle(),
+            jump: jump::Jump::new(controller, &focus, window, cx),
+            focus,
             resize_focus: cx.focus_handle(),
             session,
             owner,
@@ -898,10 +907,31 @@ impl BetweenPresenter {
             })
     }
 
+    fn studio_help(&self, cx: &Context<Self>) -> AnyElement {
+        let open = self.session.lock().is_ok_and(|session| session.help_open);
+        let mount = self.mount.clone();
+        let button = Button::new("date-studio-help").small()
+            .label(if open { "▾ Date & Time Studio help" } else { "▸ Date & Time Studio help" })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !refresh_current(&mount, &view.mount, view.current(window, cx)) { return; }
+                if let Ok(mut session) = view.session.lock() && session.help_open == open {
+                    session.help_open = !open;
+                    cx.notify();
+                }
+            }));
+        div().flex().flex_col().items_start().gap_1().max_w_full()
+            .child(self.jump.button("help", button, cx))
+            .when(open, |body| body
+                .child(Label::new("Type a date or choose it on the calendar. Enter local times with the keyboard."))
+                .child(Label::new("Named zones use offline IANA rules. Choose which occurrence of a repeated time to use. Skipped times are invalid."))
+                .child(Label::new("Refresh now updates the frozen reference. Schedule preview creates no events or alarms.")))
+            .into_any_element()
+    }
+
     fn refresh_reference_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
         let receipt = self.mount.clone();
-        Button::new("date-studio-refresh").small().label("Refresh now")
+        self.jump.button("date-studio-refresh", Button::new("date-studio-refresh").small().label("Refresh now")
             .on_click(move |_, window, app| {
                 let _ = owner.update(app, |view, cx| {
                     if !refresh_current(&receipt, &view.mount, view.current(window, cx)) { return; }
@@ -909,7 +939,7 @@ impl BetweenPresenter {
                     if let Ok(mut session) = view.session.lock() { session.refresh_reference(now); }
                     cx.notify();
                 });
-            })
+            }), cx)
     }
 
     fn update_session(
@@ -974,17 +1004,17 @@ impl BetweenPresenter {
             });
         };
         let toggle = apply.clone();
-        let mut row = div().flex().flex_col().items_start().gap_1()
-            .child(input_row(id, label, editor))
-            .child(Button::new(format!("{id}-toggle")).small().label("Choose date…")
+        let mut row = div().flex().flex_col().items_start().gap_1().w_full().min_w_0()
+            .child(input_row(&self.jump, cx, id, label, editor))
+            .child(self.jump.button(&format!("{id}-toggle"), Button::new(format!("{id}-toggle")).small().label("Choose date…")
                 .accessibility_label(format!("Choose {label}"))
-                .on_click(move |_, window, app| toggle(None, window, app)));
+                .on_click(move |_, window, app| toggle(None, window, app)), cx));
         if calendar.expanded {
             let calendar_id = match endpoint {
                 Endpoint::Start => "between-start-calendar",
                 Endpoint::End => "between-end-calendar",
             };
-            row = row.child(offset_zones::calendar_grid(calendar_id, label, calendar.month, selected,
+            row = row.child(offset_zones::calendar_grid(&self.jump, cx, calendar_id, label, calendar.month, selected,
                 move |action, window, app| apply(Some(action), window, app)));
         }
         row.into_any_element()
@@ -1012,7 +1042,8 @@ impl BetweenPresenter {
             })
             .unwrap_or((false, None, None, false));
         let owner = cx.weak_entity();
-        let include_times = Checkbox::new(INCLUDE_TIMES_ID)
+        let toggle = self.jump.focus(INCLUDE_TIMES_ID, cx);
+        let include_times = Checkbox::new(INCLUDE_TIMES_ID).track_focus(&toggle)
             .checked(checked)
             .accessibility_label("Include local times")
             .child(
@@ -1061,6 +1092,7 @@ impl BetweenPresenter {
                 )))
             })
             .child(self.refresh_reference_button(cx))
+            .child(self.studio_help(cx))
             .when(refreshed, |body| body.child(Label::new("Reference refreshed. Existing inputs are unchanged.")))
             .child(
                 Label::new(DESCRIPTION)
@@ -1069,12 +1101,13 @@ impl BetweenPresenter {
             )
             .child(self.between_picker(Endpoint::Start, cx))
             .child(self.between_picker(Endpoint::End, cx))
-            .child(include_times);
+            .child(self.jump.wrap(INCLUDE_TIMES_ID, multi_launcher::launcher::jump_mode::TargetKind::Checkbox, toggle,
+                div().flex().items_center().pr(self.jump.gutter(cx)).min_h(px(jump_mode::jump_badge_height(appearance::current(cx).metrics).ceil()+1.)).child(include_times), cx));
 
         if checked {
             body = body
-                .child(input_row(START_TIME_ROW, "Start time", &self.start_time))
-                .child(input_row(END_TIME_ROW, "End time", &self.end_time));
+                .child(input_row(&self.jump, cx, START_TIME_ROW, "Start time", &self.start_time))
+                .child(input_row(&self.jump, cx, END_TIME_ROW, "End time", &self.end_time));
         }
 
         match result {
@@ -1098,7 +1131,7 @@ impl BetweenPresenter {
                     .child(
                         Label::new(format_calendar_span(result.calendar_span)).id(CALENDAR_SPAN_ID),
                     )
-                    .child(Button::new("date-studio-copy-between").small().label("Copy difference")
+                    .child(self.jump.button("date-studio-copy-between", Button::new("date-studio-copy-between").small().label("Copy difference")
                         .on_click(move |_, window, app| {
                             let _ = owner.update(app, |view, cx| {
                                 if !refresh_current(&receipt, &view.mount, view.current(window, cx)) || view.composing(cx)
@@ -1113,7 +1146,7 @@ impl BetweenPresenter {
                                 }
                                 cx.notify();
                             });
-                        }))
+                        }), cx))
                     .when_some(copy_error, |body, error| body.child(Label::new(error).text_color(cx.theme().danger)));
             }
             Some(Err(error)) => {
@@ -1144,36 +1177,57 @@ impl BetweenPresenter {
 
 impl Render for BetweenPresenter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.jump.begin((self.mount.is_current() && !self.rehosting).then(|| self.session.lock().ok().map(|session|session.clone())).flatten());
+        let presentation = self.jump.button("presentation",
+            Button::new("date-studio-popout").small().label(if self.popout { "Dock" } else { "Pop Out" })
+                .disabled(self.rehosting).on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))), cx);
         let body = self.render_body(cx);
         div().size_full().min_h_0().min_w_0().flex().flex_col()
+            .capture_key_down(cx.listener(Self::close_key))
             .when(self.popout, |element| element.track_focus(&self.focus).key_context("DateTimeStudioPane"))
-            .child(Button::new("date-studio-popout").small().label(if self.popout { "Dock" } else { "Pop Out" })
-                .disabled(self.rehosting).on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))))
+            .child(presentation)
             .child(body)
+            .children(self.jump.publish(cx))
     }
 }
 
+fn field_widths(id: &str, font: f32) -> (f32, f32) {
+    let em = font.max(14.);
+    let editor = match id {
+        "studio-zone-targets" => 28.,
+        "studio-zone-source" | "studio-schedule-zone" | "studio-anchor" => 20.,
+        "studio-schedule-count" | "studio-amount" => 7.,
+        // A local time can include seconds and nine fractional digits.
+        START_TIME_ROW | END_TIME_ROW | "studio-anchor-time" | "studio-zone-time" | "studio-schedule-time" => 14.,
+        _ => 11.,
+    };
+    ((8.5 * em).ceil(), (editor * em).ceil())
+}
+
 fn input_row(
+    jump: &jump::Jump, cx: &App,
     id: &'static str,
     label: &'static str,
     input: &Entity<InputState>,
 ) -> impl IntoElement {
+    let metrics = appearance::current(cx).metrics;
+    let (label_width, editor_width) = field_widths(id, metrics.body_text_size);
+    let gutter = jump.gutter(cx);
+    let editor = Input::new(input).small().w_full()
+        .h(px(jump_mode::jump_badge_height(metrics).ceil().max(24.))).aria_label(label);
     div()
         .id(id)
         .flex()
+        .flex_wrap()
+        .w_full()
+        .min_w_0()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .w(px(64.0))
-                .child(Label::new(label).id(format!("{id}-label"))),
-        )
-        .child(
-            div()
-                .w(px(120.0))
-                .max_w_full()
-                .child(Input::new(input).small().h(px(24.0)).aria_label(label)),
-        )
+        .child(div().min_w(px(label_width)).max_w_full().flex_shrink_0()
+            .child(Label::new(label).id(format!("{id}-label"))))
+        .child(div().w(px(editor_width) + gutter).max_w_full().min_w_0()
+            .child(jump.wrap(id, multi_launcher::launcher::jump_mode::TargetKind::TextEntry,
+                input.focus_handle(cx), div().w_full().pr(gutter).child(editor), cx)))
 }
 
 fn checkbox_indicator(checked: bool, cx: &App) -> CheckboxIndicator {
@@ -1456,6 +1510,25 @@ mod tests {
     };
     use chrono::{NaiveDate, NaiveTime};
     use std::sync::{Arc, Mutex};
+
+    #[::core::prelude::v1::test]
+    fn date_studio_time_fields_leave_room_for_fractional_seconds_and_hints() {
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        let metrics = resolve_theme(&Default::default(), SystemAppearance::Dark).metrics;
+        let font = metrics.body_text_size;
+        let hint = super::jump_mode::jump_badge_width(2, metrics) + 4.;
+        for id in [super::START_TIME_ROW, super::END_TIME_ROW, "studio-schedule-time",
+            "studio-anchor-time", "studio-zone-time"] {
+            let (label, editor) = super::field_widths(id, font);
+            assert!(label >= 110.);
+            assert!(editor >= "23:59:59.123456789".len() as f32 * font * 0.65 + 24.);
+            assert!(label + 8. + editor + hint < super::MIN_SIZE.width - 32.);
+            let (_, larger) = super::field_widths(id, font * 1.5);
+            assert!(larger > editor);
+        }
+        let (_, zone) = super::field_widths("studio-schedule-zone", font);
+        assert!(zone >= 220.);
+    }
 
     #[::core::prelude::v1::test]
     fn gesture_popup_and_rollback_require_the_exact_idle_owner() {

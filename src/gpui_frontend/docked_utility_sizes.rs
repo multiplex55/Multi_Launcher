@@ -24,6 +24,7 @@ pub(super) fn committed_reset(
 /// have an instance key and are resolved by their current form owner.
 pub(super) fn utility_key(window: FloatingWindowKey) -> Option<UtilityToolKey> {
     let key = match window {
+        FloatingWindowKey::Help(kind) => kind.id(),
         screen_recorder::KEY => "screen-recording",
         explorer_tabs::KEY => "explorer-tabs",
         hotfolder::KEY => "hotfolder-manager",

@@ -340,7 +340,7 @@ impl ScreenDrawHost {
         result
     }
 
-    fn checked_mount(&self, app: &mut App) -> Result<Option<Mount>, String> {
+    pub(super) fn checked_mount(&self, app: &mut App) -> Result<Option<Mount>, String> {
         let Some((handle, _, native, retiring)) = self.current_toolbar() else {
             return Ok(None);
         };
@@ -385,7 +385,7 @@ impl ScreenDrawHost {
         {
             let retirement = match disposition {
                 ToolbarDisposition::Retire(mount) => self.retire_toolbar(*mount, app),
-                ToolbarDisposition::Idle(_) => Ok(()),
+                ToolbarDisposition::Idle(_) | ToolbarDisposition::Replace(_) => Ok(()),
                 // A failed GPUI lookup with a still-live native window is
                 // not evidence that the toolbar has been destroyed.
                 ToolbarDisposition::Detached => checked.map(|_| ()),
@@ -970,6 +970,7 @@ fn has_idle_preference_changes(
     desired: &ScreenDrawSettings,
 ) -> bool {
     baseline.default_tool != desired.default_tool
+        || baseline.palette != desired.palette
         || baseline.default_color != desired.default_color
         || baseline.default_thickness != desired.default_thickness
         || baseline.default_background != desired.default_background
@@ -989,6 +990,20 @@ fn merge_idle_preference_entry(
         None => Map::new(),
     };
     let mut changed = false;
+    if baseline.palette != desired.palette {
+        let mut palette = decode_screen_draw_settings(Value::Object(object.clone()))
+            .map_err(anyhow::Error::msg)?.palette;
+        for (index, color) in desired.palette.iter().enumerate() {
+            if baseline.palette[index] != *color {
+                palette[index] = *color;
+            }
+        }
+        let value = serde_json::to_value(palette)?;
+        if object.get("palette") != Some(&value) {
+            object.insert("palette".into(), value);
+            changed = true;
+        }
+    }
     patch_if_changed(
         &mut object,
         "default_tool",
@@ -1393,6 +1408,24 @@ mod tests {
         assert_eq!(merged["launch_hotkey"], "Alt+Shift+9");
         assert_eq!(merged["emergency_hotkey"], "Ctrl+Shift+F11");
         assert_eq!(merged["future_setting"]["preserve"], true);
+    }
+
+    #[::core::prelude::v1::test]
+    fn screen_draw_palette_updates_only_selected_slot_and_default_ink() {
+        use super::super::screen_draw_toolbar::LiveAction;
+        let baseline = ScreenDrawSettings::default();
+        let ink = RgbaColor::rgba(7, 37, 77, 255);
+        let mut concurrent = baseline.clone();
+        concurrent.palette[0] = RgbaColor::rgba(9, 2, 3, 255);
+        let desired = LiveAction::Palette(23, ink).preferences(&baseline).unwrap();
+        let latest = serde_json::to_value(&concurrent).unwrap();
+        let (merged, changed) = merge_idle_preference_entry(Some(&latest), &baseline, &desired).unwrap();
+        assert!(changed);
+        let restored = super::decode_screen_draw_settings(merged).unwrap();
+        assert_eq!(restored.default_color, ink);
+        assert_eq!(restored.palette[23], ink);
+        assert_eq!(restored.palette[..23], concurrent.palette[..23]);
+        assert!(LiveAction::Palette(24, ink).preferences(&baseline).is_none());
     }
 
     #[test]

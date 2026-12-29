@@ -164,12 +164,12 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn dashboard_recycle_bin_tile(&self, slot: &Slot, valid: bool, generation: u64,
-        epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn dashboard_recycle_bin_tile(&mut self, slot: &Slot, valid: bool, generation: u64,
+        epoch: u64, revision: u64, jump: Option<DashboardJumpDraft>, cx: &mut Context<Self>) -> AnyElement {
         let mut tile = div().flex().flex_col().gap_1();
         if !valid { return tile.child(Label::new("Invalid Recycle Bin settings.")).into_any_element(); }
         let identity = slot.identity.clone();
-        tile = tile.child(Button::new("recycle-bin-refresh").small().label("Refresh")
+        let refresh = Button::new("recycle-bin-refresh").small().label("Refresh")
             .on_click(cx.listener(move |root, _, window, cx| {
                 if !window.has_active_dialog(cx) && !window.has_active_prompt()
                     && root.dashboard_action_current(generation, &identity, epoch, revision, window, cx) {
@@ -180,19 +180,25 @@ impl RootWindow {
                     root.dashboard_tick(cx);
                     cx.notify();
                 }
-            })));
+            }));
+        tile = tile.child(self.dashboard_ui.pinned_commands.wrap_card_control(
+            refresh, &slot.identity, pinned_commands::CardControl::Refresh, jump.clone(), cx));
         match self.dashboard_ui.recycle_bin.displayed.get(&slot.identity) {
             None => tile.child(Label::new("Loading Recycle Bin…")).into_any_element(),
             Some(Publication { info: None, .. }) => tile.child(Label::new("Recycle bin data unavailable.")).into_any_element(),
             Some(Publication { info: Some(info), lease, claimed }) => {
                 let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
                     source: self.dashboard_source.clone(), lease: lease.clone(), claimed: claimed.clone() };
-                tile.child(Label::new(format!("Size: {}", size(info.size_bytes))))
-                .child(Label::new(format!("Items: {}", info.items)))
-                .child(Button::new("recycle-bin-clean").small().label("Clean").disabled(!origin.available())
+                let target = pinned_commands::CardControl::Clean(origin.clone());
+                let available = origin.available();
+                let clean = Button::new("recycle-bin-clean").small().label("Clean").disabled(!available)
                     .on_click(cx.listener(move |root, _, window, cx| {
                         root.start_dashboard_recycle_clean(origin.clone(), window, cx);
-                    }))).into_any_element()
+                    }));
+                tile.child(Label::new(format!("Size: {}", size(info.size_bytes))))
+                    .child(Label::new(format!("Items: {}", info.items)))
+                    .child(self.dashboard_ui.pinned_commands.wrap_card_control(
+                        clean, &slot.identity, target, jump.filter(|_| available), cx)).into_any_element()
             }
         }
     }

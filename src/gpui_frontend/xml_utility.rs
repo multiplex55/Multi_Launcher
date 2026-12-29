@@ -213,6 +213,9 @@ pub(super) struct XmlMount {
     pub(super) xpath_bindings: Vec<XPathBinding>,
     pub(super) xpath_scroll: gpui_kit::UniformListScrollHandle,
     pub(super) tree_scroll: gpui_kit::UniformListScrollHandle,
+    workspace_scroll: gpui_kit::ScrollHandle,
+    pub(super) tree_available: f32,
+    pub(super) xpath_available: f32,
     pub(super) root_window: AnyWindowHandle,
     native: Option<NativeWindow>,
     _subscriptions: Vec<Subscription>,
@@ -341,6 +344,9 @@ impl XmlMount {
             xpath_bindings: Vec::new(),
             xpath_scroll: gpui_kit::UniformListScrollHandle::default(),
             tree_scroll: gpui_kit::UniformListScrollHandle::default(),
+            workspace_scroll: gpui_kit::ScrollHandle::new(),
+            tree_available: 400.,
+            xpath_available: 400.,
             root_window,
             native,
             _subscriptions: vec![subscription, focus_sub],
@@ -2653,6 +2659,42 @@ impl XmlWorkspace {
     }
 
     #[inline(never)]
+    pub(super) fn measured_list(&self, rows: impl IntoElement, cx: &Context<Self>) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let mount = self.tree_mount();
+        let scroll = self.workspace_scroll.clone();
+        let tree = self.tree_tab;
+        let previous = if tree { self.tree_available } else { self.xpath_available };
+        let padding = if self.popout { 0. } else { 8. };
+        let measure = gpui::canvas(|_, _, _| (), move |bounds, _, window, app| {
+            let viewport = scroll.bounds();
+            if viewport.size.height <= px(0.) { return; }
+            let remaining = list_remaining_height(
+                f32::from(viewport.origin.y + viewport.size.height),
+                f32::from(bounds.origin.y),
+                f32::from(scroll.offset().y),
+                padding,
+            );
+            if previous == remaining { return; }
+            let owner = owner.clone();
+            let mount = mount.clone();
+            window.defer(app, move |window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount)
+                        || !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                        || !(if tree { view.tree_tab } else { view.xpath_tab })
+                    { return; }
+                    let height = if tree { &mut view.tree_available } else { &mut view.xpath_available };
+                    if *height != remaining {
+                        *height = remaining;
+                        cx.notify();
+                    }
+                });
+            });
+        }).absolute().inset_0();
+        div().relative().w_full().flex_shrink_0().child(rows).child(measure).into_any_element()
+    }
+
     fn render_content(
         &mut self,
         snapshot: Option<&XmlSessionSnapshot>,
@@ -2746,6 +2788,11 @@ impl XmlWorkspace {
     }
 }
 
+fn list_remaining_height(bottom: f32, list_top: f32, scroll_y: f32, padding: f32) -> f32 {
+    // Wrapped controls change the list origin, but scrolling the workspace must not resize it.
+    (bottom - (list_top - scroll_y) - padding).max(0.).round()
+}
+
 fn output_guidance(bytes: usize, preview_bytes: usize) -> &'static str {
     if preview_bytes < bytes {
         "Preview clipped. Copy or save the full output. Formatting leaves Source unchanged."
@@ -2778,7 +2825,8 @@ impl Render for XmlWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let source_tab = !self.schema_tab && !self.xpath_tab && !self.tree_tab && !self.output_tab;
         let scope = super::xml_jump::Scope::new(self);
-        let jump_draft = self.host.jump.begin(scope);
+        let tree_height = super::xml_tree::pane_heights(self.tree_available).0;
+        let jump_draft = self.host.jump.begin(scope, tree_height);
         let jump_publisher = jump_draft.clone().map(|draft| {
             self.host.jump.publish(
                 draft,
@@ -2864,12 +2912,16 @@ impl Render for XmlWorkspace {
                 }
             }))
             .w_full()
-            .when(self.popout && (source_tab || self.output_tab), |body| body.h_full())
+            .when(self.popout && (source_tab || self.output_tab || self.tree_tab || self.xpath_tab), |body| body.h_full())
             .flex()
             .flex_col()
             .gap_2()
             .when(!self.popout, |body| {
                 body.flex_1().min_h(px(0.)).overflow_y_scroll().p_2()
+            })
+            .when(self.tree_tab || self.xpath_tab, |body| {
+                body.overflow_y_scroll().track_scroll(&self.workspace_scroll)
+                    .when(!self.popout, |body| body.pb(px(8.)))
             })
             .child(host_controls)
             .child(actions)
@@ -3134,6 +3186,15 @@ mod tests {
     };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin;
+
+    #[::core::prelude::v1::test]
+    fn list_height_tracks_wrapping_but_ignores_workspace_scrolling() {
+        use super::list_remaining_height;
+        assert_eq!(list_remaining_height(700., 292., 0., 8.), 400.);
+        assert_eq!(list_remaining_height(700., 202., -90., 8.), 400.);
+        assert_eq!(list_remaining_height(700., 332., 0., 8.), 360.);
+        assert_eq!(list_remaining_height(300., 332., 0., 0.), 0.);
+    }
 
     #[test]
     fn xpath_focus_accepts_unprojected_current_rows_without_selecting_stale_results() {

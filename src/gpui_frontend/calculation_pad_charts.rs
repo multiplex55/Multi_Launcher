@@ -1,5 +1,7 @@
 //! Retained Calculation Pad charts companion.
 use super::*;
+#[path = "calculation_pad_charts_jump.rs"]
+mod chart_jump;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::chart_adapter::{self, ChartRuntime, ChartStamp};
 use multi_launcher::calculation_pad::{
@@ -122,15 +124,29 @@ impl Render for ChartsView {
             mount: self.mount.clone(),
             revision: self.revision,
         };
+        let publisher = self.prepare_charts_jump(window, cx);
+        let panel = self.jump.as_ref();
+        let definition = self.definition();
+        let scene = self.runtime.identity.as_ref().map(|_| {
+            checked_scene(&self.runtime.data, &definition, self.chart_view)
+        });
+        let copy_ready = self.copy_committed() && scene.as_ref().is_some_and(Result::is_ok);
         let button = |id: &'static str, index: usize, label: String, action: ChartAction| {
             let ticket = ticket.clone();
-            Button::new((id, index))
+            let enabled = self.pending.is_none() && (!matches!(&action, ChartAction::Copy) || copy_ready);
+            let element = Button::new((id, index))
                 .small()
-                .label(label)
-                .disabled(self.pending.is_some())
+                .label(label.clone())
+                .disabled(!enabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(action.clone(), &ticket, window, cx)
-                }))
+                }));
+            chart_jump::button(panel.filter(|_| enabled), element, id, index, &label, cx)
+        };
+        let input = |index: usize, width: f32, label: String| {
+            let editor = &self.inputs[index];
+            let element = Input::new(editor).small().w(px(width)).aria_label(label.clone());
+            chart_jump::field(panel, element, index, editor.read(cx).focus_handle(cx), &label, cx)
         };
         let mut body = div()
             .id("calculation-charts-body")
@@ -143,7 +159,7 @@ impl Render for ChartsView {
             .p_2()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .when(self.native, |d| d.track_focus(&self.focus))
+            .when(self.native, |d| d.key_context("CalculationCharts").track_focus(&self.focus))
             .child(
                 div()
                     .flex()
@@ -169,12 +185,11 @@ impl Render for ChartsView {
                 cx.stop_propagation();
             }
         }));
-        if self.runtime.identity.is_none() {
+        let Some(scene) = scene else {
             return body.child(
                 Label::new("Open a Calculation Pad to use charts.").id("chart-unavailable"),
             );
-        }
-        let definition = self.definition();
+        };
         let data = &self.runtime.data;
         let vectors = data
             .evaluation
@@ -268,10 +283,7 @@ impl Render for ChartsView {
                                 )),
                         )
                         .child(
-                            Input::new(&self.inputs[7])
-                                .small()
-                                .w(px(130.))
-                                .aria_label("Bin count or width"),
+                            input(7, 130., "Bin count or width".into()),
                         )
                         .child(button(
                             "chart-bin-apply",
@@ -422,10 +434,7 @@ impl Render for ChartsView {
                     );
                     body = body
                         .child(
-                            Input::new(&self.inputs[11])
-                                .small()
-                                .w(px(180.))
-                                .aria_label("Bar label"),
+                            input(11, 180., "Bar label".into()),
                         )
                         .child(button(
                             "chart-bar-apply",
@@ -543,7 +552,9 @@ impl Render for ChartsView {
                                     ChartAction::SummaryStep(1),
                                 )),
                         );
-                    body = body.child(summary);
+                    body = body.child(chart_jump::summary(
+                        panel, summary, self.summary_focus.clone(), index, cx,
+                    ));
                 }
             }
             body = body.child(button(
@@ -576,10 +587,7 @@ impl Render for ChartsView {
                         .items_center()
                         .child(Label::new(label).id(("chart-option-label", i)))
                         .child(
-                            Input::new(&self.inputs[i])
-                                .small()
-                                .w(px(135.))
-                                .aria_label(label),
+                            input(i, 135., label.into()),
                         ),
                 );
             }
@@ -663,16 +671,10 @@ impl Render for ChartsView {
                         .gap_1()
                         .child(Label::new(format!("Series {}", i + 1)).id(("chart-style-label", i)))
                         .child(
-                            Input::new(&self.inputs[11 + 2 * i])
-                                .small()
-                                .w(px(90.))
-                                .aria_label(format!("Series {} RGBA", i + 1)),
+                            input(11 + 2 * i, 90., format!("Series {} RGBA", i + 1)),
                         )
                         .child(
-                            Input::new(&self.inputs[12 + 2 * i])
-                                .small()
-                                .w(px(65.))
-                                .aria_label(format!("Series {} thickness", i + 1)),
+                            input(12 + 2 * i, 65., format!("Series {} thickness", i + 1)),
                         )
                         .child(button(
                             "chart-style-line",
@@ -747,7 +749,7 @@ impl Render for ChartsView {
         if let Some(message) = &self.error {
             body = body.child(Label::new(message.clone()).id("chart-feedback"));
         }
-        match checked_scene(data, &definition, self.chart_view) {
+        match scene {
             Err(error) => {
                 body = body.child(Label::new(error).id("chart-data-status"));
             }
@@ -854,7 +856,7 @@ impl Render for ChartsView {
                 }
             }
         }
-        body
+        body.children(publisher)
     }
 }
 
@@ -1277,6 +1279,10 @@ enum ChartAction {
 }
 
 impl ChartsView {
+    fn copy_committed(&self) -> bool {
+        self.draft.is_none() && self.bin_draft.is_none() && self.bar_edit.is_none()
+            && self.runtime.definition.is_some()
+    }
     fn definition(&self) -> ChartDefinition {
         self.draft
             .clone()
@@ -1511,11 +1517,7 @@ impl ChartsView {
                 }
             }
             ChartAction::Copy => {
-                if self.draft.is_some()
-                    || self.bin_draft.is_some()
-                    || self.bar_edit.is_some()
-                    || self.runtime.definition.is_none()
-                {
+                if !self.copy_committed() {
                     self.error = Some("Apply or save the chart before copying.".into());
                     cx.notify();
                     return;
@@ -2011,6 +2013,8 @@ pub(in crate::gpui_frontend) struct ChartsView {
     root: WeakEntity<RootWindow>,
     pad: WeakEntity<CalculationPadView>,
     _observe: Subscription,
+    jump: Option<chart_jump::Panel>,
+    edit_revision: u64,
     host: AnyWindowHandle,
     identity: Option<NativeWindow>,
     open: bool,
@@ -2153,6 +2157,8 @@ impl ChartsView {
             root,
             pad: pad.downgrade(),
             _observe: observer,
+            jump: None,
+            edit_revision: 0,
             host,
             identity: Some(native),
             open: true,
@@ -2907,6 +2913,7 @@ impl RootWindow {
                 title,
                 content,
             )
+            .key_context("CalculationCharts")
             .track_focus(&focus)
             .when(collapsed, |frame| {
                 frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {

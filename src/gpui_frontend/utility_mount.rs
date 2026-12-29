@@ -58,6 +58,8 @@ pub(super) enum UtilityKind {
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,
+    #[cfg(windows)]
+    DownloadsTriage,
 }
 
 pub(super) struct UtilityPopup {

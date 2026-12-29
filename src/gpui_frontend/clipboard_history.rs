@@ -1593,32 +1593,8 @@ impl RootWindow {
         self.root_scroll
             .scroll_to_top_of_item(self.clipboard_scroll_item(host, cx));
     }
-    pub(super) fn clipboard_scroll_item(&self, host: WindowId, cx: &App) -> usize {
-        let mut index = self.file_search_scroll_item();
-        #[cfg(windows)]
-        {
-            index += usize::from(
-                self.downloads_triage
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).open),
-            );
-        }
-        index += usize::from(
-            self.plugin_editor
-                .as_ref()
-                .is_some_and(|view| view.read(cx).open),
-        );
-        index += usize::from(
-            self.activity_view
-                .as_ref()
-                .is_some_and(|view| view.read(cx).open),
-        );
-        index += usize::from(
-            self.regex_view
-                .as_ref()
-                .is_some_and(|view| view.read(cx).is_mounted_in(host, false)),
-        );
-        index
+    pub(super) fn clipboard_scroll_item(&self, _host: WindowId, cx: &App) -> usize {
+        self.inline_slots(cx).clipboard
     }
 }
 #[cfg(test)]

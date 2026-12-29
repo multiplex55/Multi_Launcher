@@ -1,5 +1,6 @@
 //! Retained, read-only directory. Navigation never executes a shortcut.
 use super::*;
+use gpui_kit::base::Selectable;
 use multi_launcher::hotkey::directory::{
     CandidateState, EditDestination, EntryId, MainSetting, RouteKind, Snapshot, Source, SourceSnapshot,
 };
@@ -11,6 +12,7 @@ use multi_launcher::hotkey::directory_view::{
 use multi_launcher::settings::Settings;
 
 mod floating;
+mod jump;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
 
 #[derive(Clone, Copy)]
@@ -525,7 +527,28 @@ fn project(settings: &Settings, document: &multi_launcher::radial::model::Radial
     sources
 }
 
+type RowKey = (Source, EntryId);
+
+fn current_row(snapshot: &Snapshot, key: &RowKey, publication: u64) -> bool {
+    snapshot.publication() == publication && snapshot.identity_count(key.0, &key.1) == 1
+        && snapshot.entries().iter().any(|row| row.source == key.0 && row.id == key.1)
+}
+
+fn row_edit(snapshot: &Snapshot, entry: &multi_launcher::hotkey::directory::Entry, unique: bool) -> Option<HotkeyDirectoryEditRequest> {
+    if !entry_is_editable(entry) || !unique { return None; }
+    Some(HotkeyDirectoryEditRequest {
+        publication: snapshot.publication(), source: entry.source, entry_id: entry.id.clone(),
+        source_publication_revision: snapshot.source_revision(entry.source)?,
+        source_revision: entry.source_revision, owner: entry.owner, destination: entry.edit.clone()?,
+    })
+}
+
 pub(super) struct DirectoryView {
+    selected: Option<RowKey>,
+    unique_rows: std::collections::HashSet<RowKey>,
+    row_focus: std::collections::HashMap<RowKey, [FocusHandle; 2]>,
+    rows_scroll: ScrollHandle,
+    jump: Option<std::rc::Rc<std::cell::RefCell<jump::Panel>>>,
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) host: AnyWindowHandle,
     native: Option<NativeWindow>,
@@ -577,6 +600,9 @@ impl DirectoryView {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
         self.input = input;
+        self.row_focus.clear();
+        self.jump = None;
+        self.rows_scroll = ScrollHandle::new();
         self._subscription = subscription;
         self.mount = self.owner.attach();
         self.host = host;
@@ -606,6 +632,7 @@ impl DirectoryView {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open && (self.input.focus_handle(cx).is_focused(window)
+            || self.row_focus.values().flatten().any(|focus| focus.is_focused(window))
             || self.title_focus.is_focused(window) || self.resize_focus.is_focused(window))
     }
 
@@ -698,6 +725,7 @@ impl DirectoryView {
             owner, mount, open: true, popout: false, rehosting: false,
             title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), geometry_error: None, presentation_error: None,
             input, _subscription: subscription, sort: DirectorySort::Owner,
+            selected: None, unique_rows: Default::default(), row_focus: Default::default(), rows_scroll: ScrollHandle::new(), jump: None,
             publication: None, snapshot: None, request: 0, refreshing: false, refresh_again: false, pending_watch: None, navigation_waiting: false, status: None }
     }
 
@@ -791,6 +819,15 @@ impl DirectoryView {
                 let screen_draw = Vec::new();
                 let sources = project(&loaded.settings, &document, &current_evidence, &loaded, &screen_draw);
                 let snapshot = root.update(cx, |root, _| root.hotkey_directory_publication.publish(current_evidence.clone(), sources, loaded.macros.clone()));
+                view.unique_rows.clear();
+                if let Some(snapshot) = &snapshot {
+                    for entry in snapshot.entries() {
+                        if snapshot.identity_count(entry.source, &entry.id) == 1 {
+                            view.unique_rows.insert((entry.source, entry.id.clone()));
+                        }
+                    }
+                }
+                view.row_focus.retain(|key, _| view.unique_rows.contains(key));
                 view.snapshot = snapshot;
                 view.publication = Some(current_evidence);
                 view.status = None;
@@ -820,13 +857,14 @@ impl DirectoryView {
 impl Render for DirectoryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.input.read(cx).value().to_string();
-        let mut body = div().id("hotkey-directory").key_context("HotkeyDirectoryPane").flex().flex_col().gap_2().p_4()
+        let (jump, publisher) = self.prepare_jump(cx);
+        let mut body = div().relative().id("hotkey-directory").key_context("HotkeyDirectoryPane").flex().flex_col().min_h_0().size_full().gap_2().p_4()
             .child(Label::new("Hotkey Directory"))
             .child(Label::new("Browse shortcuts and runtime status. Editing opens the owning settings."))
             .child(Button::new("directory-presentation").label(if self.popout { "Dock" } else { "Pop Out" })
                 .on_click(cx.listener(|view, _, _, cx| view.request_rehost(!view.popout, true, cx))))
-            .child(Input::new(&self.input).aria_label("Search shortcuts"))
-            .child(div().flex().gap_2()
+            .child(jump.filter(&self.input, cx))
+            .child(div().flex().flex_wrap().gap_2()
                 .child(Button::new("directory-owner").label("Owner").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Owner; cx.notify(); })))
                 .child(Button::new("directory-status").label("Status").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Status; cx.notify(); })))
                 .child(Button::new("directory-conflicts").label("Conflicts first").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Conflicts; cx.notify(); })))
@@ -837,33 +875,86 @@ impl Render for DirectoryView {
             body = body.child(Label::new(status.clone()));
         }
         if let Some(snapshot) = &self.snapshot {
+            let publication = snapshot.publication();
+            body = body.child(Label::new(format!("{} configured shortcuts", snapshot.entries().len())));
+            if self.selected.as_ref().is_some_and(|key| !current_row(snapshot, key, publication)) {
+                body = body.child(Label::new("The selected shortcut is no longer present. Choose a current row before editing."));
+            }
             let mut rows = snapshot.entries().iter().filter(|entry| matches_filter(entry, snapshot, &query)).collect::<Vec<_>>();
             rows.sort_by(|left, right| compare_entries(left, right, self.sort));
-            let mut list = div().id("directory-rows").flex().flex_col().gap_2().overflow_y_scroll();
+            let cell = |width: f32| div().w(px(width)).flex_shrink_0();
+            let line = || div().flex().items_center().gap_2().w(px(1040.)).flex_shrink_0();
+            let mut list = div().id("directory-rows").flex().flex_col().flex_1().min_h_0().gap_2()
+                .overflow_scroll().track_scroll(&self.rows_scroll)
+                .child(line().children([(125., "Shortcut"), (260., "Action"), (135., "Owner"),
+                    (145., "Status"), (255., "Conflict"), (70., "Edit")]
+                    .into_iter().enumerate().map(|(index, (width, label))| {
+                        cell(width).child(Label::new(label).id(("directory-heading", index)))
+                    })));
             if rows.is_empty() { list = list.child(Label::new("No shortcuts match this search.")); }
-            for entry in rows {
-                let request = snapshot.source_revision(entry.source).zip(entry.edit.clone()).map(|(source_publication_revision, destination)| HotkeyDirectoryEditRequest {
-                    publication: snapshot.publication(), source: entry.source, entry_id: entry.id.clone(),
-                    source_publication_revision, source_revision: entry.source_revision, owner: entry.owner, destination,
-                });
-                let detail = format!("{} · {} · {} · {}", entry.chord.as_deref().unwrap_or("—"),
-                    entry.owner_label, status_label(entry), conflict_text(entry, snapshot));
-                let mut row = div().flex().flex_col().gap_1()
-                    .child(Label::new(entry.action_label.clone())).child(Label::new(detail));
-                if let Some(reason) = reason_text(entry) { row = row.child(Label::new(reason)); }
-                if entry_is_editable(entry) && let Some(request) = request {
-                    row = row.child(Button::new(SharedString::from(format!("directory-edit-{}", entry.id.as_str())))
-                        .label("Edit").on_click(cx.listener(move |view, _, window, cx| {
-                            if window.is_window_active() && let Ok(Some(native)) = checked_native_window(window) {
-                                view.refresh(Some((request.clone(), window.window_handle().window_id(), native)), cx);
-                            }
-                        })));
+            for (index, entry) in rows.into_iter().enumerate() {
+                let key = (entry.source, entry.id.clone());
+                let unique = self.unique_rows.contains(&key);
+                let enabled = unique && !self.rehosting;
+                let name = format!("{:?}-{}", entry.source, entry.id.as_str());
+                let name = if unique { name } else { format!("duplicate-{index}-{name}") };
+                let focus = self.row_focus.entry(key.clone()).or_insert_with(|| [cx.focus_handle(), cx.focus_handle()]).clone();
+                let order = 1 + index as u64 * 2;
+                let selected = self.selected.as_ref() == Some(&key) && unique;
+                let mount = self.mount.clone();
+                let action = Button::new(SharedString::from(format!("directory-select-{name}")))
+                    .label(entry.action_label.clone()).selected(selected)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.rehosting && view.mounted(window.window_handle().window_id(), view.popout)
+                            && view.mount.matches(&mount) && window.is_window_active()
+                            && view.snapshot.as_ref().is_some_and(|s| current_row(s, &key, publication))
+                        {
+                            view.selected = Some(key.clone());
+                            view.status = None;
+                            cx.notify();
+                        }
+                    }));
+                let action = jump.button(action, &format!("select-{name}"), &entry.action_label, order, &focus[0], enabled, cx);
+                let request = row_edit(snapshot, entry, unique);
+                let editable = enabled && request.is_some();
+                let mut edit = Button::new(SharedString::from(format!("directory-edit-{name}"))).label("Edit");
+                if let Some(request) = request {
+                    let mount = self.mount.clone();
+                    edit = edit.on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.rehosting && view.mounted(window.window_handle().window_id(), view.popout)
+                            && view.mount.matches(&mount) && window.is_window_active()
+                            && view.snapshot.as_ref().is_some_and(|s| s.publication() == publication)
+                            && validate_edit_request(&request, view.snapshot.as_ref()).is_ok()
+                            && let Ok(Some(native)) = checked_native_window(window)
+                        {
+                            view.refresh(Some((request.clone(), window.window_handle().window_id(), native)), cx);
+                        }
+                    }));
                 }
-                list = list.child(row);
+                if !editable {
+                    edit = edit.tooltip(if matches!(entry.edit.as_ref(), Some(EditDestination::ScreenDraw(_))) {
+                        "Not configurable — no current editor."
+                    } else {
+                        "No current editable owner is available."
+                    });
+                }
+                let edit = jump.button(edit, &format!("edit-{name}"), &format!("Edit {}", entry.action_label),
+                    order + 1, &focus[1], editable, cx);
+                let mut status = cell(145.).flex().flex_col().child(Label::new(status_label(entry)));
+                if let Some(reason) = reason_text(entry) { status = status.child(Label::new(reason).text_sm()); }
+                list = list.child(line().id(SharedString::from(format!("directory-row-{name}")))
+                    .child(cell(125.).child(Label::new(entry.chord.clone().unwrap_or_else(|| "—".into()))))
+                    .child(cell(260.).child(action))
+                    .child(cell(135.).child(Label::new(entry.owner_label.clone())))
+                    .child(status)
+                    .child(cell(255.).child(Label::new(conflict_text(entry, snapshot))))
+                    .child(cell(70.).child(edit)));
             }
-            body = body.child(list);
+            body = body.child(list.vertical_scrollbar(&self.rows_scroll).horizontal_scrollbar(&self.rows_scroll));
+        } else {
+            body = body.child(Label::new("Shortcut status is unavailable until the inventory is published."));
         }
-        body.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+        body.children(publisher).capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default()
                 && view.handle_escape(window, cx, event.is_held)
             {
@@ -1195,6 +1286,34 @@ mod tests {
     use super::super::utility_mount::MountOwner;
     use multi_launcher::hotkey::{parse_hotkey, directory::{Source, SourceSnapshot, Status}};
     use multi_launcher::settings::Settings;
+
+    #[::core::prelude::v1::test]
+    fn directory_selection_tracks_source_and_id_and_rejects_retired_or_ambiguous_rows() {
+        use multi_launcher::hotkey::directory::{Candidate, CandidateState, EditDestination, EntryId, MainSetting, Owner, RouteKind, Scope, Snapshot};
+        let key = (Source::MainSettings, EntryId::new("shared"));
+        let candidate = Candidate {
+            id: key.1.clone(), owner: Owner::Launcher, owner_label: "Launcher".into(),
+            action_label: "Launch".into(), chord: Some("Ctrl+K".into()), route: RouteKind::LegacyPolling,
+            scope: Scope::ProcessWide, source_revision: 3, expected_runtime_generation: None,
+            state: CandidateState::Configured, reason: None,
+            edit: Some(EditDestination::MainSettings(MainSetting::Launcher)),
+        };
+        let source = |kind, rows| SourceSnapshot::new(kind, 3, rows, vec![]);
+        let mut read_only = candidate.clone();
+        read_only.edit = None;
+        let other = source(Source::Macros, vec![read_only]);
+        let snapshot = Snapshot::from_sources(4, vec![other.clone(), source(key.0, vec![candidate.clone()])]);
+        assert!(super::current_row(&snapshot, &key, 4));
+        assert!(!super::current_row(&snapshot, &key, 3));
+        for row in snapshot.entries() {
+            assert_eq!(super::row_edit(&snapshot, row, true).is_some(), row.source == key.0);
+        }
+        let removed = Snapshot::from_sources(5, vec![other]);
+        assert!(!super::current_row(&removed, &key, 5));
+        let duplicate = Snapshot::from_sources(6, vec![source(key.0, vec![candidate.clone(), candidate])]);
+        assert!(!super::current_row(&duplicate, &key, 6));
+        assert!(super::row_edit(&duplicate, &duplicate.entries()[0], false).is_none());
+    }
 
     #[test]
     fn automatic_refresh_preserves_only_current_navigation() {

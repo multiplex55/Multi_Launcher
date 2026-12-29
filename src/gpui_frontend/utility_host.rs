@@ -25,7 +25,7 @@ impl InheritedOrigin {
         match self {
             Self::FileSearch(origin) => (&origin.mount, origin.native, origin.popout, origin.root_revision),
             #[cfg(windows)]
-            Self::Downloads(origin) => (&origin.source.mount, origin.source.native, false, origin.source.root_revision),
+            Self::Downloads(origin) => (&origin.source.mount, origin.source.native, origin.source.popout, origin.source.root_revision),
         }
     }
 
@@ -3455,6 +3455,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
+    if super::is_downloads_kind(kind) { return true; }
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
@@ -3852,6 +3853,8 @@ fn retiring_utilities(
         utility_mount::UtilityKind::CalendarChild => &mut root.calendar_child_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
         utility_mount::UtilityKind::QrGenerator => &mut root.qr_generator_retiring,
+        #[cfg(windows)]
+        utility_mount::UtilityKind::DownloadsTriage => &mut root.downloads_triage_retiring,
         utility_mount::UtilityKind::PasswordGenerator => &mut root.password_generator.retiring,
         utility_mount::UtilityKind::DateTimeStudio => &mut root.date_time_studio.retiring,
         utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,
@@ -4039,7 +4042,8 @@ impl RootWindow {
             super::gesture_settings::GestureSettingsEditor, super::plugin_editor::PluginEditorView,
         );
         #[cfg(windows)]
-        route!(super::zip_extractor::ZipExtractorView, file_operations_center::FileOperationsCenterView);
+        route!(super::zip_extractor::ZipExtractorView, file_operations_center::FileOperationsCenterView,
+            super::downloads_triage::DownloadsTriageView);
         if matches!(key.as_str(), "calendar-event-editor" | "calendar-event-details") {
             self.schedule_hosted_utility_reset::<super::calendar_view::child::CalendarChild>(key, revision, cx);
         }
@@ -6999,6 +7003,18 @@ mod tests {
             initial_native_popup_geometry::<T>(Some(saved), || unreachable!()),
             Some(saved)
         );
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn downloads_triage_uses_registered_checked_popup_and_saved_bounds() {
+        use super::super::downloads_triage::DownloadsTriageView;
+        use super::{HostedUtility, UtilityToolKey, requires_checked_native_host};
+
+        assert_eq!(DownloadsTriageView::KEY, "downloads-triage");
+        assert!(UtilityToolKey::parse(DownloadsTriageView::KEY).is_ok());
+        assert!(requires_checked_native_host(DownloadsTriageView::KIND));
+        assert_file_popup_geometry::<DownloadsTriageView>((862., 712.), (522., 170.));
     }
 
     #[test]

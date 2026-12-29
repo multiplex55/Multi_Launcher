@@ -797,6 +797,7 @@ pub(super) fn jump_hint_badge(
         .tab_stop(false)
         .child(
             Label::new(hint.as_str().to_owned())
+                .id(format!("jump-hint-{}", hint.as_str()))
                 .text_size(px(metrics.small_text_size))
                 .line_height(px(metrics.line_height)),
         );

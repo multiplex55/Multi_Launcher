@@ -1,8 +1,62 @@
 //! Integer inspection retains local edits until an explicit refresh or insertion.
 use super::*;
+use multi_launcher::calculation_pad::InspectorFormatOptions;
+use multi_launcher::settings::ProgrammerInspectorPreferences as Preferences;
 use multi_launcher::calculation_pad::{DocumentIncarnation, IntegerMode, IntegerWidth, InspectorAnnotation, ProgrammerInspector};
 use multi_launcher::common::numeric_base::NumericBase;
 use multi_launcher::calculation_pad::{ComparisonContext, ComparisonRequest, ComparisonResult, ComparisonResultRef, ComparisonSlot, CalculationValue, MAX_EXPRESSION_BYTES};
+
+const BASE_ROWS: [(&str, NumericBase); 4] = [
+    ("Binary", NumericBase::Binary),
+    ("Octal", NumericBase::Octal),
+    ("Decimal", NumericBase::Decimal),
+    ("Hexadecimal", NumericBase::Hexadecimal),
+];
+
+// Label's default ID is the caller location, shared by every iteration of a loop.
+enum InspectorLabel {
+    BaseTitle(usize),
+    BaseValue(usize),
+    Group(u32),
+    Draft(usize),
+    Annotation(u32, u32),
+    Side(usize),
+    Selected(usize),
+    Result(bool),
+    Radices(bool),
+}
+
+impl InspectorLabel {
+    fn id(self) -> ElementId {
+        match self {
+            Self::BaseTitle(i) => ("inspector-base-title", i).into(),
+            Self::BaseValue(i) => ("inspector-base-value", i).into(),
+            Self::Group(start) => ("inspector-group-title", start as usize).into(),
+            Self::Draft(i) => ("inspector-draft-label", i).into(),
+            Self::Annotation(start, end) => format!("inspector-annotation-{start}-{end}").into(),
+            Self::Side(i) => ("inspector-side", i).into(),
+            Self::Selected(i) => ("inspector-selected-result", i).into(),
+            Self::Result(right) => ("inspector-result", usize::from(right)).into(),
+            Self::Radices(right) => ("inspector-radices", usize::from(right)).into(),
+        }
+    }
+}
+
+fn parse_grouping(text: &str) -> Option<u8> {
+    text.trim().parse::<u8>().ok().filter(|value| *value <= 128)
+}
+
+fn bit_groups(width: u32) -> impl Iterator<Item = u32> {
+    [1, 2, 4, 8, 16, 32, 64, 128].into_iter().filter(move |group| *group <= width)
+}
+
+fn preferences(options: InspectorFormatOptions) -> Preferences {
+    Preferences { prefix: options.prefix, pad_to_width: options.pad_to_width, grouping: options.grouping }
+}
+
+fn format_options(value: Preferences) -> InspectorFormatOptions {
+    InspectorFormatOptions { prefix: value.prefix, pad_to_width: value.pad_to_width, grouping: value.grouping }
+}
 
 #[derive(Default)]
 struct ComparisonPanel {
@@ -48,6 +102,11 @@ pub(super) struct Panel {
     error: Option<String>,
     inputs: Option<[Entity<InputState>; 4]>,
     target_mode: Option<IntegerMode>,
+    bit_grouping: Option<u32>,
+    preference_lease: Option<Arc<AtomicBool>>,
+    grouping_input: Option<Entity<InputState>>,
+    preference_error: Option<String>,
+    baseline: Option<Preferences>,
     file_busy: bool,
     file_choosing: bool,
     file_feedback: Option<String>,
@@ -69,8 +128,7 @@ enum Operation {
     Extract(u32, u32),
     Not,
     Refresh,
-    Prefix,
-    Pad,
+    Format(InspectorFormatOptions),
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +162,12 @@ fn draft_operation(action: DraftAction, fields: &[String; 4]) -> Result<Option<O
 }
 
 impl Panel {
+    pub(super) fn retire_preferences(&mut self) {
+        if let Some(lease) = self.preference_lease.take() {
+            lease.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn file_choosing(&self) -> bool { self.file_choosing }
     pub(super) fn revoke_file_effect(&self) {
         if let Some(lease) = &self.file_lease { lease.store(false, Ordering::Release); }
@@ -129,6 +193,11 @@ impl Panel {
     fn observe(&mut self, session: Option<&CalculationPadSession>) {
         let candidate = self.line.and_then(|line| session?.inspector_source(line));
         self.model.observe(candidate);
+        self.clamp_bits();
+    }
+
+    fn clamp_bits(&mut self) {
+        self.bit_grouping = Some(self.bit_grouping.unwrap_or(4).min(self.model.value().mode().width().bits()));
     }
 
     fn source_current(&self, session: Option<&CalculationPadSession>) -> bool {
@@ -139,6 +208,18 @@ impl Panel {
                     .as_ref()
                     == Some(source)
         })
+    }
+
+    pub(super) fn payload(&self, session: Option<&CalculationPadSession>, basis: EvaluationBasis, target: CopyTarget) -> Option<String> {
+        if !self.open || !copy_basis_is_current(session, basis)
+            || (self.model.adopted().is_some() && !self.source_current(session)) {
+            return None;
+        }
+        match target {
+            CopyTarget::Inspector => Some(self.model.canonical_expression()),
+            CopyTarget::InspectorBase(base) if self.preference_lease.is_none() => Some(self.model.format(base)),
+            _ => None,
+        }
     }
 
     fn operate(&mut self, operation: Operation) {
@@ -169,16 +250,9 @@ impl Panel {
                 if result.is_ok() { self.target_mode = None; }
                 result
             }
-            Operation::Prefix | Operation::Pad => {
-                let mut options = self.model.format_options();
-                if matches!(operation, Operation::Prefix) {
-                    options.prefix = !options.prefix;
-                } else {
-                    options.pad_to_width = !options.pad_to_width;
-                }
-                self.model.set_format_options(options)
-            }
+            Operation::Format(options) => self.model.set_format_options(options),
         };
+        self.clamp_bits();
         self.error = result.err().map(|error| format!("{error:?}"));
     }
 }
@@ -393,19 +467,10 @@ impl CalculationPadView {
         self.inspector.epoch = self.inspector.epoch.wrapping_add(1);
         self.inspector.error = None;
         self.revoke_copy();
+        self.inspector.retire_preferences();
+        self.inspector.grouping_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("0–128")));
+        self.inspector_preferences(None, cx);
         cx.notify();
-    }
-
-    pub(super) fn inspector_text(&self, basis: EvaluationBasis) -> Option<String> {
-        if !self.inspector.open || self.session.as_ref()?.evaluation_basis() != Some(basis) {
-            return None;
-        }
-        if self.inspector.model.adopted().is_some()
-            && !self.inspector.source_current(self.session.as_ref())
-        {
-            return None;
-        }
-        Some(self.inspector.model.canonical_expression())
     }
 
     fn inspector_insert(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,6 +529,138 @@ impl CalculationPadView {
         cx.notify();
     }
 
+    fn inspector_preferences(&mut self, desired: Option<Preferences>, cx: &mut Context<Self>) {
+        if self.inspector.preference_lease.is_some() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(host) = self.host_authority_receipt() else { return; };
+        let root = root.read(cx);
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let workers = root.settings_save_workers.clone();
+        let path = root.settings_path.clone();
+        let lease = Arc::new(AtomicBool::new(true));
+        let task = if let Some(desired) = desired {
+            let Some(baseline) = self.inspector.baseline else { return; };
+            if desired == baseline { return; }
+            let worker_lease = lease.clone();
+            let visibility = self.visibility.clone();
+            let admission = self.admission.clone();
+            let authority = host.clone();
+            let current = Arc::new(move || worker_lease.load(Ordering::Acquire)
+                && authority.worker_current(&visibility, &admission));
+            let (receiver, token) = match workers.begin_programmer_inspector_save(path, baseline, desired, current) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.inspector.preference_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.revoke_copy();
+            cx.background_executor().spawn(async move {
+                let result = receiver.recv().map_err(|error| error.to_string()).and_then(|result| result);
+                workers.acknowledge_boolean_preference_save(token.id());
+                result.map(|()| desired)
+            })
+        } else {
+            self.inspector.baseline = None;
+            let receiver = match workers.begin_scoped_preferences_read(path) {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    self.inspector.preference_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
+            cx.background_executor().spawn(async move {
+                receiver.recv().map_err(|error| error.to_string())
+                    .and_then(|result| result).map(|settings| settings.programmer_inspector)
+            })
+        };
+        self.inspector.preference_error = None;
+        self.inspector.preference_lease = Some(lease.clone());
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if !view.inspector.preference_lease.as_ref().is_some_and(|active| Arc::ptr_eq(active, &lease)) {
+                    return;
+                }
+                view.inspector.retire_preferences();
+                view.inspector.baseline = None;
+                if !view.inspector.open || !view.open || view.transition_pending || !host.matches_view(view) {
+                    view.inspector.preference_error = Some("Inspector presentation changed. Reload preferences.".into());
+                } else {
+                    match result {
+                        Ok(value) => {
+                            view.inspector.baseline = Some(value);
+                            if view.inspector.model.format_options() != format_options(value) {
+                                view.inspector.operate(Operation::Format(format_options(value)));
+                                view.revoke_copy();
+                            }
+                        }
+                        Err(error) => view.inspector.preference_error = Some(error),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn inspector_display_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = &self.inspector;
+        let epoch = panel.epoch;
+        let options = panel.model.format_options();
+        let busy = panel.preference_lease.is_some();
+        let disabled = busy || panel.baseline.is_none();
+        let mut controls = div().flex().flex_wrap().gap_1().items_center();
+        for (index, (name, active, next)) in [
+            ("Prefix", options.prefix, InspectorFormatOptions { prefix: !options.prefix, ..options }),
+            ("Pad to width", options.pad_to_width, InspectorFormatOptions { pad_to_width: !options.pad_to_width, ..options }),
+            ("Plain digits", options == InspectorFormatOptions::default(), InspectorFormatOptions::default()),
+        ].into_iter().enumerate() {
+            controls = controls.child(Button::new(("inspector-format", index)).small().label(name)
+                .selected(active).disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.inspector.epoch == epoch && view.inspector.model.format_options() == options
+                        && view.parent_actions_available(window, cx) {
+                        view.inspector_preferences(Some(preferences(next)), cx);
+                    }
+                })));
+        }
+        controls = controls.child(Label::new(format!("Group digits: {}", options.grouping)));
+        if let Some(input) = &panel.grouping_input {
+            controls = controls.child(div().w(px(92.)).child(Input::new(input).small().aria_label("Group digits")))
+                .child(Button::new("inspector-apply-grouping").small().label("Set grouping").disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch != epoch || view.inspector.model.format_options() != options
+                            || !view.parent_actions_available(window, cx) { return; }
+                        let Some(input) = &view.inspector.grouping_input else { return; };
+                        if input.read(cx).has_active_composition() { return; }
+                        let Some(grouping) = parse_grouping(input.read(cx).value().as_str()) else {
+                            view.inspector.preference_error = Some("Group digits must be between 0 and 128.".into());
+                            cx.notify();
+                            return;
+                        };
+                        view.inspector.preference_error = None;
+                        let next = InspectorFormatOptions { grouping, ..options };
+                        view.inspector_preferences(Some(preferences(next)), cx);
+                        cx.notify();
+                    })));
+        }
+        if busy { controls = controls.child(Label::new("Updating preferences…")); }
+        if let Some(error) = &panel.preference_error {
+            controls = controls.child(Label::new(error.clone()))
+                .child(Button::new("inspector-retry").small().label("Reload preferences")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
+                            view.inspector_preferences(None, cx);
+                        }
+                    })));
+        }
+        controls
+    }
+
     pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = &self.inspector;
         let epoch = panel.epoch;
@@ -480,19 +677,29 @@ impl CalculationPadView {
                 value.mode().width().bits(),
                 panel.model.popcount()
             )));
-        for base in [
-            NumericBase::Binary,
-            NumericBase::Octal,
-            NumericBase::Decimal,
-            NumericBase::Hexadecimal,
-        ] {
-            body = body.child(Label::new(panel.model.format(base)));
+        let basis = self.session.as_ref().and_then(|session| session.evaluation_basis());
+        let options = panel.model.format_options();
+        for (index, (title, base)) in BASE_ROWS.into_iter().enumerate() {
+            let enabled = basis.and_then(|basis| panel.payload(self.session.as_ref(), basis, CopyTarget::InspectorBase(base))).is_some();
+            body = body.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(Label::new(title).id(InspectorLabel::BaseTitle(index).id()))
+                .child(Button::new(("inspector-copy-base", index)).label("Copy").small().disabled(!enabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(basis) = basis
+                            && enabled && view.inspector.epoch == epoch
+                            && view.inspector.model.value() == value
+                            && view.inspector.model.format_options() == options
+                            && view.parent_actions_available(window, cx)
+                        {
+                            view.copy(CopyTarget::InspectorBase(base), basis, window, cx);
+                        }
+                    })))
+                .child(Label::new(panel.model.format(base)).id(InspectorLabel::BaseValue(index).id())));
         }
+        body = body.child(self.inspector_display_controls(cx));
         let mut operations = vec![
             ("NOT".to_owned(), Operation::Not),
             ("Reinterpret bits".into(), Operation::Reinterpret),
-            ("Prefix".into(), Operation::Prefix),
-            ("Pad".into(), Operation::Pad),
         ];
         if panel.model.candidate().is_some() {
             operations.push(("Refresh source".into(), Operation::Refresh));
@@ -507,19 +714,6 @@ impl CalculationPadView {
             for mode in [IntegerMode::unsigned(width), IntegerMode::signed(width)] {
                 operations.push((mode.type_name().into(), Operation::Mode(mode)));
             }
-        }
-        for bit in 0..value.mode().width().bits() {
-            operations.push((
-                format!(
-                    "{bit}:{}",
-                    if panel.model.bit(bit) == Ok(true) {
-                        1
-                    } else {
-                        0
-                    }
-                ),
-                Operation::Toggle(bit),
-            ));
         }
         let mut controls = div().flex().flex_wrap().gap_1();
         for (index, (label, operation)) in operations.into_iter().enumerate() {
@@ -541,6 +735,43 @@ impl CalculationPadView {
             );
         }
         body = body.child(controls);
+        let width = value.mode().width().bits();
+        let group = panel.bit_grouping.unwrap_or(4).min(width);
+        let mut selector = div().flex().flex_wrap().items_center().gap_1().child(Label::new("Bit grouping"));
+        for size in bit_groups(width) {
+            selector = selector.child(Button::new(("inspector-bit-group", size as usize)).small()
+                .label(size.to_string()).selected(size == group)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.inspector.epoch == epoch && view.inspector.model.value() == value
+                        && view.parent_actions_available(window, cx) {
+                        view.inspector.bit_grouping = Some(size);
+                        cx.notify();
+                    }
+                })));
+        }
+        body = body.child(selector);
+        let mut groups = div().flex().flex_wrap().gap_2();
+        for start in (0..width).step_by(group as usize).rev() {
+            let end = start + group - 1;
+            let title = if start == end { start.to_string() } else { format!("{end}–{start}") };
+            let mut bits = div().flex().flex_wrap().gap_1();
+            for bit in (start..=end).rev() {
+                let set = panel.model.bit(bit) == Ok(true);
+                bits = bits.child(Button::new(("inspector-bit", bit as usize)).small()
+                    .label(format!("{bit}:{}", u8::from(set))).selected(set)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
+                        view.inspector.observe(view.session.as_ref());
+                        if view.inspector.model.value() != value { view.revoke_copy(); cx.notify(); return; }
+                        view.inspector.operate(Operation::Toggle(bit));
+                        view.revoke_copy();
+                        cx.notify();
+                    })));
+            }
+            groups = groups.child(div().max_w_full().flex().flex_col()
+                .child(Label::new(title).id(InspectorLabel::Group(start).id())).child(bits));
+        }
+        body = body.child(groups);
         body = body.child(div().flex().gap_2()
             .child(Button::new("inspector-import-labels").label("Import labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Import, epoch, window, cx))))
@@ -582,7 +813,7 @@ impl CalculationPadView {
         if let Some(inputs) = &panel.inputs {
             for (index, label) in ["Shift or rotate count", "Range start", "Range end (exclusive)", "Label"].into_iter().enumerate() {
                 body = body.child(div().flex().items_center().gap_2()
-                    .child(Label::new(label))
+                    .child(Label::new(label).id(InspectorLabel::Draft(index).id()))
                     .child(Input::new(&inputs[index]).small().aria_label(label)));
             }
             let mut actions = div().flex().flex_wrap().gap_1();
@@ -609,7 +840,8 @@ impl CalculationPadView {
             let range = annotation.range.clone();
             let label = format!("[{}, {}) {}{}", range.start, range.end, annotation.label,
                 if panel.model.annotation_is_valid(annotation) { "" } else { " (outside width)" });
-            body = body.child(div().flex().items_center().gap_2().child(Label::new(label))
+            body = body.child(div().flex().items_center().gap_2()
+                .child(Label::new(label).id(InspectorLabel::Annotation(range.start, range.end).id()))
                 .child(Button::new(format!("inspector-remove-label-{}-{}", range.start, range.end)).label("Remove").small()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
@@ -641,7 +873,7 @@ impl CalculationPadView {
             body = body.child(
                 Button::new("inspector-copy")
                     .label("Copy expression")
-                    .disabled(self.inspector_text(basis).is_none())
+                    .disabled(panel.payload(self.session.as_ref(), basis, CopyTarget::Inspector).is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch == epoch
                             && view.parent_actions_available(window, cx)
@@ -667,6 +899,7 @@ impl CalculationPadView {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                         view.inspector.open = false;
+                        view.inspector.retire_preferences();
                         view.inspector.retire_file();
                         view.inspector.epoch = epoch.wrapping_add(1);
                         view.revoke_copy();
@@ -684,9 +917,10 @@ impl CalculationPadView {
         if let Some(inputs) = &panel.inputs {
             for (index, input) in inputs.iter().enumerate() {
                 let mut row = div().flex().flex_wrap().items_center().gap_2()
-                    .child(Label::new(if index == 0 { "Left" } else { "Right" }));
+                    .child(Label::new(if index == 0 { "Left" } else { "Right" })
+                        .id(InspectorLabel::Side(index).id()));
                 if panel.selected[index].is_some() {
-                    row = row.child(Label::new("Selected result"))
+                    row = row.child(Label::new("Selected result").id(InspectorLabel::Selected(index).id()))
                         .child(Button::new(("inspector-comparison-expression", index)).label("Use expression").small()
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
@@ -727,7 +961,8 @@ impl CalculationPadView {
             let current = self.inspector_comparison_current(cx).is_some();
             if !current { body = body.child(Label::new("Comparison is stale; refresh to use the current Pad and inputs.")); }
             for (right, side) in [(false, &result.left), (true, &result.right)] {
-                body = body.child(Label::new(format!("{} ({}) {}", if right { "Right" } else { "Left" }, side.type_label(), side.formatted())));
+                body = body.child(Label::new(format!("{} ({}) {}", if right { "Right" } else { "Left" }, side.type_label(), side.formatted()))
+                    .id(InspectorLabel::Result(right).id()));
                 let bits = match &side.value {
                     Ok(CalculationValue::Integer(value)) => Some((value.bit_pattern(), value.formatted_decimal())),
                     Ok(CalculationValue::ExactBase { value, .. }) => Some((*value, value.to_string())),
@@ -737,7 +972,7 @@ impl CalculationPadView {
                     use multi_launcher::common::numeric_base::format_unsigned;
                     body = body.child(Label::new(format!("dec {decimal}  bin {}  oct {}  hex {}",
                         format_unsigned(bits, NumericBase::Binary), format_unsigned(bits, NumericBase::Octal),
-                        format_unsigned(bits, NumericBase::Hexadecimal))));
+                        format_unsigned(bits, NumericBase::Hexadecimal))).id(InspectorLabel::Radices(right).id()));
                 }
                 let basis = result.context.basis;
                 body = body.child(Button::new(("inspector-comparison-copy", usize::from(right)))
@@ -759,6 +994,29 @@ impl CalculationPadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn inspector_repeated_labels_have_distinct_accessibility_ids() {
+        use InspectorLabel::*;
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..BASE_ROWS.len() {
+            assert!(ids.insert(BaseTitle(i).id()));
+            assert!(ids.insert(BaseValue(i).id()));
+        }
+        for i in 0..4 {
+            assert!(ids.insert(Draft(i).id()));
+        }
+        for bit in 0..128 {
+            assert!(ids.insert(Group(bit).id()));
+            assert!(ids.insert(Annotation(bit, bit + 1).id()));
+        }
+        assert!(ids.insert(Annotation(0, 128).id()));
+        for i in 0..2 {
+            for key in [Side(i), Selected(i), Result(i == 1), Radices(i == 1)] {
+                assert!(ids.insert(key.id()));
+            }
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn comparison_freezes_inputs_context_and_selection_for_copy() {
@@ -882,6 +1140,55 @@ mod tests {
         panel.operate(Operation::Reinterpret);
         assert_eq!(panel.model.value().bit_pattern(), 255);
         assert_eq!(panel.model.value().mode(), IntegerMode::unsigned(IntegerWidth::Bits8));
+    }
+
+    #[::core::prelude::v1::test]
+    fn inspector_base_payloads_preserve_signed_width_and_reject_stale_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("u8(1)").unwrap();
+        session.evaluation();
+        let basis = session.evaluation_basis().unwrap();
+        let mut panel = Panel::default();
+        panel.open = true;
+        panel.line = session.line_id(0);
+        panel.observe(Some(&session));
+        panel.operate(Operation::Mode(IntegerMode::signed(IntegerWidth::Bits8)));
+        panel.operate(Operation::Format(InspectorFormatOptions { prefix: true, pad_to_width: true, grouping: 4 }));
+        let payloads = |panel: &Panel| BASE_ROWS.map(|(_, base)|
+            panel.payload(Some(&session), basis, CopyTarget::InspectorBase(base)).unwrap());
+        assert_eq!(payloads(&panel), ["0b0000_0001", "0o001", "001", "0x01"]);
+        panel.operate(Operation::Toggle(7));
+        assert_eq!(payloads(&panel), ["0b1000_0001", "0o201", "-127", "0x81"]);
+        assert_eq!(panel.payload(Some(&session), basis, CopyTarget::Inspector).unwrap(), panel.model.canonical_expression());
+        panel.open = false;
+        let target = CopyTarget::InspectorBase(NumericBase::Binary);
+        assert!(panel.payload(Some(&session), basis, target).is_none());
+        panel.open = true;
+        session.replace_source("u8(2)").unwrap();
+        session.evaluation();
+        assert!(panel.payload(Some(&session), basis, target).is_none());
+        assert!(panel.payload(Some(&session), session.evaluation_basis().unwrap(), target).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn inspector_digit_and_bit_grouping_have_independent_bounds() {
+        assert_eq!(parse_grouping(" 0 "), Some(0));
+        assert_eq!(parse_grouping("128"), Some(128));
+        for bad in ["-1", "129", "256", "", "4.5"] { assert_eq!(parse_grouping(bad), None); }
+        assert_eq!(bit_groups(8).collect::<Vec<_>>(), [1, 2, 4, 8]);
+        assert_eq!(bit_groups(128).last(), Some(128));
+        let mut panel = Panel::default();
+        panel.bit_grouping = Some(64);
+        let options = InspectorFormatOptions { prefix: true, pad_to_width: true, grouping: 128 };
+        panel.operate(Operation::Format(format_options(preferences(options))));
+        panel.operate(Operation::Mode(IntegerMode::unsigned(IntegerWidth::Bits8)));
+        assert_eq!(panel.bit_grouping, Some(8));
+        assert_eq!(panel.model.format_options(), options);
+        panel.operate(Operation::Format(Default::default()));
+        assert_eq!(panel.model.format_options(), InspectorFormatOptions::default());
+        assert_eq!(panel.bit_grouping, Some(8));
     }
 
     #[::core::prelude::v1::test]

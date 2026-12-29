@@ -137,14 +137,14 @@ impl DiagramStudio {
             if mermaid && !importing { continue; }
             let mount = mount.clone();
             let identity = identity.clone();
-            controls = controls.child(Button::new(id).label(title).disabled(disabled)
+            controls = controls.child(self.jump.button(Button::new(id).label(title).disabled(disabled)
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.mount.matches(&mount) || studio.identity != identity || window.has_active_prompt()
                         || !studio.input_owner_current(window, cx)
                         || studio.document.as_ref().and_then(document_revision) != revision
                     { return; }
                     studio.prepare_drawio_review(importing, window, cx);
-                })));
+                })), id, title, if importing { 24 } else { 25 }, !disabled, cx));
         }
         controls
     }

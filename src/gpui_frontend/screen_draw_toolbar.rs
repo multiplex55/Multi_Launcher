@@ -80,6 +80,7 @@ pub(super) enum Effect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SessionAction {
+    Discard(ScreenDrawMode),
     Live(ScreenDrawMode, LiveAction),
     Finish,
     Resume,
@@ -93,6 +94,7 @@ pub(super) enum SessionAction {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum LiveAction {
+    Palette(usize, RgbaColor),
     Tool(ScreenDrawTool),
     Color(RgbaColor),
     Thickness(f32),
@@ -108,6 +110,10 @@ impl LiveAction {
     pub(super) fn preferences(self, baseline: &ScreenDrawSettings) -> Option<ScreenDrawSettings> {
         let mut desired = baseline.clone();
         match self {
+            Self::Palette(index, color) => {
+                *desired.palette.get_mut(index)? = color;
+                desired.default_color = color;
+            }
             Self::Tool(tool) => desired.default_tool = tool,
             Self::Color(color) => desired.default_color = color,
             Self::Thickness(value) => desired.default_thickness = value,
@@ -148,7 +154,10 @@ impl SessionAction {
             return false;
         }
         match self {
+            Self::Discard(mode) => discard_mode(state) == Some(mode),
             Self::Live(mode, action) => live_mode(state) == Some(mode) && match action {
+                LiveAction::Palette(index, _) => mode == ScreenDrawMode::Drawing
+                    && index < multi_launcher::screen_draw::PALETTE_SLOT_COUNT,
                 LiveAction::Tool(_) | LiveAction::Color(_) | LiveAction::Ghost =>
                     mode == ScreenDrawMode::Drawing,
                 LiveAction::Thickness(value) =>
@@ -172,6 +181,13 @@ impl SessionAction {
                 ScreenDrawState::Finish { .. } | ScreenDrawState::DisplayChanged { .. }
             ),
         }
+    }
+}
+
+fn discard_mode(state: &ScreenDrawState) -> Option<ScreenDrawMode> {
+    match state {
+        ScreenDrawState::DisplayChanged { .. } => Some(ScreenDrawMode::DisplayChanged),
+        _ => live_mode(state),
     }
 }
 
@@ -275,6 +291,7 @@ struct CanvasEditors {
 pub(super) struct ScreenDrawToolbar {
     runtime: Option<NativeRuntimeState>,
     editors: Option<CanvasEditors>,
+    palette_expanded: bool,
     export_background: ExportBackground,
     exporting: bool,
     state: ScreenDrawState,
@@ -414,6 +431,7 @@ impl ScreenDrawToolbar {
             state: ScreenDrawState::NoSession,
             runtime: None,
             editors: None,
+            palette_expanded: false,
             export_background: ExportBackground::default(),
             exporting: false,
             persisted_settings: settings.clone(),
@@ -446,6 +464,7 @@ impl ScreenDrawToolbar {
     ) {
         if self.state != state || self.exporting != exporting {
             self.editors = None;
+            self.palette_expanded = false;
         }
         if self.runtime != runtime {
             self.runtime = runtime;
@@ -857,9 +876,42 @@ impl ScreenDrawToolbar {
                         }))
                 })));
             }
-            controls = controls.child(tools).child(ink.child(
-                ColorPicker::new(&editors.color).accessibility_label("Custom ink color").small()
-            ));
+            controls = controls.child(tools).child(ink
+                .child(ColorPicker::new(&editors.color).accessibility_label("Custom ink color").small())
+                .child(Button::new("screen-draw-expand-palette").small()
+                    .label("Edit palette").selected(self.palette_expanded)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if active_generation(&view.state) == Some(generation)
+                            && live_mode(&view.state) == Some(mode) && !view.exporting
+                        {
+                            view.palette_expanded = !view.palette_expanded;
+                            cx.notify();
+                        }
+                    }))));
+            if self.palette_expanded {
+                let mut palette = column()
+                    .child(Label::new("Save current ink to slot").id("screen-draw-save-ink"));
+                for (row, colors) in self.settings.palette.chunks(6).enumerate() {
+                    palette = palette.child(div().flex().gap_1().children(
+                        colors.iter().copied().enumerate().map(|(offset, color)| {
+                            let index = row * 6 + offset;
+                            Button::new(("screen-draw-save-slot", index)).small()
+                                .accessibility_label(format!("Save ink to color {}", index + 1))
+                                .selected(runtime.color == color)
+                                .child(div().size(px(16.)).bg(to_hsla(color)).border_1())
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.palette_expanded && view.settings.palette[index] == color
+                                        && view.runtime.is_some_and(|s| s.color == runtime.color)
+                                    {
+                                        view.apply_live(generation, mode,
+                                            LiveAction::Palette(index, runtime.color), window, cx);
+                                    }
+                                }))
+                        }),
+                    ));
+                }
+                controls = controls.child(palette);
+            }
         }
         let mut history = column();
         if mode != ScreenDrawMode::Finish {
@@ -980,6 +1032,9 @@ impl ScreenDrawToolbar {
                     },
                 ));
             }
+        }
+        if let Some(mode) = discard_mode(&self.state) {
+            actions.push(("Discard / New Capture", SessionAction::Discard(mode)));
         }
         let mut column = div().flex().flex_col().gap_1().flex_shrink_0();
         for (index, (label, action)) in actions.into_iter().enumerate() {
@@ -1350,6 +1405,28 @@ mod tests {
     };
     use multi_launcher::screen_draw::{DesktopPoint, ScreenDrawSettings, ScreenDrawTool};
 
+    #[::core::prelude::v1::test]
+    fn screen_draw_discard_requires_exact_active_mode_and_no_export() {
+        use super::{ScreenDrawMode, ScreenDrawState, SessionAction};
+        let generation = multi_launcher::screen_draw::ScreenDrawController::default()
+            .request_start().unwrap();
+        for (mode, state) in [
+            (ScreenDrawMode::Drawing, ScreenDrawState::Drawing { generation }),
+            (ScreenDrawMode::Ghost, ScreenDrawState::Ghost { generation }),
+            (ScreenDrawMode::Finish, ScreenDrawState::Finish { generation }),
+            (ScreenDrawMode::DisplayChanged, ScreenDrawState::DisplayChanged { generation }),
+        ] {
+            let discard = SessionAction::Discard(mode);
+            assert!(discard.allowed(&state, false));
+            assert!(!discard.allowed(&state, true));
+            assert!(!discard.allowed(&ScreenDrawState::AwaitingNativeTeardown { generation }, false));
+            assert!(!discard.allowed(&ScreenDrawState::SelectingRegion { generation }, false));
+            assert!(!discard.allowed(&ScreenDrawState::NoSession, false));
+            assert_eq!(discard.allowed(&ScreenDrawState::Drawing { generation }, false),
+                mode == ScreenDrawMode::Drawing);
+        }
+    }
+
     #[test]
     fn screen_draw_live_controls_follow_mode_and_reject_stale_or_busy_actions() {
         use super::{CanvasBackground, LiveAction::*, RgbaColor, ScreenDrawMode, ScreenDrawState, SessionAction};
@@ -1361,6 +1438,7 @@ mod tests {
         for (change, in_ghost, in_finish) in [
             (Tool(ScreenDrawTool::Pen), false, false),
             (Color(RgbaColor::WHITE), false, false),
+            (Palette(23, RgbaColor::WHITE), false, false),
             (Thickness(0.5), false, false),
             (Thickness(64.), false, false),
             (Ghost, false, false),

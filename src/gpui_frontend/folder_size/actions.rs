@@ -33,20 +33,21 @@ fn same_toolbar_target(issued: &Target, current: Option<&Target>) -> bool {
 
 pub(super) fn toolbar(view: &FolderSizeView, cx: &mut Context<FolderSizeView>) -> AnyElement {
     let target = view.toolbar_target();
+    let can_reveal = target.as_ref().is_some_and(|target| !matches!(target, Target::Row { kind: FolderSizeEntryKind::Omitted(_), .. }));
     let copy = target.clone(); let reveal = target.clone();
     let copy_focus = view.copy_focus.clone(); let reveal_focus = view.reveal_focus.clone();
     div().flex().flex_wrap().gap_2()
-        .child(Button::new("folder-size-copy-path").label("Copy path").tab_stop(true).track_focus(&view.copy_focus)
+        .child(view.paint.enabled_if(target.is_some()).tracked(Button::new("folder-size-copy-path").label("Copy path").tab_stop(true).track_focus(&view.copy_focus)
             .disabled(target.is_none() || view.effect_pending || view.picker || view.rehosting)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if let Some(target) = copy.clone() { view.start_report_action(target, Action::Copy, true, copy_focus.clone(), window, cx); }
-            })))
-        .child(Button::new("folder-size-reveal").label("Reveal in Explorer").tab_stop(true).track_focus(&view.reveal_focus)
-            .disabled(target.as_ref().is_none_or(|target| matches!(target, Target::Row { kind: FolderSizeEntryKind::Omitted(_), .. }))
+            })), "copy", "Copy path", 6, &view.copy_focus, cx))
+        .child(view.paint.enabled_if(can_reveal).tracked(Button::new("folder-size-reveal").label("Reveal in Explorer").tab_stop(true).track_focus(&view.reveal_focus)
+            .disabled(!can_reveal
                 || view.effect_pending || view.picker || view.rehosting)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if let Some(target) = reveal.clone() { view.start_report_action(target, Action::RevealToolbar, true, reveal_focus.clone(), window, cx); }
-            }))).into_any_element()
+            })), "reveal", "Reveal in Explorer", 7, &view.reveal_focus, cx)).into_any_element()
 }
 
 impl FolderSizeView {

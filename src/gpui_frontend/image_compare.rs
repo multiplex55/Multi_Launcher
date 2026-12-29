@@ -14,6 +14,8 @@ use multi_launcher::{
 };
 use utility_mount::{MountOwner, MountReceipt};
 mod presentation;
+mod jump;
+use jump::Control;
 use presentation::{Camera, Frame, Mode, PairKey};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ImageCompare;
@@ -574,7 +576,8 @@ pub(super) struct CompareView {
     session: Arc<ImageCompareSession>,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
-    open_focus: FocusHandle,
+    controls: [FocusHandle; 12],
+    jump: Option<jump::Panel>,
     frame: Option<Arc<Frame>>,
     failed: Option<(PairKey, String)>,
     mode: Mode,
@@ -658,7 +661,8 @@ impl CompareView {
         self.pan = None;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
-        self.open_focus = cx.focus_handle();
+        self.controls = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        self.jump = None;
         self._wipe_subscription = cx.subscribe_in(&self.wipe_slider, window, |view, _, event: &SliderEvent, window, cx| {
             if !view.current(window, cx) || view.mode != Mode::Wipe { return; }
             if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
@@ -716,7 +720,8 @@ impl CompareView {
             transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
-            open_focus: cx.focus_handle(),
+            controls: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            jump: None,
             frame: None,
             failed: None,
             mode: Mode::Wipe,
@@ -788,7 +793,7 @@ impl CompareView {
             && self.host == window.window_handle().window_id()
             && (self.focus.contains_focused(window, cx)
                 || self.resize_focus.is_focused(window)
-                || self.open_focus.is_focused(window))
+                || self.controls[Control::OpenA as usize].is_focused(window))
     }
 
     fn focus_start(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,7 +802,7 @@ impl CompareView {
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
         {
-            self.open_focus.focus(window, cx);
+            self.controls[Control::OpenA as usize].focus(window, cx);
         }
     }
 
@@ -1054,6 +1059,8 @@ fn input_label(snapshot: &ImageCompareSnapshot, side: ImageSide, name: &str) -> 
 impl Render for CompareView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.session.snapshot();
+        let (draft, publisher) = self.prepare_jump(&snapshot, cx);
+        let jump = self.jump_paint(draft);
         let mut inputs = div().flex().flex_wrap().items_center().gap_1();
         for (side, id, label, paste_id, paste) in [
             (
@@ -1081,9 +1088,6 @@ impl Render for CompareView {
                 .small()
                 .label(label)
                 .disabled(self.picking)
-                .when(side == ImageSide::A, |button| {
-                    button.track_focus(&self.open_focus)
-                })
                 .on_click(cx.listener(move |state, _, window, cx| {
                     if state.current(window, cx)
                         && request.current(&state.mount, state.session.snapshot().revisions())
@@ -1095,7 +1099,11 @@ impl Render for CompareView {
                 }));
             let paste_request = FileRequest { side, mount: self.mount.clone(), revisions: snapshot.revisions() };
             let consumed = Cell::new(false);
-            inputs = inputs.child(button).child(Button::new(paste_id).small().label(paste)
+            let (open, clipboard) = match side {
+                ImageSide::A => (Control::OpenA, Control::PasteA),
+                ImageSide::B => (Control::OpenB, Control::PasteB),
+            };
+            inputs = inputs.child(jump.button(open, button, cx)).child(jump.button(clipboard, Button::new(paste_id).small().label(paste)
                 .disabled(self.picking)
                 .on_click(cx.listener(move |state, _, window, cx| {
                     if state.current(window, cx)
@@ -1104,18 +1112,18 @@ impl Render for CompareView {
                     {
                         state.paste(side, window, cx);
                     }
-                })));
+                })), cx));
         }
         let key = self.frame.as_ref().map(|frame| frame.key);
         let mut modes = div().flex().flex_wrap().items_center().gap_1();
-        for (mode, id, label) in [
-            (Mode::A, "image-mode-a", "A"),
-            (Mode::B, "image-mode-b", "B"),
-            (Mode::Wipe, "image-mode-wipe", "Wipe"),
-            (Mode::Difference, "image-mode-difference", "Difference"),
+        for (mode, control, id, label) in [
+            (Mode::A, Control::A, "image-mode-a", "A"),
+            (Mode::B, Control::B, "image-mode-b", "B"),
+            (Mode::Wipe, Control::Wipe, "image-mode-wipe", "Wipe"),
+            (Mode::Difference, Control::Difference, "image-mode-difference", "Difference"),
         ] {
             let mount = self.mount.clone();
-            modes = modes.child(
+            modes = modes.child(jump.button(control,
                 Button::new(id)
                     .small()
                     .label(label)
@@ -1130,13 +1138,13 @@ impl Render for CompareView {
                             state.mode = mode;
                             cx.notify();
                         }
-                    })),
-            );
+                    })), cx,
+            ));
         }
         if self.mode == Mode::Wipe {
             modes = modes.child(div().flex().flex_wrap().items_center().gap_1()
                 .child(Label::new("A to B wipe"))
-                .child(Slider::new(&self.wipe_slider).accessibility_label("A to B wipe")
+                .child(jump.slider(Control::Fraction, Slider::new(&self.wipe_slider).accessibility_label("A to B wipe")
                     .disabled(self.picking || self.rehosting)
                     .w(px(180.)).h(px(24.)).flex().items_center()
                     .child(SliderTrack::new(&self.wipe_slider).w_full().h(px(24.)).flex().items_center()
@@ -1144,11 +1152,12 @@ impl Render for CompareView {
                             .bg(cx.theme().primary).rounded(px(4.))
                             .child(SliderThumb::new(&self.wipe_slider).absolute()
                                 .left(gpui::relative(self.wipe)).top(px(-7.)).ml(px(-8.))
-                                .w(px(16.)).h(px(22.)).rounded(px(4.)).bg(cx.theme().primary)))))
+                                .w(px(16.)).h(px(22.)).rounded(px(4.)).bg(cx.theme().primary)))), cx))
                 .child(Label::new(format!("{}%", (self.wipe * 100.).round() as u32))));
             for (side, id, label) in [(ImageSide::A, "image-wipe-a", "A end"), (ImageSide::B, "image-wipe-b", "B end")] {
                 let mount = self.mount.clone();
-                modes = modes.child(Button::new(id).small().label(label)
+                let control = if side == ImageSide::A { Control::EndA } else { Control::EndB };
+                modes = modes.child(jump.button(control, Button::new(id).small().label(label)
                     .disabled(self.picking || self.rehosting)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.current(window, cx) && view.mode == Mode::Wipe
@@ -1160,14 +1169,14 @@ impl Render for CompareView {
                             view.wipe_slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
                             cx.notify();
                         }
-                    })));
+                    })), cx));
             }
         }
         {
             let mount = self.mount.clone();
             modes = modes.child(div().flex().items_center().gap_1()
                 .child(Label::new("Zoom"))
-                .child(Slider::new(&self.zoom_slider).accessibility_label("Image zoom")
+                .child(jump.slider(Control::Zoom, Slider::new(&self.zoom_slider).accessibility_label("Image zoom")
                     .disabled(self.picking || self.rehosting)
                     .w(px(180.)).h(px(24.)).flex().items_center()
                     .child(SliderTrack::new(&self.zoom_slider).w_full().h(px(24.)).flex().items_center()
@@ -1176,7 +1185,7 @@ impl Render for CompareView {
                             .child(SliderThumb::new(&self.zoom_slider).absolute()
                                 .left(gpui::relative((self.camera.zoom * 100. - 10.) / 790.))
                                 .top(px(-7.)).ml(px(-8.)).w(px(16.)).h(px(22.))
-                                .rounded(px(4.)).bg(cx.theme().primary)))))
+                                .rounded(px(4.)).bg(cx.theme().primary)))), cx))
                 .child(Label::new(format!("{:.2}×", self.camera.zoom)))
                 .child(Button::new("image-zoom-reset").label("Fit").small()
                     .disabled(self.picking || self.rehosting)
@@ -1192,6 +1201,7 @@ impl Render for CompareView {
         let close_root = self.root.clone();
         let close_mount = self.mount.clone();
         let mut body = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1265,7 +1275,7 @@ impl Render for CompareView {
             self.camera,
             cx.weak_entity(),
             cx,
-        ))
+        )).children(publisher)
     }
 }
 
