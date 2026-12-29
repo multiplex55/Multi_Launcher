@@ -273,6 +273,37 @@ pub(super) fn dispatch(
         });
     }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if context_stack_has_primary(contexts, "SettingsEditor") {
+        return root.update(app, |root, cx| {
+            let Some(shell) = root.settings_editor.shell_receipt() else { return false; };
+            if shell.window != window.window_handle().window_id()
+                || shell.native.identity.hwnd != receipt.hwnd
+            {
+                return false;
+            }
+            let attached = shell.presentation == settings_editor::SettingsPresentation::Attached;
+            if dialog || popup || window.has_active_prompt() || window.has_active_dialog(cx)
+                || !window.is_window_active()
+                || root.restart_admission.is_fenced()
+                || root.settings_host.transition_pending() || root.settings_host.recovery_pending()
+                || !root.settings_owner_focus_handle.contains_focused(window, cx)
+                || (attached && (root.settings_editor.attached_collapsed()
+                    || root.floating_workspace.active_capture().is_some()
+                    || root.root_menu_or_dialog_open(contexts)))
+                || !root.settings_interaction_current(window, cx)
+            {
+                if root.retire_settings_jump() {
+                    cx.notify();
+                    window.refresh();
+                }
+                return false;
+            }
+            if attached && root.retire_dashboard_pinned_jump() {
+                cx.notify();
+            }
+            root.handle_settings_jump(receipt, window, cx)
+        }).unwrap_or(false);
+    }
     if popup && !dialog && context_stack_has_primary(contexts, "DashboardTodoFilter") {
         return root.update(app, |root, cx| {
             exact_host(root, None, false, receipt, window)

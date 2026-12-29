@@ -25462,6 +25462,11 @@ pub(crate) fn run_foundation_window(
                         }
                     } else {
                         root.invalidate_dashboard_actions_on_deactivation();
+                        if root.settings_editor.shell_receipt().is_some_and(|shell| {
+                            shell.window == window.window_handle().window_id()
+                        }) {
+                            root.retire_settings_jump();
+                        }
                         root.recycle_clean.retire();
                         if let Ok(mut origin) = root.root_visibility.virtual_desktop_origin.lock() { *origin = None; }
                         root.search_catalog.providers.browser_tabs.revoke_review();
@@ -25490,6 +25495,19 @@ pub(crate) fn run_foundation_window(
             appearance_subscription_sink
                 .borrow_mut()
                 .push(activation_subscription);
+            let settings_focus_out = root.update(cx, |root, cx| {
+                let focus = root.settings_owner_focus_handle.clone();
+                cx.on_focus_out(&focus, window, |root, _, window, cx| {
+                    if root.settings_editor.shell_receipt().is_some_and(|shell| {
+                        shell.window == window.window_handle().window_id()
+                    }) && !root.settings_owner_focus_handle.contains_focused(window, cx)
+                        && root.retire_settings_jump()
+                    {
+                        cx.notify();
+                    }
+                })
+            });
+            appearance_subscription_sink.borrow_mut().push(settings_focus_out);
             let subscription = root.update(cx, |root, cx| {
                 let resize_focus_handle = root.resize_focus_handle.clone();
                 cx.on_blur(&resize_focus_handle, window, |root, _, cx| {

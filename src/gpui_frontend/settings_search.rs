@@ -1862,12 +1862,17 @@ impl SearchSettings {
         cx.notify();
     }
 
-    fn render_shared_save(&self, explicit_label: bool, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn render_shared_save(
+        &self,
+        explicit_label: bool,
+        compact: bool,
+        jump: Option<&settings_editor::jump::PanelJump>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let mut bar = div().id("settings-search-launcher-save-bar").flex().items_center()
             .when(self.draft.is_none(), |bar| bar.track_focus(&self.focus));
         if self.draft.is_some() {
-            bar = bar.child(
-                Button::new("settings-search-save")
+            let button = Button::new("settings-search-save")
                     .label(if self.pending.is_some() {
                         "Saving…"
                     } else if explicit_label && compact {
@@ -1880,8 +1885,15 @@ impl SearchSettings {
                     .accessibility_label("Save Search and Launcher Settings")
                     .small()
                     .disabled(self.busy())
-                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-            );
+                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx)));
+            let button = if let Some(jump) = jump.filter(|_| !self.busy()) {
+                let role = settings_editor::jump::Role::SearchSave;
+                let focus = jump.focus(role);
+                jump.wrap(button.track_focus(&focus), role, focus, cx)
+            } else {
+                button.into_any_element()
+            };
+            bar = bar.child(button);
         }
         bar
     }
@@ -1928,13 +1940,14 @@ pub(super) struct SharedSettingsSave {
     pub owner: Entity<SearchSettings>,
     pub explicit_label: bool,
     pub compact: bool,
+    pub jump: Option<settings_editor::jump::PanelJump>,
 }
 
 impl RenderOnce for SharedSettingsSave {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |owner, cx| {
             owner.sync_pending_controls(window, cx);
-            owner.render_shared_save(self.explicit_label, self.compact, cx).into_any_element()
+            owner.render_shared_save(self.explicit_label, self.compact, self.jump.as_ref(), cx).into_any_element()
         })
     }
 }

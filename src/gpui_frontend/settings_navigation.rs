@@ -1403,6 +1403,14 @@ impl Render for SettingsNavigation {
         }
         let epoch = self.query_epoch;
         let query = self.input.read(cx).value().to_string();
+        let filter = Input::new(&self.input).aria_label("Search settings");
+        let jump = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let filter = if let Some(jump) = jump {
+            let focus = self.input.focus_handle(cx);
+            jump.wrap(filter, settings_editor::jump::Role::Filter, focus, cx)
+        } else {
+            filter.into_any_element()
+        };
         let mut panel = div()
             .id("settings-navigation")
             .track_focus(&self.focus)
@@ -1430,7 +1438,7 @@ impl Render for SettingsNavigation {
                 }
             }))
             .child(Label::new("Search settings").font_weight(gpui_kit::FontWeight::SEMIBOLD))
-            .child(Input::new(&self.input).aria_label("Search settings"))
+            .child(filter)
             .child(Label::new("Enter focuses or opens the selected setting without changing it. With search focused, Escape clears it. Unavailable results stay disabled and are never enabled automatically.").text_sm());
         if !self.pages.suspended && !query.trim().is_empty() && matches.is_empty() {
             panel = panel.child(Label::new("No matching settings.").text_sm());

@@ -2590,12 +2590,13 @@ impl Render for ActionsSettings {
 pub(super) struct ActionsSave {
     pub owner: Entity<ActionsSettings>,
     pub compact: bool,
+    pub jump: Option<settings_editor::jump::PanelJump>,
 }
 
 impl RenderOnce for ActionsSave {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
-            Button::new("settings-actions-save")
+            let button = Button::new("settings-actions-save")
                 .label(if view.status_section == SaveSection::Actions && view.pending.is_some() {
                     "Saving…"
                 } else if self.compact {
@@ -2606,7 +2607,14 @@ impl RenderOnce for ActionsSave {
                 .accessibility_label("Save Actions and Feedback")
                 .small()
                 .disabled(view.busy() || view.draft.is_none())
-                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx)))
+                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx)));
+            if let Some(jump) = self.jump.as_ref().filter(|_| !view.busy() && view.draft.is_some()) {
+                let role = settings_editor::jump::Role::ActionsSave;
+                let focus = jump.focus(role);
+                jump.wrap(button.track_focus(&focus), role, focus, cx)
+            } else {
+                button.into_any_element()
+            }
         })
     }
 }

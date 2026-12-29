@@ -643,6 +643,29 @@ pub(super) struct SettingsNativeWindow {
     pub receipt: Option<settings_editor::SettingsShellReceipt>,
     pub candidate_controls: Vec<InputControl>,
     _window_closed_subscription: Option<Subscription>,
+    _jump_subscriptions: Option<(Subscription, Subscription)>,
+}
+
+impl SettingsNativeWindow {
+    fn retire_jump_if_current(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(receipt) = self.receipt.as_ref() else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let window_id = window.window_handle().window_id();
+        let retired = root.update(cx, |root, cx| {
+            if root.settings_host.native_host_current(receipt, window_id)
+                && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
+                && root.retire_settings_jump()
+            {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if retired {
+            cx.notify();
+        }
+    }
 }
 
 impl Render for SettingsNativeWindow {
@@ -657,7 +680,7 @@ impl Render for SettingsNativeWindow {
         };
         let receipt = self.receipt.clone();
         let fallback_focus = cx.focus_handle();
-        let (content, committed, transitioning, owner_focus, close_focus) = self.root.upgrade().and_then(|root_entity| {
+        let (content, committed, transitioning, owner_focus, close_focus, jump) = self.root.upgrade().and_then(|root_entity| {
             root_entity.update(cx, |root, cx| {
                 if !root.settings_host.native_view_current(
                     mount,
@@ -678,9 +701,21 @@ impl Render for SettingsNativeWindow {
                     transitioning,
                     root.settings_owner_focus_handle.clone(),
                     root.settings_close_focus_handle.clone(),
+                    root.settings_editor.panel_jump(),
                 ))
             })
-        }).unwrap_or((None, false, false, fallback_focus.clone(), fallback_focus));
+        }).unwrap_or((None, false, false, fallback_focus.clone(), fallback_focus, None));
+        if committed && self._jump_subscriptions.is_none() {
+            let blur = cx.on_focus_out(&owner_focus, window, |view, _, window, cx| {
+                view.retire_jump_if_current(window, cx);
+            });
+            let activation = cx.observe_window_activation(window, |view, window, cx| {
+                if !window.is_window_active() {
+                    view.retire_jump_if_current(window, cx);
+                }
+            });
+            self._jump_subscriptions = Some((blur, activation));
+        }
         let dock_root = root_weak.clone();
         let close_root = root_weak;
         let dock_button = Button::new("settings-native-dock")
@@ -691,6 +726,12 @@ impl Render for SettingsNativeWindow {
                     root.start_settings_dock(window, cx);
                 });
             });
+        let dock_button = if let Some(jump) = jump.filter(|_| committed && !transitioning && self.native.is_some()) {
+            let focus = jump.focus(settings_editor::jump::Role::Dock);
+            jump.wrap(dock_button.track_focus(&focus), settings_editor::jump::Role::Dock, focus, cx)
+        } else {
+            dock_button.into_any_element()
+        };
         let close_button = Button::new("settings-native-close")
             .label("Close")
             .disabled(content.is_none() || !committed || transitioning)
@@ -1814,6 +1855,7 @@ impl RootWindow {
                         receipt: native_receipt.clone(),
                         candidate_controls,
                         _window_closed_subscription: Some(closed_subscription),
+                        _jump_subscriptions: None,
                     })
                 })
             });
@@ -2843,7 +2885,7 @@ impl RootWindow {
         !self.settings_transition_busy(cx) && !self.restart_admission.is_fenced()
     }
 
-    fn settings_transition_busy(&self, cx: &App) -> bool {
+    pub(super) fn settings_transition_busy(&self, cx: &App) -> bool {
         self.settings_host.transition_pending()
             || self.settings_host.recovery_pending()
             || self.settings_host.restart_request.as_ref().is_some_and(|(_, approved)| !approved)

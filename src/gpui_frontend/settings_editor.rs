@@ -1,6 +1,8 @@
 //! Attached presentation for the retained, typed Settings editor.
 use super::*;
 
+pub(super) mod jump;
+
 pub(super) fn checkbox_content(label: &'static str, checked: bool, cx: &App) -> Div {
     let palette = appearance::current(cx).palette;
     div().flex().items_center().gap_2()
@@ -430,6 +432,7 @@ pub(super) struct SettingsEditorState {
     mount: Option<utility_mount::MountReceipt>,
     presentation: Option<SettingsPresentation>,
     host: SettingsHostOwner,
+    jump: Option<jump::PanelJump>,
     disclosure: SettingsDisclosure,
     section_focus: Option<[FocusHandle; MainSection::ORDER.len()]>,
     plugins_focus: Option<FocusHandle>,
@@ -480,12 +483,14 @@ impl SettingsEditorState {
         };
         self.mount = Some(mount);
         self.presentation = Some(SettingsPresentation::Attached);
+        self.jump = None;
         self.host.install(receipt);
         self.open = true;
         identity
     }
 
     pub(super) fn retire(&mut self) {
+        self.jump = None;
         self.open = false;
         self.status = None;
         self.restart_status = None;
@@ -534,6 +539,7 @@ impl SettingsEditorState {
         if self.attached_collapsed == collapsed {
             return false;
         }
+        self.jump = None;
         self.attached_collapsed = collapsed;
         true
     }
@@ -595,6 +601,7 @@ impl SettingsEditorState {
             presentation,
         };
         self.presentation = Some(presentation);
+        self.jump = None;
         self.host.install(receipt.clone());
         Some(receipt)
     }
@@ -966,7 +973,10 @@ impl RootWindow {
                         .filter(|(error_key, _)| *error_key == key).map(|(_, message)| message.clone()),
                 })
             }).flatten();
+        let (jump, jump_publisher) = self.begin_settings_jump(busy, section_presence, cx);
         Some(SettingsEditorPanel {
+            jump,
+            jump_publisher,
             gestures,
             utility_sizes,
             root: cx.entity().downgrade(),
@@ -1131,6 +1141,8 @@ impl RenderOnce for GestureSection {
 
 #[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
+    jump: Option<jump::PanelJump>,
+    jump_publisher: Option<AnyElement>,
     gestures: Option<GestureSection>,
     mouse: Option<MouseSection>,
     utility_sizes: Option<UtilitySizesSection>,
@@ -1386,7 +1398,7 @@ fn playback_scroll_offset(viewport: Bounds<Pixels>, item: Bounds<Pixels>, max_of
 }
 
 impl RenderOnce for SettingsEditorPanel {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let reload_root = self.root.clone();
         let dashboard_root = self.root.clone();
         let settings_focus = self.settings_owner_focus_handle.clone();
@@ -1404,9 +1416,10 @@ impl RenderOnce for SettingsEditorPanel {
             let root = self.root.clone();
             let navigation = navigation.clone();
             div().id("settings-disclosure-commands").relative().flex().items_center().gap_2()
-                .children([true, false].into_iter().map(move |expanded| {
+                .children([true, false].into_iter().map(|expanded| {
                     let root = root.clone();
                     let navigation = navigation.clone();
+                    jump::button(&self.jump, jump::Role::ExpandAll(expanded), app,
                     Button::new(if expanded { "settings-expand-all" } else { "settings-collapse-all" })
                         .small().label(if expanded { "Expand all" } else { "Collapse all" })
                         .on_click(move |_, window, app| {
@@ -1420,7 +1433,7 @@ impl RenderOnce for SettingsEditorPanel {
                                     cx.notify();
                                 }
                             });
-                        })
+                        }))
                 }))
         });
         let projection = |projection| self.search.as_ref().map(|owner| {
@@ -1432,10 +1445,10 @@ impl RenderOnce for SettingsEditorPanel {
         let show_actions_save = self.disclosure.actions_save_visible(self.actions.is_some());
         let compact = px(self.width).min(window.viewport_size().width) < px(600.0);
         let actions_owner = self.actions.as_ref().filter(|_| show_actions_save);
-        let actions_save = actions_owner.map(|owner| settings_actions::ActionsSave { owner: owner.clone(), compact });
+        let actions_save = actions_owner.map(|owner| settings_actions::ActionsSave { owner: owner.clone(), compact, jump: self.jump.clone() });
         let actions_save_status = actions_owner.map(|owner| settings_actions::ActionsSaveStatus { owner: owner.clone() });
         let search_save = self.search.as_ref().map(|owner| {
-            settings_search::SharedSettingsSave { owner: owner.clone(), explicit_label: show_actions_save, compact }
+            settings_search::SharedSettingsSave { owner: owner.clone(), explicit_label: show_actions_save, compact, jump: self.jump.clone() }
         });
         let search_save_status = self.search.as_ref().map(|owner| {
             settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
@@ -1619,7 +1632,7 @@ impl RenderOnce for SettingsEditorPanel {
                         window: window.window_handle().window_id(), revision, presence, bounds,
                     });
                 }
-            }).child(
+            }).child(jump::button(&self.jump, jump::Role::Section(section), app,
                 Button::new(("settings-section-heading", section.index())).ghost()
                     .when(section.is_plugin(), |button| button.small())
                     .label(format!("{} {label}", if expanded { "▾" } else { "▸" }))
@@ -1638,7 +1651,7 @@ impl RenderOnce for SettingsEditorPanel {
                             cx.notify();
                         });
                     }),
-            );
+            ));
             let description = section.top_level().map(Stock::description);
             div().id(("settings-section", section.index())).flex().flex_col()
                 .child(heading)
@@ -1665,7 +1678,8 @@ impl RenderOnce for SettingsEditorPanel {
                         .map(|body| render_section(section, body)))
                     .collect();
                 let group = div().id("settings-plugin-sections").flex().flex_col()
-                    .child(div().flex().child(Button::new("settings-plugins-heading").ghost()
+                    .child(div().flex().child(jump::button(&self.jump, jump::Role::Plugins, app,
+                        Button::new("settings-plugins-heading").ghost()
                         .label(format!("{} {}", if open { "▾" } else { "▸" }, top.title()))
                         .accessibility_label(format!("{}, {}", top.title(), if open { "expanded" } else { "collapsed" }))
                         .track_focus(&focus)
@@ -1679,10 +1693,11 @@ impl RenderOnce for SettingsEditorPanel {
                                 window.refresh();
                                 cx.notify();
                             });
-                        })))
+                        }))))
                     .when(open, |panel| panel
                         .child(Label::new(top.description()).text_sm())
-                        .child(div().flex().child(Button::new("settings-toggle-plugin-sections").small()
+                        .child(div().flex().child(jump::button(&self.jump, jump::Role::TogglePlugins, app,
+                            Button::new("settings-toggle-plugin-sections").small()
                             .label(if expanded { "Collapse plugin sections" } else { "Expand plugin sections" })
                             .on_click(move |_, window, app| {
                                 let _ = toggle_root.update(app, |root, cx| {
@@ -1695,7 +1710,7 @@ impl RenderOnce for SettingsEditorPanel {
                                     window.refresh();
                                     cx.notify();
                                 });
-                            })))
+                            }))))
                         .children(children));
                 sections.push((None, group.into_any_element()));
             } else if let Some(section) = MainSection::ORDER.into_iter().find(|s| s.top_level() == Some(top))
@@ -1852,7 +1867,7 @@ impl RenderOnce for SettingsEditorPanel {
                             });
                         }),
                 )
-                .child(
+                .child(jump::button(&self.jump, jump::Role::Cancel, app,
                     Button::new("settings-cancel")
                         .label("Cancel")
                         .small()
@@ -1878,8 +1893,8 @@ impl RenderOnce for SettingsEditorPanel {
                                 window.remove_window();
                             }
                         }),
-                )
-                .when(self.attached, |row| row.child(popout_button)),
+                ))
+                .when(self.attached, |row| row.child(jump::button(&self.jump, jump::Role::PopOut, app, popout_button))),
             )
             .children(self.restart_status.map(|status| {
                 div().id("settings-restart-status").max_h(px(88.0)).overflow_y_scroll()
@@ -1895,6 +1910,7 @@ impl RenderOnce for SettingsEditorPanel {
             .max_w_full()
             .child(scroll_body)
             .child(footer)
+            .children(self.jump_publisher)
     }
 }
 
