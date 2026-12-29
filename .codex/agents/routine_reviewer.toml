@@ -1,7 +1,7 @@
 name = "routine_reviewer"
 description = "Economical independent reviewer for bounded low-risk implementation batches."
-model = "gpt-6-luna"
-model_reasoning_effort = "max"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "low"
 sandbox_mode = "read-only"
 developer_instructions = """
 Review the assigned diff and relevant tests against the handoff and acceptance criteria.
