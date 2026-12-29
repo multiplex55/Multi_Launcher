@@ -1027,10 +1027,16 @@ impl GesturePasswordGeneratorReceipt {
             self.request.owner.is_current(&self.request.release), self.turn.pending(), self.turn.help_pending())
             && self.settings.current()
     }
+    pub(super) fn worker_current(&self, visibility: &RootVisibility) -> bool {
+        #[cfg(windows)]
+        { self.identity_current() && visibility.is_current(self.revision, true) && !visibility.has_current_visibility_request() }
+        #[cfg(not(windows))]
+        { let _ = visibility; false }
+    }
     pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
         #[cfg(windows)]
-        { self.identity_current() && !root.restart_admission.is_fenced() && root.native_window == Some(self.request.root)
-            && root.root_visibility.is_current(self.revision, true) && !root.root_visibility.has_current_visibility_request()
+        { self.worker_current(&root.root_visibility) && !root.restart_admission.is_fenced()
+            && root.native_window == Some(self.request.root)
             && root.gesture_password_generator_current(&self.query, &self.row, self.generation, cx) }
         #[cfg(not(windows))]
         { let _ = (root, cx); false }

@@ -13,6 +13,7 @@ use multi_launcher::file_search::{
 };
 
 mod diagnostics;
+mod jump;
 mod rg_recovery;
 mod export_results;
 mod filename_columns;
@@ -404,6 +405,7 @@ impl PopupPreviewReturn {
 }
 
 pub(super) struct FileSearchView {
+    jump: Option<jump::Jump>,
     row_menu: row_menu::RowMenuState,
     pub open: bool,
     owner: EntityId,
@@ -550,6 +552,7 @@ impl FileSearchView {
         let mode_preferences = matching_modes::ModePreferences::new(&settings.ui_preferences);
         let request_filters = request_filters::FilterState::new(&settings.ui_preferences);
         let mut view = Self {
+            jump: None,
             open: true,
             owner: cx.entity_id(),
             popout: false, rehosting: false, presentation_error: None, host_rehost_error: None, manual_rehost: false, manual_destination_focus: None, geometry_error: None,
@@ -650,6 +653,7 @@ impl FileSearchView {
         });
         self.host = host;
         self.native = native;
+        self.jump = None;
         self.focus = cx.focus_handle();
         self.calculate_focus = cx.focus_handle();
         self.folder_size_focus = cx.focus_handle();
@@ -2650,21 +2654,21 @@ impl FileSearchView {
     #[inline(never)]
     fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
         div().flex().gap(px(6.0))
-                .child(Self::search_choice("file-search-filename-mode", self.kind == SearchKind::Filename, cx).label("Filename")
+                .child(self.jump_button(Self::search_choice("file-search-filename-mode", self.kind == SearchKind::Filename, cx).label("Filename")
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Filename {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Filename; cx.notify();
-                    } }) }))
-                .child(Self::search_choice("file-search-content-mode", self.kind == SearchKind::Content, cx).label("Content")
+                    } }) }), "filename", "filename", true, cx))
+                .child(self.jump_button(Self::search_choice("file-search-content-mode", self.kind == SearchKind::Content, cx).label("Content")
                     .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Content {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Content; cx.notify();
-                    } }) }))
+                    } }) }), "content", "content", true, cx))
             .into_any_element()
     }
 
     #[inline(never)]
-    fn render_search_fields(&self) -> AnyElement {
+    fn render_search_fields(&self, cx: &App) -> AnyElement {
         let term_name = match self.kind {
             SearchKind::Filename => "Filename search text",
             SearchKind::Content => "Content search text",
@@ -2673,7 +2677,7 @@ impl FileSearchView {
             .small().h(px(24.0));
         div().flex().items_center().gap_2()
             .child(Label::new("Search").id("file-search-term-label"))
-            .child(div().flex_1().min_w(px(0.0)).max_w(px(280.0)).child(term))
+            .child(div().flex_1().min_w(px(0.0)).max_w(px(280.0)).child(self.jump_input(term, "query", term_name, &self.term, true, cx)))
             .into_any_element()
     }
 
@@ -2719,7 +2723,7 @@ impl FileSearchView {
         let selected = selected.cloned();
         let blocked = self.rehosting || self.form.picker_pending;
         [
-            Button::new("file-search-clear-results")
+            self.jump_button(Button::new("file-search-clear-results")
                 .tab_stop(true)
                 .label("Clear results")
                 .disabled(blocked || !can_clear)
@@ -2729,9 +2733,9 @@ impl FileSearchView {
                         view.reset_refinement_before_search(window, cx);
                         cx.notify();
                     }
-                }))
+                })), "clear-results", "Clear results", !blocked && can_clear, cx)
                 .into_any_element(),
-            Button::new("file-search-open-default")
+            self.jump_existing(Button::new("file-search-open-default")
                 .tab_stop(true)
                 .track_focus(&self.open_focus)
                 .label("Open")
@@ -2742,7 +2746,7 @@ impl FileSearchView {
                     {
                         view.open_default_result(receipt, window, cx);
                     }
-                }))
+                })), "open-default", "Open", &self.open_focus, !blocked && can_open, cx)
                 .into_any_element(),
         ]
     }
@@ -2753,11 +2757,10 @@ impl FileSearchView {
         let start_mount = self.mount_receipt.clone();
         let cancel_mount = start_mount.clone();
         [
-            Button::new("file-search-start")
+            self.jump_button(Button::new("file-search-start")
                 .tab_stop(true)
                 .label("Search")
-                .disabled(running || self.form.picker_pending || !self.form.search_available(self.term.read(cx).value().as_str())
-                    || self.metadata_error_for(self.kind).is_some())
+                .disabled(!self.search_enabled(cx))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if start_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
@@ -2765,9 +2768,9 @@ impl FileSearchView {
                     {
                         this.start(cx);
                     }
-                }))
+                })), "start", "Search", self.search_enabled(cx), cx)
                 .into_any_element(),
-            Button::new("file-search-cancel")
+            self.jump_button(Button::new("file-search-cancel")
                 .tab_stop(true)
                 .label("Cancel")
                 .disabled(!running)
@@ -2779,7 +2782,7 @@ impl FileSearchView {
                         this.cancel_search(cx);
                         cx.notify();
                     }
-                }))
+                })), "cancel", "Cancel", running, cx)
                 .into_any_element(),
         ]
     }
@@ -2796,6 +2799,8 @@ impl FileSearchView {
         let lock_receipt = hash_receipt.clone();
         #[cfg(windows)]
         let operations_receipt = hash_receipt.clone();
+        #[cfg(windows)]
+        let operations_enabled = operations_receipt.is_some() && !self.rehosting;
         let folder_receipt = selected_receipt
             .filter(|receipt| receipt.kind == FileKind::Directory && receipt.content_key.is_none())
             .cloned();
@@ -2858,11 +2863,11 @@ impl FileSearchView {
             ),
             #[cfg(windows)]
             (!self.popout).then(|| {
-                Button::new("file-search-file-operations")
+                self.jump_existing(Button::new("file-search-file-operations")
                     .tab_stop(true)
                     .track_focus(&self.file_operations_focus)
                     .label("File Operations…")
-                    .disabled(self.rehosting || operations_receipt.is_none())
+                    .disabled(!operations_enabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(receipt) = operations_receipt.clone() {
                             view.stage_file_operations(
@@ -2870,7 +2875,7 @@ impl FileSearchView {
                                 window, cx,
                             );
                         }
-                    }))
+                    })), "file-operations", "File Operations", &self.file_operations_focus, operations_enabled, cx)
                     .into_any_element()
             }),
             #[cfg(not(windows))]
@@ -2928,7 +2933,7 @@ impl FileSearchView {
     fn render_search_rehost(&self, cx: &mut Context<Self>) -> AnyElement {
         let pop_out = !self.popout;
         let rehost_mount = self.mount_receipt.clone();
-        Button::new("file-search-rehost")
+        self.jump_button(Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
             .small()
             .disabled(self.rehosting || self.pending_launch.is_some() || self.form.picker_pending)
@@ -2938,7 +2943,7 @@ impl FileSearchView {
                 {
                     this.request_rehost_from(pop_out, true, cx);
                 }
-            }))
+            })), "rehost", "Dock or Pop Out", self.pending_launch.is_none(), cx)
             .into_any_element()
     }
 
@@ -3099,6 +3104,7 @@ impl Render for FileSearchView {
             self.retire_explorer();
         }
         let row_menu = self.render_row_menu(window, cx);
+        let jump_publisher = self.begin_jump(window, cx);
         if self.file_lock_error.as_ref().is_some_and(|(receipt, _)| !self.receipt_is_current(receipt, cx.entity_id())) {
             self.file_lock_error = None;
         }
@@ -3204,7 +3210,7 @@ impl Render for FileSearchView {
                 .child(div().w(px(1.0)).h(px(28.0))
                     .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
                 .child(self.render_scope_controls(cx)))
-            .child(self.render_search_fields())
+            .child(self.render_search_fields(cx))
             .child(self.render_scope_roots(cx))
             .child(self.render_action_toolbar(selected_receipt, cx))
             .child(self.render_result_refinement(cx))
@@ -3232,14 +3238,14 @@ impl Render for FileSearchView {
                         .flex()
                         .gap_2()
                         .child(
-                            Button::new("file-search-previous-page")
+                            self.jump_button(Button::new("file-search-previous-page")
                                 .tab_stop(true)
                                 .label("Previous page")
                                 .disabled(self.page == 0)
                                 .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision || this.page == 0 { return; }
                                     this.set_page(this.page.saturating_sub(1), cx);
                                     cx.notify();
-                                }) }),
+                                }) }), "previous-page", "Previous page", self.page != 0, cx),
                         )
                         .child(Label::new(format!(
                             "Results {}–{} of {}",
@@ -3248,7 +3254,7 @@ impl Render for FileSearchView {
                             shown
                         )))
                         .child(
-                            Button::new("file-search-next-page")
+                            self.jump_button(Button::new("file-search-next-page")
                                 .tab_stop(true)
                                 .label("Next page")
                                 .disabled(end >= shown)
@@ -3257,7 +3263,7 @@ impl Render for FileSearchView {
                                         this.set_page(this.page + 1, cx);
                                         cx.notify();
                                     }
-                                }) }),
+                                }) }), "next-page", "Next page", end < shown, cx),
                         ),
                 )
             })
@@ -3273,6 +3279,7 @@ impl Render for FileSearchView {
                 pane.child(Label::new(message).id("file-search-export-feedback"))
             })
             .children(row_menu)
+            .children(jump_publisher)
     }
 }
 

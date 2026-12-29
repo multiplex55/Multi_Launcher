@@ -667,6 +667,7 @@ impl FileSearchView {
                     view.author_request_filters(draft, cx);
                 }
             }));
+        let metadata = self.render_metadata_sections(cx);
         let extension_row = |label: &'static str, input: &Entity<InputState>| {
             div()
                 .flex()
@@ -674,12 +675,12 @@ impl FileSearchView {
                 .gap(px(6.0))
                 .child(Label::new(label).id(label).w(px(134.0)))
                 .child(
-                    Input::new(input)
+                    self.jump_input(Input::new(input)
                         .small()
                         .h(px(24.0))
                         .w(px(280.0))
                         .readonly(blocked)
-                        .aria_label(label),
+                        .aria_label(label), label, label, input, !blocked, cx),
                 )
         };
         let mut panel = div().flex().flex_col().gap(px(5.0))
@@ -692,7 +693,7 @@ impl FileSearchView {
                         .id("file-search-type-size-hint").text_size(px(12.5)).line_height(px(16.0))
                         .max_w_full()
                 )))
-            .child(self.render_metadata_sections(cx))
+            .child(metadata)
             .child(extension_row("Include extensions", &inputs.include))
             .child(extension_row("Exclude extensions", &inputs.exclude))
             .child(Label::new("Excluded directories"));
@@ -705,15 +706,15 @@ impl FileSearchView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        Input::new(input)
+                        self.jump_input(Input::new(input)
                             .small()
                             .h(px(24.0))
                             .w(px(280.0))
                             .readonly(blocked)
-                            .aria_label("Excluded directory"),
+                            .aria_label("Excluded directory"), &format!("exclusion/{index}"), "Excluded directory", input, !blocked, cx),
                     )
                     .child(
-                        Button::new(("file-search-remove-exclusion", index))
+                        self.jump_button(Button::new(("file-search-remove-exclusion", index))
                             .label("Remove")
                             .small()
                             .disabled(blocked)
@@ -736,7 +737,7 @@ impl FileSearchView {
                                 desired.directories = Some(directories);
                                 view.reset_filter_inputs();
                                 view.author_request_filters(desired, cx);
-                            })),
+                            })), &format!("exclusion/{index}/remove"), "Remove exclusion", !blocked, cx),
                     ),
             );
         }
@@ -748,7 +749,7 @@ impl FileSearchView {
             let mount = self.mount_receipt.clone();
             let painted = criteria.directories.clone();
             actions = actions.child(
-                Button::new(("file-search-exclusion-action", index))
+                self.jump_button(Button::new(("file-search-exclusion-action", index))
                     .label(label)
                     .small()
                     .disabled(blocked)
@@ -772,7 +773,7 @@ impl FileSearchView {
                             view.reset_filter_inputs();
                             view.author_request_filters(desired, cx);
                         }
-                    })),
+                    })), &format!("exclusion/action/{index}"), label, !blocked, cx),
             );
         }
         panel.child(actions).into_any_element()

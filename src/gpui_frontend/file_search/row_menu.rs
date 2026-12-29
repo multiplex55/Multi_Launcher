@@ -394,7 +394,7 @@ impl FileSearchView {
         div()
             .flex_shrink_0()
             .when_some(table_width, |row, width| row.w(px(width)).min_w_full())
-            .child(button)
+            .child(self.jump_row(button, position, &rendered, cx))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {

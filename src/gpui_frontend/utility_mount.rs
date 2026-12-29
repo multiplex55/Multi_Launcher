@@ -36,6 +36,8 @@ pub(super) enum UtilityKind {
     Calendar,
     CalendarChild,
     TableUtility,
+    QrGenerator,
+    PasswordGenerator,
     DateTimeStudio,
     SearchReplace,
     FileLock,

@@ -288,7 +288,7 @@ impl FileSearchView {
         let receipt = self.export_receipt();
         let has_selected = receipt.selected.is_some();
         let menu_epoch = self.export_state.menu_epoch.clone();
-        Button::new("file-search-export")
+        self.jump_existing(Button::new("file-search-export")
             .label("Export")
             .small()
             .tab_stop(true)
@@ -330,7 +330,7 @@ impl FileSearchView {
                     ));
                 }
                 menu
-            })
+            }), "export", "Export", &self.export_state.focus, !self.export_state.pending, cx)
             .into_any_element()
     }
 

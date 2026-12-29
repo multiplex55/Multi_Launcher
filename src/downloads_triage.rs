@@ -2,6 +2,7 @@
 mod store;
 
 use crate::file_operations::ScanCancellation;
+use crate::archive::{ArchiveCoverage, ArchiveProvenance};
 use crate::file_transfer::{
     AdmissionError, DownloadsScan, DownloadsScanCompletion, EntryKind, EntrySnapshot,
     downloads_review_key, scan_downloads_directory,
@@ -30,11 +31,17 @@ pub enum Origin {
     Unknown,
     WebHost(String),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractionHistory {
+    Full,
+    Selection,
+}
 #[derive(Debug)]
 pub struct Row {
     pub(crate) entry: EntrySnapshot,
     pub(crate) review_proof: [u8; 32],
     reviewed: bool,
+    extraction: Option<ExtractionHistory>,
     pub(crate) category: Category,
     pub(crate) incomplete: bool,
     pub(crate) large: bool,
@@ -54,6 +61,7 @@ pub struct Scan {
     pub(crate) skipped: Vec<Skipped>,
     pub(crate) completion: DownloadsScanCompletion,
     suggested_destination: Option<std::path::PathBuf>,
+    history_error: Option<String>,
 }
 
 /// Extract is offered only for an observed regular ZIP file.
@@ -66,6 +74,7 @@ impl Row {
     pub fn category(&self) -> Category { self.category }
     pub fn origin(&self) -> &Origin { &self.origin }
     pub fn reviewed(&self) -> bool { self.reviewed }
+    pub fn extraction(&self) -> Option<ExtractionHistory> { self.extraction }
     pub fn incomplete(&self) -> bool { self.incomplete }
     pub fn large(&self) -> bool { self.large }
     pub fn older_installer(&self) -> bool { self.older_installer }
@@ -87,6 +96,10 @@ impl Skipped {
 }
 
 impl Scan {
+    pub fn history_error(&self) -> Option<&str> {
+        self.history_error.as_deref()
+    }
+
     /// The scanner's held-directory identity and resolved root path.
     pub fn root(&self) -> &crate::file_transfer::ParentSnapshot {
         &self.root
@@ -121,9 +134,17 @@ pub fn scan_profile(
     let preferences = store.preferences();
     let root = proposed_root(preferences.root.as_deref())?;
     let mut current = scan(&root, cancellation, now)?;
+    let history = ArchiveProvenance::read(profile);
     for row in &mut current.rows {
         row.reviewed = store.is_reviewed(&row.review_proof);
+        if !cancellation.is_cancelled() && let Ok(history) = &history {
+            row.extraction = history.coverage_for(row.entry()).map(|coverage| match coverage {
+                ArchiveCoverage::Full => ExtractionHistory::Full,
+                ArchiveCoverage::Selection => ExtractionHistory::Selection,
+            });
+        }
     }
+    current.history_error = history.err().map(|error| error.to_string());
     current.suggested_destination = preferences.destination;
     Ok(current)
 }
@@ -208,6 +229,7 @@ fn classify(raw: DownloadsScan, now: SystemTime) -> Scan {
                 rows.push(Row {
                     review_proof: downloads_review_key(&entry),
                     reviewed: false,
+                    extraction: None,
                     entry,
                     category,
                     incomplete,
@@ -245,6 +267,7 @@ fn classify(raw: DownloadsScan, now: SystemTime) -> Scan {
         skipped,
         completion: raw.completion,
         suggested_destination: None,
+        history_error: None,
     }
 }
 fn classify_name(name: &str, kind: EntryKind) -> (Category, bool) {
@@ -442,6 +465,38 @@ mod tests {
         assert_eq!(row.entry().parent(), receipt.root());
         assert_eq!(row.entry().path(), receipt.root().path().join("fixture.zip"));
         assert_eq!(std::fs::read(preferences_path).unwrap(), before);
+    }
+
+    #[test]
+    fn downloads_triage_history_matches_exact_snapshot_and_fails_independently() {
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(profile_dir.path());
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let path = root.path().join("fixture.zip");
+        std::fs::write(&path, b"fixture").unwrap();
+        let scan = || scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        let before = scan();
+        let entry = before.rows()[0].entry();
+        let meta = entry.metadata();
+        let history = profile_dir.path().join("archive_extraction_provenance.json");
+        for (coverage, expected) in [("Selection", ExtractionHistory::Selection), ("Full", ExtractionHistory::Full)] {
+            let document = serde_json::json!({"version": 1, "records": [{
+                "volume": entry.identity().volume_serial_number(), "identity": entry.identity().file_id(),
+                "length": meta.byte_len, "created": meta.created, "modified": meta.modified,
+                "changed": meta.changed, "attributes": meta.attributes,
+                "coverage": coverage, "run": 1, "completed_unix": 1
+            }]});
+            std::fs::write(&history, document.to_string()).unwrap();
+            assert_eq!(scan().rows()[0].extraction(), Some(expected));
+        }
+        std::fs::write(&path, b"changed fixture").unwrap();
+        assert_eq!(scan().rows()[0].extraction(), None);
+        std::fs::write(&history, b"{broken").unwrap();
+        let current = scan();
+        assert!(current.history_error().is_some());
+        assert_eq!(current.rows()[0].extraction(), None);
+        assert_eq!(std::fs::read(&history).unwrap(), b"{broken");
     }
 
     #[test]

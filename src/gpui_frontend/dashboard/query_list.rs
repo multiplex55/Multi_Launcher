@@ -2,7 +2,9 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list and o list for saved documents and Calendar searches.";
+const UNSUPPORTED: &str = "Query List supports f list for folders, bm list for bookmarks and o list for saved documents and Calendar searches.";
+const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
+const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
 const UNAVAILABLE: &str = "Folders search is unavailable.";
 const OMNI_DISABLED: &str = "Omni Search is disabled in plugin settings.";
@@ -10,6 +12,7 @@ const OMNI_UNAVAILABLE: &str = "Omni Search results are unavailable.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
+    Bookmarks,
     Folders,
     Omni,
 }
@@ -17,6 +20,7 @@ pub(super) enum Route {
 impl Route {
     pub(super) fn engine(self) -> &'static str {
         match self {
+            Self::Bookmarks => "bookmarks",
             Self::Folders => "folders",
             Self::Omni => "omni_search",
         }
@@ -24,6 +28,7 @@ impl Route {
 
     fn disabled(self) -> &'static str {
         match self {
+            Self::Bookmarks => BOOKMARKS_DISABLED,
             Self::Folders => DISABLED,
             Self::Omni => OMNI_DISABLED,
         }
@@ -31,6 +36,7 @@ impl Route {
 
     fn unavailable(self) -> &'static str {
         match self {
+            Self::Bookmarks => BOOKMARKS_UNAVAILABLE,
             Self::Folders => UNAVAILABLE,
             Self::Omni => OMNI_UNAVAILABLE,
         }
@@ -41,6 +47,7 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
     let mut tokens = clean.split_whitespace();
     let (route, prefix) = match tokens.next()? {
+        token if token.eq_ignore_ascii_case("bm") => (Route::Bookmarks, "bm list"),
         "f" | "F" => (Route::Folders, "f list"),
         "o" | "O" => (Route::Omni, "o list"),
         _ => return None,
@@ -250,6 +257,12 @@ mod tests {
             "omni_search list",
             "o rm beta",
             "q f list",
+            "bm",
+            "bm add https://example.test",
+            "BM rm Research",
+            "bm remove Research",
+            "bm listX",
+            "bookmarks list",
         ] {
             config.query = query.into();
             let result = read::<()>(&config, true, |_, _| panic!("provider invoked for {query}"));
@@ -299,6 +312,29 @@ mod tests {
             1,
             "Count caps actual buttons, not the matching cache"
         );
+    }
+
+    #[test]
+    fn query_list_bookmark_read_preserves_terms_filters_and_membership_feedback() {
+        let config = QueryListConfig {
+            query: " bM   LiSt  Research !kind:other ".into(),
+            ..Default::default()
+        };
+        assert_eq!(caption(&config, false, true), super::BOOKMARKS_DISABLED);
+        assert_eq!(caption(&config, true, false), super::BOOKMARKS_UNAVAILABLE);
+        assert_eq!(read::<()>(&config, false, |_, _| panic!("disabled provider")).unwrap_err(),
+            super::BOOKMARKS_DISABLED);
+        assert_eq!(read::<()>(&config, true, |_, _| Err("missing")).unwrap_err(),
+            super::BOOKMARKS_UNAVAILABLE);
+        let (rows, _) = read(&config, true, |engine, wire| {
+            assert_eq!((engine, wire), ("bookmarks", "bm list Research"));
+            let row = |desc: &str| Action {
+                label: "Research".into(), action: "https://example.test".into(), desc: desc.into(), args: None,
+            };
+            Ok((vec![row("Bookmark"), row("other")], ()))
+        }).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].desc, "Bookmark");
     }
 
     #[test]

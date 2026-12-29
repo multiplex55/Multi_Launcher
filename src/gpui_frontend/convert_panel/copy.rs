@@ -8,6 +8,9 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn pending(&self) -> bool {
+        self.lease.is_some()
+    }
     pub(super) fn invalidate(&mut self) {
         if let Some(lease) = self.lease.take() {
             lease.store(false, Ordering::Release);
@@ -40,7 +43,7 @@ fn displayed_result(session: &Session, revision: u64, index: usize) -> Option<&s
     Some(session.results.get(index)?.value.as_ref().ok()?.display())
 }
 
-fn allowed(root: &RootWindow, owner: gpui::EntityId, mount: MountIdentity) -> bool {
+pub(super) fn allowed(root: &RootWindow, owner: gpui::EntityId, mount: MountIdentity) -> bool {
     root.convert_panel
         .as_ref()
         .is_some_and(|view| view.entity_id() == owner)
@@ -66,7 +69,8 @@ impl ConvertPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let focus = &self.reveal.copy[index];
-        self.reveal_wrapper(focus, true, mount, cx)
+        let button = self
+            .reveal_wrapper(focus, true, mount, cx)
             .capture_key_down(|event, window, cx| {
                 if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     window.prevent_default();
@@ -89,7 +93,15 @@ impl ConvertPanel {
                         view.copy_result(mount, revision, index, window, cx);
                     })),
             )
-            .into_any_element()
+            .into_any_element();
+        self.jump.button(
+            &format!("copy-{index}"),
+            "Copy",
+            focus,
+            button,
+            !self.copy.pending() && !self.loading_preferences && !self.saving_preferences,
+            cx,
+        )
     }
 
     pub(super) fn copy_feedback(&self) -> Option<AnyElement> {

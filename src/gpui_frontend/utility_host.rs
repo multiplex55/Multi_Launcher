@@ -3455,7 +3455,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3851,6 +3851,8 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Calendar => &mut root.calendar_host.retiring,
         utility_mount::UtilityKind::CalendarChild => &mut root.calendar_child_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
+        utility_mount::UtilityKind::QrGenerator => &mut root.qr_generator_retiring,
+        utility_mount::UtilityKind::PasswordGenerator => &mut root.password_generator.retiring,
         utility_mount::UtilityKind::DateTimeStudio => &mut root.date_time_studio.retiring,
         utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
@@ -4032,6 +4034,7 @@ impl RootWindow {
             super::screen_recorder_setup::ScreenRecorderSetup,
             super::image_compare::CompareView, super::mouse_settings::Panel,
             super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
+            super::qr_generator::QrGeneratorView, super::password_generator::PasswordGeneratorPresenter,
             super::gesture_editor::GestureEditor, dashboard_editor::Editor,
             super::gesture_settings::GestureSettingsEditor, super::plugin_editor::PluginEditorView,
         );
@@ -4893,8 +4896,11 @@ impl RootWindow {
     ) -> bool {
         let (Some(popup), Some(view), Some(source)) = (T::popup(self), T::workspace(self), self.native_window) else { return false; };
         let Some(native) = popup.native else { return false; };
+        let generator = matches!(T::KIND, utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator);
         if view.read(cx).rehosting() || !view.read(cx).mounted(popup.window.window_id(), true)
-            || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(source.identity) { return false; }
+            || !(checked_hash_popup_visible(native)
+                || (generator && checked_hash_popup_state(native) == Some((true, true))))
+            || current_foreground_identity() != Some(source.identity) { return false; }
         let Some(permit) = self.restart_admission.admit() else { return false; };
         let Some(focus) = window.focused(cx) else { return false; }; let origin_host = window.window_handle();
         let host = popup.window; let mount = view.read(cx).receipt();
@@ -4907,6 +4913,15 @@ impl RootWindow {
                 origin_current(root, cx) && root.utility_reveal_origin_current(&focus, origin_host, true, strict_gesture, cx)
             }).unwrap_or(false);
             if !current || current_foreground_identity() != Some(source.identity) { return; }
+            if generator && (!worker_mount.is_current() || admission.is_fenced()
+                || !json_utility::native_host_current(&visibility, revision, Some(source), false)
+                || !effect_guard.as_ref().is_none_or(|current| current())
+                || !restore_direct_hash_popup(false, checked_hash_popup_state(native), ||
+                    set_native_window_visible(native, true).is_ok())
+                || !checked_hash_popup_visible(native))
+            {
+                return;
+            }
             let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
                 worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false)
                     && effect_guard.as_ref().is_none_or(|current| current()));
@@ -6129,7 +6144,7 @@ impl RootWindow {
                     native_popup_error = Some(format!("The launcher no longer owns the {} Pop Out request.", T::TITLE));
                 }
                 let cold_target_clear = |cx: &mut AsyncApp| {
-                    if cold_origin.is_none() || !(strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) { return true; }
+                    if cold_origin.is_none() || !(strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) { return true; }
                     native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         !target.has_active_dialog(app) && !target.has_active_prompt()
@@ -6227,13 +6242,13 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences), cx)
+                                && root.cold_utility_origin_retained(origin, strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences), cx)
                         }).unwrap_or(false));
                     if !displayed && strict_file_origin(T::KIND) {
                         native_popup_error = Some(format!("The launcher or {} window changed during Pop Out.", T::TITLE));
                     }
                 }
-                if displayed && cold_origin.is_some() && (strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) {
+                if displayed && cold_origin.is_some() && (strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         cold_destination_active(T::KIND, target.is_window_active(), destination_activated,
@@ -6984,6 +6999,23 @@ mod tests {
             initial_native_popup_geometry::<T>(Some(saved), || unreachable!()),
             Some(saved)
         );
+    }
+
+    #[test]
+    fn generator_popups_use_distinct_checked_hosts_and_restore_saved_bounds() {
+        use super::super::{password_generator::PasswordGeneratorPresenter, qr_generator::QrGeneratorView};
+        use super::{HostedUtility, UtilityToolKey, requires_checked_native_host};
+        assert_eq!(QrGeneratorView::KEY, "qr-generator");
+        assert_eq!(PasswordGeneratorPresenter::KEY, "password-generator");
+        for (kind, key) in [
+            (QrGeneratorView::KIND, QrGeneratorView::KEY),
+            (PasswordGeneratorPresenter::KIND, PasswordGeneratorPresenter::KEY),
+        ] {
+            assert!(UtilityToolKey::parse(key).is_ok());
+            assert!(requires_checked_native_host(kind));
+        }
+        assert_file_popup_geometry::<QrGeneratorView>((622., 732.), (642., 160.));
+        assert_file_popup_geometry::<PasswordGeneratorPresenter>((622., 612.), (642., 220.));
     }
 
     #[test]

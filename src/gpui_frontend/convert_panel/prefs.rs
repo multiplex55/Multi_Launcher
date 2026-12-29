@@ -50,7 +50,8 @@ impl ConvertPanel {
         let revision = self.session.revision;
         let verb = if favorite { "Remove from" } else { "Add to" };
         let focus = &self.reveal.favorite[index.unwrap_or(MAX_TARGETS)];
-        self.reveal_wrapper(focus, false, mount, cx)
+        let button = self
+            .reveal_wrapper(focus, false, mount, cx)
             .child(
                 Button::new(format!("{id}-favorite-toggle"))
                     .track_focus(focus)
@@ -68,7 +69,15 @@ impl ConvertPanel {
                         );
                     })),
             )
-            .into_any_element()
+            .into_any_element();
+        self.jump.button(
+            &format!("{id}-favorite-toggle"),
+            verb,
+            focus,
+            button,
+            !self.loading_preferences && !self.saving_preferences,
+            cx,
+        )
     }
 
     pub(super) fn format_controls(&self, mount: MountIdentity, cx: &Context<Self>) -> AnyElement {
@@ -94,7 +103,7 @@ impl ConvertPanel {
                     label: &'static str,
                     description: &'static str,
                     value: Option<u8>| {
-            self.reveal_wrapper(focus, false, mount, cx).child(
+            let button = self.reveal_wrapper(focus, false, mount, cx).child(
                 Button::new(id)
                     .track_focus(focus)
                     .small()
@@ -116,6 +125,14 @@ impl ConvertPanel {
                             );
                         }
                     })),
+            );
+            self.jump.button(
+                id,
+                description,
+                focus,
+                button,
+                self.digits_enabled() && value.is_some(),
+                cx,
             )
         };
         div()
@@ -144,7 +161,7 @@ impl ConvertPanel {
                         "Fewer digits",
                         digits.checked_sub(1),
                     ))
-                    .child(Label::new(format!("Digits {digits}")).id("convert-digits"))
+                    .child(self.digits_control(mount, cx))
                     .child(step(
                         &self.reveal.more,
                         "convert-more-digits",
@@ -160,6 +177,10 @@ impl ConvertPanel {
 
     pub(super) fn preference_footer(&self, mount: MountIdentity, cx: &Context<Self>) -> AnyElement {
         let revision = self.session.revision;
+        let can_save = !self.loading_preferences
+            && !self.saving_preferences
+            && self.preferences.load_error.is_none()
+            && !self.digits_invalid(cx);
         div()
             .flex()
             .flex_wrap()
@@ -169,20 +190,23 @@ impl ConvertPanel {
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
-                self.reveal_wrapper(&self.reveal.save, false, mount, cx)
-                    .child(
-                        Button::new("convert-save-preferences")
-                            .track_focus(&self.reveal.save)
-                            .label("Save Preferences")
-                            .disabled(
-                                self.loading_preferences
-                                    || self.saving_preferences
-                                    || self.preferences.load_error.is_some(),
-                            )
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.save_preferences(mount, revision, window, cx);
-                            })),
-                    ),
+                self.jump.button(
+                    "save-preferences",
+                    "Save Preferences",
+                    &self.reveal.save,
+                    self.reveal_wrapper(&self.reveal.save, false, mount, cx)
+                        .child(
+                            Button::new("convert-save-preferences")
+                                .track_focus(&self.reveal.save)
+                                .label("Save Preferences")
+                                .disabled(!can_save)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.save_preferences(mount, revision, window, cx);
+                                })),
+                        ),
+                    can_save,
+                    cx,
+                ),
             )
             .when(self.preferences.has_unsaved_changes(), |row| {
                 row.child("Unsaved preferences")
@@ -210,6 +234,7 @@ impl ConvertPanel {
         if self.loading_preferences
             || self.saving_preferences
             || self.preferences.load_error.is_some()
+            || self.digits_invalid(cx)
             || self.session.revision != revision
             || !self.current(mount, window, cx)
         {

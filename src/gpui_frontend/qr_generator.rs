@@ -20,6 +20,7 @@ use std::{
 
 #[path = "qr_generator/clipboard.rs"]
 mod clipboard;
+mod host;
 
 pub(super) const TITLE: &str = "QR Generator";
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -89,6 +90,18 @@ pub(super) struct QrRenderReceipt {
     pub invocation: u64,
     pub revision: u64,
     pub status: QrPreviewStatus,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Invocation {
+    mount: MountIdentity,
+    serial: u64,
+}
+
+impl Invocation {
+    fn matches(self, current: MountIdentity, serial: u64) -> bool {
+        self.mount == current && self.serial == serial
+    }
 }
 
 impl QrPreviewSnapshot {
@@ -345,6 +358,14 @@ impl QrFeedback {
 
 pub(super) struct QrGeneratorView {
     root: WeakEntity<RootWindow>,
+    admission: Arc<RestartAdmission>,
+    pub(super) host: WindowId,
+    native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
+    editor_transfer: Option<host::EditorTransfer>,
+    host_error: Option<String>,
     open: bool,
     mount_owner: utility_mount::MountOwner,
     mount_receipt: utility_mount::MountReceipt,
@@ -371,6 +392,7 @@ impl QrGeneratorView {
     pub(super) fn new(
         initial_text: Option<&str>,
         root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -389,6 +411,14 @@ impl QrGeneratorView {
         });
         Self {
             root,
+            admission,
+            host: window.window_handle().window_id(),
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
+            editor_transfer: None,
+            host_error: None,
             open: true,
             mount_owner,
             mount_receipt,
@@ -422,7 +452,14 @@ impl QrGeneratorView {
         cx: &mut Context<Self>,
     ) -> MountIdentity {
         self.revoke_save();
-        self.mount_receipt = self.mount_owner.attach();
+        // An existing native shell owns a geometry subscription to this mount.
+        // Reset its invocation without orphaning that subscription.
+        if !self.popout {
+            self.mount_receipt = self.mount_owner.attach();
+        }
+        self.host_error = None;
+        self.host = window.window_handle().window_id();
+        self.native = checked_native_window(window).ok().flatten();
         self.invocation = self.invocation.wrapping_add(1).max(1);
         self.mount = mount_identity(&self.mount_receipt);
         self.revision = 1;
@@ -431,7 +468,14 @@ impl QrGeneratorView {
         self.advanced_open = false;
         self.feedback = None;
         self.preview.invalidate();
-        let editor = new_editor(initial_text.unwrap_or_default(), window, cx);
+        self.replace_editor(initial_text.unwrap_or_default(), window, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+        self.mount
+    }
+
+    fn replace_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = new_editor(text, window, cx);
         self._editor_subscription = cx.subscribe(&editor, |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && view.open
@@ -442,13 +486,16 @@ impl QrGeneratorView {
             }
         });
         self.editor = editor;
-        self.focus_editor(window, cx);
-        cx.notify();
-        self.mount
     }
 
     pub(super) fn is_current(&self, mount: MountIdentity) -> bool {
         self.open && self.mount == mount && self.mount_receipt.is_current()
+    }
+
+    fn accepts_action(&self, issued: Invocation, window: &Window) -> bool {
+        !self.rehosting && self.is_current(issued.mount)
+            && issued.matches(self.mount, self.invocation)
+            && self.host == window.window_handle().window_id()
     }
 
     pub(super) fn save_is_current(&self, receipt: &QrPngSaveReceipt) -> bool {
@@ -533,6 +580,10 @@ impl QrGeneratorView {
         self.revoke_save();
         self.mount_owner.retire();
         self.open = false;
+        self.popout = false;
+        self.rehosting = false;
+        self.transfer_source = None;
+        self.editor_transfer = None;
         self.preview.invalidate();
         self.feedback = None;
         true
@@ -600,8 +651,8 @@ impl QrGeneratorView {
 }
 
 impl Render for QrGeneratorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open || self.host != window.window_handle().window_id() {
             return Empty.into_any_element();
         }
         let mount = self.mount;
@@ -644,8 +695,9 @@ impl Render for QrGeneratorView {
             }
             QrPreviewStatus::Ready => None,
         };
+        let issued = Invocation { mount, serial: self.invocation };
         let save_png = cx.listener(move |view, _, window, cx| {
-            if view.is_current(mount)
+            if view.accepts_action(issued, window)
                 && let Some(request) = view.begin_save()
             {
                 let root = view.root.clone();
@@ -670,15 +722,28 @@ impl Render for QrGeneratorView {
             .gap_2()
             .p_3()
             .overflow_y_scroll()
-            .child(
-                Label::new("Native Pop Out/Dock is unavailable in this GPUI host.")
-                    .w_full()
-                    .min_w(px(0.0))
-                    .whitespace_normal(),
-            )
+            .when(self.popout, |body| body.capture_action(cx.listener(
+                move |view, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if view.accepts_action(issued, window) && !view.editor.read(cx).has_active_composition() {
+                        let root = view.root.clone();
+                        window.defer(cx, move |window, app| {
+                            let _ = root.update(app, |root, cx| root.close_issued_qr(view_id, issued, window, cx));
+                        });
+                        cx.stop_propagation();
+                    }
+                },
+            )))
+            .child(Button::new("qr-generator-presentation").small()
+                .label(if self.popout { "Dock" } else { "Pop Out" })
+                .disabled(!self.ready_to_move(cx))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.accepts_action(issued, window) { view.request_rehost(window, cx); }
+                })))
+            .children(self.host_error.clone().map(|error| Label::new(error).text_color(cx.theme().danger)))
             .child(Label::new("Text or URL"))
             .child(
                 Textarea::new(&editor)
+                    .readonly(self.rehosting)
                     .h(px(132.0))
                     .flex_shrink_0()
                     .w_full()
@@ -696,7 +761,9 @@ impl Render for QrGeneratorView {
                             .label("Paste")
                             .disabled(self.clipboard_operation.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.start_clipboard(mount, clipboard::Action::Paste, window, cx);
+                                if view.accepts_action(issued, window) {
+                                    view.start_clipboard(mount, clipboard::Action::Paste, window, cx);
+                                }
                             })),
                     )
                     .child(
@@ -705,7 +772,9 @@ impl Render for QrGeneratorView {
                             .label("Copy Text")
                             .disabled(self.clipboard_operation.is_some() || metadata.character_count == 0)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.start_clipboard(mount, clipboard::Action::CopyText, window, cx);
+                                if view.accepts_action(issued, window) {
+                                    view.start_clipboard(mount, clipboard::Action::CopyText, window, cx);
+                                }
                             })),
                     ),
             )
@@ -720,8 +789,8 @@ impl Render for QrGeneratorView {
                     .ghost()
                     .self_start()
                     .label(if advanced { "Advanced ▾" } else { "Advanced ▸" })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.is_current(mount) {
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.accepts_action(issued, window) {
                             view.advanced_open = !view.advanced_open;
                             cx.notify();
                         }
@@ -736,7 +805,7 @@ impl Render for QrGeneratorView {
                     .min_w(px(0.0))
                     .whitespace_normal(),
                 )
-                .child(correction_selector(correction, mount, cx))
+                .child(correction_selector(correction, issued, cx))
             })
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(cx.theme().border))
             .child(
@@ -789,7 +858,9 @@ impl Render for QrGeneratorView {
                             .label("Copy QR")
                             .disabled(status != QrPreviewStatus::Ready || self.clipboard_operation.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.start_clipboard(mount, clipboard::Action::CopyQr, window, cx);
+                                if view.accepts_action(issued, window) {
+                                    view.start_clipboard(mount, clipboard::Action::CopyQr, window, cx);
+                                }
                             })),
                     )
                     .child(
@@ -815,7 +886,7 @@ impl Render for QrGeneratorView {
                     .flex_shrink_0()
                     .on_click(move |_, window, app| {
                         let _ = root.update(app, |root, cx| {
-                            root.close_qr_generator(view_id, mount, window, cx);
+                            root.close_issued_qr(view_id, issued, window, cx);
                         });
                     }),
             );
@@ -848,7 +919,7 @@ fn mount_identity(receipt: &utility_mount::MountReceipt) -> MountIdentity {
 
 fn correction_selector(
     selected: QrErrorCorrection,
-    mount: MountIdentity,
+    issued: Invocation,
     cx: &mut Context<QrGeneratorView>,
 ) -> impl IntoElement {
     let mut row = div().flex().flex_wrap().gap_1();
@@ -863,8 +934,8 @@ fn correction_selector(
                 .small()
                 .label(level.label())
                 .selected(selected == level)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.is_current(mount) && view.correction != level {
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.accepts_action(issued, window) && view.correction != level {
                         view.correction = level;
                         view.advance_revision();
                         view.preview.invalidate();
@@ -891,7 +962,7 @@ pub(super) fn render_frame(
     cx: &mut Context<RootWindow>,
 ) -> Option<AnyElement> {
     let state = view.read(cx);
-    if !state.is_current(mount) {
+    if !state.is_attached(mount) {
         return None;
     }
     let focus = state.focus.clone();
@@ -1214,6 +1285,41 @@ mod tests {
             Err(QrPngPublishError::InvalidPath)
         );
         assert!(!invalid.exists());
+    }
+
+    #[test]
+    fn qr_transfer_retires_png_picker_and_preserves_cached_high_correction_raster() {
+        let owner = super::utility_mount::MountOwner::default();
+        let attached = owner.attach();
+        let key = key(3, 7, QrErrorCorrection::High);
+        let mut preview = QrPreviewCache::default();
+        let text = "β\n  retained";
+        preview.render(key, text);
+        let raster = preview.current_for(key).unwrap().raster().unwrap();
+        let original = QrEffectIdentity {
+            mount: super::mount_identity(&attached),
+            invocation: key.invocation,
+            revision: key.revision,
+        };
+        let request = QrPngSaveRequest {
+            receipt: QrPngSaveReceipt::new(original, 1),
+            raster: raster.clone(),
+        };
+        assert!(request.receipt().claim_picker());
+        let popup = owner.attach();
+        let current = QrEffectIdentity { mount: super::mount_identity(&popup), ..original };
+        assert!(!attached.is_current());
+        assert!(!save_receipt_is_current(current, Some(request.receipt()), request.receipt()));
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("obsolete.png");
+        assert_eq!(request.publish(Some(&output), |receipt|
+            save_receipt_is_current(current, Some(receipt), receipt)), Err(QrPngPublishError::Stale));
+        assert!(!output.exists());
+        preview.render(key, text);
+        assert!(Arc::ptr_eq(&raster, &preview.current_for(key).unwrap().raster().unwrap()));
+        let docked = owner.attach();
+        assert!(!popup.is_current() && docked.is_current());
+        assert_ne!(super::mount_identity(&docked), original.mount);
     }
 
     #[test]

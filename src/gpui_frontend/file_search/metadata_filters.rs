@@ -248,7 +248,7 @@ impl FileSearchView {
     ) -> AnyElement {
         let mount = self.mount_receipt.clone();
         let painted = self.request_filters.draft.metadata.clone();
-        Button::new(id)
+        self.jump_button(Button::new(id)
             .label(label)
             .small()
             .tab_stop(true)
@@ -259,7 +259,7 @@ impl FileSearchView {
                 {
                     view.clear_metadata(clear, window, cx);
                 }
-            }))
+            })), id, label, self.request_filters.loaded, cx)
             .into_any_element()
     }
 
@@ -354,7 +354,7 @@ impl FileSearchView {
             )
         };
         let label = format!("{} {name}", if expanded { "▾" } else { "▸" });
-        Button::new(id)
+        self.jump_button(Button::new(id)
             .label(label)
             .accessibility_label(name)
             .small()
@@ -376,7 +376,7 @@ impl FileSearchView {
                         cx.notify();
                     }
                 }
-            }))
+            })), id, name, true, cx)
             .into_any_element()
     }
 
@@ -408,8 +408,8 @@ impl FileSearchView {
             div().flex().flex_col().gap(px(4.0)).pl(px(14.0)).child(controls)
                 .when(date == DateMode::Custom, |fields| fields.child(
                     div().flex().flex_wrap().items_center().gap(px(6.0))
-                        .children(self.metadata_text(TextField::DateStart, "Start (YYYY-MM-DD)", 110.0))
-                        .children(self.metadata_text(TextField::DateEnd, "End (YYYY-MM-DD)", 110.0))))
+                        .children(self.metadata_text(TextField::DateStart, "Start (YYYY-MM-DD)", 110.0, cx))
+                        .children(self.metadata_text(TextField::DateEnd, "End (YYYY-MM-DD)", 110.0, cx))))
                 .child(Label::new("Calendar dates use the local timezone. Rolling windows end at the instant Search is pressed.").text_sm())
         ).into_any_element()
     }
@@ -495,7 +495,7 @@ impl FileSearchView {
             } else {
                 "Larger than"
             };
-            fields = fields.children(self.metadata_text(TextField::SizeLower, label, 90.0));
+            fields = fields.children(self.metadata_text(TextField::SizeLower, label, 90.0, cx));
         }
         if matches!(mode, SizeMode::SmallerThan | SizeMode::Between) {
             let label = if mode == SizeMode::Between {
@@ -503,7 +503,7 @@ impl FileSearchView {
             } else {
                 "Smaller than"
             };
-            fields = fields.children(self.metadata_text(TextField::SizeUpper, label, 90.0));
+            fields = fields.children(self.metadata_text(TextField::SizeUpper, label, 90.0, cx));
         }
         div().flex().flex_col().gap(px(4.0)).child(fields)
             .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(Label::new("Unit")).child(units))
@@ -516,6 +516,7 @@ impl FileSearchView {
         field: TextField,
         label: &'static str,
         width: f32,
+        cx: &App,
     ) -> Option<AnyElement> {
         let input = self.metadata_input(field)?;
         Some(
@@ -525,12 +526,12 @@ impl FileSearchView {
                 .gap(px(6.0))
                 .child(Label::new(label).id(field.id()))
                 .child(
-                    Input::new(input)
+                    self.jump_input(Input::new(input)
                         .aria_label(label)
                         .small()
                         .h(px(24.0))
                         .w(px(width))
-                        .readonly(self.rehosting || self.form.picker_pending),
+                        .readonly(self.rehosting || self.form.picker_pending), field.id(), label, input, true, cx),
                 )
                 .into_any_element(),
         )

@@ -18,6 +18,8 @@ pub(super) struct ColumnState {
 }
 
 impl ColumnState {
+    pub(super) fn resizing(&self) -> bool { self.resize.is_some() }
+
     pub(super) fn cancel_resize(&mut self) {
         self.resize = None;
     }

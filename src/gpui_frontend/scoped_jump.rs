@@ -241,6 +241,10 @@ fn grip_jump_current(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorScope {
+    FileSearch,
+    DuplicateFinder,
+    Convert,
+    ConvertResize,
     QuickNotes,
     TodoList,
     TodoQuickAdd,
@@ -255,7 +259,15 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let has = |name| context_stack_has_primary(contexts, name);
     // A child may share the Pad's window. Never fall through to the parent
     // or Dashboard when the focused child has no available Jump targets.
-    if has("TodoQuickAddPane") {
+    if has("ConvertPanelResize") {
+        Some(EditorScope::ConvertResize)
+    } else if has("ConvertPanelPane") {
+        Some(EditorScope::Convert)
+    } else if has("FileSearchPane") {
+        Some(EditorScope::FileSearch)
+    } else if has("DuplicateFinderPane") {
+        Some(EditorScope::DuplicateFinder)
+    } else if has("TodoQuickAddPane") {
         Some(EditorScope::TodoQuickAdd)
     } else if has("TodoListPane") {
         Some(EditorScope::TodoList)
@@ -388,6 +400,9 @@ pub(super) fn dispatch(
     let mut clipboard_view = None;
     let mut table_view = None;
     let mut quick_notes = None;
+    let mut file_search = None;
+    let mut duplicates = None;
+    let mut convert = None;
     let mut calendar = None;
     let mut pad = None;
     let mut reference = None;
@@ -455,6 +470,34 @@ pub(super) fn dispatch(
         }
         if let Some(scope) = editor {
             match scope {
+                EditorScope::FileSearch => {
+                    if let Some(view) = &root.file_search {
+                        let state = view.read(cx);
+                        if state.is_mounted_in(window.window_handle().window_id(), state.popout)
+                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
+                            && exact_host(root, root.file_search_popup.as_ref(), state.popout, receipt, window)
+                        {
+                            file_search = Some(view.clone());
+                        }
+                    }
+                }
+                EditorScope::DuplicateFinder => {
+                    if let Some(view) = &root.duplicate_finder_view {
+                        let state = view.read(cx);
+                        if state.is_mounted_in(window.window_handle().window_id(), state.popout)
+                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
+                            && exact_host(root, root.duplicate_finder_popup.as_ref(), state.popout, receipt, window)
+                        {
+                            duplicates = Some(view.clone());
+                        }
+                    }
+                }
+                EditorScope::Convert => {
+                    if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
+                        convert = root.convert_panel.clone();
+                    }
+                }
+                EditorScope::ConvertResize => {}
                 EditorScope::Reference => reference = root.reference_view(cx),
                 EditorScope::Pad => pad = root.calculation_pad_view.clone(),
                 EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
@@ -548,6 +591,15 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
+    if let Some(view) = file_search {
+        return view.update(app, |view, cx| view.handle_file_search_jump(receipt, window, cx));
+    }
+    if let Some(view) = duplicates {
+        return view.update(app, |view, cx| view.handle_duplicate_jump(receipt, window, cx));
+    }
+    if let Some(view) = convert {
+        return view.update(app, |view, cx| view.handle_convert_jump(receipt, window, cx));
+    }
     if let Some(view) = calendar {
         return view.update(app, |view, cx| {
             if editor == Some(EditorScope::CalendarChild) {
@@ -661,6 +713,12 @@ mod tests {
             editor_scope(&contexts)
         };
         assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
+        assert_eq!(route(&["RootWindow", "ConvertPanelPane"]), Some(Convert));
+        assert_eq!(route(&["ConvertPanelPane", "ConvertPanelResize"]), Some(ConvertResize));
+        for (pane, expected) in [("FileSearchPane", FileSearch), ("DuplicateFinderPane", DuplicateFinder)] {
+            assert_eq!(route(&[pane, "Input"]), Some(expected));
+            assert_eq!(route(&["RootWindow", pane]), Some(expected));
+        }
         assert_eq!(route(&["RootWindow", "QuickNotesPane"]), Some(QuickNotes));
         assert_eq!(route(&["QuickNotesWindow"]), Some(QuickNotes));
         assert_eq!(route(&["RootWindow", "TodoListPane", "Input"]), Some(TodoList));

@@ -1,5 +1,6 @@
 //! Retained, read-only Downloads scan pane.
 use super::*;
+use multi_launcher::downloads_triage::{ExtractionHistory, Row};
 use gpui_kit::base::Selectable;
 use multi_launcher::{
     downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_destination, set_profile_root, set_profile_reviewed},
@@ -167,6 +168,39 @@ fn group_label(row: &multi_launcher::downloads_triage::Row, group: Group, now: O
     }
 }
 
+fn review_date(ticks: i64) -> String {
+    chrono::DateTime::from_timestamp(ticks / 10_000_000 - 11_644_473_600, 0)
+        .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+fn review_metadata(row: &Row) -> String {
+    let meta = row.entry().metadata();
+    format!("Created: {} · Modified: {} · Size: {} · {}",
+        review_date(meta.created), review_date(meta.modified),
+        meta.byte_len.map_or_else(|| "—".into(), |n| format!("{n} bytes")),
+        if row.reviewed() { "Reviewed" } else { "Not reviewed" })
+}
+
+fn review_flags(row: &Row, verified: bool) -> String {
+    let mut labels = Vec::new();
+    if row.incomplete() { labels.push("Possibly incomplete"); }
+    if row.large() { labels.push("Large (100 MiB+)"); }
+    if row.older_installer() { labels.push("Installer older than 30 days"); }
+    if verified {
+        labels.push("Verified duplicate content");
+    } else if row.suspected_same_size() {
+        labels.push("Same-size suspect (not verified)");
+    }
+    if row.category() == Category::Archive { labels.push("Archive"); }
+    match row.extraction() {
+        Some(ExtractionHistory::Full) => labels.push("Previously fully extracted"),
+        Some(ExtractionHistory::Selection) => labels.push("Previously extracted selection"),
+        None => {}
+    }
+    labels.join(" · ")
+}
+
 fn visible_rows(
     scan: &Scan, filter: Filter, group: Group, sort: RowSort, query: &str, now: Option<i64>,
 ) -> Vec<(String, usize)> {
@@ -277,6 +311,8 @@ pub(super) struct DownloadsTriageView {
     generation: u64,
     cancellation: Option<ScanCancellation>,
     scan: Option<Arc<Scan>>,
+    // Indices belong to this immutable scan only. Retire them with the scan.
+    verified_pairs: BTreeSet<(usize, usize)>,
     suggestion: Option<PathBuf>,
     status: String,
     selected: Option<usize>,
@@ -324,6 +360,7 @@ impl DownloadsTriageView {
             generation: 0,
             cancellation: None,
             scan: None,
+            verified_pairs: BTreeSet::new(),
             suggestion: None,
             status: String::new(),
             selected: None,
@@ -580,7 +617,7 @@ impl DownloadsTriageView {
                 && !admission.is_fenced()
                 && current_foreground_identity() == Some(native.identity)
                 && json_utility::native_host_current(&worker_visibility, revision, Some(native), false);
-            let result = (|| -> anyhow::Result<String> {
+            let result = (|| -> anyhow::Result<(String, Option<bool>)> {
                 anyhow::ensure!(current(), "Selection changed.");
                 match action {
                     EntryAction::Open | EntryAction::Reveal => {
@@ -591,13 +628,13 @@ impl DownloadsTriageView {
                                 _ => multi_launcher::file_search::actions::reveal_path(path),
                             }
                         })?;
-                        Ok("Requested Windows action.".into())
+                        Ok(("Requested Windows action.".into(), None))
                     }
                     EntryAction::Compare => {
                         let identical = compare_downloads_pair(&entries[0], &entries[1], &worker_cancel)?;
-                        Ok(format!("{} and {} {}.", entries[0].leaf().as_os_str().to_string_lossy(),
+                        Ok((format!("{} and {} {}.", entries[0].leaf().as_os_str().to_string_lossy(),
                             entries[1].leaf().as_os_str().to_string_lossy(),
-                            if identical { "are identical" } else { "differ" }))
+                            if identical { "are identical" } else { "differ" }), Some(identical)))
                     }
                 }
             })();
@@ -621,7 +658,15 @@ impl DownloadsTriageView {
                         && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
                 });
                 if host_current && window.is_window_active() && view.inspect_focus.is_focused(window) {
-                    view.inspect_error = Some(result.unwrap_or_else(|error| format!("Downloads action failed: {error}")));
+                    view.inspect_error = Some(match result {
+                        Ok((message, identical)) => {
+                            if let Some(identical) = identical {
+                                view.record_comparison(&receipt, cx.entity_id(), identical);
+                            }
+                            message
+                        }
+                        Err(error) => format!("Downloads action failed: {error}"),
+                    });
                 }
                 cx.notify();
             });
@@ -699,6 +744,7 @@ impl DownloadsTriageView {
             cancel.cancel();
         }
         self.scan = None;
+        self.verified_pairs.clear();
         self.selected = None;
         self.page = 0;
         self.skipped_page = 0;
@@ -783,6 +829,9 @@ impl DownloadsTriageView {
                             scan.rows().len(),
                             scan.skipped().len()
                         );
+                        if let Some(error) = scan.history_error() {
+                            this.status.push_str(&format!(" · Could not read prior ZIP extraction records ({error})."));
+                        }
                         this.suggestion = scan.suggested_destination().map(std::path::Path::to_path_buf);
                         this.scan = Some(Arc::new(scan));
                         this.now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
@@ -827,6 +876,20 @@ impl DownloadsTriageView {
         receipt.owner == owner && receipt.generation == self.generation
             && receipt.revision == self.selection_revision
             && self.selected_entries().as_deref() == Some(receipt.entries.as_slice())
+    }
+
+    fn record_comparison(&mut self, receipt: &ReviewReceipt, owner: EntityId, identical: bool) {
+        if !self.review_is_current(receipt, owner)
+            || !entry_action_allowed(EntryAction::Compare, &receipt.entries)
+        { return; }
+        let mut indices = self.recycle_selected.iter().copied();
+        if let (Some(a), Some(b)) = (indices.next(), indices.next()) {
+            if identical {
+                self.verified_pairs.insert((a, b));
+            } else {
+                self.verified_pairs.remove(&(a, b));
+            }
+        }
     }
 
     fn toggle_recycle(&mut self, index: usize, generation: u64, cx: &mut Context<Self>) {
@@ -1228,28 +1291,39 @@ impl Render for DownloadsTriageView {
                 visible.iter()
                     .skip(start)
                     .take(PAGE_SIZE)
-                    .map(|(group, index)| {
+                    .enumerate()
+                    .map(|(offset, (group, index))| {
                         let index = *index;
                         let row = &scan.rows()[index];
+                        let heading = offset == 0 || visible[start + offset - 1].0 != *group;
+                        let verified = self.verified_pairs.iter().any(|&(a, b)| a == index || b == index);
+                        let flags = review_flags(row, verified);
                         let label = row.entry().path().display().to_string();
                         let button = Button::new(SharedString::from(format!(
                             "downloads-triage-row-{generation}-{index}"
                         )))
                         .accessibility_label(format!("Downloads entry: {label}"))
-                        .label(label)
+                        .label(row.entry().leaf().as_os_str().to_string_lossy().into_owned())
                         .tab_stop(true)
                         .selected(self.recycle_selected.contains(&index))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_row(index, generation, cx);
                         }));
                         let marked = self.recycle_selected.contains(&index);
-                        div().flex_shrink_0()
+                        let controls = div().flex().items_center().gap_2()
                             .child(Button::new(SharedString::from(format!("downloads-recycle-select-{generation}-{index}")))
                                 .label(if marked { "✓" } else { "+" })
                                 .accessibility_label(format!("Select Downloads entry: {}", row.entry().path().display()))
                                 .selected(marked)
                                 .on_click(cx.listener(move |view, _, _, cx| view.toggle_recycle(index, generation, cx))))
-                            .child(Label::new(group.clone())).child(button)
+                            .child(button);
+                        div()
+                            .id(SharedString::from(format!("downloads-review-row-{generation}-{index}")))
+                            .flex_shrink_0().flex().flex_col().gap_1().pb_2()
+                            .when(heading, |item| item.child(Label::new(group.clone())))
+                            .child(controls)
+                            .child(Label::new(review_metadata(row)))
+                            .when(!flags.is_empty(), |item| item.child(Label::new(flags)))
                     })
                     .collect::<Vec<_>>()
             })
@@ -1758,6 +1832,57 @@ mod tests {
     }
 
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
+
+    #[test]
+    fn downloads_review_metadata_and_verified_pairs_follow_the_exact_scan() {
+        use super::*;
+        assert_eq!(review_date(116_444_736_000_000_000), "1970-01-01 00:00 UTC");
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profiles.path().join("settings.json")).unwrap();
+        set_profile_root(&profile, Some(directory.path())).unwrap();
+        let changed = directory.path().join("first.zip");
+        std::fs::write(&changed, b"abc").unwrap();
+        std::fs::write(directory.path().join("second.part"), b"abc").unwrap();
+        let scan = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        for row in scan.rows() {
+            let metadata = review_metadata(row);
+            assert!(metadata.contains("Created: ") && metadata.contains("Modified: "));
+            assert!(metadata.contains("3 bytes · Not reviewed"));
+            let flags = review_flags(row, false);
+            assert!(flags.contains("Same-size suspect"));
+            assert!(flags.contains(if is_zip(row.entry()) { "Archive" } else { "Possibly incomplete" }));
+            assert!(review_flags(row, true).contains("Verified duplicate content"));
+        }
+        let app = gpui_test::TestAppContext::single();
+        app.update(|cx| {
+            let entity = cx.new(|cx| DownloadsTriageView::new(
+                cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile,
+            ));
+            entity.update(cx, |view, cx| {
+                let owner = cx.entity_id();
+                view.open = true;
+                view.scan = Some(Arc::new(scan));
+                view.recycle_selected.extend([0, 1]);
+                let receipt = view.review_receipt(owner).unwrap();
+                view.record_comparison(&receipt, owner, true);
+                assert!(view.verified_pairs.contains(&(0, 1)));
+                view.record_comparison(&receipt, owner, false);
+                assert!(view.verified_pairs.is_empty());
+                view.record_comparison(&receipt, owner, true);
+                view.retire();
+                assert!(view.verified_pairs.is_empty());
+                std::fs::write(&changed, b"changed").unwrap();
+                view.scan = Some(Arc::new(scan_profile(&view.profile, &ScanCancellation::new(), SystemTime::now()).unwrap()));
+                view.recycle_selected.extend([0, 1]);
+                let mut stale = receipt;
+                stale.generation = view.generation;
+                stale.revision = view.selection_revision;
+                view.record_comparison(&stale, owner, true);
+                assert!(view.verified_pairs.is_empty());
+            });
+        });
+    }
 
     #[test]
     fn downloads_entry_actions_require_distinct_equal_length_files_for_compare() {

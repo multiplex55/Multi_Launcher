@@ -296,13 +296,13 @@ impl FileSearchView {
             .child(Label::new("Filter"))
             .child(
                 div().min_w(px(0.0)).w(px(280.0)).child(
-                    Input::new(&self.filter)
+                    self.jump_input(Input::new(&self.filter)
                         .aria_label("Filter current results")
-                        .readonly(disabled),
+                        .readonly(disabled), "filter", "Filter current results", &self.filter, !disabled, cx),
                 ),
             )
             .child(
-                Button::new("file-search-clear-refinement")
+                self.jump_button(Button::new("file-search-clear-refinement")
                     .label("Clear")
                     .tab_stop(true)
                     .disabled(disabled || !can_clear)
@@ -310,7 +310,7 @@ impl FileSearchView {
                         if view.form_gesture_current(&mount, window, cx) && !view.validating {
                             view.reset_refinement_before_search(window, cx);
                         }
-                    })),
+                    })), "clear-filter", "Clear filter", !disabled && can_clear, cx),
             )
             .into_any_element()
     }

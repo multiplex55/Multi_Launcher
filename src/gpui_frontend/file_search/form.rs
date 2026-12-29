@@ -156,7 +156,9 @@ impl FileSearchView {
             .justify_center()
             .child(if checked { "✓" } else { "" })
             .into_any_element();
-        Checkbox::new(id).accessibility_label(label).checked(checked)
+        let focus = self.jump_handle(id, cx);
+        let checkbox = Checkbox::new(id).accessibility_label(label).checked(checked)
+            .when_some(focus.as_ref(), |checkbox, focus| checkbox.track_focus(focus).tab_stop(true).min_h(px(26.)))
             .rounded(px(3.0)).border_1().border_color(gpui::transparent_black())
             .focus_visible(move |style| style.border_color(ring))
             .disabled(self.rehosting || self.form.picker_pending)
@@ -171,8 +173,9 @@ impl FileSearchView {
                 });
             })
             .child(div().flex().items_center().gap_2()
-                .child(indicator).child(Label::new(label)))
-            .into_any_element()
+                .child(indicator).child(Label::new(label)));
+        let Some(focus) = focus else { return checkbox.into_any_element() };
+        self.jump_wrap(checkbox, id, label, multi_launcher::launcher::jump_mode::TargetKind::Checkbox, &focus, None, cx)
     }
     pub(super) fn directory_draft(&self, cx: &App) -> Vec<PathBuf> {
         self.form
@@ -508,7 +511,7 @@ impl FileSearchView {
                             RootScope::Directory => ("file-search-directory", "Directory"),
                         };
                         let mount = self.mount_receipt.clone();
-                        Self::search_choice(id, scope == choice, cx)
+                        self.jump_button(Self::search_choice(id, scope == choice, cx)
                             .label(label)
                             .tab_stop(true)
                             .disabled(disabled)
@@ -525,7 +528,7 @@ impl FileSearchView {
                                 view.invalidate("Search scope changed. Search again.", cx);
                                 view.refresh_scope_roots(cx);
                                 cx.notify();
-                            }))
+                            })), id, label, !disabled, cx)
                             .into_any_element()
                     }),
             )
@@ -558,7 +561,7 @@ impl FileSearchView {
                     |panel| {
                         panel.child(
                             div().flex().child(
-                                Button::new("file-search-global-list")
+                                self.jump_button(Button::new("file-search-global-list")
                                     .tab_stop(true)
                                     .label(if self.form.global_expanded {
                                         "▾ Global root list"
@@ -575,7 +578,7 @@ impl FileSearchView {
                                             }
                                             cx.notify();
                                         }
-                                    })),
+                                    })), "global-roots", "Global root list", true, cx),
                             ),
                         )
                     },
@@ -599,13 +602,13 @@ impl FileSearchView {
             .gap_1()
             .child(
                 div().flex().child(
-                    Button::new("file-search-add-root")
+                    self.jump_button(Button::new("file-search-add-root")
                         .label("Add folder…")
                         .tab_stop(true)
                         .disabled(disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.choose_directory_root(&mount, window, cx)
-                        })),
+                        })), "add-root", "Add folder", !disabled, cx),
                 ),
             )
             .children(
@@ -640,16 +643,16 @@ impl FileSearchView {
             .child(Label::new("Root"))
             .child(
                 div().flex_1().min_w(px(0.0)).child(
-                    Input::new(&row.input)
+                    self.jump_input(Input::new(&row.input)
                         .readonly(disabled)
-                        .aria_label("Search directory"),
+                        .aria_label("Search directory"), &format!("root/{id}/path"), "Root path", &row.input, !disabled, cx),
                 ),
             )
             .child(div().id("validity").role(Role::Status)
                 .aria_label(format!("Search directory {status}"))
                 .text_color(appearance::to_hsla(color)).child(status))
             .child(
-                Button::new("remove")
+                self.jump_button(Button::new("remove")
                     .label("Remove")
                     .tab_stop(true)
                     .disabled(disabled)
@@ -670,7 +673,7 @@ impl FileSearchView {
                         view.queue_directory_check(cx);
                         view.invalidate("Search roots changed. Search again.", cx);
                         cx.notify();
-                    })),
+                    })), &format!("root/{id}/remove"), "Remove root", !disabled, cx),
             )
             .into_any_element()
     }

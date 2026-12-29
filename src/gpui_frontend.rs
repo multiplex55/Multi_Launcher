@@ -3441,6 +3441,8 @@ struct RootWindow {
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
     qr_generator_view: Option<Entity<qr_generator::QrGeneratorView>>,
+    qr_generator_popup: Option<utility_mount::UtilityPopup>,
+    qr_generator_retiring: Vec<RetiringHashWindow>,
     table_utility_view: Option<Entity<table_utility::TableUtilityView>>,
     table_utility_popup: Option<utility_mount::UtilityPopup>,
     table_utility_retiring: Vec<RetiringHashWindow>,
@@ -4931,6 +4933,16 @@ fn intercept_root_pane_escape(
         return state.hotkey_directory.clone().is_some_and(|view| view.update(cx, |view, cx|
             view.handle_escape(window, cx, receipt.held)));
     }
+    if password_generator && let Some(popup) = &state.password_generator.popup {
+        if popup.window != window.window_handle() || !window.is_window_active()
+            || !popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && checked_native_window(window).ok().flatten() == Some(native)
+                && current_foreground_identity() == Some(native.identity))
+        {
+            return false;
+        }
+        return root.update(cx, |root, cx| root.handle_password_generator_escape(window, cx, receipt.held));
+    }
     if paste_sequences && state.paste_sequences_popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
             && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
@@ -5486,6 +5498,8 @@ enum RootCloseBlocker {
     ImageCompare,
     TableUtility,
     DateTimeStudio,
+    QrGenerator,
+    PasswordGenerator,
     ColorPick,
     CoordinatePick,
     Ocr,
@@ -7452,7 +7466,7 @@ impl RootWindow {
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
                 qr_generator::FLOATING_KEY => self.qr_generator_view.as_ref()
-                    .is_some_and(|view| view.read(cx).is_current(mount)),
+                    .is_some_and(|view| view.read(cx).is_attached(mount)),
                 table_utility::FLOATING_KEY => self.table_utility_view.as_ref()
                     .is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 convert_panel::KEY => self.convert_panel.as_ref()
@@ -11121,6 +11135,8 @@ impl RootWindow {
         self.drain_host_geometry::<diff_view::DiffView>(cx, false);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
+        self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
+        self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, false);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
         self.drain_folder_size_geometry(cx, false);
@@ -11376,6 +11392,17 @@ impl RootWindow {
                 if let Some(native) = popup.native { native_windows.push(native); }
                 else if cfg!(windows) { return Err(format!("{title} has no checked native handle.")); }
             }
+        }
+        if self.blocks_qr_root_close(cx) {
+            return Err("QR Generator is busy or changing presentation.".into());
+        }
+        if self.password_host_busy(cx) {
+            return Err("Password Generator is busy or changing presentation.".into());
+        }
+        for popup in [self.qr_generator_popup.as_ref(), self.password_generator.popup.as_ref()].into_iter().flatten() {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("A generator window has no checked native handle.".into()); }
         }
         if self.blocks_table_utility_root_close(cx) {
             return Err("Table Utility is busy or changing presentation.".into());
@@ -12129,6 +12156,8 @@ impl RootWindow {
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
+        self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+        self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -12142,6 +12171,7 @@ impl RootWindow {
         self.drain_file_preview_geometry(cx, true);
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
+        <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
@@ -15124,6 +15154,7 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return;
         };
+        if self.reopen_qr_popup(initial_text.as_deref(), window, cx) { return; }
         let mount = if let Some(view) = &self.qr_generator_view {
             view.update(cx, |view, cx| view.reset_fresh(initial_text.as_deref(), window, cx))
         } else {
@@ -15131,6 +15162,7 @@ impl RootWindow {
             let view = cx.new(|cx| qr_generator::QrGeneratorView::new(
                 initial_text.as_deref(),
                 root,
+                self.restart_admission.clone(),
                 window,
                 cx,
             ));
@@ -15146,6 +15178,7 @@ impl RootWindow {
         if let Some(view) = &self.qr_generator_view {
             view.update(cx, |view, cx| view.focus(mount, window, cx));
         }
+        self.restore_qr_presentation(window, cx);
         cx.notify();
     }
 
@@ -15156,6 +15189,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.close_qr_popup(view_id, mount, window, cx) { return; }
         let Some(view) = self.qr_generator_view.as_ref().filter(|view| view.entity_id() == view_id)
         else {
             return;
@@ -15188,6 +15222,11 @@ impl RootWindow {
             let view = view.read(cx);
             view.save_is_current(request.receipt()) && view.owns_focus(window, cx)
         });
+        if self.qr_generator_popup.is_some() {
+            return qr_view_owns_focus && request.receipt().mount() == mount
+                && request.receipt().is_authorized()
+                && self.qr_popup_owner_current(view_id, mount, root_window, native, visibility_revision, window, cx);
+        }
         qr_generator::save_scope_is_current(
             mount,
             self.floating_workspace.mounted_identity(qr_generator::FLOATING_KEY),
@@ -15249,7 +15288,7 @@ impl RootWindow {
             self.settle_qr_save_without_write(view_id, &request, cx);
             return;
         };
-        let Some(native) = self.native_window else {
+        let Some(native) = checked_native_window(window).ok().flatten() else {
             self.settle_qr_save_without_write(view_id, &request, cx);
             drop(permit);
             return;
@@ -15277,6 +15316,7 @@ impl RootWindow {
         let receipt = request.receipt().clone();
         let admission = Arc::clone(&self.restart_admission);
         let visibility = self.root_visibility.clone();
+        let popout = self.qr_generator_popup.is_some();
         let picker_task = cx.background_executor().spawn(async move {
             (receipt.is_authorized()
                 && !admission.is_fenced()
@@ -15286,7 +15326,7 @@ impl RootWindow {
                     &visibility,
                     visibility_revision,
                     Some(native),
-                    false,
+                    popout,
                 ))
             .then(|| picker.save_file())
             .flatten()
@@ -15394,6 +15434,7 @@ impl RootWindow {
         }
         let admission = Arc::clone(&self.restart_admission);
         let visibility = self.root_visibility.clone();
+        let popout = self.qr_generator_popup.is_some();
         let completion_request = request.clone();
         let write_task = cx.background_executor().spawn(async move {
             let result = request.publish(Some(&path), |receipt| {
@@ -15405,7 +15446,7 @@ impl RootWindow {
                         &visibility,
                         visibility_revision,
                         Some(native),
-                        false,
+                        popout,
                     )
             });
             (completion_request, result)
@@ -15453,11 +15494,9 @@ impl RootWindow {
             view.entity_id() == view_id
                 && view.read(cx).save_is_current(request.receipt())
                 && request.receipt().mount() == mount
-                && self.floating_workspace_mount_is_current(qr_generator::FLOATING_KEY, mount, cx)
         });
         if request_current
-            && self.root_window.is_some_and(|root| root.window_id() == root_window.window_id())
-            && self.native_window == Some(native)
+            && self.qr_result_host_current(view_id, mount, root_window, native, cx)
             && window.window_handle().window_id() == root_window.window_id()
         {
             if let Some(view) = &self.qr_generator_view {
@@ -19591,6 +19630,8 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::PasswordGenerator) => { self.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); }
+            Some(RootCloseBlocker::QrGenerator) => { self.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); }
             Some(RootCloseBlocker::DateTimeStudio) => { self.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); }
             Some(RootCloseBlocker::TableUtility) => { self.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::ScreenRecorderSetup) => { self.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); }
@@ -19923,6 +19964,8 @@ impl RootWindow {
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
+        self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+        self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
         self.drain_folder_size_geometry(cx, true);
@@ -19938,6 +19981,7 @@ impl RootWindow {
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
+        <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
@@ -20037,6 +20081,8 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
         if let Some(popup) = self.date_time_studio.popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         self.date_time_studio.retire();
+        retiring_search.append(&mut self.qr_generator_retiring);
+        retiring_search.append(&mut self.password_generator.retiring);
         retiring_search.extend(std::mem::take(&mut self.table_utility_retiring));
         if let Some(popup) = self.table_utility_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.batch_rename_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -20130,6 +20176,13 @@ impl RootWindow {
         }).detach();
     }
 
+    fn password_host_busy(&self, cx: &App) -> bool {
+        self.password_generator.view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.composing(cx) || view.rehosting
+        }) || self.password_generator.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
+    }
+
     fn diff_blocks_root_close(&self, cx: &App) -> bool {
         self.diff_running.get() || diff_view::mutation_active()
             || self.diff_host.blocks_close()
@@ -20153,6 +20206,8 @@ impl RootWindow {
         if self.screen_recorder.blocks_close(cx) { return Some(RootCloseBlocker::ScreenRecorderSetup); }
         if self.image_compare.blocks_close(cx) { return Some(RootCloseBlocker::ImageCompare); }
         if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Some(RootCloseBlocker::DateTimeStudio); }
+        if self.blocks_qr_root_close(cx) { return Some(RootCloseBlocker::QrGenerator); }
+        if self.password_host_busy(cx) { return Some(RootCloseBlocker::PasswordGenerator); }
         if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
         if self.screen_draw_host.is_busy() { return Some(RootCloseBlocker::ScreenDraw); }
         if self.pinboard_host.is_busy() { return Some(RootCloseBlocker::PinboardCapture); }
@@ -20391,7 +20446,7 @@ impl Render for RootWindow {
         let floating_note_views = self.note_editors.floating_views(cx);
         let floating_qr = self.qr_generator_view.clone().and_then(|view| {
             let mount = view.read(cx).mount;
-            if view.read(cx).is_current(mount) {
+            if view.read(cx).is_attached(mount) {
                 self.floating_workspace.mount(qr_generator::FLOATING_KEY, mount);
                 Some((view, mount))
             } else {
@@ -23553,6 +23608,14 @@ impl RootWindow {
                 let view = view.read(cx);
                 !view.popout && view.host == window && view.accepts_mount(receipt)
             }),
+            utility_mount::UtilityKind::QrGenerator => self.qr_generator_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_attached(view.mount) && view.host == window && view.accepts_mount(receipt)
+            }),
+            utility_mount::UtilityKind::PasswordGenerator => self.password_generator.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                !view.popout && view.host == window && view.accepts_mount(receipt)
+            }),
             utility_mount::UtilityKind::TableUtility => self.table_utility_view.as_ref().is_some_and(|view| {
                 view.read(cx).is_mounted_in(window, false) && receipt.matches(&view.read(cx).receipt()) && receipt.is_current()
             }),
@@ -24870,9 +24933,15 @@ pub(crate) fn run_foundation_window(
                     root.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
                     root.screen_recorder.retire();
                     table_windows.append(&mut root.screen_recorder.retiring);
+                    root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+                    root.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                     root.date_time_studio.retire();
                     table_windows.append(&mut root.date_time_studio.retiring);
+                    <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(root, cx);
+                    root.shutdown_password_generator();
+                    table_windows.append(&mut root.qr_generator_retiring);
+                    table_windows.append(&mut root.password_generator.retiring);
                     root.image_compare.retire(None, cx);
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
@@ -24921,6 +24990,8 @@ pub(crate) fn run_foundation_window(
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
                     root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
+                    root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+                    root.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
                     root.drain_folder_size_geometry(cx, true);
@@ -25310,6 +25381,8 @@ pub(crate) fn run_foundation_window(
                 xml_view: None,
                 regex_view: None,
                 qr_generator_view: None,
+                qr_generator_popup: None,
+                qr_generator_retiring: Vec::new(),
                 table_utility_view: None,
                 table_utility_popup: None,
                 table_utility_retiring: Vec::new(),
@@ -26145,6 +26218,8 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::PasswordGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::QrGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DateTimeStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Date & Time Studio to finish changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TableUtility) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Table Utility to finish choosing a file or changing presentation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenRecorderSetup) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); cx.notify(); }); false }
@@ -26380,6 +26455,8 @@ pub(crate) fn run_foundation_window(
                         root.drain_host_geometry::<diff_view::DiffView>(cx, false);
                         root.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
                         root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
+                    root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
+                    root.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, false);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
                         root.drain_folder_size_geometry(cx, false);
@@ -27329,6 +27406,8 @@ pub(crate) fn run_foundation_window(
                                 let search_replace_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::SearchReplace).map(|(receipt, _)| receipt.clone());
                                 let batch_rename_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::BatchRename).map(|(receipt, _)| receipt.clone());
                                 let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
+                                let password_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasswordGenerator).map(|(receipt, _)| receipt.clone());
+                                let qr_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QrGenerator).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let screen_recorder_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ScreenRecorderSetup).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
@@ -27625,6 +27704,30 @@ pub(crate) fn run_foundation_window(
                                             && root.floating_workspace.is_mounted(search_replace::KEY, mount)
                                             && root.floating_workspace.focused_window() == Some(search_replace::KEY)
                                             && root.utility_destination_current(utility_mount::UtilityKind::SearchReplace, &receipt, host, cx);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = password_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::PasswordGenerator, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_password_generator_mount(cx)
+                                        && root.floating_workspace.raise(password_generator::KEY) {
+                                        root.focus_password_generator(false, window, cx);
+                                        utility_focus_delivered = root.password_generator.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)) && receipt.is_current() && root.floating_workspace.is_mounted(password_generator::KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = qr_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if root.utility_destination_current(utility_mount::UtilityKind::QrGenerator, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_qr_generator_mount(cx)
+                                        && root.floating_workspace.raise(qr_generator::FLOATING_KEY)
+                                        && let Some(view) = root.qr_generator_view.clone()
+                                    {
+                                        utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_anchor(&receipt, window, cx))
+                                            && root.floating_workspace.is_mounted(qr_generator::FLOATING_KEY, mount)
+                                            && root.floating_workspace.focused_window() == Some(qr_generator::FLOATING_KEY)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::QrGenerator, &receipt, host, cx);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = date_studio_receipt {
@@ -28192,6 +28295,14 @@ pub(crate) fn run_foundation_window(
                                         && (*kind != utility_mount::UtilityKind::Xml
                                             || root.xml_view.as_ref().is_some_and(|view| {
                                                 view.read(app).transfer_anchor_is_focused(window)
+                                            }))
+                                        && (*kind != utility_mount::UtilityKind::QrGenerator
+                                            || root.qr_generator_view.as_ref().is_some_and(|view| {
+                                                view.read(app).dock_anchor_is_focused(window)
+                                            }))
+                                        && (*kind != utility_mount::UtilityKind::PasswordGenerator
+                                            || root.password_generator.view.as_ref().is_some_and(|view| {
+                                                view.read(app).owns_focus(window, app)
                                             }))
                                         && (*kind != utility_mount::UtilityKind::TableUtility
                                             || root.table_utility_view.as_ref().is_some_and(|view| {

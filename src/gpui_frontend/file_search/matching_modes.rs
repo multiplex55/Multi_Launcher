@@ -327,7 +327,7 @@ impl FileSearchView {
             .gap(px(5.0))
             .child(self.render_metadata_summary(cx))
             .child(
-                Button::new("file-search-filters-disclosure")
+                self.jump_button(Button::new("file-search-filters-disclosure")
                     .label(if expanded {
                         "▾ Filters"
                     } else {
@@ -351,7 +351,7 @@ impl FileSearchView {
                             view.mode_preferences.expanded = !expanded;
                             cx.notify();
                         }
-                    })),
+                    })), "filters", "Filters", !blocked, cx),
             );
         if expanded {
             let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
@@ -430,6 +430,7 @@ impl FileSearchView {
             ),
             SearchKind::Content => {
                 let word_mount = mount.clone();
+                let word_focus = self.jump_handle("whole-word", cx);
                 let owner = cx.weak_entity();
                 (
                     "Content matching",
@@ -469,7 +470,9 @@ impl FileSearchView {
                             ),
                         )
                         .child(
-                            Checkbox::new("file-search-whole-word")
+                            {
+                            let checkbox = Checkbox::new("file-search-whole-word")
+                                .when_some(word_focus.as_ref(), |checkbox, focus| checkbox.track_focus(focus).tab_stop(true).min_h(px(26.)))
                                 .accessibility_label("Whole word")
                                 .checked(modes.whole_word)
                                 .disabled(blocked)
@@ -509,7 +512,14 @@ impl FileSearchView {
                                             cx,
                                         );
                                     });
-                                }),
+                                });
+                            if let Some(focus) = word_focus {
+                                self.jump_wrap(checkbox, "whole-word", "Whole word",
+                                    multi_launcher::launcher::jump_mode::TargetKind::Checkbox, &focus, None, cx)
+                            } else {
+                                checkbox.into_any_element()
+                            }
+                            },
                         ),
                 )
             }

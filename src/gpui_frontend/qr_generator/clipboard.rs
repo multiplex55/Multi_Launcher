@@ -81,17 +81,17 @@ impl QrGeneratorView {
         }
         let Some(root) = self.root.upgrade() else { return false; };
         let root = root.read(cx);
-        self.is_current(mount)
-            && root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
-            && root.floating_workspace.focused_window() == Some(FLOATING_KEY)
+        self.host_tracked(root, mount)
             && self.owns_focus(window, cx)
-            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && (self.popout || root.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
             && !root.restart_admission.is_fenced()
             && window.is_window_active()
-            && root.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
-            && root.native_window.is_some_and(|native| {
+            && self.host == window.window_handle().window_id()
+            && self.native.is_some_and(|native| {
                 checked_native_window(window).ok().flatten() == Some(native)
                     && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&root.root_visibility,
+                        root.root_visibility.request_revision.load(Ordering::Acquire), Some(native), self.popout)
             })
     }
 
@@ -120,7 +120,8 @@ impl QrGeneratorView {
         let Some(permit) = root.restart_admission.admit() else { return; };
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        let native = root.native_window;
+        let native = self.native;
+        let popout = self.popout;
         let admission = root.restart_admission.clone();
         let authority = Arc::new(AtomicBool::new(true));
         let blur = authority.clone();
@@ -135,10 +136,9 @@ impl QrGeneratorView {
         }));
         let workspace = authority.clone();
         let workspace_window = window.window_handle();
-        self.clipboard_workspace_guard = Some(cx.observe(&root_entity, move |_, root, cx| {
+        self.clipboard_workspace_guard = Some(cx.observe(&root_entity, move |view, root, cx| {
             let root = root.read(cx);
-            if root.floating_workspace.focused_window() != Some(FLOATING_KEY)
-                || !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+            if !view.host_tracked(root, mount)
                 || root.restart_admission.is_fenced()
             {
                 workspace.store(false, Ordering::Release);
@@ -158,7 +158,7 @@ impl QrGeneratorView {
             let _permit = permit;
             let current = || worker_authority.load(Ordering::Acquire)
                 && !admission.is_fenced()
-                && json_utility::native_host_current(&visibility, revision, native, false)
+                && json_utility::native_host_current(&visibility, revision, native, popout)
                 && native.is_some_and(|native| current_foreground_identity() == Some(native.identity));
             execute(payload, &SystemClipboard, &current)
         });

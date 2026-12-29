@@ -238,7 +238,7 @@ impl FileSearchView {
         })
     }
 
-    fn result_row_focus(&self, index: usize) -> Option<&FocusHandle> {
+    pub(super) fn result_row_focus(&self, index: usize) -> Option<&FocusHandle> {
         match self.kind {
             SearchKind::Filename => self.filename_focus.get(&index),
             SearchKind::Content => self.content_rows.get(index)

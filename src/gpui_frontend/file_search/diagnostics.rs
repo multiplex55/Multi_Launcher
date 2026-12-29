@@ -240,10 +240,11 @@ impl FileSearchView {
                     if full && !has_command {
                         continue;
                     }
+                    let jump_focus = focus.clone();
                     let focus = focus.clone();
                     let mount = mount.clone();
                     controls = controls.child(
-                        Button::new(id)
+                        self.jump_existing(Button::new(id)
                             .h(px(28.0))
                             .px_2()
                             .tab_stop(true)
@@ -261,7 +262,7 @@ impl FileSearchView {
                                         cx,
                                     );
                                 }
-                            })),
+                            })), id, label, &jump_focus, true, cx),
                     );
                 }
                 controls.children(state.data.summary_lines().into_iter().enumerate().map(
@@ -293,7 +294,7 @@ impl FileSearchView {
                     ),
             )
             .child(
-                Self::search_choice("file-search-diagnostics", false, cx)
+                self.jump_existing(Self::search_choice("file-search-diagnostics", false, cx)
                     .px(px(3.0))
                     .tab_stop(true)
                     .track_focus(&toggle_focus)
@@ -304,18 +305,18 @@ impl FileSearchView {
                             view.diagnostics.changed();
                             cx.notify();
                         }
-                    })),
+                    })), "diagnostics", "Diagnostics", &toggle_focus, true, cx),
             )
             .when_some(detail, |pane, detail| pane.child(detail))
             .when(state.recovery_visible, |pane| pane.child(
                 div().flex().items_center().gap_2()
                     .child(Label::new("ripgrep (rg) was not found. Configure it for future searches."))
-                    .child(Button::new("file-search-locate-rg").label("Locate rg.exe")
+                    .child(self.jump_existing(Button::new("file-search-locate-rg").label("Locate rg.exe")
                         .tab_stop(true).track_focus(&locate_focus).disabled(state.recovery_pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.locate_ripgrep(&recovery_mount, recovery_revision, window, cx);
-                        })))
-                    .child(Button::new("file-search-dismiss-rg").label("Dismiss")
+                        })), "locate-rg", "Locate ripgrep", &locate_focus, !state.recovery_pending, cx))
+                    .child(self.jump_existing(Button::new("file-search-dismiss-rg").label("Dismiss")
                         .tab_stop(true).track_focus(&dismiss_focus).disabled(state.recovery_pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.recovery_current(&dismiss_mount, recovery_revision, window, cx) {
@@ -323,7 +324,7 @@ impl FileSearchView {
                                 view.diagnostics.recovery_visible = false;
                                 cx.notify();
                             }
-                        })))
+                        })), "dismiss-rg", "Dismiss", &dismiss_focus, !state.recovery_pending, cx))
             ))
             .when_some(state.message.clone(), |pane, message| {
                 let color = if state.status == SearchStatus::Failed {

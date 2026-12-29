@@ -1,6 +1,6 @@
 //! Concealed Password Generator body for the typed Password Generator route.
 //!
-//! One live attached session retains the concealed result through focus changes.
+//! One live session retains the concealed result through focus and host changes.
 //! True close and shutdown clear it before revoking the mount.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
@@ -19,6 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use utility_mount::MountReceipt;
+mod host;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::PasswordGenerator;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -131,9 +132,11 @@ fn gesture_password_dock_matches(view: Option<MountIdentity>, dock: Option<Mount
 pub(super) struct Host {
     owner: utility_mount::MountOwner,
     preferences: GeneratorPreferences,
-    active: Option<(Arc<Mutex<PasswordSession>>, MountReceipt)>,
+    active: Option<Arc<Mutex<PasswordSession>>>,
     save_revision: Arc<AtomicU64>,
     pub(super) view: Option<Entity<PasswordGeneratorPresenter>>,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
 }
 
 impl Host {
@@ -144,30 +147,32 @@ impl Host {
             active: None,
             save_revision: Arc::new(AtomicU64::new(0)),
             view: None,
+            popup: None,
+            retiring: Vec::new(),
         }
     }
 
     fn begin_mount(&mut self) -> (Arc<Mutex<PasswordSession>>, MountReceipt) {
-        self.active
-            .get_or_insert_with(|| {
-                let receipt = self.owner.attach();
-                let session = new_session(self.preferences.clone());
-                session
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .bind_mount(receipt.clone());
-                (session, receipt)
-            })
-            .clone()
+        let session = self.active.get_or_insert_with(|| new_session(self.preferences.clone())).clone();
+        let mut state = session.lock().unwrap_or_else(|err| err.into_inner());
+        let receipt = state.mount.clone().filter(MountReceipt::is_current)
+            .unwrap_or_else(|| self.owner.attach());
+        state.bind_mount(receipt.clone());
+        drop(state);
+        (session, receipt)
     }
 
     fn retire(&mut self) {
-        if let Some((session, receipt)) = self.active.take() {
+        if let Some(session) = self.active.take() {
             // Clear even if a queued callback retains a reference to the presenter.
-            retire_secret(&session, &receipt);
+            let mut state = session.lock().unwrap_or_else(|err| err.into_inner());
+            state.clear_result();
             self.owner.retire();
         }
         self.view = None;
+        if let Some(popup) = self.popup.take() {
+            self.retiring.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
     }
 }
 
@@ -189,11 +194,12 @@ impl RootWindow {
     fn gesture_password_dock_mount(&self, host: WindowId, owner: EntityId, cx: &App) -> Option<Option<MountIdentity>> {
         let (mount, owner_current) = match (&self.password_generator.view, &self.password_generator.active) {
             (None, None) => (None, true),
-            (Some(view), Some((session, receipt))) => {
+            (Some(view), Some(session)) => {
                 let presenter = view.read(cx);
                 let mount = presenter.mount()?;
-                (Some(mount), presenter.host == host && presenter.accepts_mount(receipt)
+                (Some(mount), !presenter.popout && !presenter.rehosting && presenter.host == host
                     && Arc::ptr_eq(&presenter.session, session)
+                    && session.lock().is_ok_and(|state| state.accepts_mount(&presenter.mount))
                     && presenter.root.upgrade().is_some_and(|root| root.entity_id() == owner))
             }
             _ => return None,
@@ -213,15 +219,22 @@ impl RootWindow {
             || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
             || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
             || self.root_menu_or_dialog_open(&window.context_stack()) || !self.query.focus_handle(cx).is_focused(window)
-            || !self.external_owner_is_current(Some(&focus), window, cx)
-            || self.gesture_password_dock_mount(host, owner, cx).is_none() { return; }
+            || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
+        if self.password_generator.popup.is_some() {
+            if !self.reveal_gesture_password_popup(receipt, window, cx) {
+                self.launcher_search_error = Some("Password Generator is busy. Finish the current operation in its window.".into());
+                cx.notify();
+            }
+            return;
+        }
+        if self.gesture_password_dock_mount(host, owner, cx).is_none() { return; }
         let Some(_permit) = self.restart_admission.admit() else { return; };
         let claimed = self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
             receipt.claim_admitted(&self.root_visibility))).flatten();
         if claimed != Some(true) { return; }
-        // The installed opener retains the current session and only focuses the
-        // dock. Generation and copy remain explicit user actions.
-        self.open_password_generator(window, cx);
+        // Cold restore retains the gesture authority through the host transfer.
+        // Generation and copy remain explicit user actions.
+        self.open_password_generator_in_root(Some(receipt.clone()), window, cx);
         let Some(mount) = self.gesture_password_dock_mount(host, owner, cx).flatten() else { return; };
         let Some(view) = self.password_generator.view.clone() else { return; };
         let root = cx.weak_entity();
@@ -302,6 +315,11 @@ impl RootWindow {
     }
 
     pub(super) fn open_password_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_password_generator_in_root(None, window, cx);
+    }
+
+    fn open_password_generator_in_root(&mut self, gesture: Option<gesture_query::GesturePasswordGeneratorReceipt>,
+        window: &mut Window, cx: &mut Context<Self>) {
         if !self.floating_workspace_host_is_current()
             || self
                 .root_window
@@ -316,11 +334,17 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else {
             return;
         };
+        if self.password_generator.popup.is_some() {
+            if gesture.is_none() { self.reveal_hosted_popup::<PasswordGeneratorPresenter>(window, cx); }
+            return;
+        }
+        let fresh = self.password_generator.view.is_none();
         let view = if let Some(view) = &self.password_generator.view {
+            if view.read(cx).rehosting || view.read(cx).popout { return; }
             view.clone()
         } else {
             let (session, receipt) = self.password_generator.begin_mount();
-            let view = attach(session, receipt, window, cx);
+            let view = attach(session, self.password_generator.owner.clone(), receipt, window, cx);
             self.password_generator.view = Some(view.clone());
             view
         };
@@ -334,6 +358,22 @@ impl RootWindow {
         }
         self.floating_workspace.raise(KEY);
         view.update(cx, |view, cx| view.focus_generate(window, cx));
+        if fresh && self.password_prefers_popup() {
+            let weak = view.downgrade();
+            let source = view.read(cx).mount.clone();
+            // The attached focus subtree must exist before checking the
+            // remembered presentation against the current input owner.
+            window.on_next_frame(move |window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.accepts_mount(&source) && !view.popout && !view.rehosting
+                        && gesture.as_ref().is_none_or(|receipt| view.root.upgrade()
+                            .is_some_and(|root| receipt.current(root.read(cx), cx))) {
+                        view.request_rehost(window, cx);
+                        if view.rehosting { view.gesture_transfer = gesture; }
+                    }
+                });
+            });
+        }
         cx.notify();
     }
 
@@ -366,20 +406,28 @@ impl RootWindow {
         let Some(view) = self.password_generator.view.as_ref() else {
             return false;
         };
+        if window.has_active_dialog(cx) { return false; }
         let presenter = view.read(cx);
-        if !presenter.accepts_mount(receipt)
+        if presenter.rehosting || presenter.composing(cx)
+            || !presenter.accepts_mount(receipt)
             || presenter.host != window.window_handle().window_id()
-            || !presenter
-                .mount()
-                .is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
-            || !self.floating_workspace_host_is_current()
             || !window.is_window_active()
             || window.has_active_prompt()
-            || window.has_active_dialog(cx)
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
             return false;
         }
+        if presenter.popout {
+            if !presenter.popup_current(self)
+                || checked_native_window(window).ok().flatten() != presenter.native { return false; }
+            let session = presenter.session.clone();
+            self.drain_host_geometry::<PasswordGeneratorPresenter>(cx, false);
+            if !retire_secret(&session, receipt) { return false; }
+            window.remove_window();
+            return true;
+        }
+        if !presenter.mount().is_some_and(|mount| self.floating_workspace.is_mounted(KEY, mount))
+            || !self.floating_workspace_host_is_current()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return false; }
         self.shutdown_password_generator();
         self.focus_focused_floating_window(window, cx);
         cx.notify();
@@ -392,6 +440,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
+        if window.has_active_dialog(cx) { return false; }
         let Some(view) = self
             .password_generator
             .view
@@ -401,6 +450,8 @@ impl RootWindow {
             return false;
         };
         if !view.owns_focus(window, cx)
+            || view.composing(cx)
+            || view.rehosting
             || window.has_active_prompt()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
@@ -623,12 +674,16 @@ impl PasswordSession {
         {
             return false;
         }
+        self.clear_result();
+        true
+    }
+
+    fn clear_result(&mut self) {
         self.revoke_copy();
         self.result = None;
         self.revealed = false;
         self.notice = None;
         self.mount = None;
-        true
     }
 
     fn snapshot(&self) -> PasswordSnapshot {
@@ -687,12 +742,13 @@ pub(super) fn new_session(preferences: GeneratorPreferences) -> Arc<Mutex<Passwo
 
 fn attach(
     session: Arc<Mutex<PasswordSession>>,
+    owner: utility_mount::MountOwner,
     mount: MountReceipt,
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) -> Entity<PasswordGeneratorPresenter> {
     let root = cx.weak_entity();
-    cx.new(|cx| PasswordGeneratorPresenter::new(root, session, mount, window, cx))
+    cx.new(|cx| PasswordGeneratorPresenter::new(root, session, owner, mount, None, window, cx))
 }
 
 /// Retire the ephemeral result when the root confirms a true utility close.
@@ -706,7 +762,13 @@ pub(super) fn retire_secret(session: &Arc<Mutex<PasswordSession>>, mount: &Mount
 
 pub(super) struct PasswordGeneratorPresenter {
     root: WeakEntity<RootWindow>,
-    host: WindowId,
+    pub(super) host: WindowId,
+    native: Option<NativeWindow>,
+    owner: utility_mount::MountOwner,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
+    gesture_transfer: Option<gesture_query::GesturePasswordGeneratorReceipt>,
     focus: FocusHandle,
     generate_focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
@@ -724,7 +786,9 @@ impl PasswordGeneratorPresenter {
     fn new(
         root: WeakEntity<RootWindow>,
         session: Arc<Mutex<PasswordSession>>,
+        owner: utility_mount::MountOwner,
         mount: MountReceipt,
+        draft: Option<(String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -733,25 +797,29 @@ impl PasswordGeneratorPresenter {
             .ok()
             .map(|session| session.preferences.clone())
             .unwrap_or_default();
-        let length = cx.new(|cx| {
-            InputState::new(window, cx).default_value(preferences.password.length.to_string())
-        });
-        let word_count = cx.new(|cx| {
-            InputState::new(window, cx).default_value(preferences.passphrase.words.to_string())
-        });
-        let length_subscription = cx.subscribe(&length, |view, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        let (length_value, word_value) = draft.unwrap_or_else(||
+            (preferences.password.length.to_string(), preferences.passphrase.words.to_string()));
+        let length = cx.new(|cx| InputState::new(window, cx).default_value(length_value));
+        let word_count = cx.new(|cx| InputState::new(window, cx).default_value(word_value));
+        let length_subscription = cx.subscribe(&length, |view, input, event: &InputEvent, cx| {
+            if view.length == input && matches!(event, InputEvent::Change) {
                 view.edit_preferences(|_| {}, cx);
             }
         });
-        let words_subscription = cx.subscribe(&word_count, |view, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        let words_subscription = cx.subscribe(&word_count, |view, input, event: &InputEvent, cx| {
+            if view.word_count == input && matches!(event, InputEvent::Change) {
                 view.edit_preferences(|_| {}, cx);
             }
         });
         Self {
             root,
             host: window.window_handle().window_id(),
+            native: checked_native_window(window).ok().flatten(),
+            owner,
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
+            gesture_transfer: None,
             focus: cx.focus_handle(),
             generate_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -776,13 +844,12 @@ impl PasswordGeneratorPresenter {
         };
         let root = root_entity.read(cx);
         if root.restart_admission.is_fenced()
-            || root.floating_workspace.focused_window() != Some(KEY)
+            || !self.policy_host_current(root)
             || !root
                 .password_generator
                 .view
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == cx.entity_id())
-            || !root.floating_workspace_host_is_current()
         {
             return;
         }
@@ -842,7 +909,8 @@ impl PasswordGeneratorPresenter {
         };
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        let native = root.native_window;
+        let native = self.native;
+        let popout = self.popout;
         if !window.is_window_active()
             || checked_native_window(window).ok().flatten() != native
             || !native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
@@ -874,7 +942,7 @@ impl PasswordGeneratorPresenter {
         let workspace_window = window.window_handle();
         self.copy_workspace_guard = Some(cx.observe(&root_entity, move |view, root, cx| {
             let root = root.read(cx);
-            if root.floating_workspace.focused_window() != Some(KEY)
+            if !view.policy_host_current(root)
                 || !view.mount.matches(&mount)
                 || !view.mount.is_current()
                 || root.restart_admission.is_fenced()
@@ -893,7 +961,7 @@ impl PasswordGeneratorPresenter {
             let current = || {
                 worker_authority.load(Ordering::Acquire)
                     && !admission.is_fenced()
-                    && json_utility::native_host_current(&visibility, revision, native, false)
+                    && json_utility::native_host_current(&visibility, revision, native, popout)
                     && native.is_some_and(|native| {
                         current_foreground_identity() == Some(native.identity)
                     })
@@ -955,8 +1023,10 @@ impl PasswordGeneratorPresenter {
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.mount.is_current()
-            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+        self.mount.is_current() && self.host == window.window_handle().window_id()
+            && (self.focus.contains_focused(window, cx)
+                || self.generate_focus.is_focused(window)
+                || self.resize_focus.is_focused(window))
     }
 
     fn focus_generate(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -979,9 +1049,6 @@ impl PasswordGeneratorPresenter {
     // Only input delivery can read RootWindow. The host can already hold a
     // mutable root lease while attaching, focusing or rendering this presenter.
     fn current_host(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(mount) = self.mount() else {
-            return false;
-        };
         self.host == window.window_handle().window_id()
             && self.owns_focus(window, cx)
             && window.is_window_active()
@@ -989,17 +1056,15 @@ impl PasswordGeneratorPresenter {
             && !window.has_active_dialog(cx)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.root_window
-                    .is_some_and(|host| host.window_id() == self.host)
+                self.policy_host_current(root)
+                    && !root.restart_admission.is_fenced()
                     && root
                         .password_generator
                         .view
                         .as_ref()
                         .is_some_and(|view| view.entity_id() == cx.entity_id())
-                    && root.floating_workspace.is_mounted(KEY, mount)
-                    && root.floating_workspace.focused_window() == Some(KEY)
-                    && root.floating_workspace_host_is_current()
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                    && (if self.popout { checked_native_window(window).ok().flatten() == self.native }
+                        else { root.external_owner_is_current(window.focused(cx).as_ref(), window, cx) })
             })
     }
 
@@ -1380,7 +1445,7 @@ impl Render for PasswordGeneratorPresenter {
                 );
             }
         }
-        body.into_any_element()
+        self.with_host_controls(body, cx)
     }
 }
 
@@ -1513,6 +1578,7 @@ pub(super) fn render_current_frame(
     let key = KEY;
     let view = root.password_generator.view.as_ref()?;
     let state = view.read(cx);
+    if state.popout { return None; }
     let receipt = state.mount.clone();
     let mount = state.mount()?;
     if !root.floating_workspace.is_mounted(key, mount) {
@@ -1746,6 +1812,97 @@ mod tests {
         drop(host);
         assert!(!current.is_current());
         assert!(next.lock().unwrap().result.is_none());
+    }
+
+    #[test]
+    fn password_gesture_reveal_requires_concealed_idle_current_session() {
+        let owner = MountOwner::default();
+        let source = owner.attach();
+        let mut state = PasswordSession::new(GeneratorPreferences::default());
+        state.bind_mount(source.clone());
+        assert!(state.gesture_reveal_allowed(&source));
+        assert!(state.generate(&source));
+        state.revealed = true;
+        assert!(!state.gesture_reveal_allowed(&source));
+        state.revealed = false;
+        let ticket = state.result_ticket().unwrap();
+        let _pending = state.begin_copy(&ticket).unwrap();
+        assert!(!state.gesture_reveal_allowed(&source));
+        state.revoke_copy();
+        let popup = owner.attach();
+        state.bind_mount(popup.clone());
+        assert!(!state.gesture_reveal_allowed(&source));
+        assert!(state.gesture_reveal_allowed(&popup));
+        assert!(state.retire_mount(&popup));
+        assert!(!state.gesture_reveal_allowed(&popup));
+    }
+
+    #[test]
+    fn password_host_transfer_conceals_and_revokes_writer_before_mount_replacement() {
+        let mut host = super::Host::new(GeneratorPreferences::default());
+        let (retained, source) = host.begin_mount();
+        let mut state = retained.lock().unwrap();
+        assert!(state.generate(&source));
+        let ticket = state.result_ticket().unwrap();
+        let (result, authority) = state.begin_copy(&ticket).unwrap();
+        state.revealed = true;
+        let mut published = false;
+        let outcome = super::perform_copy(&result, &|| authority.load(Ordering::Acquire), |_, current| {
+            assert!(state.prepare_transfer(&source));
+            published = current();
+            Err(ClipboardError::NotAccepted)
+        });
+        assert!(outcome.is_none());
+        assert!(!published);
+        assert!(!state.snapshot().revealed);
+        assert!(!state.snapshot().copying);
+        let popup = host.owner.attach();
+        state.bind_mount(popup.clone());
+        assert!(!state.accepts_ticket(&ticket));
+        assert!(state.begin_copy(&ticket).is_none());
+        assert_eq!(state.result_ticket().unwrap().result_id, ticket.result_id);
+        assert_eq!(result_display(&state.snapshot()).unwrap().mask, RESULT_MASK);
+        let popup_ticket = state.result_ticket().unwrap();
+        let (_, popup_authority) = state.begin_copy(&popup_ticket).unwrap();
+        assert!(!state.prepare_transfer(&source));
+        assert!(popup_authority.load(Ordering::Acquire));
+        assert!(state.prepare_transfer(&popup));
+        let dock = host.owner.attach();
+        state.bind_mount(dock.clone());
+        assert!(!popup_authority.load(Ordering::Acquire));
+        assert!(!state.accepts_ticket(&popup_ticket));
+        assert!(!state.retire_mount(&popup));
+        assert_eq!(state.result_ticket().unwrap().result_id, ticket.result_id);
+        drop(state);
+        let (same_session, current) = host.begin_mount();
+        assert!(std::sync::Arc::ptr_eq(&retained, &same_session));
+        assert!(current.matches(&dock));
+        host.retire();
+        assert!(!dock.is_current());
+        assert!(retained.lock().unwrap().result.is_none());
+    }
+
+    #[test]
+    fn password_host_recovery_keeps_invalid_policy_and_rejects_retired_owner() {
+        let mut host = super::Host::new(GeneratorPreferences::default());
+        let (session, source) = host.begin_mount();
+        let mut state = session.lock().unwrap();
+        assert!(state.edit(&source, GeneratorPreferences::default(), false));
+        assert!(state.prepare_transfer(&source));
+        let destination = host.owner.attach();
+        state.bind_mount(destination.clone());
+        let rollback = host.owner.attach();
+        state.bind_mount(rollback.clone());
+        assert!(!state.prepare_transfer(&destination));
+        assert!(!state.generate(&rollback));
+        assert!(!state.snapshot().can_generate);
+        assert!(state.snapshot().validation_error.is_some());
+        drop(state);
+        host.retire();
+        let (new_session, fresh) = host.begin_mount();
+        assert!(!std::sync::Arc::ptr_eq(&session, &new_session));
+        assert!(!new_session.lock().unwrap().prepare_transfer(&rollback));
+        assert!(new_session.lock().unwrap().accepts_mount(&fresh));
     }
 
     #[test]

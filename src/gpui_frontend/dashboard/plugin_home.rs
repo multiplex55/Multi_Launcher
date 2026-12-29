@@ -85,6 +85,28 @@ fn query_outcome(action: &Action) -> Option<CommandOutcome> {
     Some(outcome)
 }
 
+enum TileAction {
+    Query(CommandOutcome),
+    Activity,
+    ConvertPanel,
+}
+
+fn tile_action(
+    mode: PluginHomeMode, name: &str, seed: Option<&str>, action: &Action,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<TileAction> {
+    if let Some(outcome) = query_outcome(action) {
+        return Some(TileAction::Query(outcome));
+    }
+    if mode != PluginHomeMode::Search || action.args.is_some() { return None; }
+    let query = seed?;
+    match name {
+        "activity" if activity::provider_is_current(query, action, enabled, caps) => Some(TileAction::Activity),
+        "convert_panel" if convert_panel::current_row(query, action, enabled, caps) => Some(TileAction::ConvertPanel),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct Origin {
     slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
@@ -93,6 +115,15 @@ struct Origin {
 }
 
 impl Origin {
+    fn matches_search_row(&self, provider: &str, rows: &[Action]) -> bool {
+        self.mode == PluginHomeMode::Search && provider == self.provider
+            && rows.get(self.index) == Some(&self.action)
+    }
+
+    fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
     fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
         if !root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx) {
             return false;
@@ -106,10 +137,11 @@ impl Origin {
                     PluginHomeMode::Commands => provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
                         provider.name == self.provider && command_current(provider, config.limit, self.index, &self.action)),
                     PluginHomeMode::Search => installed_plugin(config, &root.search_catalog.providers, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|plugin|
-                        plugin.name() == self.provider
+                        !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(plugin.name())
+                        && plugin.name() == self.provider
                         && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), plugin.name())
                         && search_rows(&root.search_catalog.providers, plugin, config.query_seed.as_deref().unwrap_or_default(), config.limit)
-                            .is_ok_and(|rows| rows.get(self.index) == Some(&self.action))),
+                            .is_ok_and(|rows| self.matches_search_row(plugin.name(), &rows))),
                 }
             })
         })
@@ -146,7 +178,10 @@ impl RootWindow {
         };
         if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
         for (index, action) in rows.iter().enumerate() {
-            let supported = query_outcome(action).is_some();
+            let supported = (config.mode != PluginHomeMode::Search
+                || (!self.plugin_membership_uncertain && !self.pending_search_save.pending_for(&name)))
+                && tile_action(config.mode, &name, config.query_seed.as_deref(), action,
+                    enabled.as_deref(), self.enabled_capabilities.as_ref()).is_some();
             let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
                 provider: name.clone(), index, action: action.clone(), mode: config.mode,
                 seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
@@ -156,12 +191,20 @@ impl RootWindow {
                     if window.has_active_dialog(cx) || window.has_active_prompt()
                         || root.root_menu_or_dialog_open(&window.context_stack())
                         || !origin.current(root, window, cx) { return; }
-                    let Some(outcome) = query_outcome(&origin.action) else { return; };
+                    let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+                    let Some(route) = tile_action(origin.mode, &origin.provider, origin.seed.as_deref(),
+                        &origin.action, enabled.as_deref(), root.enabled_capabilities.as_ref()) else { return; };
                     let Some(permit) = root.restart_admission.admit() else { return; };
-                    if origin.claimed.swap(true, Ordering::AcqRel) { return; }
-                    if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
-                        root.launcher_search_error = Some(error);
-                        cx.notify();
+                    if !origin.claim() { return; }
+                    match route {
+                        TileAction::Activity => root.open_activity(window.focused(cx), window, cx),
+                        TileAction::ConvertPanel => root.open_convert_panel(window, cx),
+                        TileAction::Query(outcome) => {
+                            if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
+                                root.launcher_search_error = Some(error);
+                                cx.notify();
+                            }
+                        }
                     }
                 })));
             if !supported { tile = tile.child(Label::new("This command is unavailable in Plugin Home.")); }
@@ -262,8 +305,48 @@ mod tests {
             provider: "media".into(), index: 0, action: entry("media", &["one"]).commands.remove(0),
             mode: PluginHomeMode::Search, seed: Some("media".into()), claimed: Arc::new(AtomicBool::new(false)) };
         let second = origin.clone();
-        assert!(!origin.claimed.swap(true, Ordering::AcqRel));
-        assert!(second.claimed.swap(true, Ordering::AcqRel));
+        assert!(origin.claim());
+        assert!(!second.claim());
+    }
+
+    #[::core::prelude::v1::test]
+    fn plugin_home_openers_require_the_exact_installed_search_row_and_live_provider() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let help = [entry("activity", &[]), entry("convert_panel", &[])];
+        for (name, seed) in [("activity", "Activity"), ("convert_panel", "conv"), ("convert_panel", "convert")] {
+            let config = PluginHomeConfig { mode: PluginHomeMode::Search, plugin: Some(name.into()),
+                query_seed: Some(seed.into()), ..Default::default() };
+            let plugin = installed_plugin(&config, &providers, &help, None).unwrap();
+            let rows = search_rows(&providers, plugin, seed, config.limit).unwrap();
+            let action = rows.first().unwrap();
+            let route = |mode, provider, query, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>|
+                tile_action(mode, provider, Some(query), row, enabled, caps);
+            assert!(matches!((name, route(config.mode, name, seed, action, None, None)),
+                ("activity", Some(TileAction::Activity)) | ("convert_panel", Some(TileAction::ConvertPanel))));
+            assert!(route(PluginHomeMode::Commands, name, seed, action, None, None).is_none());
+            assert!(route(config.mode, "media", seed, action, None, None).is_none());
+            assert!(route(config.mode, name, "other", action, None, None).is_none());
+            assert!(route(config.mode, name, seed, action, Some(&HashSet::new()), None).is_none());
+            let disabled = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(route(config.mode, name, seed, action, None, Some(&disabled)).is_none());
+            let mut replaced = action.clone();
+            replaced.label.push('!');
+            assert!(route(config.mode, name, seed, &replaced, None, None).is_none());
+            let mut forged = action.clone();
+            forged.args = Some("{}".into());
+            assert!(route(config.mode, name, seed, &forged, None, None).is_none());
+            let origin = Origin {
+                slot: SlotIdentity::Position { widget: "plugin_home".into(), row: 0, col: 0, occurrence: 0 },
+                generation: 1, epoch: 2, revision: 3, provider: name.into(), index: 0, action: action.clone(),
+                mode: config.mode, seed: config.query_seed, claimed: Arc::new(AtomicBool::new(false)),
+            };
+            assert!(origin.matches_search_row(name, &rows));
+            assert!(!origin.matches_search_row("media", &rows));
+            assert!(!origin.matches_search_row(name, &[replaced, action.clone()]));
+            let duplicate = origin.clone();
+            assert!(origin.claim());
+            assert!(!duplicate.claim());
+        }
     }
 
     #[::core::prelude::v1::test]

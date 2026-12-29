@@ -12,6 +12,8 @@ use multi_launcher::plugins::convert_panel::ConvertPanelPlugin;
 use utility_mount::{MountOwner, MountReceipt};
 
 mod copy;
+mod digits;
+mod jump;
 mod prefs;
 mod reveal;
 
@@ -237,6 +239,8 @@ pub(super) struct ConvertPanel {
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     editors: Option<Editors>,
+    digits: Option<digits::Digits>,
+    jump: jump::Jump,
     selection: MenuSelection,
     session: Session,
     preferences: PreferencesState,
@@ -247,7 +251,7 @@ pub(super) struct ConvertPanel {
 }
 
 impl ConvertPanel {
-    fn new(root: WeakEntity<RootWindow>, cx: &mut Context<Self>) -> Self {
+    fn new(root: WeakEntity<RootWindow>, controller: JumpModeController, cx: &mut Context<Self>) -> Self {
         let mut session = Session::default();
         session.draft.reconcile_selections();
         Self {
@@ -256,6 +260,8 @@ impl ConvertPanel {
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             editors: None,
+            digits: None,
+            jump: jump::Jump::new(controller),
             selection: MenuSelection::default(),
             session,
             preferences: PreferencesState::default(),
@@ -340,12 +346,21 @@ impl ConvertPanel {
             ));
             editor
         };
+        let value = field(Field::Value, "Enter a value or supported expression");
+        let from = field(Field::From, "unit or alias");
+        let to = field(Field::To, "unit or alias");
+        subscriptions.push(cx.on_focus_out(&self.focus, window, |view, _, _, cx| {
+            if view.jump.retire() { cx.notify(); }
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && view.jump.retire() { cx.notify(); }
+        }));
         self.editors = Some(Editors {
             receipt,
             host,
-            value: field(Field::Value, "Enter a value or supported expression"),
-            from: field(Field::From, "unit or alias"),
-            to: field(Field::To, "unit or alias"),
+            value,
+            from,
+            to,
             _subscriptions: subscriptions,
         });
         cx.notify();
@@ -368,6 +383,9 @@ impl ConvertPanel {
         self.owner.retire();
         self.reveal = reveal::State::new(cx);
         self.editors = None;
+        self.digits = None;
+        self.jump.reset();
+        self.jump.popup = None;
         self.selection = MenuSelection::default();
         cx.notify();
     }
@@ -387,6 +405,9 @@ impl ConvertPanel {
                     return;
                 }
                 self.session.edit_preferences(&mut self.preferences, edit);
+                if matches!(edit, prefs::Edit::Digits(_) | prefs::Edit::Format(_)) {
+                    self.sync_digits(window, cx);
+                }
             } else if self.session.apply(revision, change, &self.preferences.current) {
                 if matches!(change, Change::Remove(_)) {
                     self.reveal.add.focus(window, cx);
@@ -415,8 +436,11 @@ impl ConvertPanel {
         let id = SharedString::from(id);
         let menu_id = id.clone();
         let format = matches!(current, Some(Change::Preference(prefs::Edit::Format(_))));
+        let enabled = !options.is_empty();
+        let name = id.to_string();
+        let focus = if format { self.reveal.format.clone() } else { self.jump.selector_focus(&name, cx) };
         let menu = Button::new(id.clone())
-            .when(format, |button| button.track_focus(&self.reveal.format))
+            .track_focus(&focus)
             .small()
             .label(format!("{label}  ▾"))
             .disabled(options.is_empty())
@@ -436,9 +460,17 @@ impl ConvertPanel {
                 menu
             })
             .on_open_change(move |open, window, app| {
-                if *open {
-                    return;
-                }
+                let _ = owner.update(app, |view, cx| {
+                    if view.mount() != Some(mount) { return; }
+                    if *open {
+                        view.jump.popup = Some(id.clone());
+                        view.jump.reset();
+                    } else if view.jump.popup.as_ref() == Some(&id) {
+                        view.jump.popup = None;
+                    }
+                    cx.notify();
+                });
+                if *open { return; }
                 let Some(choice) = selection.dismiss(&id, mount) else {
                     return;
                 };
@@ -450,11 +482,9 @@ impl ConvertPanel {
                 });
             })
             .into_any_element();
-        if format {
-            self.reveal_wrapper(&self.reveal.format, false, mount, cx).child(menu).into_any_element()
-        } else {
-            menu
-        }
+        let menu = self.reveal_wrapper(&focus, false, mount, cx).child(menu);
+        self.jump.wrap(&name, label, multi_launcher::launcher::jump_mode::TargetKind::ComboBox,
+            focus, menu, enabled, cx)
     }
 
     fn units(
@@ -518,10 +548,10 @@ impl ConvertPanel {
 
 impl Render for ConvertPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(editors) = &self.editors else {
-            return Empty.into_any_element();
-        };
-        let mount = mount_identity(&editors.receipt);
+        self.ensure_digits(window, cx);
+        let Some(mount) = self.mount() else { return Empty.into_any_element(); };
+        self.begin_jump(mount, cx);
+        let Some(editors) = &self.editors else { return Empty.into_any_element(); };
         self.reveal.begin_frame(window.focused(cx));
         let draft = &self.session.draft;
         let revision = self.session.revision;
@@ -541,7 +571,7 @@ impl Render for ConvertPanel {
                 .self_start()
         };
         let action = |id: String, label: &'static str, change: Change, focus: &FocusHandle| {
-            let button = Button::new(SharedString::from(id))
+            let button = Button::new(SharedString::from(id.clone()))
                 .track_focus(focus)
                 .disabled(change == Change::Add && draft.targets.len() >= MAX_TARGETS)
                 .small()
@@ -549,7 +579,8 @@ impl Render for ConvertPanel {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(mount, revision, change, window, cx)
                 }));
-            self.reveal_wrapper(focus, false, mount, cx).child(button)
+            self.jump.button(&id, label, focus, self.reveal_wrapper(focus, false, mount, cx).child(button),
+                change != Change::Add || draft.targets.len() < MAX_TARGETS, cx)
         };
         let category = self.choices(
             "convert-category".into(),
@@ -574,7 +605,8 @@ impl Render for ConvertPanel {
                 div()
                     .flex_1()
                     .min_w(px(100.))
-                    .child(Input::new(&editors.value).small().aria_label("Value")),
+                    .child(self.jump.input("Value", editors.value.focus_handle(cx),
+                            Input::new(&editors.value).small().aria_label("Value"), true, cx)),
             );
         let source = group().child("From").child(
             row()
@@ -583,7 +615,8 @@ impl Render for ConvertPanel {
                     div()
                         .w(px(140.))
                         .max_w_full()
-                        .child(Input::new(&editors.from).small().aria_label("From Search")),
+                        .child(self.jump.input("From Search", editors.from.focus_handle(cx),
+                            Input::new(&editors.from).small().aria_label("From Search"), true, cx)),
                 )
                 .child(self.units(None, draft.from, mount, cx)),
         );
@@ -598,7 +631,8 @@ impl Render for ConvertPanel {
                     div()
                         .w(px(160.))
                         .max_w_full()
-                        .child(Input::new(&editors.to).small().aria_label("To Search")),
+                        .child(self.jump.input("To Search", editors.to.focus_handle(cx),
+                            Input::new(&editors.to).small().aria_label("To Search"), true, cx)),
                 ),
         );
         for (index, target) in draft.targets.iter().copied().enumerate() {
@@ -692,6 +726,7 @@ impl Render for ConvertPanel {
             .overflow_y_scroll()
             .track_scroll(&self.reveal.body)
             .child(body)
+            .children(self.jump.publish(cx))
             .vertical_scrollbar(&self.reveal.body)
             .into_any_element()
     }
@@ -791,7 +826,8 @@ impl RootWindow {
             view.clone()
         } else {
             let root = cx.weak_entity();
-            let view = cx.new(|cx| ConvertPanel::new(root, cx));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| ConvertPanel::new(root, controller, cx));
             self.convert_panel = Some(view.clone());
             // Preferences belong to the retained panel and profile, across editor remounts.
             // A late read can only reformat this session's latest input, never restore a draft.

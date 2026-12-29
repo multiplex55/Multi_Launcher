@@ -13,7 +13,7 @@ use std::time::Instant;
 use super::super::search_providers;
 
 /// A result card's full typed settings are part of its publication authority.
-/// Query List admits only checked documents, Folders and Calendar searches, never Fill.
+/// Query List admits only checked documents, folders, bookmarks and Calendar searches, never Fill.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Spec {
     Pinned(PinnedQueryResultsConfig),
@@ -189,6 +189,10 @@ struct Provider {
     actions: Arc<AtomicU64>,
 }
 
+fn association_membership_current(id: &str, click: ClickBehavior, uncertain: bool) -> bool {
+    !uncertain || click != ClickBehavior::RunAction || !matches!(id, "bookmarks" | "folders")
+}
+
 impl Provider {
     fn installed(root: &RootWindow, cfg: &Spec) -> Self {
         let providers = &root.search_catalog.providers;
@@ -200,6 +204,7 @@ impl Provider {
         )
         .as_deref()
         .is_none_or(|set| set.contains(id))
+            && association_membership_current(id, cfg.click(), root.plugin_membership_uncertain)
             && (!query_omni
                 || (!root.plugin_membership_uncertain
                     && root
@@ -2503,6 +2508,62 @@ mod tests {
                 assert!(!fresh.consumed && fresh.selected_target.is_none());
             }
         }
+    }
+
+    #[test]
+    fn query_list_bookmarks_use_filtered_bounded_publications_and_checked_pages() {
+        use super::{bookmarks, QueryListConfig, RowSource};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bookmarks.json");
+        let store = path.to_str().unwrap();
+        let entries = ["alpha", "beta"].map(|name| bookmarks::BookmarkEntry {
+            url: format!("https://example.test/{name}"),
+            alias: Some(format!("Research {name}")),
+        });
+        bookmarks::save_bookmarks(store, &entries).unwrap();
+        let provider = Provider {
+            engine: Engine::Bookmarks(Arc::new(bookmarks::BookmarksPlugin::new_for_path_with_wake(store, None))),
+            ..provider()
+        };
+        let config = Spec::QueryList(QueryListConfig {
+            query: "Bm LIST Research kind:bookmark".into(),
+            count: 1,
+            ..Default::default()
+        });
+        let rows = provider.query_with_stores(&config, "", store).unwrap();
+        assert_eq!(rows.len(), 2);
+        let publication = Publication {
+            config: Arc::new(config.clone()), provider: provider.clone(), stamp: provider.stamp(),
+            rows: Ok(rows),
+        };
+        assert_eq!(publication.visible().len(), 1);
+        let first = &publication.visible()[0];
+        let Some(RowSource::Bookmark { page, command }) = &first.source else {
+            panic!("missing checked bookmark");
+        };
+        assert_eq!(command.target, first.action.action);
+        assert!(super::persisted_bookmarks_match(store, page));
+        // The original publication stays valid on disk while membership is uncertain.
+        // Its worker stamp must no longer match the live provider used for activation.
+        let mut live = provider.clone();
+        let id = config.engine().unwrap();
+        live.enabled = super::association_membership_current(id, config.click(), false);
+        assert_eq!(live.stamp(), publication.stamp);
+        live.enabled = super::association_membership_current(id, config.click(), true);
+        assert_eq!(live.stamp(), Stamp::Disabled);
+        assert_ne!(live.stamp(), publication.stamp);
+        assert!(live.query_with_stores(&config, "", store).is_err());
+        assert!(!super::association_membership_current("folders", ClickBehavior::RunAction, true));
+        assert!(super::association_membership_current("bookmarks", ClickBehavior::FillQuery, true));
+        let duplicate: Arc<[_]> = vec![page[0].clone(), page[0].clone()].into();
+        assert!(super::direct_bookmark_source(&duplicate, &first.action).is_none());
+        bookmarks::save_bookmarks(store, &entries[1..]).unwrap();
+        assert!(!super::persisted_bookmarks_match(store, page));
+        provider.watch.bookmarks_revision.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(provider.stamp(), publication.stamp);
+        let disabled = Provider { enabled: false, ..provider };
+        assert_eq!(disabled.stamp(), Stamp::Disabled);
+        assert!(disabled.query_with_stores(&config, "", store).is_err());
     }
 
     #[test]
