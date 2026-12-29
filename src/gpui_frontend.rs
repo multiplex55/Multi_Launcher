@@ -26201,7 +26201,14 @@ pub(crate) fn run_foundation_window(
                         }
                         (changed, root.radial_runtime.has_work())
                     });
-                    if turn.take_quit() {
+                    // Drain the installed polling edges before settling an
+                    // already-prepared replacement. Keep the ordinary turn
+                    // fenced for shared observer and playback dispatch.
+                    let mut polling_turn = turn.clone();
+                    let has_message = hotkey_coordinator_for_run.try_lock().ok().is_some_and(|mut slot| {
+                        slot.as_mut().is_some_and(|owner| owner.stage_next(&mut polling_turn))
+                    });
+                    if polling_turn.take_quit() {
                         let _ = root_view.update(&mut *cx, |root, cx| root.request_quit(cx));
                     }
                     #[cfg(windows)]
@@ -26237,7 +26244,7 @@ pub(crate) fn run_foundation_window(
                             }
                         });
                     }
-                    if let Some(generation) = turn.take_recording_stop() {
+                    if let Some(generation) = polling_turn.take_recording_stop() {
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             if let Err(error) = root.recording.stop_hotkey_generation(generation) {
                                 root.restart_status = Some(error);
@@ -26292,7 +26299,7 @@ pub(crate) fn run_foundation_window(
                         .drain_deliveries(false, |owner, notice| root_view.update(&mut *cx, |root, cx| {
                             root.dispatch_physical_paste_notice(owner, notice, cx)
                         }));
-                    let has_message = hotkey_coordinator_for_run.try_lock().ok().is_some_and(|mut slot| slot.as_mut().is_some_and(|owner| owner.stage_next()));
+                    let turn = polling_turn;
                     if has_message {
                         if turn.pending() || turn.help_pending() || visibility.has_current_visibility_request() {
                             if let Ok(mut slot) = hotkey_coordinator_for_run.lock() && let Some(owner) = slot.as_mut() { owner.unclaim(); }

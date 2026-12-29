@@ -1,5 +1,7 @@
 //! Dashboard preferences in the retained Settings editor.
 use super::*;
+use multi_launcher::launcher::jump_mode::TargetKind;
+use settings_editor::{MainSection, jump};
 use gpui_kit::base::{Checkbox, CheckboxState};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
@@ -131,6 +133,8 @@ pub(super) struct DashboardSettingsView {
     pending: Option<SettingsBooleanSaveToken>,
     status: Option<String>,
     focus: [FocusHandle; 4],
+    save_focus: FocusHandle,
+    retry_focus: FocusHandle,
 }
 
 impl DashboardSettingsView {
@@ -169,6 +173,8 @@ impl DashboardSettingsView {
             pending: None,
             status: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
+            save_focus: cx.focus_handle(),
+            retry_focus: cx.focus_handle(),
         }
     }
 
@@ -618,6 +624,10 @@ impl DashboardSettingsView {
     }
 }
 
+// Path and location follow the master switch. Diagnostics retains its own slot
+// even on builds where the control is hidden.
+const CHECKBOX_ORDER: [u16; FIELDS.len()] = [1, 4, 5, 6];
+
 impl Render for DashboardSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(text) = self.pending_path_text.take() {
@@ -627,6 +637,9 @@ impl Render for DashboardSettingsView {
             self.location_input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
+        let jump = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let editable = jump.as_ref().filter(|_| enabled);
+        let section = MainSection::Dashboard;
         let mut panel = div().id("settings-dashboard").flex().flex_col().items_start().gap_2();
         for (index, (_, label)) in FIELDS.iter().enumerate() {
             if index == 3 && !self.diagnostics_available {
@@ -634,7 +647,8 @@ impl Render for DashboardSettingsView {
             }
             let owner = cx.weak_entity();
             let checked = self.draft.is_some_and(|draft| draft[index]);
-            panel = panel.child(
+            panel = panel.child(jump::field(
+                editable, section, CHECKBOX_ORDER[index], TargetKind::Checkbox, self.focus[index].clone(),
                 Checkbox::new(("dashboard-setting", index))
                     .checked(checked)
                     .accessibility_label(*label)
@@ -645,36 +659,43 @@ impl Render for DashboardSettingsView {
                             view.preview(index, state == CheckboxState::Checked, window, cx)
                         });
                     })
-                    .child(settings_editor::checkbox_content(label, checked, cx)),
-            );
+                    .child(settings_editor::checkbox_content(label, checked, cx)), cx,
+            ));
             if index == 0 {
                 panel = panel.child(div().flex().flex_wrap().items_center().gap_2().max_w_full()
                     .child(Label::new("Dashboard config path"))
                     .child(div().w(px(280.0)).max_w_full().child(
-                        Input::new(&self.path_input).aria_label("Dashboard config path").disabled(!enabled),
+                        jump::field(editable, section, 2, TargetKind::TextEntry, self.path_input.focus_handle(cx),
+                            Input::new(&self.path_input).aria_label("Dashboard config path").disabled(!enabled), cx),
                     )));
                 panel = panel.child(div().flex().flex_wrap().items_center().gap_2().max_w_full()
                     .child(Label::new("Default location"))
                     .child(div().w(px(280.0)).max_w_full().child(
-                        Input::new(&self.location_input).aria_label("Default location").disabled(!enabled),
+                        jump::field(editable, section, 3, TargetKind::TextEntry, self.location_input.focus_handle(cx),
+                            Input::new(&self.location_input).aria_label("Default location").disabled(!enabled), cx),
                     )));
             }
         }
-        panel = panel.child(
+        let can_save = enabled && self.dirty();
+        panel = panel.child(jump::field(
+            jump.as_ref().filter(|_| can_save), section, 7, TargetKind::Button, self.save_focus.clone(),
             Button::new("dashboard-settings-save")
                 .label("Save Dashboard Settings")
-                .disabled(!enabled || !self.dirty())
-                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-        );
+                .track_focus(&self.save_focus)
+                .disabled(!can_save)
+                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))), cx,
+        ));
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));
         }
         if !self.busy() && self.draft.is_none() && self.mount.is_current() {
-            panel = panel.child(
+            panel = panel.child(jump::field(
+                jump.as_ref(), section, 8, TargetKind::Button, self.retry_focus.clone(),
                 Button::new("dashboard-settings-retry-read")
                     .label("Retry reading Dashboard Settings")
-                    .on_click(cx.listener(|view, _, window, cx| view.retry_read(window, cx))),
-            );
+                    .track_focus(&self.retry_focus)
+                    .on_click(cx.listener(|view, _, window, cx| view.retry_read(window, cx))), cx,
+            ));
         }
         panel
     }
@@ -706,6 +727,15 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_jump_reserves_input_slots_before_optional_diagnostics() {
+        use super::{CHECKBOX_ORDER, FIELDS};
+        use multi_launcher::settings::ScopedSetting::*;
+        assert_eq!(FIELDS.map(|(field, _)| field).into_iter().zip(CHECKBOX_ORDER).collect::<Vec<_>>(),
+            vec![(DashboardEnabled, 1), (DashboardShowWhenEmpty, 4),
+                (ReduceDashboardWorkWhenUnfocused, 5), (ShowDashboardDiagnostics, 6)]);
+    }
+
     use super::{
         Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, changes,
         dashboard_diagnostics_available, field_index, location_change, merge_acknowledged, path_change, text_change,

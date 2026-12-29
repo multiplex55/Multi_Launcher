@@ -878,9 +878,13 @@ impl Coordinator {
             .or_else(|| self.queued.pop_front())
             .or_else(|| self.receiver.try_recv().ok().flatten())
     }
-    pub fn stage_next(&mut self) -> bool {
+    pub fn stage_next(&mut self, turn: &mut invocation::Turn) -> bool {
         if self.claimed.is_none() {
             self.claimed = self.next();
+        }
+        if self.claimed.is_some() && let Some(prepared) = &self.runtime.prepared {
+            turn.drain_installed_for(&self.runtime.owner, prepared.generation,
+                matches!(prepared.stock_handoff, StockHandoff::Restoring { .. }));
         }
         self.claimed.is_some()
     }
@@ -1402,6 +1406,77 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn prepared_apply_yields_to_installed_press_then_cancel_releases_directory() {
+        use super::*;
+        use multi_launcher::hotkey::reconfiguration::{
+            HotkeyTerminalDisposition, install_main_runtime, prepare_hotkey_reconfiguration,
+        };
+        use multi_launcher::platform::app_data::AppDataRoot;
+
+        let (_dir, path, _) = shortcut_transaction_fixture();
+        let root = AppDataRoot::from_settings_path(std::path::Path::new(&path)).unwrap();
+        let mut settings = Settings::read_current(&path).unwrap();
+        settings.radial.enabled = false;
+        settings.hotkey = Some("F3".into());
+        let (routes, sequences, _) = read_route_reservations(&root, &settings).unwrap();
+        let jump = JumpPreferences::from_settings(&settings);
+        let (turn, trigger) = invocation::test_turn();
+        let owner = turn.test_owner();
+        let (wake, _wakes) = std::sync::mpsc::channel();
+        let receiver = install_main_runtime(wake.clone()).unwrap();
+        let mut ticket = prepare_hotkey_reconfiguration(settings.clone()).unwrap();
+        let HotkeyRuntimeMessage::Prepare(request) = receiver.try_recv().unwrap().unwrap() else {
+            panic!("expected Prepare");
+        };
+        let id = request.request_id();
+        let generation = turn.generation() + 1;
+        assert!(owner.mark_directory_pending(generation));
+        // Only exercise the scheduler and rollback before listener replacement.
+        // No native listener or global shortcut is installed by this fixture.
+        let mut runtime = Runtime::new(
+            owner.clone(), root, path, RootVisibility::new(),
+            NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } },
+            Arc::new(RestartAdmission::default()), wake.clone(), jump.clone(),
+        );
+        runtime.prepared = Some(Prepared {
+            _directory_pending: DirectoryPending { owner: owner.clone(), generation, wake },
+            id, generation, base_revision: turn.generation(),
+            fingerprint: RouteDependencies {
+                stock: crate::HotkeyRouteDependencies::from_routes(&settings, &routes, &sequences),
+                jump,
+            },
+            launcher: settings.hotkey(), hotkey_value: settings.hotkey.clone(),
+            help: admit_quick_help_shortcut(None, settings.hotkey(),
+                settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord),
+            candidate: None, fallback: None, stock_handoff: StockHandoff::None,
+        });
+        request.complete(Ok(PreparedHotkeyReconfiguration {
+            request_id: id, generation: HotkeyRuntimeGeneration(generation), shared_invocation: false,
+        })).unwrap();
+        ticket.try_complete().unwrap().unwrap();
+        let mut coordinator = Coordinator::new(receiver, runtime);
+        ticket.apply(settings).unwrap();
+        let mut applying = turn.clone();
+        *trigger.open.lock().unwrap() = true;
+        assert!(coordinator.stage_next(&mut applying));
+        assert!(matches!(coordinator.claimed, Some(HotkeyRuntimeMessage::Apply(_))));
+        assert!(applying.pending() && !applying.help_pending());
+        coordinator.unclaim();
+        assert!(applying.take() && !applying.pending());
+        assert!(turn.pending(), "ordinary consumers remain fenced");
+        ticket.cancel().unwrap();
+        let mut cancelling = turn.clone();
+        assert!(coordinator.stage_next(&mut cancelling));
+        assert!(matches!(coordinator.claimed, Some(HotkeyRuntimeMessage::Cancel(_))));
+        assert!(!cancelling.pending() && !cancelling.help_pending());
+        assert!(coordinator.handle_claimed().is_none());
+        assert!(matches!(ticket.try_terminal_disposition(),
+            Some(Ok(HotkeyTerminalDisposition::ConfirmedNotAppliedOrRestored(Error::TransactionCancelled)))));
+        assert_eq!(owner.directory_pending(), None);
+        assert!(!turn.pending() && !turn.help_pending());
+    }
+
     #[::core::prelude::v1::test]
     fn paste_membership_can_disable_with_stock_omitted_default_control() {
         use multi_launcher::platform::app_data::AppDataRoot;

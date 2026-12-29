@@ -220,6 +220,7 @@ impl StockTriggers {
 pub(super) struct Turn {
     owner: Arc<Owner>,
     revision: u64,
+    draining_for: Option<u64>,
     launcher: Arc<HotkeyTrigger>,
     quick_help: Option<Arc<HotkeyTrigger>>,
     stock_quit: Option<Arc<HotkeyTrigger>>,
@@ -698,7 +699,7 @@ impl Owner {
     pub fn turn(self: &Arc<Self>) -> Option<Turn> {
         let installed = self.installed.lock().ok()?;
         let state = installed.as_ref()?;
-        Some(Turn { owner: self.clone(), revision: state.revision, launcher: state.launcher.clone(), quick_help: state.quick_help.clone(),
+        Some(Turn { owner: self.clone(), revision: state.revision, draining_for: None, launcher: state.launcher.clone(), quick_help: state.quick_help.clone(),
             stock_quit: state.stock.quit.clone(), recording_stop: state.stock.recording_stop.clone() })
     }
 
@@ -901,6 +902,28 @@ impl Turn {
         self.current().then_some(fence)
     }
     fn admitted(&self) -> bool { self.current() && self.owner.directory_pending().is_none() }
+    #[cfg(test)]
+    pub(super) fn test_owner(&self) -> Arc<Owner> { self.owner.clone() }
+    // Prepare reserves the directory until Apply or Cancel finishes. Only the
+    // coordinator settling that replacement may drain the still-installed
+    // listener. Other consumers and shared observer notices stay fenced.
+    pub(super) fn drain_installed_for(&mut self, owner: &Arc<Owner>, generation: u64, restoring: bool) {
+        // A failed stop installs the fallback at the newly claimed revision
+        // before the shared observer's asynchronous restoration can finish.
+        let expected = self.revision.checked_add(1) == Some(generation)
+            || (restoring && self.revision == generation);
+        if Arc::ptr_eq(&self.owner, owner) && generation != u64::MAX
+            && expected
+            && owner.directory_pending() == Some(generation) && self.current()
+        {
+            self.draining_for = Some(generation);
+        }
+    }
+    fn polling_admitted(&self) -> bool {
+        self.current() && self.owner.directory_pending().is_none_or(|generation| {
+            self.draining_for == Some(generation)
+        })
+    }
     pub(super) fn matches_shortcut(&self, snapshot: &multi_launcher::settings::ShortcutEditSnapshot) -> bool {
         self.admitted() && self.owner.matches_shortcut_at(self.revision, snapshot) && self.admitted()
     }
@@ -909,17 +932,17 @@ impl Turn {
         if self.admitted() && matches!(self.owner.take_stock_notice(self.revision, true), Some(RelatedAction::Quit)) {
             return self.current();
         }
-        self.admitted() && self.stock_quit.as_ref().is_some_and(|trigger| trigger.take()) && self.admitted()
+        self.polling_admitted() && self.stock_quit.as_ref().is_some_and(|trigger| trigger.take()) && self.polling_admitted()
     }
 
     pub(super) fn take_recording_stop(&self) -> Option<u64> {
-        if !self.admitted() { return None; }
+        if !self.polling_admitted() { return None; }
         #[cfg(windows)]
-        if let Some(RelatedAction::RecordingStopGeneration(generation)) = self.owner.take_stock_notice(self.revision, false) {
+        if self.admitted() && let Some(RelatedAction::RecordingStopGeneration(generation)) = self.owner.take_stock_notice(self.revision, false) {
             return self.current().then_some(generation);
         }
         let generation = self.recording_stop.as_ref()?.take_recording_stop_generation()?;
-        self.current().then_some(generation)
+        self.polling_admitted().then_some(generation)
     }
     #[cfg(windows)]
     pub(super) fn publish_tap(&self) {
@@ -931,24 +954,24 @@ impl Turn {
     pub fn hotkey(&self) -> Option<Hotkey> { self.current().then(|| self.launcher.hotkey()) }
     pub fn current(&self) -> bool { self.owner.revision.load(Ordering::Acquire) == self.revision }
     pub fn pending(&self) -> bool {
-        if !self.admitted() { return true; }
-        self.launcher.open.lock().map(|pending| *pending || !self.admitted()).unwrap_or(true)
+        if !self.polling_admitted() { return true; }
+        self.launcher.open.lock().map(|pending| *pending || !self.polling_admitted()).unwrap_or(true)
     }
     pub fn help_pending(&self) -> bool {
-        if !self.admitted() { return true; }
-        self.quick_help.as_ref().is_some_and(|trigger| trigger.with_publication_guard(|pending| pending || !self.admitted()).unwrap_or(true))
+        if !self.polling_admitted() { return true; }
+        self.quick_help.as_ref().is_some_and(|trigger| trigger.with_publication_guard(|pending| pending || !self.polling_admitted()).unwrap_or(true))
     }
-    pub fn take(&self) -> bool { self.admitted() && self.launcher.take() && self.admitted() }
+    pub fn take(&self) -> bool { self.polling_admitted() && self.launcher.take() && self.polling_admitted() }
     pub fn quick_help(&self) -> Option<Option<u64>> {
-        if !self.admitted() { return None; }
+        if !self.polling_admitted() { return None; }
         let stamp = self.quick_help.as_ref()?.take_scoped_stamp();
-        if self.admitted() { stamp } else { None }
+        if self.polling_admitted() { stamp } else { None }
     }
     pub fn clear_quick_help(&self) {
         if self.current() && let Some(trigger) = &self.quick_help { trigger.clear_pending(); }
     }
     pub fn rollback(&self, visibility: &RootVisibility, revision: u64) -> bool {
-        if !self.admitted() { return false; }
+        if !self.polling_admitted() { return false; }
         if let Ok(pending) = self.launcher.open.lock() {
             if !*pending && self.current() && visibility.is_current(revision, true) {
                 visibility.revert_if_current(revision, true);
@@ -964,7 +987,7 @@ pub(super) fn test_turn() -> (Turn, Arc<HotkeyTrigger>) {
     let owner = Arc::new(Owner::default());
     owner.revision.store(1, Ordering::Release);
     let trigger = Arc::new(HotkeyTrigger::new(multi_launcher::hotkey::parse_hotkey("F2").unwrap()));
-    (Turn { owner, revision: 1, launcher: trigger.clone(), quick_help: None,
+    (Turn { owner, revision: 1, draining_for: None, launcher: trigger.clone(), quick_help: None,
         stock_quit: None, recording_stop: None }, trigger)
 }
 
@@ -973,6 +996,59 @@ mod tests {
     use super::{Owner, Turn, retire_workers};
     use multi_launcher::hotkey::{parse_hotkey, runtime::HotkeyTrigger};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[::core::prelude::v1::test]
+    fn prepared_polling_drain_preserves_real_edges_and_excludes_other_owners() {
+        use multi_launcher::hotkey::{EventType::KeyPress, Key, process_test_events};
+        let (mut turn, launcher) = super::test_turn();
+        let owner = turn.owner.clone();
+        let help = Arc::new(HotkeyTrigger::new_scoped(parse_hotkey("F4").unwrap(), || Some(17)));
+        let quit = Arc::new(HotkeyTrigger::new(parse_hotkey("F6").unwrap()));
+        turn.quick_help = Some(help.clone());
+        turn.stock_quit = Some(quit.clone());
+        assert!(owner.mark_directory_pending(2));
+        let ordinary = turn.clone();
+        turn.drain_installed_for(&Arc::new(Owner::default()), 2, false);
+        assert!(turn.pending());
+        turn.drain_installed_for(&owner, 3, false);
+        assert!(turn.pending());
+        turn.drain_installed_for(&owner, 2, false);
+        assert!(!turn.pending() && !turn.help_pending());
+        assert!(!turn.admitted() && ordinary.pending() && ordinary.help_pending());
+        process_test_events(&[launcher.clone(), help, quit], &[
+            KeyPress(Key::F2), KeyPress(Key::F4), KeyPress(Key::F6),
+        ]);
+        assert!(turn.pending() && turn.help_pending());
+        assert!(!ordinary.take() && !ordinary.take_quit() && ordinary.quick_help().is_none());
+        assert!(turn.take() && turn.take_quit());
+        assert_eq!(turn.quick_help(), Some(Some(17)));
+        assert!(!turn.pending() && !turn.help_pending() && !turn.take_quit());
+        owner.clear_directory_pending(2);
+        let fence = turn.reserve_radial_fence(std::sync::mpsc::channel().0).unwrap();
+        turn.drain_installed_for(&owner, u64::MAX, true);
+        assert!(turn.pending() && turn.help_pending());
+        drop(fence);
+        owner.revision.store(2, Ordering::Release);
+        *launcher.open.lock().unwrap() = true;
+        assert!(turn.pending() && !turn.take() && *launcher.open.lock().unwrap());
+    }
+
+    #[test]
+    fn prepared_polling_drain_allows_same_generation_only_for_fallback_restoration() {
+        let (mut turn, trigger) = super::test_turn();
+        let owner = turn.owner.clone();
+        assert!(owner.mark_directory_pending(turn.generation()));
+        turn.drain_installed_for(&owner, 1, false);
+        assert!(turn.pending() && turn.help_pending());
+        turn.drain_installed_for(&owner, 1, true);
+        assert!(!turn.pending() && !turn.help_pending());
+        *trigger.open.lock().unwrap() = true;
+        assert!(turn.pending() && turn.take() && !turn.pending());
+        assert!(!turn.admitted());
+        owner.clear_directory_pending(1);
+        assert!(owner.mark_directory_pending(2));
+        assert!(turn.pending() && turn.help_pending());
+    }
 
     #[::core::prelude::v1::test]
     fn radial_fence_excludes_shortcut_replacement_and_releases_only_its_owner() {
@@ -1034,7 +1110,7 @@ mod tests {
         let owner = Arc::new(Owner::default());
         owner.revision.store(1, Ordering::Release);
         let launcher = Arc::new(HotkeyTrigger::new(parse_hotkey("F2").unwrap()));
-        let turn = Turn { owner: owner.clone(), revision: 1, launcher: launcher.clone(), quick_help: None,
+        let turn = Turn { owner: owner.clone(), revision: 1, draining_for: None, launcher: launcher.clone(), quick_help: None,
             stock_quit: None, recording_stop: None };
         assert!(!turn.pending());
         *launcher.open.lock().unwrap() = true;

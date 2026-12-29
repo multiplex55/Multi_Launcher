@@ -44,6 +44,37 @@ pub(super) struct RecoveryProof {
     request_id: u64,
 }
 
+// Stable slots for the fixed shortcut strip and conditionally rendered actions.
+#[derive(Clone, Copy)]
+enum HotkeyButton {
+    Directory,
+    Shortcut(Option<StockShortcut>),
+    Save,
+    Cancel,
+    Reconcile,
+}
+
+impl HotkeyButton {
+    fn slot(self) -> usize {
+        match self {
+            Self::Directory => 0,
+            Self::Shortcut(None) => 1,
+            Self::Shortcut(Some(StockShortcut::Quit)) => 2,
+            Self::Shortcut(Some(StockShortcut::QuickHelp)) => 3,
+            Self::Shortcut(Some(StockShortcut::RecordingStop)) => 4,
+            Self::Save => 5,
+            Self::Cancel => 6,
+            Self::Reconcile => 7,
+        }
+    }
+
+    fn order(self) -> u16 {
+        let slot = self.slot() as u16;
+        // Leave order 6 for the editor between the strip and Save.
+        slot + if slot < 5 { 1 } else { 2 }
+    }
+}
+
 pub(super) struct SettingsHotkey {
     root: WeakEntity<RootWindow>,
     host_owner: settings_editor::SettingsHostOwner,
@@ -52,6 +83,7 @@ pub(super) struct SettingsHotkey {
     attempt: u64,
     host: AnyWindowHandle,
     input: Entity<InputState>,
+    button_focus: [FocusHandle; 8],
     _subscription: Subscription,
     baseline: Option<ShortcutEditSnapshot>,
     shortcut: Option<StockShortcut>,
@@ -118,6 +150,7 @@ impl SettingsHotkey {
             attempt: 0,
             host: window.window_handle(),
             input,
+            button_focus: std::array::from_fn(|_| cx.focus_handle()),
             _subscription: subscription,
             baseline: None,
             shortcut: None,
@@ -214,6 +247,7 @@ impl SettingsHotkey {
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.input.focus_handle(cx).is_focused(window)
+            || self.button_focus.iter().any(|focus| focus.is_focused(window))
     }
     pub fn focus_control(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_focus() {
@@ -768,6 +802,16 @@ impl Render for SettingsHotkey {
         if self.focus_requested && self.focus_control(window, cx) { self.focus_requested = false; }
         let busy = self.busy();
         let can_switch = !busy && !self.reconciliation && !self.dirty(cx);
+        let editable = !busy && !self.reconciliation && self.baseline.is_some();
+        let jump = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let section = settings_editor::MainSection::Hotkeys;
+        let button = |role: HotkeyButton, enabled: bool, control: Button| {
+            let focus = &self.button_focus[role.slot()];
+            settings_editor::jump::field(
+                jump.as_ref().filter(|_| enabled), section, role.order(), TargetKind::Button,
+                focus.clone(), control.track_focus(focus).disabled(!enabled), cx,
+            )
+        };
         let mount = self.mount.clone();
         div()
             .id("settings-launcher-hotkey")
@@ -775,11 +819,11 @@ impl Render for SettingsHotkey {
             .flex_col()
             .gap_2()
             .child(
-                Button::new("settings-hotkey-directory")
+                button(HotkeyButton::Directory, true, Button::new("settings-hotkey-directory")
                     .label("Open Hotkey Directory")
                     .on_click(cx.listener(|view, _, window, cx| {
                         let _ = view.root.update(cx, |root, cx| root.open_hotkey_directory(window, cx));
-                    })),
+                    }))),
             )
             .child(
                 div().flex().flex_wrap().gap_2().children([
@@ -788,31 +832,32 @@ impl Render for SettingsHotkey {
                     (Some(StockShortcut::QuickHelp), "Quick Help"),
                     (Some(StockShortcut::RecordingStop), "Recording Stop"),
                 ].into_iter().enumerate().map(|(index, (shortcut, label))| {
-                    Button::new(("settings-stock-shortcut", index)).label(label)
-                        .disabled(!can_switch || self.shortcut == shortcut)
-                        .on_click(cx.listener(move |view, _, _, cx| { view.select_stock(shortcut, true, cx); }))
+                    button(HotkeyButton::Shortcut(shortcut), can_switch && self.shortcut != shortcut,
+                        Button::new(("settings-stock-shortcut", index)).label(label)
+                            .on_click(cx.listener(move |view, _, _, cx| { view.select_stock(shortcut, true, cx); })))
                 }))
             )
             .child(Label::new(self.shortcut_label()))
             .when(self.shortcut.is_some(), |panel| panel.child(Label::new("Leave empty to disable this shortcut.")))
             .child(
-                Input::new(&self.input)
-                    .readonly(busy || self.reconciliation || self.baseline.is_none())
-                    .aria_label(self.shortcut_label()),
+                settings_editor::jump::field(
+                    jump.as_ref().filter(|_| editable), section, 6, TargetKind::TextEntry,
+                    self.input.focus_handle(cx),
+                    Input::new(&self.input).readonly(!editable).aria_label(self.shortcut_label()), cx,
+                ),
             )
             .child(
-                Button::new("settings-launcher-hotkey-save")
+                button(HotkeyButton::Save, editable, Button::new("settings-launcher-hotkey-save")
                     .label("Save hotkey")
-                    .disabled(busy || self.reconciliation || self.baseline.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) {
                             view.save(window, cx);
                         }
-                    })),
+                    }))),
             )
             .when(self.ticket.is_some(), |panel| {
                 panel.child(
-                    Button::new("settings-launcher-hotkey-cancel-save")
+                    button(HotkeyButton::Cancel, true, Button::new("settings-launcher-hotkey-cancel-save")
                         .label("Cancel hotkey save")
                         .on_click(cx.listener(|view, _, window, cx| {
                             if view.current(window, cx)
@@ -828,15 +873,14 @@ impl Render for SettingsHotkey {
                                 );
                                 cx.notify();
                             }
-                        })),
+                        }))),
                 )
             })
             .when(self.reconciliation, |panel| {
                 panel.child(
-                    Button::new("settings-launcher-hotkey-reconcile")
+                    button(HotkeyButton::Reconcile, !busy, Button::new("settings-launcher-hotkey-reconcile")
                         .label("Check saved and active hotkey")
-                        .disabled(busy)
-                        .on_click(cx.listener(|view, _, window, cx| view.reconcile(window, cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.reconcile(window, cx)))),
                 )
             })
             .children(
@@ -871,6 +915,18 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotkey_jump_retains_distinct_button_slots_around_the_editor() {
+        use super::{HotkeyButton::*, StockShortcut};
+        let buttons = [
+            Directory, Shortcut(None), Shortcut(Some(StockShortcut::Quit)),
+            Shortcut(Some(StockShortcut::QuickHelp)), Shortcut(Some(StockShortcut::RecordingStop)),
+            Save, Cancel, Reconcile,
+        ];
+        assert_eq!(buttons.map(|button| button.slot()), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(buttons.map(|button| button.order()), [1, 2, 3, 4, 5, 7, 8, 9]);
+    }
+
     use super::drain_events;
     use super::LauncherHotkeySaveEvent;
 

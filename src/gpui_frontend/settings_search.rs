@@ -95,6 +95,23 @@ pub(super) enum Projection {
     Launcher,
 }
 
+// Indexed by the retained editor slot, independent of grid and placement visibility.
+const INPUT_ORDER: [u16; 14] = [3, 5, 7, 10, 6, 7, 8, 9, 9, 12, 12, 14, 16, 17];
+
+fn checkbox_order(field: Field, follow_mouse: bool) -> Option<u16> {
+    Some(match field {
+        Field::QueryAutocomplete | Field::AlwaysOnTop => 1,
+        Field::LauncherIcon => 2,
+        Field::LauncherTitle => 3,
+        Field::FollowMouse => 4,
+        Field::StaticLocationEnabled if !follow_mouse => 5,
+        Field::MatchExact => 6,
+        Field::GridEnabled => 8,
+        Field::GridRespectCapability => 11,
+        _ => return None,
+    })
+}
+
 fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
     use SettingRow::{Checkbox, CheckboxGroup, GridSize, Number, NumberGroup, Text};
     let rows: &[SettingRow] = match projection {
@@ -405,6 +422,9 @@ pub(super) struct SearchSettings {
     jump_enabled: bool,
     jump_focus: FocusHandle,
     jump_reset_focus: FocusHandle,
+    jump_save_focus: FocusHandle,
+    jump_cancel_focus: FocusHandle,
+    snapshot_focus: FocusHandle,
     jump_ticket: Option<JumpSaveTicket>,
     jump_wake: Arc<HashWakeSignal>,
     jump_status: Option<String>,
@@ -631,6 +651,9 @@ impl SearchSettings {
             jump_enabled: false,
             jump_focus: cx.focus_handle(),
             jump_reset_focus: cx.focus_handle(),
+            jump_save_focus: cx.focus_handle(),
+            jump_cancel_focus: cx.focus_handle(),
+            snapshot_focus: cx.focus_handle(),
             jump_ticket: None,
             jump_wake: Arc::new(HashWakeSignal::default()),
             jump_status: None,
@@ -719,6 +742,8 @@ impl SearchSettings {
         self.focus.contains_focused(window, cx)
             || self.scale_focus.iter().any(|focus| focus.is_focused(window))
             || self.jump_focus.is_focused(window) || self.jump_reset_focus.is_focused(window)
+            || self.jump_save_focus.is_focused(window) || self.jump_cancel_focus.is_focused(window)
+            || self.snapshot_focus.is_focused(window)
             || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
     }
@@ -1539,7 +1564,21 @@ impl SearchSettings {
     }
 
     fn render_projection(&self, projection: Projection, cx: &Context<Self>) -> impl IntoElement {
+        use settings_editor::{MainSection, jump::field};
         let busy = self.busy();
+        let section = match projection {
+            Projection::Search => MainSection::SearchResults,
+            Projection::Launcher => MainSection::LauncherWindow,
+        };
+        let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let jump = frame.as_ref().filter(|_| !busy);
+        let preferences = jump.filter(|_| self.jump_baseline.is_some());
+        let input = |index: usize, label: &'static str| {
+            let editor = &self.inputs[index];
+            let readonly = busy || (index >= 12 && self.jump_baseline.is_none());
+            field(jump.filter(|_| !readonly), section, INPUT_ORDER[index], TargetKind::TextEntry,
+                editor.focus_handle(cx), Input::new(editor).with_size(Size::Small).readonly(readonly).aria_label(label), cx)
+        };
         let scroll = self.projection_scroll(projection).clone();
         let line_height = px(appearance::current(cx).metrics.line_height);
         let mut panel = div()
@@ -1559,6 +1598,13 @@ impl SearchSettings {
                 settings_editor::settings_wheel_handoff(&scroll, event.delta, line_height, cx);
             });
         if let Some(draft) = &self.draft {
+            let checkbox = |setting: Field, label: &'static str| {
+                let control = self.render_checkbox(setting, label, draft, busy, cx);
+                match (checkbox_order(setting, draft.follow_mouse), self.checkbox_focus.get(&setting)) {
+                    (Some(order), Some(focus)) => field(jump, section, order, TargetKind::Checkbox, focus.clone(), control, cx),
+                    _ => control.into_any_element(),
+                }
+            };
             for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
                 panel = match row {
                     SettingRow::Scale(index, _, _, label, numeric_label) => {
@@ -1579,16 +1625,17 @@ impl SearchSettings {
                         let row_id = if index < 2 { "settings-launcher-scale-row" } else { "settings-search-weight-row" };
                         panel.child(div().id((row_id, index))
                             .flex().flex_wrap().items_center().gap_2().flex_shrink_0()
-                            .child(Label::new(label)).child(slider)
-                            .child(div().id("scale-numeric-editor").w(px(72.0)).child(Input::new(&self.inputs[slider_input(index)])
-                                .with_size(Size::Small).readonly(busy).aria_label(numeric_label))))
+                            .child(Label::new(label))
+                            .child(field(jump, section, INPUT_ORDER[slider_input(index)] - 1, TargetKind::Slider,
+                                self.scale_focus[index].clone(), slider, cx))
+                            .child(div().id("scale-numeric-editor").w(px(72.0)).child(input(slider_input(index), numeric_label))))
                     }
                     SettingRow::JumpToggle => {
                         let checked = self.jump_enabled;
                         let palette = appearance::current(cx).palette;
                         let weak = cx.weak_entity();
                         let mount = self.mount.clone();
-                        panel.child(Checkbox::new("jump-mode-toggle")
+                        panel.child(field(preferences, section, 15, TargetKind::Checkbox, self.jump_focus.clone(), Checkbox::new("jump-mode-toggle")
                             .checked(checked).track_focus(&self.jump_focus)
                             .disabled(busy || self.jump_baseline.is_none())
                             .accessibility_label("Jump Mode")
@@ -1607,7 +1654,7 @@ impl SearchSettings {
                                     .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
                                         .text_color(appearance::to_hsla(palette.primary_text)))
                                     .items_center().justify_center().child(if checked { "✓" } else { "" }))
-                                .child(Label::new("Jump Mode"))))
+                                .child(Label::new("Jump Mode"))), cx))
                     }
                     SettingRow::JumpReset => {
                         let mut controls = div().flex().flex_col().gap_1();
@@ -1624,7 +1671,8 @@ impl SearchSettings {
                         if let Some(status) = &self.jump_status {
                             controls = controls.child(Label::new(status.clone()));
                         }
-                        controls = controls.child(Button::new("jump-reset").label("Reset Jump preferences")
+                        controls = controls.child(field(preferences, section, 18, TargetKind::Button, self.jump_reset_focus.clone(),
+                            Button::new("jump-reset").label("Reset Jump preferences")
                             .track_focus(&self.jump_reset_focus).disabled(busy || self.jump_baseline.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.jump_enabled = false;
@@ -1632,11 +1680,16 @@ impl SearchSettings {
                                 view.inputs[13].update(cx, |input, cx| input.set_value(multi_launcher::settings::HintAlphabet::default().canonical_text(), window, cx));
                                 view.jump_status = None;
                                 cx.notify();
-                            })));
-                        controls = controls.child(Button::new("jump-save").label("Save Jump preferences")
-                            .disabled(busy || self.jump_baseline.is_none() || self.jump_values(cx).is_err())
-                            .on_click(cx.listener(|view, _, window, cx| view.save_jump(window, cx))));
-                        controls = controls.child(Button::new("jump-cancel").label("Cancel Jump changes")
+                            })), cx));
+                        let valid = self.jump_values(cx).is_ok();
+                        controls = controls.child(field(preferences.filter(|_| valid), section, 19, TargetKind::Button,
+                            self.jump_save_focus.clone(), Button::new("jump-save").label("Save Jump preferences")
+                            .track_focus(&self.jump_save_focus)
+                            .disabled(busy || self.jump_baseline.is_none() || !valid)
+                            .on_click(cx.listener(|view, _, window, cx| view.save_jump(window, cx))), cx));
+                        controls = controls.child(field(preferences, section, 20, TargetKind::Button, self.jump_cancel_focus.clone(),
+                            Button::new("jump-cancel").label("Cancel Jump changes")
+                            .track_focus(&self.jump_cancel_focus)
                             .disabled(busy || self.jump_baseline.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(base) = &view.jump_baseline {
@@ -1648,21 +1701,21 @@ impl SearchSettings {
                                     view.jump_status = None;
                                     cx.notify();
                                 }
-                            })));
+                            })), cx));
                         panel.child(controls)
                     }
                     SettingRow::Text(_, index, label) => panel.child(
                         div().id(("settings-text-row", index))
                             .flex().flex_col().gap_1().w_full()
                             .child(Label::new(label))
-                            .child(Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy || (index >= 12 && self.jump_baseline.is_none())).aria_label(label)),
+                            .child(input(index, label)),
                     ),
                     SettingRow::Number(_, index, label) => panel.child(
                         div().id(("settings-number-row", index))
                             .flex().items_center().gap_2()
                             .child(div().w(px(130.0)).flex_shrink_0().child(Label::new(label)))
                             .child(div().w(px(76.0)).min_w_0().child(
-                                Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label),
+                                input(index, label),
                             )),
                     ),
                     SettingRow::GridSize => panel.child(
@@ -1672,8 +1725,7 @@ impl SearchSettings {
                                 .into_iter().map(|(index, short, label)| {
                                     div().id(("settings-grid-dimension", index)).flex().items_center().gap_1()
                                         .child(Label::new(short))
-                                        .child(div().w(px(76.0)).child(Input::new(&self.inputs[index])
-                                            .with_size(Size::Small).readonly(busy).aria_label(label)))
+                                        .child(div().w(px(76.0)).child(input(index, label)))
                                 })),
                     ),
                     SettingRow::NumberGroup(fields) => {
@@ -1697,16 +1749,14 @@ impl SearchSettings {
                                     .child(Label::new(short_label))
                                     .child(
                                         div().w(px(76.0)).child(
-                                            Input::new(&self.inputs[index])
-                                                .with_size(Size::Small)
-                                                .readonly(busy)
-                                                .aria_label(accessible_label),
+                                            input(index, accessible_label),
                                         ),
                                     ),
                             );
                         }
                         group = group.child(
-                            Button::new("launcher-static-snapshot")
+                            field(jump, section, 10, TargetKind::Button, self.snapshot_focus.clone(),
+                            Button::new("launcher-static-snapshot").track_focus(&self.snapshot_focus)
                                 .label("Snapshot")
                                 .accessibility_label("Snapshot launcher position and size")
                                 .small()
@@ -1718,18 +1768,18 @@ impl SearchSettings {
                                             view.snapshot_static_geometry(window, cx);
                                         }
                                     });
-                                }),
+                                }), cx),
                         );
                         panel.child(group)
                     }
                     SettingRow::Checkbox(_, field, label) => panel.child(
-                        self.render_checkbox(field, label, draft, busy, cx),
+                        checkbox(field, label),
                     ),
                     SettingRow::CheckboxGroup(fields) => {
                         let mut group = div().id("settings-launcher-branding-row")
                             .flex().flex_wrap().items_center().gap_2().w_full();
                         for &(_, field, label) in fields {
-                            group = group.child(self.render_checkbox(field, label, draft, busy, cx));
+                            group = group.child(checkbox(field, label));
                         }
                         panel.child(group)
                     }
@@ -1985,6 +2035,24 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_search_jump_orders_separate_sliders_inputs_and_conditional_controls() {
+        use super::{Field, INPUT_ORDER, checkbox_order, slider_input};
+        assert_eq!(checkbox_order(Field::StaticLocationEnabled, true), None);
+        assert_eq!(checkbox_order(Field::StaticLocationEnabled, false), Some(5));
+        let pair = |index| {
+            let editor = INPUT_ORDER[slider_input(index)];
+            [editor - 1, editor]
+        };
+        assert_eq!(pair(2), [2, 3]);
+        assert_eq!(pair(3), [4, 5]);
+        assert_eq!(pair(0), [11, 12]);
+        assert_eq!(pair(1), [13, 14]);
+        assert_eq!([INPUT_ORDER[8], INPUT_ORDER[3]], [9, 10]);
+        assert_eq!(&INPUT_ORDER[4..8], &[6, 7, 8, 9]);
+        assert_eq!(&INPUT_ORDER[12..], &[16, 17]);
+    }
+
     #[test]
     fn settings_search_focus_rows_follow_the_rendered_conditional_order() {
         use super::{Projection, SettingRow, Target, rendered_settings_rows};

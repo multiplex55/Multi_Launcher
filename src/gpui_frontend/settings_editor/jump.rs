@@ -10,6 +10,8 @@ pub(in crate::gpui_frontend) enum Role {
     Filter,
     ExpandAll(bool),
     Section(MainSection),
+    Theme,
+    Field(MainSection, u16, TargetKind),
     Plugins,
     TogglePlugins,
     SearchSave,
@@ -19,11 +21,22 @@ pub(in crate::gpui_frontend) enum Role {
 }
 
 impl Role {
+    fn suppresses_held_activation(self) -> bool {
+        match self {
+            Self::Filter => false,
+            Self::Field(_, _, kind) => matches!(kind, TargetKind::Button | TargetKind::Checkbox),
+            _ => true,
+        }
+    }
+
     fn spec(self) -> (String, TargetKind, u64) {
+        // Reserve the low bits for controls so hiding a conditional row never
+        // changes another control's identity or moves it past the next section.
+        const SECTION_STRIDE: u64 = 1 << 17;
         use TargetKind::{Button, TextEntry};
         let (name, order) = match self {
             Self::Dock => ("dock", 0),
-            Self::Filter => return ("filter".into(), TextEntry, 1),
+            Self::Filter => return ("filter".into(), TextEntry, SECTION_STRIDE),
             Self::ExpandAll(true) => ("expand-all", 2),
             Self::ExpandAll(false) => ("collapse-all", 3),
             Self::Section(section) => {
@@ -41,7 +54,19 @@ impl Role {
                             .position(|s| s == section)
                             .unwrap_or(section.index())
                 };
-                return (format!("section-{section:?}"), Button, 4 + rank as u64);
+                return (
+                    format!("section-{section:?}"),
+                    Button,
+                    (4 + rank as u64) * SECTION_STRIDE,
+                );
+            }
+            Self::Theme => {
+                let start = Self::Section(MainSection::LauncherWindow).spec().2;
+                return ("open-theme".into(), Button, start + 1);
+            }
+            Self::Field(section, slot, kind) => {
+                let (name, _, start) = Self::Section(section).spec();
+                return (format!("{name}-{slot}"), kind, start + 2 + u64::from(slot));
             }
             Self::Plugins => ("plugins", 3 + Stock::ALL.len() as u64),
             Self::TogglePlugins => ("toggle-plugins", 4 + Stock::ALL.len() as u64),
@@ -50,7 +75,7 @@ impl Role {
             Self::Cancel => ("cancel", 102),
             Self::PopOut => ("pop-out", 103),
         };
-        (name.into(), Button, order)
+        (name.into(), Button, order * SECTION_STRIDE)
     }
 }
 
@@ -118,6 +143,35 @@ impl PanelJump {
     }
 }
 
+pub(in crate::gpui_frontend) fn field(
+    jump: Option<&PanelJump>,
+    section: MainSection,
+    order: u16,
+    kind: TargetKind,
+    focus: FocusHandle,
+    element: impl IntoElement,
+    app: &App,
+) -> AnyElement {
+    // A compact checkbox can be shorter than its hint. Reserve the badge
+    // height even when inactive so entering Jump never shifts the viewport.
+    let element = if kind == TargetKind::Checkbox {
+        div()
+            .min_h(px(jump_mode::jump_badge_height(
+                appearance::current(app).metrics,
+            )))
+            .flex()
+            .items_center()
+            .child(element)
+            .into_any_element()
+    } else {
+        element.into_any_element()
+    };
+    let Some(jump) = jump else {
+        return element;
+    };
+    jump.wrap(element, Role::Field(section, order, kind), focus, app)
+}
+
 pub(super) fn button(
     jump: &Option<PanelJump>,
     role: Role,
@@ -177,6 +231,7 @@ impl RootWindow {
             .unwrap_or_else(|| {
                 let mut handles: Vec<_> = [
                     Role::Dock,
+                    Role::Theme,
                     Role::ExpandAll(true),
                     Role::ExpandAll(false),
                     Role::TogglePlugins,
@@ -271,9 +326,10 @@ impl RootWindow {
             && matches!(receipt.virtual_key, 0x0d | 0x20)
             && receipt.modifiers == Modifiers::default()
             && jump
-                .buttons
+                .bindings
+                .borrow()
                 .iter()
-                .any(|(_, focus)| focus.is_focused(window))
+                .any(|(role, focus)| role.suppresses_held_activation() && focus.is_focused(window))
         {
             return true;
         }
@@ -361,7 +417,10 @@ mod tests {
         assert!(scoped_jump::consume_owned_held(&mut root, held));
         assert!(!scoped_jump::consume_owned_held(
             &mut root,
-            PhysicalKeydown { held: false, ..held }
+            PhysicalKeydown {
+                held: false,
+                ..held
+            }
         ));
         assert!(!scoped_jump::consume_owned_held(&mut root, held));
     }
@@ -409,6 +468,35 @@ mod tests {
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(names.len(), roles.len());
         assert_eq!(Role::Filter.spec().1, TargetKind::TextEntry);
+    }
+
+    #[::core::prelude::v1::test]
+    fn field_hints_remain_between_their_section_and_the_next_header() {
+        use MainSection::{ActionsFeedback, LauncherWindow, SearchResults};
+        let roles = [
+            Role::Section(LauncherWindow),
+            Role::Field(LauncherWindow, 1, TargetKind::Checkbox),
+            Role::Section(SearchResults),
+            Role::Field(SearchResults, 1, TargetKind::Checkbox),
+            Role::Field(SearchResults, 2, TargetKind::Slider),
+            Role::Field(SearchResults, 3, TargetKind::TextEntry),
+            Role::Section(ActionsFeedback),
+            Role::Field(ActionsFeedback, 1, TargetKind::ComboBox),
+            Role::SearchSave,
+        ];
+        assert!(
+            roles
+                .windows(2)
+                .all(|pair| pair[0].spec().2 < pair[1].spec().2)
+        );
+        assert_ne!(roles[1].spec().0, roles[3].spec().0);
+        assert!(roles[0].spec().2 < Role::Theme.spec().2);
+        assert!(Role::Theme.spec().2 < roles[1].spec().2);
+        assert_eq!(roles[4].spec().1, TargetKind::Slider);
+        assert_eq!(roles[5].spec().1, TargetKind::TextEntry);
+        assert!(roles[3].suppresses_held_activation());
+        assert!(!roles[5].suppresses_held_activation());
+        assert!(!Role::Filter.suppresses_held_activation());
     }
 
     #[::core::prelude::v1::test]

@@ -1624,7 +1624,8 @@ impl RenderOnce for SettingsEditorPanel {
                 div().flex().flex_col().gap_2()
                     .when_some(self.theme, |panel, _| {
                         let root = self.root.clone();
-                        panel.child(Button::new("open-theme-settings").label("Theme Settings…")
+                        panel.child(jump::button(&self.jump, jump::Role::Theme, app,
+                            Button::new("open-theme-settings").label("Theme Settings…")
                             .on_click(move |_, window, app| {
                                 let _ = root.update(app, |root, cx| {
                                     if disclosure_action_current(root, mount, window, cx)
@@ -1633,7 +1634,7 @@ impl RenderOnce for SettingsEditorPanel {
                                         root.open_settings_theme_section(window, cx);
                                     }
                                 });
-                            }))
+                            })))
                     })
                     .child(launcher)
                     .when_some(utility_sizes, |panel, sizes| panel.child(sizes))
@@ -1656,7 +1657,8 @@ impl RenderOnce for SettingsEditorPanel {
             self.network.map(IntoElement::into_any_element),
             Some(div().flex().flex_col().gap_2()
                 .when_some(self.dashboard, |panel, view| panel.child(view))
-                .child(div().flex().child(dashboard_button)).into_any_element()),
+                .child(div().flex().child(jump::field(self.jump.as_ref(), MainSection::Dashboard,
+                    1000, TargetKind::Button, self.dashboard_focus, dashboard_button, app))).into_any_element()),
         ];
         use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
         let mut bodies_by_section: Vec<Option<AnyElement>> =

@@ -1,5 +1,7 @@
 //! Retained Actions and Feedback preferences backed by checked scoped Settings writes.
 use super::*;
+use multi_launcher::launcher::jump_mode::TargetKind;
+use settings_editor::{MainSection, jump};
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{NumberInput, NumberInputEvent, StepAction};
@@ -582,6 +584,7 @@ pub(super) struct ActionsSettings {
     clipboard_status: Option<String>,
     clipboard_reset: Option<Arc<ClipboardResetReview>>,
     clipboard_focus: FocusHandle,
+    clipboard_button_focus: [FocusHandle; 6],
 }
 impl ActionsSettings {
     pub(super) fn notes_membership_blocked(&self) -> bool {
@@ -681,6 +684,7 @@ impl ActionsSettings {
             clipboard_status: None,
             clipboard_reset: None,
             clipboard_focus: cx.focus_handle(),
+            clipboard_button_focus: std::array::from_fn(|_| cx.focus_handle()),
         }
     }
 
@@ -1028,6 +1032,7 @@ impl ActionsSettings {
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.clipboard_focus.is_focused(window)
+            || self.clipboard_button_focus.iter().any(|focus| focus.is_focused(window))
             || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.note_view_mode_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
                 && control.select.focus_handle(cx).contains_focused(window, cx))
@@ -2351,6 +2356,20 @@ fn reveal_action_row(viewport: Bounds<Pixels>, mut row: Bounds<Pixels>, offset: 
     (next, row)
 }
 
+// Slots are tied to controls, including when the optional toast row is absent.
+fn action_jump_kind(order: u16, busy: bool, timer_disabled: bool) -> Option<TargetKind> {
+    if busy { return None; }
+    match order {
+        1..=9 | 13 => Some(TargetKind::Checkbox),
+        10 => Some(TargetKind::Slider),
+        11 | 15..=18 => Some(TargetKind::TextEntry),
+        12 => Some(TargetKind::ComboBox),
+        14 if !timer_disabled => Some(TargetKind::TextEntry),
+        19..=24 => Some(TargetKind::Button),
+        _ => None,
+    }
+}
+
 impl Render for ActionsSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_control(window, cx);
@@ -2359,6 +2378,7 @@ impl Render for ActionsSettings {
             .map(|selected| self.debug_logging_select(selected, window, cx));
         self.action_rows = Default::default();
         let busy = self.busy();
+        let jump = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
         let scroll = self.scroll.clone();
         let line_height = px(appearance::current(cx).metrics.line_height);
         let mut panel = div()
@@ -2376,7 +2396,12 @@ impl Render for ActionsSettings {
                 settings_editor::settings_wheel_handoff(&scroll, event.delta, line_height, cx);
             });
         if let Some(draft) = &self.draft {
-            for (field, label, checked) in [
+            let timer_disabled = draft.disable_timer_updates;
+            let bind = |order, focus, element: AnyElement, app: &App| {
+                let Some(kind) = action_jump_kind(order, busy, timer_disabled) else { return element; };
+                jump::field(jump.as_ref(), MainSection::ActionsFeedback, order, kind, focus, element, app)
+            };
+            for (slot, (field, label, checked)) in [
                 (Field::PreserveCommand, "Preserve command after run", draft.preserve),
                 (
                     Field::ClearQueryAfterRun,
@@ -2410,7 +2435,7 @@ impl Render for ActionsSettings {
                 ),
                 (Field::ShowInlineErrors, "Show inline errors", draft.inline),
                 (Field::ShowErrorToasts, "Show error toasts", draft.errors),
-            ] {
+            ].into_iter().enumerate() {
                 let weak = cx.entity().downgrade();
                 let mount = self.mount.clone();
                 let Some(focus) = self.checkbox_focus.get(&field).cloned() else {
@@ -2450,7 +2475,7 @@ impl Render for ActionsSettings {
                             });
                         })
                         .child(
-                            Self::measure_row(self.action_rows.clone(), focus, div())
+                            Self::measure_row(self.action_rows.clone(), focus.clone(), div())
                                 .flex()
                                 .gap_2()
                                 .child(CheckboxIndicator::new().checked(checked)
@@ -2460,6 +2485,7 @@ impl Render for ActionsSettings {
                                     .items_center().justify_center().child(if checked { "✓" } else { "" }))
                                 .child(Label::new(label).id(format!("actions-setting-label-{field:?}"))),
                         );
+                let checkbox = bind(1 + slot as u16, focus, checkbox.into_any_element(), cx);
                 panel = if field == Field::CalculationPadRememberSource {
                     panel.child(div().id("settings-pad-recovery").flex().flex_col().flex_shrink_0().gap_1()
                         .child(Label::new("Draft recovery").id("pad-recovery-heading").font_weight(FontWeight::SEMIBOLD))
@@ -2490,7 +2516,9 @@ impl Render for ActionsSettings {
                         .child(Input::new(&self.duration).small().readonly(busy).aria_label("Toast duration value"));
                     panel = panel.child(Self::measure_row(self.action_rows.clone(), self.duration_slider_focus.clone(), div())
                         .id("settings-toast-duration-row").flex().flex_wrap().items_center().gap_2().flex_shrink_0()
-                        .child(Label::new("Toast duration (s)")).child(slider).child(numeric));
+                        .child(Label::new("Toast duration (s)"))
+                        .child(bind(10, self.duration_slider_focus.clone(), slider.into_any_element(), cx))
+                        .child(bind(11, self.duration.focus_handle(cx), numeric.into_any_element(), cx)));
                 }
             }
             panel = panel.child(Label::new("Diagnostics and refresh"));
@@ -2498,19 +2526,21 @@ impl Render for ActionsSettings {
                 panel = panel.child(Self::measure_row(self.action_rows.clone(), select.focus_handle(cx), div())
                     .flex().items_center().gap_2().flex_shrink_0()
                     .child(Label::new("Debug logging"))
-                    .child(Select::new(select).id("settings-debug-logging").accessibility_label("Debug logging")
-                        .w(px(120.0)).disabled(busy)));
+                    .child(bind(12, select.focus_handle(cx),
+                        Select::new(select).id("settings-debug-logging").accessibility_label("Debug logging")
+                            .w(px(120.0)).disabled(busy).into_any_element(), cx)));
                 panel = panel.child(Label::new("Debug logging changes take effect after restart.").text_sm());
             }
             let timer_focus = self.checkbox_focus[&Field::DisableTimerUpdates].clone();
-            panel = panel.child(Self::measure_row(self.action_rows.clone(), timer_focus, div())
-                .child(section_checkbox(self, Field::DisableTimerUpdates, "settings-disable-timer-updates",
-                    "Disable timer auto refresh", draft.disable_timer_updates, cx)));
+            let timer = section_checkbox(self, Field::DisableTimerUpdates, "settings-disable-timer-updates",
+                "Disable timer auto refresh", draft.disable_timer_updates, cx).into_any_element();
+            panel = panel.child(Self::measure_row(self.action_rows.clone(), timer_focus.clone(), div())
+                .child(bind(13, timer_focus, timer, cx)));
             panel = panel.child(Self::measure_row(self.action_rows.clone(), self.timer_rate.focus_handle(cx), div())
                 .flex().items_center().gap_2().flex_shrink_0()
                 .child(Label::new("Timer refresh rate (s)"))
-                .child(div().w(px(110.0)).child(Input::new(&self.timer_rate)
-                    .aria_label("Timer refresh rate (s)").disabled(draft.disable_timer_updates).readonly(busy))));
+                .child(bind(14, self.timer_rate.focus_handle(cx), div().w(px(110.0)).child(Input::new(&self.timer_rate)
+                    .aria_label("Timer refresh rate (s)").disabled(draft.disable_timer_updates).readonly(busy)).into_any_element(), cx)));
             panel = panel.child(Label::new("Clipboard Modify layout"));
             for (index, label) in [
                 "Dialog width (320–2400)",
@@ -2521,7 +2551,8 @@ impl Render for ActionsSettings {
                 let input = self.note_number_input(index + 3, clipboard_layout[index].clone(), window, cx);
                 let [label_id, input_id] = clipboard_layout_ids(index);
                 panel = panel.child(Label::new(label).id(label_id))
-                    .child(Input::new(&input).id(input_id).aria_label(label));
+                    .child(bind(15 + index as u16, input.focus_handle(cx),
+                        Input::new(&input).id(input_id).aria_label(label).into_any_element(), cx));
             }
             if let Some(root) = self.root.upgrade() {
                 let root = root.read(cx);
@@ -2546,34 +2577,39 @@ impl Render for ActionsSettings {
                 let issued = self.host.operation(cx.entity_id(), self.mount.clone(), self.aux_attempt, visibility, window_id);
                 let open = issued.clone();
                 let disclosure = root.settings_editor.disclosure_revision();
-                panel = panel.child(Button::new("clipboard-modify-utility-open").label("Open Clipboard Modify")
-                    .disabled(busy || reviewing || open.is_none() || startup.refresh_pending
-                        || root.external_launch.clipboard_effect_pending())
+                let button = |slot: usize, disabled: bool, button: Button, app: &App| {
+                    let focus = self.clipboard_button_focus[slot].clone();
+                    let element = button.disabled(disabled).track_focus(&focus).into_any_element();
+                    if disabled { element } else { bind(19 + slot as u16, focus, element, app) }
+                };
+                let open_disabled = busy || reviewing || open.is_none() || startup.refresh_pending
+                    || root.external_launch.clipboard_effect_pending();
+                panel = panel.child(button(0, open_disabled, Button::new("clipboard-modify-utility-open").label("Open Clipboard Modify")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(issued) = &open { view.open_clipboard_utility(issued, disclosure, window, cx); }
-                    })));
-                panel = panel.child(Button::new("clipboard-modify-config-reload").label("Reload configuration").disabled(blocked || reviewing)
-                    .on_click(cx.listener(|view, _, window, cx| view.update_clipboard_configuration(None, window, cx))));
-                panel = panel.child(Button::new("clipboard-modify-config-open").label("Open clipboard_modifiers.json").disabled(loading || reviewing)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_clipboard_configuration(window, cx))));
-                panel = panel.child(Button::new("clipboard-modify-config-reset").label("Reset to factory defaults")
-                    .disabled(blocked || reviewing || issued.is_none())
+                    })), cx));
+                panel = panel.child(button(1, blocked || reviewing, Button::new("clipboard-modify-config-reload").label("Reload configuration")
+                    .on_click(cx.listener(|view, _, window, cx| view.update_clipboard_configuration(None, window, cx))), cx));
+                panel = panel.child(button(2, loading || reviewing, Button::new("clipboard-modify-config-open").label("Open clipboard_modifiers.json")
+                    .on_click(cx.listener(|view, _, window, cx| view.open_clipboard_configuration(window, cx))), cx));
+                panel = panel.child(button(3, blocked || reviewing || issued.is_none(),
+                    Button::new("clipboard-modify-config-reset").label("Reset to factory defaults")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(issued) = &issued { view.stage_clipboard_reset(issued, window, cx); }
-                    })));
+                    })), cx));
                 if let Some(review) = self.clipboard_reset.clone() {
                     let cancel = review.clone();
                     panel = panel.child(div().id("clipboard-modify-confirm-reset").flex().flex_col().gap_2()
                         .child(Label::new("Replace the configuration with factory defaults? A timestamped backup will be created first.").whitespace_normal())
                         .child(div().flex().gap_2()
-                            .child(Button::new("clipboard-modify-config-confirm").label("Confirm reset").disabled(blocked)
+                            .child(button(4, blocked, Button::new("clipboard-modify-config-confirm").label("Confirm reset")
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.decide_clipboard_reset(&review, ResetDecision::Confirm, window, cx);
-                                })))
-                            .child(Button::new("clipboard-modify-config-cancel").label("Cancel").disabled(busy)
+                                })), cx))
+                            .child(button(5, busy, Button::new("clipboard-modify-config-cancel").label("Cancel")
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.decide_clipboard_reset(&cancel, ResetDecision::Cancel, window, cx);
-                                })))));
+                                })), cx))));
                 }
                 if let Some(status) = self.clipboard_status.clone().or_else(|| startup.diagnostic.clone()) {
                     panel = panel.child(Label::new(status).whitespace_normal());
@@ -3032,6 +3068,21 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actions_jump_distinguishes_duration_controls_and_skips_disabled_fields() {
+        use super::{action_jump_kind, TargetKind};
+        assert_eq!(action_jump_kind(10, false, false), Some(TargetKind::Slider));
+        assert_eq!(action_jump_kind(11, false, false), Some(TargetKind::TextEntry));
+        assert_eq!(action_jump_kind(12, false, false), Some(TargetKind::ComboBox));
+        assert_eq!(action_jump_kind(13, false, true), Some(TargetKind::Checkbox));
+        assert_eq!(action_jump_kind(14, false, true), None);
+        assert_eq!(action_jump_kind(14, false, false), Some(TargetKind::TextEntry));
+        for slot in 1..=24 {
+            assert!(action_jump_kind(slot, false, false).is_some());
+            assert!(action_jump_kind(slot, true, false).is_none());
+        }
+    }
+
     #[test]
     fn clipboard_layout_input_accepts_stock_bounds() {
         for (index, min, max) in [
