@@ -159,6 +159,34 @@ pub(super) fn search_available(action: &Action, busy: bool) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchOrigin {
+    Provider,
+    SavedToolbar,
+}
+
+impl SearchOrigin {
+    fn is_current(
+        self,
+        query: &str,
+        action: &Action,
+        saved: &[Action],
+        enabled: Option<&HashSet<String>>,
+        capabilities: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        match self {
+            Self::Provider => screen_draw_toolbar::current_provider(query, action, enabled, capabilities),
+            Self::SavedToolbar => {
+                action.args.is_none()
+                    && matches!(parse_action(action), Ok(Command::ScreenDraw(ScreenDrawCommand::OpenToolbar)))
+                    && saved.contains(action)
+                    && enabled.is_none_or(|plugins| plugins.contains("screen_draw"))
+                    && multi_launcher::settings::provider_search_capability_enabled(capabilities, "screen_draw")
+            }
+        }
+    }
+}
+
 fn direct_search_invocation(
     command: ScreenDrawCommand,
     action: &Action,
@@ -188,6 +216,7 @@ impl RootWindow {
     pub(super) fn dispatch_screen_draw(
         &mut self,
         invocation: CommandInvocation,
+        origin: SearchOrigin,
         query: String,
         permit: EffectPermit,
         window: &mut Window,
@@ -211,9 +240,10 @@ impl RootWindow {
             &invocation.original_action,
             invocation.source,
             self.screen_draw_host.is_busy(),
-        ) || !screen_draw_toolbar::current_provider(
+        ) || !origin.is_current(
             &query,
             &invocation.original_action,
+            self.search_catalog.saved_actions(),
             self.enabled_plugins.as_ref(),
             self.enabled_capabilities.as_ref(),
         ) {
@@ -1128,6 +1158,27 @@ mod tests {
         assert!(super::membership_allows_activation(
             Some(&enabled), Some(PluginMembershipTarget::Favorites), false,
         ));
+    }
+
+    #[test]
+    fn screen_draw_saved_toolbar_never_authorizes_session_commands_or_provider_aliases() {
+        use super::*;
+        let mut action = Action {
+            label: "My board".into(),
+            desc: String::new(),
+            action: "screen_draw:toolbar".into(),
+            args: None,
+        };
+        let current = |origin: SearchOrigin, action: &Action| {
+            origin.is_current("app My board", action, std::slice::from_ref(action), None, None)
+        };
+        assert!(current(SearchOrigin::SavedToolbar, &action));
+        assert!(!current(SearchOrigin::Provider, &action));
+        assert!(!SearchOrigin::SavedToolbar.is_current("app My board", &action, &[], None, None));
+        for raw in ["screen_draw:start", "screen_draw:close", "screen_draw:new_capture"] {
+            action.action = raw.into();
+            assert!(!current(SearchOrigin::SavedToolbar, &action));
+        }
     }
 
     #[test]

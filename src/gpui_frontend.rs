@@ -599,16 +599,15 @@ fn is_note_reload_candidate(result: &LauncherSearchResult) -> bool {
         )
 }
 
-fn note_reload_activation_is_supported(
+fn ordinary_result_activation_is_supported(
     origin: LauncherResultActivationOrigin,
     source: ActivationSource,
 ) -> bool {
     matches!(
-        origin,
-        LauncherResultActivationOrigin::DeferredSearchEnter
-            | LauncherResultActivationOrigin::ResultWidget
+        (origin, source),
+        (LauncherResultActivationOrigin::DeferredSearchEnter, ActivationSource::Enter)
+            | (LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click | ActivationSource::Enter)
     )
-        && matches!(source, ActivationSource::Enter | ActivationSource::Click)
 }
 
 fn note_owner_settings(
@@ -2475,11 +2474,45 @@ fn provider_action_is_publishable(
     }
 }
 
+fn saved_tool_provider(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Dialog(DialogCommand::RegexTester) => Some("regex_tester"),
+        Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => Some("screen_draw"),
+        _ => None,
+    }
+}
+
+// A saved label is not a provider query. Its authority comes from the current
+// saved catalog, while plugin availability still follows the live Search policy.
+fn current_saved_tool(
+    result: &LauncherSearchResult,
+    origin: LauncherResultActivationOrigin,
+    source: ActivationSource,
+    saved: &[Action],
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<&'static str> {
+    if result.origin != LauncherResultOrigin::Saved
+        || result.action.args.is_some()
+        || !ordinary_result_activation_is_supported(origin, source)
+    {
+        return None;
+    }
+    let provider = saved_tool_provider(&parse_action(&result.action).ok()?)?;
+    (saved.contains(&result.action)
+        && enabled.is_none_or(|plugins| plugins.contains(provider))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, provider))
+        .then_some(provider)
+}
+
 fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Action]) -> Vec<Action> {
     actions
         .into_iter()
         .filter(|action| {
             verified_folders.contains(action) || parse_action(action).is_ok_and(|command| {
+                if action.args.is_some() && saved_tool_provider(&command).is_some() {
+                    return false;
+                }
                 #[cfg(windows)]
                 if external_launch::shortcut_external(action, &command).is_some() {
                     return true;
@@ -2501,7 +2534,7 @@ enum InstalledSearchRoute {
     MarkdownStudio,
     DiagramStudio,
     HashOpen,
-    ScreenDrawToolbar,
+    ScreenDrawToolbar(screen_draw_capture::SearchOrigin),
     Pinboard,
     QuerySet(CommandOutcome),
     Settings,
@@ -2604,7 +2637,7 @@ fn classify_installed_search_command(
         Command::Radial(_) => Ok(InstalledSearchRoute::Radial),
         Command::HashGenerator(HashGeneratorCommand::Open) => Ok(InstalledSearchRoute::HashOpen),
         Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => {
-            Ok(InstalledSearchRoute::ScreenDrawToolbar)
+            Ok(InstalledSearchRoute::ScreenDrawToolbar(screen_draw_capture::SearchOrigin::Provider))
         }
         Command::Query(command @ QueryCommand::Set { .. }) => {
             let outcome = handle_query(command, source);
@@ -3977,6 +4010,14 @@ fn framed_search_jump_target(
     JumpGeometryElement::new(target, metadata, draft).into_any_element()
 }
 
+fn preserve_result_search_focus(search: &FocusHandle, window: &mut Window) {
+    // The focusable launcher shell would otherwise take focus on mouse-down,
+    // before the click can snapshot Search or transfer focus to an editor.
+    if search.is_focused(window) {
+        window.prevent_default();
+    }
+}
+
 fn render_launcher_result_cell(
     result: &LauncherSearchResult,
     display_label: &str,
@@ -4077,6 +4118,12 @@ fn render_launcher_result_cell(
             format!("{}: {}", display_label, description)
         })
         .tab_stop(false)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|root, _, window, cx| {
+                preserve_result_search_focus(&root.query.focus_handle(cx), window);
+            }),
+        )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |root, event: &MouseDownEvent, window, cx| {
@@ -15813,7 +15860,7 @@ impl RootWindow {
             return;
         }
         if is_note_reload_candidate(&result) {
-            if !note_reload_activation_is_supported(origin, source)
+            if !ordinary_result_activation_is_supported(origin, source)
                 || self.note_reload.is_pending()
                 || self
                     .plugin_membership_pending
@@ -16340,7 +16387,18 @@ impl RootWindow {
             }
             return;
         }
-        if result.action.action == "regex:open" {
+        let saved_tool = current_saved_tool(
+            &result, origin, source, self.search_catalog.saved_actions(),
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+        );
+        if let Some(provider) = saved_tool
+            && (self.plugin_membership_uncertain
+                || self.pending_search_save.pending_for(provider)
+                || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == provider))
+        {
+            return;
+        }
+        if result.action.action == "regex:open" && saved_tool != Some("regex_tester") {
             if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "regex_tester")
                 || !regex_tester::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) { return; }
         }
@@ -16855,13 +16913,20 @@ impl RootWindow {
             && clipboard_modify_view::current_provider(&clipboard_provider_query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
         let clipboard_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "clipboard")
             && clipboard_history::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
-        let screen_draw_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "screen_draw")
+        let screen_draw_origin = if saved_tool == Some("screen_draw") {
+            Some(screen_draw_capture::SearchOrigin::SavedToolbar)
+        } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "screen_draw")
             && screen_draw_toolbar::current_provider(
                 &query,
                 &result.action,
                 self.enabled_plugins.as_ref(),
                 self.enabled_capabilities.as_ref(),
-            );
+            )
+        {
+            Some(screen_draw_capture::SearchOrigin::Provider)
+        } else {
+            None
+        };
         let pinboard_open = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "pinboard")
             && pinboard_list::current_provider(
                 &query,
@@ -16880,11 +16945,11 @@ impl RootWindow {
             parse_command(result.action, None, source)
                 .map(|invocation| InstalledSearchInvocation { invocation, route: InstalledSearchRoute::Pinboard })
                 .map_err(|error| InstalledSearchActionError::Unsupported(error.to_string()))
-        } else if screen_draw_open {
+        } else if let Some(draw_origin) = screen_draw_origin {
             parse_command(result.action, None, source)
                 .map(|invocation| InstalledSearchInvocation {
                     invocation,
-                    route: InstalledSearchRoute::ScreenDrawToolbar,
+                    route: InstalledSearchRoute::ScreenDrawToolbar(draw_origin),
                 })
                 .map_err(|error| InstalledSearchActionError::Unsupported(error.to_string()))
         } else if modify_open {
@@ -16908,8 +16973,8 @@ impl RootWindow {
                 return;
             }
         };
-        if matches!(&installed_invocation.route, InstalledSearchRoute::ScreenDrawToolbar)
-            && !screen_draw_open
+        if matches!(&installed_invocation.route, InstalledSearchRoute::ScreenDrawToolbar(_))
+            && screen_draw_origin.is_none()
         {
             self.launcher_search_error = Some(
                 "The Screen Draw toolbar action is no longer available for this Search query."
@@ -16941,7 +17006,7 @@ impl RootWindow {
         );
         let screen_draw_toolbar_open = matches!(
             &installed_invocation.route,
-            InstalledSearchRoute::ScreenDrawToolbar
+            InstalledSearchRoute::ScreenDrawToolbar(_)
         );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
@@ -16987,7 +17052,7 @@ impl RootWindow {
         let InstalledSearchInvocation { invocation, route } = installed_invocation;
         if self.coordinate_commands.is_busy()
             && (matches!(&invocation.command, Command::Pinboard(PinboardCommand::Capture | PinboardCommand::Live))
-                || matches!(&route, InstalledSearchRoute::ScreenDrawToolbar
+                || matches!(&route, InstalledSearchRoute::ScreenDrawToolbar(_)
                 | InstalledSearchRoute::ScreenshotCapture(..)
                 | InstalledSearchRoute::ScreenshotSchedule(..)
                 | InstalledSearchRoute::CropScreenshot
@@ -17016,8 +17081,8 @@ impl RootWindow {
                     InstalledSearchInvocation { invocation, route }, operation, window, cx,
                 );
             }
-            InstalledSearchRoute::ScreenDrawToolbar => {
-                if let Err(error) = self.dispatch_screen_draw(invocation, query, operation, window, cx) {
+            InstalledSearchRoute::ScreenDrawToolbar(draw_origin) => {
+                if let Err(error) = self.dispatch_screen_draw(invocation, draw_origin, query, operation, window, cx) {
                     self.launcher_search_error = Some(error);
                     cx.notify();
                 }
@@ -30194,19 +30259,19 @@ mod tests {
     fn note_reload_admits_only_the_current_stock_provider_or_cached_command() {
         use super::*;
 
-        assert!(note_reload_activation_is_supported(
+        assert!(ordinary_result_activation_is_supported(
             LauncherResultActivationOrigin::DeferredSearchEnter,
             ActivationSource::Enter,
         ));
-        assert!(note_reload_activation_is_supported(
+        assert!(ordinary_result_activation_is_supported(
             LauncherResultActivationOrigin::ResultWidget,
             ActivationSource::Click,
         ));
-        assert!(!note_reload_activation_is_supported(
+        assert!(!ordinary_result_activation_is_supported(
             LauncherResultActivationOrigin::DeferredGesture,
             ActivationSource::Gesture,
         ));
-        assert!(!note_reload_activation_is_supported(
+        assert!(!ordinary_result_activation_is_supported(
             LauncherResultActivationOrigin::DashboardQuickTool,
             ActivationSource::Dashboard,
         ));
@@ -31690,6 +31755,51 @@ mod tests {
         assert!(catalog.replace_saved_actions(vec![action], Vec::new()));
         results.replace("app Folder".into(), Vec::new(), ResolvedQueryResultsLayout::default(), 2);
         assert!(results.resolve_result(generation, saved_index, "app Folder").is_none());
+    }
+
+    #[test]
+    fn saved_tool_aliases_require_current_search_rows_and_enabled_providers() {
+        use super::*;
+        use LauncherResultActivationOrigin as Origin;
+
+        for (wire, provider) in [("regex:open", "regex_tester"), ("screen_draw:toolbar", "screen_draw")] {
+            let action = saved_action("My tool", wire, None);
+            let catalog = completion_catalog(vec![action.clone()], true, None);
+            let query = "app My tool";
+            let rows = catalog.compose(query, Vec::new(), false);
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.into(), rows, ResolvedQueryResultsLayout::default(), 2);
+            let generation = results.generation;
+            let row = results.resolve_result(generation, 0, query).unwrap();
+            assert_eq!(row.origin, LauncherResultOrigin::Saved);
+            let saved = catalog.saved_actions();
+            let enabled = HashSet::from([provider.to_owned()]);
+            let denied = HashMap::from([(provider.to_owned(), Vec::new())]);
+            for (origin, source) in [
+                (Origin::ResultWidget, ActivationSource::Click),
+                (Origin::ResultWidget, ActivationSource::Enter),
+                (Origin::DeferredSearchEnter, ActivationSource::Enter),
+            ] {
+                assert_eq!(current_saved_tool(&row, origin, source, saved, Some(&enabled), None), Some(provider));
+                assert_eq!(current_saved_tool(&row, origin, source, &[], None, None), None);
+                assert_eq!(current_saved_tool(&row, origin, source, saved, Some(&HashSet::new()), None), None);
+                assert_eq!(current_saved_tool(&row, origin, source, saved, None, Some(&denied)), None);
+                let mut forged = row.clone();
+                forged.origin = LauncherResultOrigin::Provider(provider.into());
+                assert_eq!(current_saved_tool(&forged, origin, source, saved, None, None), None);
+                forged = row.clone();
+                forged.action.label.push('!');
+                assert_eq!(current_saved_tool(&forged, origin, source, saved, None, None), None);
+            }
+            assert_eq!(current_saved_tool(&row, Origin::DeferredSearchEnter, ActivationSource::Click, saved, None, None), None);
+            assert_eq!(current_saved_tool(&row, Origin::DeferredGesture, ActivationSource::Enter, saved, None, None), None);
+            assert_eq!(current_saved_tool(&row, Origin::ResultWidget, ActivationSource::Gesture, saved, None, None), None);
+            let malformed = saved_action("My tool", wire, Some("{}"));
+            assert!(supported_saved_search_actions(vec![malformed], &[]).is_empty());
+            assert!(results.resolve_result(generation, 0, "changed").is_none());
+            results.replace(query.into(), Vec::new(), ResolvedQueryResultsLayout::default(), 2);
+            assert!(results.resolve_result(generation, 0, query).is_none());
+        }
     }
 
     #[test]
@@ -33788,6 +33898,66 @@ mod tests {
         assert!(!search_input_is_current(true, true, false, true, true));
         assert!(!search_input_is_current(true, true, true, false, true));
         assert!(!search_input_is_current(true, true, true, true, false));
+    }
+
+    #[test]
+    fn result_activation_preserves_search_until_click_and_allows_panel_handoff() {
+        use super::*;
+
+        struct Fixture {
+            shell: FocusHandle,
+            search: FocusHandle,
+            panel: FocusHandle,
+            clicks: Vec<bool>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().id("shell").size_full().track_focus(&self.shell)
+                    .child(div().id("search").track_focus(&self.search))
+                    .child(div().id("panel").track_focus(&self.panel))
+                    .child(
+                        div().id("result").size_full().tab_stop(false)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|fixture, _, window, _| {
+                                preserve_result_search_focus(&fixture.search, window);
+                            }))
+                            .on_click(cx.listener(|fixture, _, window, cx| {
+                                fixture.clicks.push(fixture.search.is_focused(window));
+                                if fixture.clicks.len() == 2 {
+                                    fixture.panel.focus(window, cx);
+                                }
+                            })),
+                    )
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(320.0), px(120.0)), |_, cx| Fixture {
+            shell: cx.focus_handle(),
+            search: cx.focus_handle(),
+            panel: cx.focus_handle(),
+            clicks: Vec::new(),
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        handle.update(&mut app, |fixture, window, cx| {
+            window.activate_window();
+            fixture.search.focus(window, cx);
+        }).unwrap();
+        app.run_until_parked();
+        for click in 1..=3 {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.simulate_click(point(px(40.0), px(40.0)), Modifiers::default());
+            handle.update(&mut app, |fixture, window, _| {
+                assert_eq!(fixture.clicks, [true, true, false][..click]);
+                match click {
+                    1 => assert!(fixture.search.is_focused(window)),
+                    2 => assert!(fixture.panel.is_focused(window)),
+                    _ => assert!(fixture.shell.is_focused(window)),
+                }
+            }).unwrap();
+        }
     }
 
     #[test]

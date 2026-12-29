@@ -100,6 +100,26 @@ impl PaintedSlot {
             None => self.widget.clone(),
         }
     }
+
+    fn tooltip(&self, ordinal: usize) -> String {
+        format!(
+            "S{ordinal} — {} (row {}, col {}, span {}x{})",
+            self.preview_label(), self.row, self.col, self.row_span, self.col_span
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotHover {
+    Header(SlotToken),
+    Preview(SlotToken),
+}
+
+impl SlotHover {
+    fn transition(self, current: Option<Self>, entered: bool) -> Option<Self> {
+        // A leave event can arrive after another tile or header has taken hover.
+        if entered { Some(self) } else { current.filter(|active| *active != self) }
+    }
 }
 
 #[derive(Clone)]
@@ -399,6 +419,7 @@ pub(super) struct Editor {
     presentation_warning: Option<String>,
     blocked_warning: Option<(u64, String)>,
     preview_pointer: Option<PreviewPointer>,
+    slot_hover: Option<SlotHover>,
     swap: Option<SlotToken>,
     dirty: bool,
     pub(super) busy: bool,
@@ -515,6 +536,7 @@ impl Editor {
             presentation_warning: None,
             blocked_warning: None,
             preview_pointer: None,
+            slot_hover: None,
             swap: None,
             dirty: false,
             busy: false,
@@ -748,6 +770,7 @@ impl Editor {
         self.results_chooser = None;
         self.review_jump = None;
         self.preview_pointer = None;
+        self.slot_hover = None;
         self.rehosting = true;
         let root = self.root.clone();
         window.defer(cx, move |_, app| {
@@ -836,6 +859,7 @@ impl Editor {
             return;
         }
         self.preview_pointer = None;
+        self.slot_hover = None;
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -1797,6 +1821,23 @@ impl Editor {
         }
     }
 
+    fn update_slot_hover(
+        &mut self,
+        source: SlotHover,
+        entered: bool,
+        receipt: &utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_preview || self.rehosting || !self.mount_is_current(receipt) {
+            return;
+        }
+        let hover = source.transition(self.slot_hover, entered);
+        if self.slot_hover != hover {
+            self.slot_hover = hover;
+            cx.notify();
+        }
+    }
+
     #[inline(never)]
     fn slot_list(
         &self,
@@ -1823,6 +1864,8 @@ impl Editor {
             let disclosure = receipt.clone();
             let label = slot.label.as_deref().filter(|label| !label.is_empty()).unwrap_or(&slot.widget);
             let ordinal = self.preview_ordinals.get(&token).copied().unwrap_or(index + 1);
+            let preview_hovered = self.slot_hover == Some(SlotHover::Preview(token));
+            let tooltip = slot.tooltip(ordinal);
             let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
             let identity = div().flex().items_center().flex_1()
                 .min_w(px(if self.popout { 142.0 } else { ATTACHED_SLOT_ROW_IDENTITY_MIN_WIDTH })).gap(px(4.0))
@@ -1849,11 +1892,15 @@ impl Editor {
                         view.persist_presentation(cx);
                         cx.notify();
                     })), token, SlotControl::Section, cx))
-                .child(Label::new(marker).id("dashboard-slot-marker").text_sm().font_semibold().flex_shrink_0()
-                    .when(conflict, |label| label.text_color(appearance::to_hsla(palette.error))))
+                .child(div().id("dashboard-slot-marker-help").flex_shrink_0()
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+                    })
+                    .child(Label::new(marker).id("dashboard-slot-marker").text_sm().font_semibold()
+                        .when(conflict, |label| label.text_color(appearance::to_hsla(palette.error)))))
                 .child(Label::new(slot.preview_label()).id("dashboard-slot-title").text_sm()
                     .w(px(120.0)).min_w_0().truncate()
-                    .when(selected, |label| label.font_semibold()))
+                    .when(selected || preview_hovered, |label| label.font_semibold()))
                 .children(self.slot_label_control(
                     token, disabled, if self.popout { 48.0 } else { ATTACHED_LABEL_MIN_WIDTH },
                     self.popout.then(|| appearance::to_hsla(palette.window_surface)),
@@ -1884,8 +1931,13 @@ impl Editor {
                         }
                     })), token, SlotControl::Remove, cx));
             }
+            let hover_receipt = self.mount.clone();
             let header = div().id("dashboard-slot-header").flex().items_center().flex_wrap().gap(px(4.0))
                 .rounded(px(2.0)).border_1().border_color(gpui::transparent_black())
+                .when(preview_hovered, |header| header.border_color(outline))
+                .on_hover(cx.listener(move |view, entered, _, cx| {
+                    view.update_slot_hover(SlotHover::Header(token), *entered, &hover_receipt, cx);
+                }))
                 .hover(move |style| style.border_color(outline))
                 .child(identity).child(actions);
             let section = div().id(SharedString::from(format!("dashboard-slot-section-{token:?}")))
@@ -2109,6 +2161,7 @@ impl Editor {
                             Control::Preview => {
                                 view.show_preview = checked;
                                 view.preview_pointer = None;
+                                view.slot_hover = None;
                                 if checked && view.selected.is_none()
                                     && let Some(token) = first
                                 {
@@ -2157,6 +2210,7 @@ impl Editor {
                 slots: draft.slots.clone(),
                 conflicting: draft.problem_tokens(),
                 ordinals: self.preview_ordinals.clone(),
+                hover: self.slot_hover,
                 selected: self.selected,
                 editor: cx.weak_entity(),
                 receipt: self.mount.clone(),
@@ -2353,6 +2407,7 @@ struct PreviewGrid {
     slots: Vec<PaintedSlot>,
     conflicting: HashSet<SlotToken>,
     ordinals: HashMap<SlotToken, usize>,
+    hover: Option<SlotHover>,
     selected: Option<SlotToken>,
     editor: WeakEntity<Editor>,
     receipt: utility_mount::MountReceipt,
@@ -2508,16 +2563,20 @@ impl PreviewGrid {
         let token = slot.token;
         let selected = self.selected == Some(token);
         let conflict = self.conflicting.contains(&token);
+        let linked = self.hover == Some(SlotHover::Header(token));
         let (border, fill) = if conflict {
             let error = appearance::to_hsla(palette.error);
             (error, error.opacity(0.27))
-        } else if selected {
+        } else if selected || linked {
             (appearance::to_hsla(palette.selection_border), appearance::to_hsla(palette.selection_fill).opacity(0.35))
         } else {
             (appearance::to_hsla(palette.control_border), appearance::to_hsla(palette.primary_text).opacity(0.035))
         };
         let marker = format!("{}S{ordinal}{}", if selected { "* " } else { "" }, if conflict { " !" } else { "" });
         let caption = slot.preview_label();
+        let hover_editor = editor.clone();
+        let hover_receipt = receipt.clone();
+        let tooltip = slot.tooltip(ordinal);
         let tile = div()
             .id(SharedString::from(format!(
                 "dashboard-preview-tile-{token:?}"
@@ -2531,11 +2590,20 @@ impl PreviewGrid {
             .border_2()
             .border_color(border)
             .bg(fill)
+            .on_hover(move |entered, _, app| {
+                let _ = hover_editor.update(app, |view, cx| {
+                    view.update_slot_hover(SlotHover::Preview(token), *entered, &hover_receipt, cx);
+                });
+            })
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+            })
             .rounded(px(2.0))
             .flex().flex_col()
             .px(px(2.0)).pt(px(1.0))
             .text_size(px(11.0)).line_height(px(13.0))
-            .child(Label::new(marker).id("dashboard-preview-slot-marker").whitespace_nowrap())
+            .child(Label::new(marker).id("dashboard-preview-slot-marker").whitespace_nowrap()
+                .when(linked, |label| label.font_semibold().underline()))
             .child(Label::new(caption.clone()).id("dashboard-preview-slot-caption").whitespace_nowrap());
         if self.disabled {
             return tile;
@@ -3323,6 +3391,39 @@ mod tests {
         };
         assert_eq!(PreviewPlacement::between(first, last), expected);
         assert_eq!(PreviewPlacement::between(last, first), expected);
+    }
+
+    #[test]
+    fn dashboard_preview_hover_tracks_tokens_without_changing_the_draft() {
+        use super::SlotHover::{Header, Preview};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(
+            &path,
+            br#"{"grid":{"rows":3,"cols":3},"slots":[{"id":"Today","widget":"calendar","row":0,"col":0},{"id":"Today","widget":"calendar","row":1,"col":0,"col_span":2}]}"#,
+        )
+        .unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let first = draft.slots()[0].token;
+        let second = &draft.slots()[1];
+        let hover = Preview(first).transition(None, true);
+        let hover = Header(second.token).transition(hover, true);
+        assert_eq!(Preview(first).transition(hover, false), Some(Header(second.token)));
+        let hover = Preview(second.token).transition(hover, true);
+        assert_eq!(Header(second.token).transition(hover, false), Some(Preview(second.token)));
+        assert_eq!(Preview(second.token).transition(hover, false), None);
+
+        let slot = PaintedSlot {
+            token: second.token,
+            widget: second.slot.widget.clone(),
+            label: second.slot.id.clone(),
+            row: second.slot.row,
+            col: second.slot.col,
+            row_span: second.slot.row_span,
+            col_span: second.slot.col_span,
+        };
+        assert_eq!(slot.tooltip(2), "S2 — Today (calendar) (row 1, col 0, span 1x2)");
     }
 
     #[test]

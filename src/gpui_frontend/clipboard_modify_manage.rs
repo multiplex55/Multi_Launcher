@@ -644,6 +644,29 @@ fn discard_and_reload(
     cx.notify();
 }
 
+pub(super) fn identity_fields(
+    id: &Entity<InputState>,
+    label: &Entity<InputState>,
+    busy: bool,
+    id_name: &'static str,
+    label_name: &'static str,
+) -> Div {
+    let mut fields = div().flex().flex_wrap().gap_2();
+    for (caption, input, name) in [("ID", id, id_name), ("Label", label, label_name)] {
+        fields = fields.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(180.))
+                .items_center()
+                .gap_1()
+                .child(Label::new(caption))
+                .child(div().flex_1().min_w_0().child(Input::new(input).readonly(busy).aria_label(name))),
+        );
+    }
+    fields
+}
+
 pub(super) fn render_templates(
     view: &mut ClipboardModifyView,
     mut panel: Stateful<Div>,
@@ -688,9 +711,47 @@ pub(super) fn render_templates(
     if let Some(error) = &validation {
         panel = panel.child(Label::new(format!("Template validation failed: {error}")));
     }
+    let add = mount.clone();
+    panel = panel.child(
+        Button::new("cm-template-add")
+            .label("Add template")
+            .disabled(busy)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.blocked()
+                    || !host_current(view, window, cx)
+                    || view.section != Section::ManageTemplates
+                    || view.section_revision != section
+                    || view.management.revision != revision
+                    || !add.is_current()
+                    || !add.matches(&view.mount)
+                {
+                    return;
+                }
+                let value = ClipboardTemplate {
+                    id: "new-template".into(),
+                    label: "New Template".into(),
+                    aliases: Vec::new(),
+                    template: "{{clipboard}}".into(),
+                    processor: Some(TemplateProcessor::Literal),
+                };
+                view.management.next_row = view.management.next_row.wrapping_add(1);
+                let mut row = make_row(
+                    &value,
+                    view.management.next_row,
+                    window,
+                    cx,
+                    view.mount.clone(),
+                    section,
+                );
+                row.persisted_id = None;
+                view.management.rows.push(row);
+                view.management.mark_changed();
+                cx.notify();
+            })),
+    );
     for (index, row) in view.management.rows.iter().enumerate() {
         let token = row.token;
-        let mut controls = div().flex().gap_2();
+        let mut controls = div().flex().flex_wrap().gap_2();
         for (label, direction) in [("Move up", -1isize), ("Move down", 1isize)] {
             let receipt = mount.clone();
             controls = controls.child(
@@ -834,14 +895,7 @@ pub(super) fn render_templates(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(Label::new("ID"))
-                .child(Input::new(&row.id).readonly(busy).aria_label("Template ID"))
-                .child(Label::new("Label"))
-                .child(
-                    Input::new(&row.label)
-                        .readonly(busy)
-                        .aria_label("Template label"),
-                )
+                .child(identity_fields(&row.id, &row.label, busy, "Template ID", "Template label"))
                 .child(Label::new("Aliases"))
                 .child(
                     Input::new(&row.aliases)
@@ -857,44 +911,6 @@ pub(super) fn render_templates(
                 .child(controls),
         );
     }
-    let add = mount.clone();
-    panel = panel.child(
-        Button::new("cm-template-add")
-            .label("Add template")
-            .disabled(busy)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if view.blocked()
-                    || !host_current(view, window, cx)
-                    || view.section != Section::ManageTemplates
-                    || view.section_revision != section
-                    || view.management.revision != revision
-                    || !add.is_current()
-                    || !add.matches(&view.mount)
-                {
-                    return;
-                }
-                let value = ClipboardTemplate {
-                    id: "new-template".into(),
-                    label: "New Template".into(),
-                    aliases: Vec::new(),
-                    template: "{{clipboard}}".into(),
-                    processor: Some(TemplateProcessor::Literal),
-                };
-                view.management.next_row = view.management.next_row.wrapping_add(1);
-                let mut row = make_row(
-                    &value,
-                    view.management.next_row,
-                    window,
-                    cx,
-                    view.mount.clone(),
-                    section,
-                );
-                row.persisted_id = None;
-                view.management.rows.push(row);
-                view.management.mark_changed();
-                cx.notify();
-            })),
-    );
     let save = mount.clone();
     panel = panel.child(
         Button::new("cm-template-save")

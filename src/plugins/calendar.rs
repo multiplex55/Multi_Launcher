@@ -1086,18 +1086,10 @@ pub fn snooze_event(event_id: &str, duration: Duration) -> anyhow::Result<bool> 
 pub(crate) fn snooze_event_at(path: &str, event_id: &str, duration: Duration) -> anyhow::Result<bool> {
     let mut updated = false;
     let now = chrono::Local::now().naive_local();
-    let event_id = event_id.to_owned();
-    update_events(path, move |events| {
-        for event in events {
-            if event.id == event_id {
-                event.start += duration;
-                if let Some(end) = event.end {
-                    event.end = Some(end + duration);
-                }
-                event.updated_at = Some(now);
-                updated = true;
-                break;
-            }
+    update_events(path, |events| {
+        if let Some(event) = events.iter_mut().find(|event| event.id == event_id) {
+            event_mutation::snooze_source(event, duration, now)?;
+            updated = true;
         }
         Ok(updated)
     })?;

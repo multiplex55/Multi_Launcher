@@ -10,6 +10,14 @@ use gpui_kit::component::Sizable as _;
 
 pub(super) const TREE_ROW_HEIGHT: f32 = 32.0;
 
+fn match_description(matched: TreeMatch) -> &'static str {
+    match matched {
+        TreeMatch::Key => "Matched object key",
+        TreeMatch::Value => "Matched scalar value",
+        TreeMatch::Both => "Matched key and scalar value",
+    }
+}
+
 fn tree_viewport_height(count: usize) -> f32 {
     // Keep space for the selected node's details. The virtual list scrolls
     // independently and can grow into spare space in a taller workspace.
@@ -63,6 +71,7 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
     let mount = view.mount_receipt();
     let row_mount = mount.clone();
     let row_draft = jump_draft.clone();
+    let match_fill = appearance::to_hsla(appearance::current(cx).palette.selection_fill);
     let rows = gpui_kit::uniform_list("json-tree-rows", count, move |range, window, app| {
         let Some(entity) = owner.upgrade() else {
             return Vec::<AnyElement>::new();
@@ -100,6 +109,10 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                     .w_full()
                     .flex()
                     .items_center()
+                    .font_family("Consolas")
+                    .when(row.matched.is_some(), |line| {
+                        line.bg(if row.active_match { match_fill } else { match_fill.opacity(0.35) })
+                    })
                     .gap_1()
                     .pl(px((row.depth.min(32) * 12) as f32));
                 if row.expandable {
@@ -118,11 +131,14 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                         button, next_target(true), row_draft.clone(), app,
                     ));
                 }
-                let hit = match row.matched { Some(TreeMatch::Key) => " · key match", Some(TreeMatch::Value) => " · value match", Some(TreeMatch::Both) => " · key and value match", None => "" };
-                let active = if row.active_match { " · active match" } else { "" };
-                let label = format!("{}{hit}{active}", row.label);
                 let button = Button::new(SharedString::from(format!("json-tree-node-{}-{}", stamp.source_generation(), id.index())))
-                    .label(label).small().selected(row.selected).tab_stop(true)
+                    .when_some(row.matched, |button, matched| {
+                        let description = match_description(matched);
+                        let active = if row.active_match { " · active match" } else { "" };
+                        button.accessibility_label(format!("{} · {description}{active}", row.label))
+                            .tooltip(description)
+                    })
+                    .label(row.label).small().selected(row.selected).tab_stop(true)
                     .on_click(move |_, _, app| {
                         if !select_mount.is_current() { return; }
                         let _ = select_owner.update(app, |view, cx| apply_row(view, stamp, id, false, cx));
@@ -162,6 +178,7 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
         super::json_jump::Role::Search, jump_draft.clone(), cx,
     );
     let mut fields = div().flex().items_center().flex_wrap().gap_1().w_full()
+        .child(Label::new("Search"))
         .child(div().flex_basis(px(if view.mount.jump.controller.enabled() { 112. } else { 160. })).flex_grow(1.).min_w(px(0.)).child(search))
         .child(
         wrap(Button::new("json-clear-tree-search")
@@ -330,7 +347,8 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 .flex_col()
                 .child(Label::new(format!("JSON Pointer: {}", details.path)))
                 .child(Label::new(format!("Type: {}", details.kind)))
-                .child(Label::new(details.value).whitespace_normal())
+                .child(Label::new("Value:"))
+                .child(div().font_family("Consolas").whitespace_normal().child(details.value))
                 .children(details.truncated.then(|| {
                     Label::new("Display is capped; copy the value for its complete contents.")
                 }))
@@ -340,6 +358,14 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn json_tree_search_describes_the_actual_match_fields() {
+        use super::{TreeMatch, match_description};
+        assert_eq!(match_description(TreeMatch::Key), "Matched object key");
+        assert_eq!(match_description(TreeMatch::Value), "Matched scalar value");
+        assert_eq!(match_description(TreeMatch::Both), "Matched key and scalar value");
+    }
+
     #[test]
     fn json_tree_unavailable_details_follow_stock_priority_and_tone() {
         use super::unavailable_details;

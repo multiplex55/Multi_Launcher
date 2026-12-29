@@ -159,6 +159,39 @@ pub(crate) fn duplicate_occurrence(
     Ok(duplicate)
 }
 
+// Details snoozes the source series, even when opened on a later occurrence.
+pub(super) fn snooze_source(
+    event: &mut CalendarEvent,
+    duration: Duration,
+    now: NaiveDateTime,
+) -> anyhow::Result<()> {
+    let start = event
+        .start
+        .checked_add_signed(duration)
+        .ok_or_else(|| anyhow::anyhow!("Calendar start is out of range"))?;
+    let end = if let Some(end) = event.end {
+        Some(
+            end.checked_add_signed(duration)
+                .ok_or_else(|| anyhow::anyhow!("Calendar end is out of range"))?,
+        )
+    } else {
+        let minutes = event
+            .duration_minutes
+            .unwrap_or(if event.all_day { 1440 } else { 0 });
+        anyhow::ensure!(
+            Duration::try_minutes(minutes)
+                .and_then(|span| start.checked_add_signed(span))
+                .is_some(),
+            "Calendar end is out of range"
+        );
+        None
+    };
+    event.start = start;
+    event.end = end;
+    event.updated_at = Some(now);
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub enum CalendarMutation {
     Create(CalendarEvent),
@@ -174,6 +207,10 @@ pub enum CalendarMutation {
     Duplicate {
         occurrence: EventInstance,
     },
+    Snooze {
+        occurrence: EventInstance,
+        minutes: i64,
+    },
 }
 
 impl CalendarMutation {
@@ -186,6 +223,7 @@ impl CalendarMutation {
             Self::Create(_) => None,
             Self::Edit { occurrence, .. }
             | Self::Delete { occurrence, .. }
+            | Self::Snooze { occurrence, .. }
             | Self::Duplicate { occurrence } => Some(occurrence),
         };
         let source = if let Some(occurrence) = occurrence {
@@ -275,6 +313,21 @@ impl CalendarMutation {
                 apply_delete_scope(events, &source, occurrence.start, scope);
                 Ok(None)
             }
+            Self::Snooze {
+                occurrence,
+                minutes,
+            } => {
+                anyhow::ensure!(
+                    (1..=1440).contains(&minutes),
+                    "Snooze must be between 1 and 1440 minutes"
+                );
+                let event = events
+                    .iter_mut()
+                    .find(|event| event.id == occurrence.source_event_id)
+                    .ok_or_else(|| anyhow::anyhow!("Calendar event was removed"))?;
+                snooze_source(event, Duration::minutes(minutes), now)?;
+                Ok(Some(occurrence.source_event_id))
+            }
             Self::Duplicate { occurrence } => {
                 let source = source.expect("checked occurrence has a source");
                 let duplicate = duplicate_occurrence(&source, occurrence.start, now)?;
@@ -349,6 +402,69 @@ mod tests {
             event.start + Duration::days(10),
             64,
         )
+    }
+
+    #[test]
+    fn snooze_moves_the_source_series_once_and_rejects_stale_or_invalid_requests() {
+        let source = event();
+        let mut events = vec![source.clone()];
+        let occurrence = instances(&source).remove(2);
+        let snooze = |minutes| CalendarMutation::Snooze {
+            occurrence: occurrence.clone(),
+            minutes,
+        };
+        for minutes in [0, 1441, i64::MAX] {
+            assert!(snooze(minutes).apply(&mut events, source.start).is_err());
+            assert_eq!(events, [source.clone()]);
+        }
+        let now = occurrence.start;
+        assert_eq!(
+            snooze(15).apply(&mut events, now).unwrap(),
+            Some(source.id.clone())
+        );
+        let mut expected = source;
+        expected.start += Duration::minutes(15);
+        expected.end = Some(expected.end.unwrap() + Duration::minutes(15));
+        expected.updated_at = Some(now);
+        assert_eq!(events, [expected.clone()]);
+        assert!(snooze(15).apply(&mut events, now).is_err());
+        assert_eq!(events, [expected]);
+    }
+
+    #[test]
+    fn snooze_keeps_explicit_and_implicit_end_overflow_atomic() {
+        let mut source = event();
+        source.start = NaiveDateTime::MAX - Duration::minutes(45);
+        source.end = Some(NaiveDateTime::MAX);
+        for implicit in [false, true] {
+            if implicit {
+                source.end = None;
+                source.duration_minutes = Some(45);
+            }
+            let original = source.clone();
+            assert!(snooze_source(&mut source, Duration::minutes(1), original.start).is_err());
+            assert_eq!(source, original);
+        }
+    }
+
+    #[test]
+    fn snooze_legacy_command_reports_written_and_missing_event_ids() {
+        let _guard = calendar_test_guard();
+        let original = CALENDAR_DATA.read().unwrap().clone();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.json");
+        let path = path.to_str().unwrap();
+        let source = event();
+        std::fs::write(path, serde_json::to_vec(&[&source]).unwrap()).unwrap();
+        assert!(!snooze_event_at(path, "missing", Duration::minutes(15)).unwrap());
+        assert!(snooze_event_at(path, &source.id, Duration::minutes(15)).unwrap());
+        let saved = load_events(path).unwrap();
+        restore_calendar_test_data(original);
+        assert_eq!(saved[0].start, source.start + Duration::minutes(15));
+        assert_eq!(
+            saved[0].end,
+            Some(source.end.unwrap() + Duration::minutes(15))
+        );
     }
 
     #[test]

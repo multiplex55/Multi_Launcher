@@ -362,6 +362,9 @@ impl Target {
             | Self::RadialShared | Self::RadialThreshold | Self::RadialMenu | Self::RadialInteraction
             | Self::RadialSubmenu | Self::RadialRestoreSubmenu | Self::RadialSafety | Self::RadialGlobalInputs | Self::RadialInputScope => Some(MainSection::Radial),
             Self::FileSearch(_) => Some(MainSection::FileSearch),
+            Self::ClipboardHideAfterApply | Self::ClipboardWidth | Self::ClipboardHeight | Self::ClipboardNavigationWidth
+            | Self::ClipboardSplitRatio | Self::ClipboardTemplateFilter | Self::ClipboardPipelineFilter
+            | Self::ClipboardManagementSort | Self::ClipboardManagementSortAscending => Some(MainSection::ClipboardModify),
             Self::NoteSaveOnClose | Self::NoteShowDetails | Self::NoteMoreLimit | Self::NotePanelWidth
             | Self::NotePanelHeight | Self::NoteConfirmDiscard | Self::NoteAlwaysOverwrite
             | Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
@@ -456,16 +459,61 @@ enum SearchAvailability {
     Enabled,
     MalformedNoteOptions,
     PluginRequiresEnabled,
+    RevealEnabled,
 }
 
 impl SearchAvailability {
+    fn navigable(self) -> bool {
+        matches!(self, Self::Enabled | Self::RevealEnabled)
+    }
+
     fn disabled_reason(self) -> Option<&'static str> {
         match self {
             Self::Enabled | Self::Busy => None,
             Self::MalformedNoteOptions => Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."),
-            Self::PluginRequiresEnabled => None,
+            Self::PluginRequiresEnabled | Self::RevealEnabled => None,
         }
     }
+}
+
+// Main Settings uses static seed IDs. Bind them to the installed catalog before
+// resolving a prerequisite, and never infer membership from a missing editor.
+fn disabled_plugin_prerequisite(
+    catalog: &SettingsCatalog,
+    source: &SettingsCatalogEntry,
+    enabled: Option<&HashSet<String>>,
+    available: impl FnOnce(&BuiltinPluginEditorControl) -> bool,
+) -> Option<BuiltinPluginEditorControl> {
+    use multi_launcher::plugin::PluginCatalogOrigin::Builtin;
+    use multi_launcher::settings_editor::catalog::{PluginEditorControlKind, SettingsSection};
+    let current = catalog.entry(source.id.as_str())?;
+    let SettingsOwner::Plugin { name, origin: Builtin, epoch: Some(epoch) } = &current.owner else { return None; };
+    if enabled?.contains(name) { return None; }
+    match &source.section {
+        SettingsSection::Plugin { name: owner, origin: Builtin, epoch: None } if owner == name
+            && matches!(&source.owner, SettingsOwner::Plugin { name: seed, origin: Builtin, epoch: None } if seed == name) => {}
+        SettingsSection::PluginEditor if current.owner == source.owner
+            && SettingsCatalog::plugin_editor_control(current)
+                .is_some_and(|control| matches!(control.kind, PluginEditorControlKind::Capability(_))) => {}
+        _ => return None,
+    }
+    let entry = catalog.entry(&format!("plugin_editor.builtin.{name}.{epoch}.enabled"))?;
+    if entry.owner != current.owner || !entry.availability.is_available() { return None; }
+    let target = SettingsCatalog::plugin_editor_control(entry)?;
+    (target.kind == PluginEditorControlKind::Enabled && available(&target)).then_some(target)
+}
+
+fn reveal_prerequisite(
+    root: &RootWindow, catalog: &SettingsCatalog, entry: &SettingsCatalogEntry, cx: &App,
+) -> Option<BuiltinPluginEditorControl> {
+    if root.plugin_membership_pending.is_some() || root.settings_footer.busy()
+        || root.plugin_editor.as_ref().is_some_and(|editor| {
+            let editor = editor.read(cx);
+            editor.rehosting() || editor.host_operation_pending()
+        })
+    { return None; }
+    disabled_plugin_prerequisite(catalog, entry, root.enabled_plugins.as_ref(),
+        |target| plugin_editor::exact_target_available(root, target))
 }
 
 fn search_result_availability(target: Target, enabled: bool, note_options_malformed: bool) -> Option<SearchAvailability> {
@@ -496,6 +544,7 @@ fn result_context(entry: &SettingsCatalogEntry, availability: SearchAvailability
         lines.push(("synonyms", format!("Also: {}", entry.synonyms.join(", "))));
     }
     let reason = match availability {
+        SearchAvailability::RevealEnabled => Some(format!("Select to reveal Enable {owner} in Plugin Settings. It remains disabled.")),
         SearchAvailability::PluginRequiresEnabled => Some(format!("Enable {owner} in Plugin Settings first")),
         SearchAvailability::MalformedNoteOptions => availability.disabled_reason().map(str::to_owned),
         SearchAvailability::Enabled | SearchAvailability::Busy => match &entry.availability {
@@ -553,6 +602,7 @@ impl ResultPages {
         self.page = page.min(self.count().saturating_sub(1));
         let rows = self.visible();
         self.selected = rows.iter().find(|row| row.2 == SearchAvailability::Enabled)
+            .or_else(|| rows.iter().find(|row| row.2.navigable()))
             .or_else(|| rows.first()).map(|row| row.0.clone());
     }
 
@@ -579,13 +629,13 @@ impl ResultPages {
     }
 
     fn enabled(&self, target: &SearchTarget) -> bool {
-        !self.suspended && self.visible().iter().any(|row| &row.0 == target && row.2 == SearchAvailability::Enabled)
+        !self.suspended && self.visible().iter().any(|row| &row.0 == target && row.2.navigable())
     }
 
     fn jump_target(&self, epoch: u64, generation: u64, row: usize) -> Option<&SearchTarget> {
         if self.suspended || epoch != self.epoch || generation != self.generation { return None; }
         let (target, _, availability) = self.visible().get(row)?;
-        (*availability == SearchAvailability::Enabled).then_some(target)
+        availability.navigable().then_some(target)
     }
 }
 
@@ -916,8 +966,9 @@ impl SettingsNavigation {
         let query = self.input.read(cx).value().to_string();
         let focus = self.input.focus_handle(cx);
         let serial = self.delivery_serial.issue();
+        let generation = self.pages.generation;
         window.on_next_frame(move |window, app| {
-            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, query, target, focus, window, app)
+            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, query, target, focus, window, app)
         });
         true
     }
@@ -959,6 +1010,9 @@ impl SettingsNavigation {
             view.read(cx).note_external_open_is_malformed()
         });
         let mut seen = HashSet::new();
+        let catalog = self.plugin_catalog.get_or_init(|| {
+            SettingsCatalog::for_installed_builtins(root.search_catalog.providers.plugins())
+        });
         let mut matches: Vec<_> = self.catalog
             .search(query.as_str())
             .into_iter()
@@ -968,7 +1022,10 @@ impl SettingsNavigation {
                     .or_else(|| {
                         // Removing existing hits during a save shifts the control under the pointer.
                         let section = target.main_section()?;
-                        if !root.settings_section_present(section) { return None; }
+                        if !root.settings_section_present(section) {
+                            if !section.is_plugin() { return None; }
+                            return reveal_prerequisite(root, catalog, entry, cx).map(|_| SearchAvailability::RevealEnabled);
+                        }
                         let busy = match section {
                             MainSection::PasteSequences => root.settings_actions.as_ref()?.read(cx).busy(),
                             MainSection::Diff => root.settings_diff.as_ref()?.read(cx).busy(),
@@ -985,14 +1042,13 @@ impl SettingsNavigation {
                 seen.insert(target).then(|| (SearchTarget::Main(target), entry.id.clone(), availability))
             })
             .collect();
-        let catalog = self.plugin_catalog.get_or_init(|| {
-            SettingsCatalog::for_installed_builtins(root.search_catalog.providers.plugins())
-        });
         matches.extend(catalog.search(query.as_str()).into_iter().filter_map(|entry| {
             let target = SettingsCatalog::plugin_editor_control(entry)?;
             plugin_editor::exact_target_installed(root, &target).then(|| {
                 let availability = if plugin_editor::exact_target_available(root, &target) {
                     SearchAvailability::Enabled
+                } else if reveal_prerequisite(root, catalog, entry, cx).is_some() {
+                    SearchAvailability::RevealEnabled
                 } else {
                     SearchAvailability::PluginRequiresEnabled
                 };
@@ -1010,6 +1066,7 @@ fn navigate(
     frame_mount: floating_workspace::MountIdentity,
     issued: utility_mount::MountReceipt,
     epoch: u64,
+    generation: u64,
     serial: u64,
     expected_query: String,
     target: SearchTarget,
@@ -1027,7 +1084,7 @@ fn navigate(
         return;
     };
     let nav_state = nav.read(app);
-    if !nav_state.delivery_serial.is_current(serial) || !navigation_receipt_current(
+    if nav_state.pages.generation != generation || !nav_state.delivery_serial.is_current(serial) || !navigation_receipt_current(
         &issued,
         &nav_state.mount,
         epoch,
@@ -1066,6 +1123,20 @@ fn navigate(
     {
         return;
     }
+    // Resolve again at delivery. Keep each hit's original ID for paging, row
+    // focus and Jump even when several controls share the same prerequisite.
+    let target = if let Some((_, id, SearchAvailability::RevealEnabled)) =
+        nav_state.pages.visible().iter().find(|row| row.0 == target)
+    {
+        let Some(catalog) = nav_state.plugin_catalog.get() else { return; };
+        let source = match &target {
+            SearchTarget::Main(_) => &nav_state.catalog,
+            SearchTarget::Plugin(_) => catalog,
+        };
+        let Some(entry) = source.entry(id.as_str()) else { return; };
+        let Some(prerequisite) = reveal_prerequisite(state, catalog, entry, app) else { return; };
+        SearchTarget::Plugin(prerequisite)
+    } else { target };
     let target = match target {
         SearchTarget::Main(Target::ThemeField(field)) => {
             let Some(theme) = state.settings_theme.clone() else { return; };
@@ -1465,7 +1536,7 @@ impl NavigationDelivery {
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
-                MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes => root.settings_actions.as_ref().is_some_and(|view| {
+                MainSection::ActionsFeedback | MainSection::ClipboardModify | MainSection::PasteSequences | MainSection::Notes => root.settings_actions.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
                 MainSection::Dashboard if self.target == Target::DashboardEditor => {
@@ -1526,6 +1597,8 @@ impl NavigationDelivery {
                         .and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
                     MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search
                         .as_ref().and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
+                    MainSection::ClipboardModify => root.settings_actions.as_ref()
+                        .and_then(|view| view.read(cx).focused_clipboard_row(window)),
                     MainSection::Notes => root.settings_actions.as_ref()
                         .and_then(|view| view.read(cx).focused_note_row(window)),
                     MainSection::PasteSequences => root.settings_actions.as_ref()
@@ -1669,7 +1742,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow) if target == Target::Theme => root.settings_theme.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
-        Some(MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ActionsFeedback | MainSection::ClipboardModify | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Dashboard) if target == Target::DashboardEditor => root.settings_dashboard_action_available(cx),
         Some(MainSection::Dashboard) => root.settings_dashboard.as_ref().is_some_and(|view| {
             target.dashboard_field().is_some_and(|field| view.read(cx).can_focus(field))
@@ -1703,7 +1776,7 @@ impl Render for SettingsNavigation {
             let handle = self.results_focus
                 .entry(target.clone())
                 .or_insert_with(|| cx.focus_handle());
-            if !self.pages.suspended && *availability == SearchAvailability::Enabled && handle.is_focused(window) {
+            if !self.pages.suspended && availability.navigable() && handle.is_focused(window) {
                 self.pages.selected = Some(target.clone());
             }
         }
@@ -1768,7 +1841,7 @@ impl Render for SettingsNavigation {
             let row_id = SharedString::from(format!("settings-result-row-{}", id.as_str()));
             let button = Button::new(SharedString::from(format!("settings-result-{}", id.as_str())))
                 .small().label(entry.label.clone()).selected(selected);
-            if availability != SearchAvailability::Enabled {
+            if !availability.navigable() {
                 panel = panel.child(result_row(entry, availability, button.disabled(true).tab_stop(false).into_any_element()).id(row_id));
                 continue;
             }
@@ -1827,7 +1900,7 @@ impl Render for SettingsNavigation {
                         let focus = focus.clone();
                         let target = target.clone();
                         window.on_next_frame(move |window, app| {
-                            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, window, app);
+                            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, expected_query, target, focus, window, app);
                         });
                     });
             // Preserve Button's native fresh Enter click and the same checked
@@ -1858,6 +1931,80 @@ mod tests {
             let target = Target::from_id(entry.id.as_str())?;
             seen.insert(target).then(|| (super::SearchTarget::Main(target), entry.id.clone(), SearchAvailability::Enabled))
         }).take(19).collect()
+    }
+
+    #[test]
+    fn settings_calendar_search_keeps_distinct_hits_and_reveals_only_the_disabled_owner() {
+        use super::{SearchTarget, disabled_plugin_prerequisite, result_context};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let installed = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let main = SettingsCatalog::default();
+        let disabled = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for entry in main.search("calendar") {
+            let Some(target) = Target::from_id(entry.id.as_str()) else { continue; };
+            assert_eq!(target, Target::OmniCategories);
+            let prerequisite = disabled_plugin_prerequisite(&installed, entry, Some(&disabled), |_| true).unwrap();
+            assert_eq!(prerequisite.name, "omni_search");
+            assert_eq!(prerequisite.kind, PluginEditorControlKind::Enabled);
+            assert!(result_context(entry, SearchAvailability::RevealEnabled).last().unwrap().1
+                .contains("Enable omni_search in Plugin Settings. It remains disabled."));
+            rows.push((SearchTarget::Main(target), entry.id.clone(), SearchAvailability::RevealEnabled));
+        }
+        for entry in installed.search("calendar") {
+            let Some(target) = SettingsCatalog::plugin_editor_control(entry) else { continue; };
+            assert_eq!(target.name, "calendar");
+            let prerequisite = disabled_plugin_prerequisite(&installed, entry, Some(&disabled), |_| true);
+            let availability = if target.kind == PluginEditorControlKind::Enabled {
+                assert!(prerequisite.is_none());
+                SearchAvailability::Enabled
+            } else {
+                let prerequisite = prerequisite.unwrap();
+                assert_eq!(prerequisite.name, "calendar");
+                assert_eq!(prerequisite.kind, PluginEditorControlKind::Enabled);
+                assert_ne!(target.id, prerequisite.id);
+                SearchAvailability::RevealEnabled
+            };
+            rows.push((SearchTarget::Plugin(target), entry.id.clone(), availability));
+        }
+        assert_eq!(rows.len(), 3);
+        assert!(disabled.is_empty());
+        let mut pages = super::ResultPages::default();
+        pages.sync(1, rows.clone());
+        assert_eq!(pages.selected.as_ref(), Some(&rows.iter()
+            .find(|row| row.2 == SearchAvailability::Enabled).unwrap().0));
+        let generation = pages.generation;
+        for (index, row) in rows.iter().enumerate() {
+            assert!(pages.enabled(&row.0));
+            assert_eq!(pages.jump_target(1, generation, index), Some(&row.0));
+        }
+        rows[0].2 = SearchAvailability::Enabled;
+        pages.sync(1, rows);
+        assert!(pages.jump_target(1, generation, 0).is_none());
+    }
+
+    #[test]
+    fn settings_calendar_prerequisite_rejects_enabled_missing_ambiguous_and_stale_sources() {
+        use super::disabled_plugin_prerequisite;
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let installed = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let duplicate = SettingsCatalog::for_installed_builtins(providers.plugins().chain(providers.plugins()));
+        let main = SettingsCatalog::default();
+        let source = main.entry("plugin.omni_search.included_categories").unwrap();
+        let enabled = std::collections::HashSet::from(["omni_search".to_owned()]);
+        let disabled = std::collections::HashSet::new();
+        assert!(disabled_plugin_prerequisite(&installed, source, None, |_| true).is_none());
+        assert!(disabled_plugin_prerequisite(&installed, source, Some(&enabled), |_| true).is_none());
+        assert!(disabled_plugin_prerequisite(&installed, source, Some(&disabled), |_| false).is_none());
+        assert!(disabled_plugin_prerequisite(&main, source, Some(&disabled), |_| true).is_none());
+        assert!(disabled_plugin_prerequisite(&duplicate, source, Some(&disabled), |_| true).is_none());
+        let mut stale = installed.search("calendar").into_iter().find(|entry| {
+            SettingsCatalog::plugin_editor_control(entry).is_some_and(|target| {
+                target.kind == PluginEditorControlKind::Capability(PluginCapabilityLeaf::Search)
+            })
+        }).unwrap().clone();
+        stale.owner = super::SettingsOwner::Application;
+        assert!(disabled_plugin_prerequisite(&installed, &stale, Some(&disabled), |_| true).is_none());
     }
 
     #[test]
@@ -2239,6 +2386,7 @@ mod tests {
         assert_eq!(Target::from_id("plugin.clipboard_modify.hide_after_apply"), Some(Target::ClipboardHideAfterApply));
         assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("clipboard modify").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::ClipboardHideAfterApply)));
         for (id, target) in [
+            ("plugin.clipboard_modify.hide_after_apply", Target::ClipboardHideAfterApply),
             ("plugin.clipboard_modify.dialog_width", Target::ClipboardWidth),
             ("plugin.clipboard_modify.dialog_height", Target::ClipboardHeight),
             ("plugin.clipboard_modify.navigation_width", Target::ClipboardNavigationWidth),
@@ -2249,7 +2397,7 @@ mod tests {
             ("plugin.clipboard_modify.management_sort_ascending", Target::ClipboardManagementSortAscending),
         ] {
             assert_eq!(Target::from_id(id), Some(target));
-            assert_eq!(target.main_section(), Some(MainSection::ActionsFeedback));
+            assert_eq!(target.main_section(), Some(MainSection::ClipboardModify));
         }
     }
 

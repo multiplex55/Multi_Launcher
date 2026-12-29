@@ -85,8 +85,9 @@ impl JsonEditorState {
             id: row.id,
             depth: row.depth,
             label: format!(
-                "{}: {}",
+                "{}    {}    {}",
                 node_segment_label(node.segment()),
+                node_kind_label(node.kind()),
                 tree_row_preview(node.preview())
             ),
             expandable: node.child_count() > 0,
@@ -216,6 +217,24 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn json_tree_rows_distinguish_identical_scalar_previews_by_kind() {
+        let mut editor = JsonEditorState::default();
+        editor.set_source(r#"[true,"true",42,"42",null,"null",{"key":"value"},[]]"#.into());
+        editor.complete_queued_projection_for_test();
+        assert!(editor.tree_row(0).unwrap().label.starts_with("(root)    Array    "));
+        for (index, kind, preview) in [
+            (0, "Boolean", "true"), (1, "String", "true"),
+            (2, "Number", "42"), (3, "String", "42"),
+            (4, "Null", "null"), (5, "String", "null"),
+        ] {
+            let row = editor.tree_row(index + 1).unwrap();
+            assert_eq!(row.label, format!("[{index}]    {kind}    {preview}"));
+        }
+        assert!(editor.tree_row(7).unwrap().label.starts_with("[6]    Object    "));
+        assert!(editor.tree_row(8).unwrap().label.starts_with("[7]    Array    "));
+    }
+
     #[test]
     fn checked_tree_selection_search_and_copy_receipts_reject_stale_state() {
         let mut editor = JsonEditorState::default();

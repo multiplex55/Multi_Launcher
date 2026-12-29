@@ -120,10 +120,14 @@ pub(super) fn selector(
 enum Layout {
     Beside(f32),
     Stacked(f32),
+    Syntax,
 }
 
-fn layout(width: f32, invalid: bool) -> Layout {
-    if width >= 680. {
+fn layout(width: f32, invalid: bool, section: Option<Section>) -> Layout {
+    if section == Some(Section::Syntax) {
+        // The constructor palette and indented tree need the full editor width.
+        Layout::Syntax
+    } else if width >= 680. {
         Layout::Beside((width * 0.3).clamp(220., 300.))
     } else {
         Layout::Stacked(if invalid { 0.3 } else { 0.5 })
@@ -171,6 +175,11 @@ impl RegexWorkspace {
     ) {
         if !self.information_change_current(window, cx) {
             return;
+        }
+        if section == Section::Syntax {
+            // Repeated Visualize also returns to the tree after selecting a source span.
+            self.mount.outer_scroll.scroll_to_bottom();
+            cx.notify();
         }
         if !self.showing(section) {
             self.retire_jump(cx);
@@ -236,21 +245,40 @@ impl RegexWorkspace {
                 self.session.result(),
                 Some(EvaluationResult::InvalidPattern(_))
             ),
+            self.active_section(),
         );
-        let stacked = self.information_open && matches!(layout, Layout::Stacked(_));
+        let stacked = self.information_open && !matches!(layout, Layout::Beside(_));
+        let sample = self.render_test_editor(jump_draft.clone(), cx);
+        let compact_sample = layout == Layout::Syntax
+            && self.session.draft.test_text.len() <= self.session.policy().text_bytes;
+        let sample_height = (appearance::current(cx).metrics.body_text_size * 6.).max(84.);
+        let sample = if compact_sample {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .h(px(sample_height))
+                .flex_shrink_0()
+                .child(sample)
+                .into_any_element()
+        } else {
+            sample
+        };
+        let minimum = match (&layout, self.active_section()) {
+            (Layout::Syntax, _) => sample_height + 200.,
+            (Layout::Stacked(_), Some(Section::TestCases)) => 248.,
+            (_, Some(Section::TestCases)) => 176.,
+            (Layout::Stacked(_), Some(_)) => 180.,
+            _ => 100.,
+        };
         let mut area = div()
             .flex()
             .flex_1()
             .min_w(px(0.))
-            .min_h(px(match (stacked, self.showing(Section::TestCases)) {
-                (true, true) => 248.,
-                (false, true) => 176.,
-                (true, false) => 180.,
-                (false, false) => 100.,
-            }))
+            .min_h(px(minimum))
             .gap_2()
             .when(stacked, |area| area.flex_col())
-            .child(self.render_test_editor(jump_draft.clone(), cx));
+            .child(sample);
         if self.information_open {
             let selector = self.mount.jump.wrap(
                 Select::new(&self.selector)
@@ -288,6 +316,7 @@ impl RegexWorkspace {
                 })
                 .child(contents);
             area = area.child(match layout {
+                Layout::Syntax => panel.w_full().flex_1(),
                 Layout::Beside(width) => panel.w(px(width)),
                 Layout::Stacked(fraction) => {
                     let minimum =
@@ -383,10 +412,26 @@ mod tests {
 
     #[test]
     fn information_layout_tracks_available_width_and_validation() {
-        assert_eq!(layout(650., false), Layout::Stacked(0.5));
-        assert_eq!(layout(650., true), Layout::Stacked(0.3));
-        assert_eq!(layout(680., false), Layout::Beside(220.));
-        assert_eq!(layout(940., false), Layout::Beside(282.));
-        assert_eq!(layout(1500., false), Layout::Beside(300.));
+        let matches = Some(Section::Matches);
+        assert_eq!(layout(650., false, matches), Layout::Stacked(0.5));
+        assert_eq!(layout(650., true, matches), Layout::Stacked(0.3));
+        assert_eq!(layout(680., false, matches), Layout::Beside(220.));
+        assert_eq!(layout(940., false, matches), Layout::Beside(282.));
+        assert_eq!(layout(1500., false, matches), Layout::Beside(300.));
+    }
+
+    #[test]
+    fn syntax_uses_full_width_only_while_visible() {
+        for width in [360., 680., 960., 1500.] {
+            for invalid in [false, true] {
+                assert_eq!(layout(width, invalid, Some(Section::Syntax)), Layout::Syntax);
+                assert_ne!(layout(width, invalid, None), Layout::Syntax);
+                for section in Section::ALL {
+                    if section != Section::Syntax {
+                        assert_ne!(layout(width, invalid, Some(section)), Layout::Syntax);
+                    }
+                }
+            }
+        }
     }
 }

@@ -122,7 +122,7 @@ fn render_explanation(view: &RegexWorkspace, panel: Stateful<Div>) -> Stateful<D
                     format!("Invalid pattern: {}", error.message)
                 }
                 Some(EvaluationResult::Suspended(reason)) => {
-                    format!("Evaluation suspended: {reason:?}")
+                    format!("Evaluation paused: {}", super::regex_tester::suspension(reason))
                 }
                 Some(EvaluationResult::Success { .. }) => "Explanation unavailable.".into(),
                 None => "Explanation pending…".into(),

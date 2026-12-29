@@ -183,7 +183,9 @@ fn status_text(status: Option<&RegexTestCaseStatus>) -> String {
         Some(RegexTestCaseStatus::PatternError(error)) => {
             format!("Invalid pattern: {}", error.message)
         }
-        Some(RegexTestCaseStatus::Unevaluated(reason)) => format!("Not evaluated: {reason:?}"),
+        Some(RegexTestCaseStatus::Unevaluated(reason)) => {
+            format!("Not evaluated: {}", super::regex_tester::suspension(reason))
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

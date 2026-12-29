@@ -3,7 +3,9 @@ use super::*;
 use super::regex_jump::Control as JumpControl;
 use gpui_kit::FontWeight;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::select::SelectItem;
+use multi_launcher::regex_tester::policy::{NORMAL_PATTERN_BYTES, NORMAL_TEXT_BYTES};
 use multi_launcher::regex_tester::{
     CaptureValue, EvaluationResult, MatchCompleteness, MatchId, RegexMatch, RegexSession,
 };
@@ -13,6 +15,7 @@ mod selector_jump;
 mod reference_category;
 pub(super) use selector_jump::Opening;
 mod diagnostic;
+pub(super) use diagnostic::suspension;
 mod highlighting;
 mod preview_editor;
 mod information;
@@ -484,6 +487,10 @@ fn oversized_pattern_preview(text: &str) -> String {
     let mut preview = text[..end].to_owned();
     if end < text.len() { preview.push('…'); }
     preview
+}
+
+fn large_input(bytes: usize, normal: usize, maximum: usize) -> bool {
+    bytes > normal && bytes <= maximum
 }
 
 fn clear_oversized_pattern(pattern: &mut String, limit: usize) -> bool {
@@ -1414,18 +1421,14 @@ impl RegexWorkspace {
 impl Render for RegexWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_highlights(cx);
-        if self.popout {
-            self.render_body(window, cx)
-        } else {
-            div()
-                .id("regex-attached-scroll")
-                .size_full()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .track_scroll(&self.mount.outer_scroll)
-                .child(self.render_body(window, cx))
-                .into_any_element()
-        }
+        div()
+            .id(if self.popout { "regex-popout-scroll" } else { "regex-attached-scroll" })
+            .size_full()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.mount.outer_scroll)
+            .child(self.render_body(window, cx))
+            .into_any_element()
     }
 }
 
@@ -1439,6 +1442,7 @@ impl RegexWorkspace {
         let metrics = appearance::current(cx).metrics;
         let mut flag_row = div()
             .flex()
+            .flex_shrink_0()
             .flex_wrap()
             .items_center()
             .gap_2()
@@ -1519,6 +1523,7 @@ impl RegexWorkspace {
         let close_receipt = self.mount.receipt.clone();
         div()
             .flex()
+            .flex_shrink_0()
             .gap_2()
             .child(
                 Button::new("regex-rehost")
@@ -1551,6 +1556,7 @@ impl RegexWorkspace {
         let visualize_receipt = self.mount.receipt.clone();
         div()
             .flex()
+            .flex_shrink_0()
             .flex_wrap()
             .items_center()
             .gap_2()
@@ -1562,6 +1568,7 @@ impl RegexWorkspace {
                     } else {
                         "Show info"
                     })
+                    .tooltip("Show or hide match information")
                     .disabled(!self.can_change_information())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if info_receipt.is_current() && info_receipt.matches(&view.mount.receipt) {
@@ -1575,6 +1582,7 @@ impl RegexWorkspace {
             .child(self.mount.jump.button(
                 self.mount.jump.compact_button("regex-visualize", cx)
                     .label("Visualize")
+                    .tooltip("Inspect the current pattern as a syntax tree")
                     .disabled(!self.can_change_information())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if visualize_receipt.is_current() && visualize_receipt.matches(&view.mount.receipt) {
@@ -1598,7 +1606,7 @@ impl RegexWorkspace {
         if self.session.draft.pattern.len() > limit {
             let receipt = self.mount.receipt.clone();
             let epoch = self.clipboard_epochs.pattern.load(Ordering::Acquire);
-            return div().flex().flex_col().gap_1()
+            return div().flex().flex_col().flex_shrink_0().gap_1()
                 .child(Label::new(format!("Pattern retained ({} bytes), above the {limit}-byte evaluation limit.", self.session.draft.pattern.len())))
                 .child(Label::new(oversized_pattern_preview(&self.session.draft.pattern)).id("regex-pattern-oversize-preview"))
                 .child(self.mount.jump.button(self.mount.jump.compact_button("regex-pattern-clear", cx).label("Clear pattern")
@@ -1623,9 +1631,22 @@ impl RegexWorkspace {
         let geometry_scroll = self.mount.outer_scroll.clone();
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_2()
-            .child(Label::new("Pattern /"))
+            .child(Label::new("Pattern"))
+            .when(large_input(self.session.draft.pattern.len(), NORMAL_PATTERN_BYTES, limit), |row| {
+                row.child(
+                    div().id("regex-pattern-large-warning")
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(format!(
+                                "Pattern exceeds the normal 1 KiB range. Evaluation is limited to {limit} bytes."
+                            ))).into()
+                        })
+                        .child(Label::new("Large").id("regex-pattern-large-label").text_color(cx.theme().warning)),
+                )
+            })
+            .child(Label::new("/").id("regex-pattern-open-delimiter"))
             .child(
                 div()
                     .relative()
@@ -1679,6 +1700,14 @@ impl RegexWorkspace {
             .min_w(px(0.))
             .min_h(px(0.))
             .child(Label::new("Input / test text"))
+            .when(
+                large_input(self.session.draft.test_text.len(), NORMAL_TEXT_BYTES, self.session.policy().text_bytes),
+                |column| column.child(
+                    Label::new("Large input: above the normal 16 KiB range.")
+                        .id("regex-input-large-warning")
+                        .text_color(cx.theme().warning),
+                ),
+            )
             .when(
                 self.session.draft.test_text.len() <= self.session.policy().text_bytes,
                 |element| {
@@ -1870,17 +1899,16 @@ impl RegexWorkspace {
             None => "Evaluating…".to_owned(),
             Some(EvaluationResult::InvalidPattern(_)) => "Invalid pattern".to_owned(),
             Some(EvaluationResult::Suspended(reason)) => {
-                format!("Evaluation suspended: {reason:?}")
+                format!("Evaluation paused: {}", suspension(reason))
             }
             Some(EvaluationResult::Success {
                 matches,
                 completeness,
             }) => match completeness {
                 MatchCompleteness::Complete => format!("{} matches", matches.len()),
-                MatchCompleteness::Truncated { reason, at_least } => format!(
-                    "{} displayed matches; truncated ({reason:?}, at least {at_least})",
-                    matches.len()
-                ),
+                MatchCompleteness::Truncated { at_least, .. } => {
+                    format!("At least {at_least} matches; showing {}", matches.len())
+                }
             },
         }
     }
@@ -1894,21 +1922,24 @@ impl RegexWorkspace {
         let previous_receipt = self.mount.receipt.clone();
         let next_receipt = previous_receipt.clone();
         let count = self.session.matches().len();
+        let summary = self.match_summary();
         let status = if let Some(index) = self.session.selected_index() {
             let displayed = if matches!(self.session.result(), Some(EvaluationResult::Success {
                 completeness: MatchCompleteness::Truncated { .. }, ..
             })) { " displayed" } else { "" };
             format!("Match {} of {count}{displayed}", index + 1)
         } else {
-            self.match_summary()
+            summary.clone()
         };
         div()
             .flex()
+            .flex_shrink_0()
             .gap_2()
             .child(
                 self.mount.jump.wrap(
                     self.mount.jump.compact_button("regex-previous", cx)
                         .label("Previous")
+                        .tooltip("Previous match (Shift+F3)")
                         .track_focus(&self.mount.jump.previous)
                         .disabled(count == 0)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1925,6 +1956,7 @@ impl RegexWorkspace {
                 self.mount.jump.wrap(
                     self.mount.jump.compact_button("regex-next", cx)
                         .label("Next")
+                        .tooltip("Next match (F3)")
                         .track_focus(&self.mount.jump.next)
                         .disabled(count == 0)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1937,7 +1969,13 @@ impl RegexWorkspace {
                     cx,
                 ),
             )
-            .child(div().id("regex-status").role(Role::Status).child(status))
+            .child(
+                div().id("regex-status").role(Role::Status).min_w(px(0.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(summary.clone())).into()
+                    })
+                    .child(Label::new(status).id("regex-status-text").truncate()),
+            )
             .into_any_element()
     }
 
@@ -1981,7 +2019,11 @@ impl RegexWorkspace {
         div()
             .id("regex-workspace")
             .key_context("RegexUtilityWindow")
-            .h_full()
+            // The scroll handle measures its direct child, including the editor
+            // minimum and wrapped controls, even in a short attached host.
+            .flex_none()
+            .h_auto()
+            .min_h_full()
             .track_focus(&self.focus)
             .w_full()
             .flex()
@@ -2421,6 +2463,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_input_warnings_end_at_the_active_recovery_threshold() {
+        use super::{NORMAL_PATTERN_BYTES, NORMAL_TEXT_BYTES, large_input};
+        let policy = multi_launcher::regex_tester::EvaluationPolicy::default();
+        for (normal, maximum) in [
+            (NORMAL_PATTERN_BYTES, policy.pattern_bytes),
+            (NORMAL_TEXT_BYTES, policy.text_bytes),
+        ] {
+            assert!(!large_input(normal, normal, maximum));
+            assert!(large_input(normal + 1, normal, maximum));
+            assert!(large_input(maximum, normal, maximum));
+            assert!(!large_input(maximum + 1, normal, maximum));
+            assert!(!large_input(normal, normal, normal - 1));
+        }
+    }
+
     #[test]
     fn gesture_regex_requires_exact_first_stock_row_and_routed_membership() {
         use super::{gesture_regex_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};

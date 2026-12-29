@@ -252,14 +252,15 @@ pub(super) enum MainSection {
     Mouse,
     VirtualDesktop,
     Network,
+    ClipboardModify,
     Dashboard,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 23] = [
+    pub(super) const ORDER: [Self; 24] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::History, Self::MkMacro, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
+        Self::Calculator, Self::Stopwatch, Self::Diff, Self::Shell, Self::History, Self::MkMacro, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::ClipboardModify, Self::Dashboard,
     ];
 
     fn index(self) -> usize {
@@ -277,7 +278,7 @@ impl MainSection {
             Self::Dashboard => Stock::Dashboard,
             Self::Radial => Stock::Radial,
             Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Diff | Self::Shell | Self::History | Self::MkMacro
-            | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
+            | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse | Self::ClipboardModify => Stock::Plugins,
         }.default_open()
     }
 
@@ -311,6 +312,7 @@ impl MainSection {
             Self::Network => "network",
             Self::MouseGestures => "mouse_gestures",
             Self::Notes => "notes",
+            Self::ClipboardModify => "clipboard_modify",
             Self::FileSearch => "file_search",
             Self::Mouse => "mouse",
             _ => return None,
@@ -719,7 +721,7 @@ impl RootWindow {
             MainSection::MouseGestures => gesture_section_present(
                 self.search_catalog.providers.plugins(), self.enabled_plugins.as_ref(),
             ),
-            MainSection::Notes => self.settings_actions.is_some(),
+            MainSection::Notes | MainSection::ClipboardModify => self.settings_actions.is_some(),
             MainSection::Mouse => self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("mouse")),
             MainSection::Dashboard => true,
         }
@@ -730,6 +732,7 @@ impl RootWindow {
     pub(super) fn settings_section_visible(&self, section: MainSection, cx: &App) -> bool {
         if self.settings_section_present(section) { return true; }
         match section {
+            MainSection::ClipboardModify => self.settings_actions.as_ref().is_some_and(|v| v.read(cx).clipboard_draft_pending()),
             MainSection::Omni => self.settings_omni.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::Screenshot => self.settings_screenshot.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::ColorPicker => self.settings_color_picker.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty(cx)),
@@ -1556,6 +1559,7 @@ impl RenderOnce for SettingsEditorPanel {
         }).map(|owner| {
             settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
         });
+        let clipboard_modify = self.actions.as_ref().map(|owner| settings_actions::ClipboardModifySettings { owner: owner.clone() }.into_any_element());
         let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
         let utility_sizes = self.utility_sizes;
         let dashboard_button = Button::new("settings-customize-dashboard")
@@ -1721,6 +1725,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.mouse.map(IntoElement::into_any_element),
             self.virtual_desktop.map(IntoElement::into_any_element),
             self.network.map(IntoElement::into_any_element),
+            clipboard_modify,
             Some(div().flex().flex_col().gap_2()
                 .when_some(self.dashboard, |panel, view| panel.child(view))
                 .child(div().flex().child(jump::field(self.jump.as_ref(), MainSection::Dashboard,
@@ -1759,7 +1764,7 @@ impl RenderOnce for SettingsEditorPanel {
                 }
             }).child(jump::button(&self.jump, jump::Role::Section(section), app,
                 Button::new(("settings-section-heading", section.index())).ghost()
-                    .when(section.is_plugin(), |button| button.small())
+                    .when(section.is_plugin() || !expanded, |button| button.small())
                     .label(format!("{} {label}", if expanded { "▾" } else { "▸" }))
                     .accessibility_label(format!("{label}, {}", if expanded { "expanded" } else { "collapsed" }))
                     .track_focus(&focus)
@@ -1805,6 +1810,7 @@ impl RenderOnce for SettingsEditorPanel {
                 let group = div().id("settings-plugin-sections").flex().flex_col()
                     .child(div().flex().child(jump::button(&self.jump, jump::Role::Plugins, app,
                         Button::new("settings-plugins-heading").ghost()
+                        .when(!open, |button| button.small())
                         .label(format!("{} {}", if open { "▾" } else { "▸" }, top.title()))
                         .accessibility_label(format!("{}, {}", top.title(), if open { "expanded" } else { "collapsed" }))
                         .track_focus(&focus)
@@ -2510,6 +2516,25 @@ mod tests {
         assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
         assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
         assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(9));
+    }
+
+    #[test]
+    fn clipboard_modify_section_follows_provider_order_and_reveals_independently_of_actions() {
+        let section = MainSection::ClipboardModify;
+        assert_eq!(section.plugin_name(), Some("clipboard_modify"));
+        assert!(!section.default_open());
+        assert_eq!(section.scroll_item(|s| s != section), None);
+        let plugins: Vec<_> = MainSection::plugin_order().collect();
+        assert_eq!(plugins.iter().filter(|s| **s == section).count(), 1);
+        assert!(plugins.windows(3).any(|group| group == [MainSection::Calculator, section, MainSection::FileSearch]));
+        let mut state = SettingsEditorState::default();
+        state.reveal_section(section);
+        assert!(state.section_expanded(section));
+        assert!(!state.section_expanded(MainSection::ActionsFeedback));
+        state.disclosure.set_plugins_open(false);
+        assert!(!state.section_expanded(section));
+        state.disclosure.set(MainSection::ActionsFeedback, true);
+        assert!(!state.section_expanded(section));
     }
 
     #[test]

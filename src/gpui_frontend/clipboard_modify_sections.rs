@@ -1,6 +1,7 @@
 //! Named catalog sections for the retained Clipboard Modify workspace.
 use super::*;
 use multi_launcher::clipboard_modify::help::build_help_entries;
+use multi_launcher::clipboard_modify::model::ClipboardTemplate;
 
 pub(super) struct SectionState {
     pub template_filter: Entity<InputState>,
@@ -106,23 +107,28 @@ fn matches(query: &str, id: &str, label: &str, aliases: &[String]) -> bool {
             .any(|alias| normalize(alias).contains(&query))
 }
 
+fn visible_template<'a>(
+    catalog: &'a ClipboardModifierCatalog,
+    selected: Option<&str>,
+    query: &str,
+) -> Option<&'a ClipboardTemplate> {
+    let id = selected?;
+    catalog.templates.iter().find(|item| {
+        item.id == id && matches(query, &item.id, &item.label, &item.aliases)
+    })
+}
+
 pub(super) fn selection_visible(view: &ClipboardModifyView, cx: &App) -> bool {
     let Some(catalog) = view.catalog.as_ref() else {
         return false;
     };
     match view.section {
         Section::Modify => true,
-        Section::Templates => view.sections.template.as_ref().is_some_and(|id| {
-            catalog.templates.iter().any(|item| {
-                &item.id == id
-                    && matches(
-                        view.sections.template_filter.read(cx).value().as_str(),
-                        &item.id,
-                        &item.label,
-                        &item.aliases,
-                    )
-            })
-        }),
+        Section::Templates => visible_template(
+            catalog,
+            view.sections.template.as_deref(),
+            view.sections.template_filter.read(cx).value().as_str(),
+        ).is_some(),
         Section::SavedPipelines => view.sections.pipeline.as_ref().is_some_and(|id| {
             catalog.pipelines.iter().any(|item| {
                 &item.id == id
@@ -136,6 +142,53 @@ pub(super) fn selection_visible(view: &ClipboardModifyView, cx: &App) -> bool {
         }),
         _ => false,
     }
+}
+
+#[inline(never)]
+pub(super) fn template_footer(
+    view: &ClipboardModifyView,
+    launcher_effect_pending: bool,
+    cx: &mut Context<ClipboardModifyView>,
+) -> Option<Div> {
+    let catalog = view.catalog.clone()?;
+    let filter = view.sections.template_filter.read(cx).value().to_string();
+    let template = visible_template(&catalog, view.sections.template.as_deref(), &filter)?;
+    let id = template.id.clone();
+    let label = template.label.clone();
+    let mount = view.mount.clone();
+    let revision = view.section_revision;
+    let expected = view.effect_receipt();
+    let apply = Button::new(SharedString::from(format!("cm-template-apply-{id}")))
+        .label("Apply Template")
+        .disabled(expected.is_none() || launcher_effect_pending || view.blocked())
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if view.blocked()
+                || !mount.is_current()
+                || !mount.matches(&view.mount)
+                || view.section != Section::Templates
+                || view.section_revision != revision
+                || view.sections.template.as_deref() != Some(id.as_str())
+                || view.sections.template_filter.read(cx).value().as_str() != filter
+                || !view.catalog.as_ref().is_some_and(|current| Arc::ptr_eq(current, &catalog))
+            {
+                return;
+            }
+            if let Some(expected) = expected {
+                view.effect(EffectKind::Apply, expected, None, window, cx);
+            }
+        }));
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pb_3()
+            .pr_8()
+            .child(apply)
+            .child(div().min_w_0().truncate().child(label)),
+    )
 }
 
 pub(super) fn render(
@@ -212,32 +265,16 @@ pub(super) fn render(
                 let receipt = mount.clone();
                 let catalog_receipt = catalog.clone();
                 let selected = view.sections.template.as_deref() == Some(&id);
-                let apply_id = id.clone();
-                let apply_filter = query.clone();
-                let apply_mount = mount.clone();
-                let apply_catalog = catalog.clone();
-                let expected_preview = selected.then(|| view.effect_receipt()).flatten();
                 let mut row = div()
-                    .id(SharedString::from(format!("cm-template-{}", id)))
+                    .id(SharedString::from(format!("cm-template-{id}")))
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .gap_1()
-                    .child(Label::new(format!("{} ({})", template.label, template.id)))
-                    .child(Label::new(format!(
-                        "Aliases: {} · Processor: {:?}",
-                        template.aliases.join(", "),
-                        template.processor
-                    )))
-                    .child(Label::new(
-                        template.template.chars().take(200).collect::<String>(),
-                    ))
                     .child(
                         Button::new(SharedString::from(format!("cm-template-select-{id}")))
-                            .label(if selected {
-                                "Selected"
-                            } else {
-                                "Select template"
-                            })
+                            .label(format!("{} ({})", template.label, template.id))
+                            .selected(selected)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if view.blocked()
                                     || !receipt.is_current()
@@ -258,33 +295,16 @@ pub(super) fn render(
                             })),
                     );
                 if selected {
-                    row = row.child(Label::new("Preview uses the current source."));
+                    row = row
+                        .child(Label::new(format!(
+                            "Aliases: {} · Processor: {:?}",
+                            template.aliases.join(", "),
+                            template.processor
+                        )))
+                        .child(Label::new(
+                            template.template.chars().take(200).collect::<String>(),
+                        ));
                 }
-                row = row.child(
-                    Button::new(SharedString::from(format!("cm-template-apply-{apply_id}")))
-                        .label("Apply Template")
-                        .disabled(expected_preview.is_none() || launcher_effect_pending)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.blocked()
-                                || !apply_mount.is_current()
-                                || !apply_mount.matches(&view.mount)
-                                || view.section != Section::Templates
-                                || view.section_revision != revision
-                                || view.sections.template.as_deref() != Some(apply_id.as_str())
-                                || view.sections.template_filter.read(cx).value().as_str()
-                                    != apply_filter
-                                || !view
-                                    .catalog
-                                    .as_ref()
-                                    .is_some_and(|current| Arc::ptr_eq(current, &apply_catalog))
-                            {
-                                return;
-                            }
-                            if let Some(expected) = expected_preview {
-                                view.effect(EffectKind::Apply, expected, None, window, cx);
-                            }
-                        })),
-                );
                 panel = panel.child(row);
             }
             if count == 0 {
@@ -438,6 +458,22 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_template_footer_tracks_only_visible_current_selection() {
+        let mut catalog = multi_launcher::clipboard_modify::defaults::default_catalog();
+        let selected = catalog.templates[0].id.clone();
+        catalog.templates[0].aliases = vec!["Quick sample".into()];
+        assert!(super::visible_template(&catalog, None, "").is_none());
+        assert!(super::visible_template(&catalog, Some(&selected), "missing-filter").is_none());
+        assert_eq!(
+            super::visible_template(&catalog, Some(&selected), "QUICK SAMPLE")
+                .map(|item| item.id.as_str()),
+            Some(selected.as_str())
+        );
+        catalog.templates.remove(0);
+        assert!(super::visible_template(&catalog, Some(&selected), "").is_none());
+    }
+
     #[test]
     fn catalog_filter_matches_id_label_and_alias() {
         assert!(super::matches("LOUD", "loud", "Upper", &[]));

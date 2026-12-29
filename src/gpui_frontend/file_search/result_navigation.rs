@@ -46,6 +46,17 @@ fn shortcut_allowed(
     }
 }
 
+fn arrow_owner(
+    selected_row_focused: bool,
+    query: (bool, bool),
+    directory: (bool, bool),
+    refinement: (bool, bool),
+) -> bool {
+    let fields = [query, directory, refinement];
+    !fields.iter().any(|&(_, composing)| composing)
+        && (selected_row_focused || fields.iter().any(|&(focused, _)| focused))
+}
+
 fn adjacent_position(direction: Direction, selected: Option<usize>, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
     let selected = selected.filter(|&position| position <= last);
@@ -68,6 +79,17 @@ fn vertical_reveal_delta(clip: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> P
 }
 
 impl FileSearchView {
+    fn result_keyboard_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus.contains_focused(window, cx)
+            && !self.row_menu.is_open()
+            && !window.has_active_prompt()
+            && self.form_gesture_current(&self.mount_receipt, window, cx)
+            && self.root.upgrade().is_some_and(|root| {
+                !root.read(cx).root_menu_or_dialog_open(&window.context_stack())
+            })
+            && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+    }
+
     fn focused_result_index(&self, window: &Window) -> Option<usize> {
         self.visible_rows().map(|position| self.refinement.original_index(position))
             .find(|&index| self.result_row_focus(index).is_some_and(|focus| focus.is_focused(window)))
@@ -80,11 +102,7 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(shortcut) = shortcut(&event.keystroke.key, event.keystroke.modifiers) else { return false; };
-        if !self.focus.contains_focused(window, cx) || self.row_menu.is_open()
-            || window.has_active_prompt() || !self.form_gesture_current(&self.mount_receipt, window, cx)
-            || self.root.upgrade().is_none_or(|root| root.read(cx).root_menu_or_dialog_open(&window.context_stack()))
-            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-        {
+        if !self.result_keyboard_current(window, cx) {
             return false;
         }
         let (root_focused, root_composing) = self.directory_input_state(window, cx);
@@ -135,20 +153,21 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.active.is_none() || self.row_menu.is_open() {
+        if self.active.is_none() || !self.result_keyboard_current(window, cx) {
             return false;
         }
 
         let selected_position = self.selected.and_then(|index| self.refinement.position(index));
-        let query = self.term.focus_handle(cx).is_focused(window);
         let exact_row = self.selected.zip(selected_position).is_some_and(|(index, position)| {
             self.visible_rows().contains(&position)
                 && self.result_row_focus(index).is_some_and(|focus| focus.is_focused(window))
         });
-        if !(query || exact_row) || (query && self.term.read(cx).has_active_composition()) {
-            return false;
-        }
-        if !self.form_gesture_current(&self.mount_receipt, window, cx) {
+        if !arrow_owner(
+            exact_row,
+            (self.term.focus_handle(cx).is_focused(window), self.term.read(cx).has_active_composition()),
+            self.directory_input_state(window, cx),
+            (self.filter.focus_handle(cx).is_focused(window), self.filter.read(cx).has_active_composition()),
+        ) {
             return false;
         }
 
@@ -230,8 +249,23 @@ impl FileSearchView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, Modifiers, Shortcut, adjacent_position, shortcut, shortcut_allowed, vertical_reveal_delta};
+    use super::{Direction, Modifiers, Shortcut, adjacent_position, arrow_owner, shortcut, shortcut_allowed, vertical_reveal_delta};
     use super::gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn file_search_arrow_ownership_includes_root_and_refinement_but_preserves_ime() {
+        let idle = (false, false);
+        let focused = (true, false);
+        let composing = (true, true);
+        assert!(arrow_owner(true, idle, idle, idle));
+        assert!(arrow_owner(false, focused, idle, idle));
+        assert!(arrow_owner(false, idle, focused, idle));
+        assert!(arrow_owner(false, idle, idle, focused));
+        assert!(!arrow_owner(false, idle, idle, idle));
+        assert!(!arrow_owner(false, composing, idle, idle));
+        assert!(!arrow_owner(false, idle, composing, idle));
+        assert!(!arrow_owner(false, idle, idle, composing));
+    }
 
     #[test]
     fn file_search_result_shortcuts_respect_modifiers_and_text_focus() {

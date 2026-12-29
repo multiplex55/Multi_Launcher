@@ -391,6 +391,7 @@ impl CheckedCalendarOwner {
         let source_id = match &mutation {
             CalendarMutation::Create(_) => None,
             CalendarMutation::Edit { occurrence, .. } | CalendarMutation::Delete { occurrence, .. }
+            | CalendarMutation::Snooze { occurrence, .. }
             | CalendarMutation::Duplicate { occurrence } => Some(occurrence.source_event_id.clone()),
         };
         let mut ids = HashSet::new();
@@ -570,6 +571,35 @@ mod tests {
         owner.refresh().unwrap();
         assert!(owner.mutate_if_current(&owner.snapshot(), create, now, || true).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        owner.shutdown();
+    }
+
+    #[test]
+    fn snooze_checked_preserves_duration_and_extensions_and_rejects_replay() {
+        use super::{CalendarMutation, expand_instances};
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let path = temp.path().join("calendar/events.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let original = br#"[{"id":"a","title":"One","start":"2026-09-06T09:30:00","duration_minutes":30,"created_at":"2026-09-06T09:30:00","extension":{"value":42}}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        drop(owner.watcher.lock().unwrap().take());
+        let snapshot = owner.snapshot();
+        let now = snapshot.events[0].start;
+        let occurrence = expand_instances(&snapshot.events, now, now + chrono::Duration::seconds(1), 1)
+            .remove(0);
+        let mutation = CalendarMutation::Snooze { occurrence, minutes: 1440 };
+        assert!(owner.mutate_if_current(&snapshot, mutation.clone(), now, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        owner.mutate_if_current(&snapshot, mutation.clone(), now, || true).unwrap();
+        assert!(owner.mutate_if_current(&snapshot, mutation, now, || true).is_err());
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved[0]["start"], "2026-09-07T09:30:00");
+        assert_eq!(saved[0]["duration_minutes"], 30);
+        assert!(saved[0].get("end").is_none());
+        assert_eq!(saved[0]["extension"]["value"], 42);
+        assert_eq!(owner.snapshot().events[0].start, now + chrono::Duration::days(1));
         owner.shutdown();
     }
 

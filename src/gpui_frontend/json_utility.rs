@@ -1228,6 +1228,7 @@ impl Render for JsonWorkspace {
             .key_context("JsonUtilityWindow")
             .w_full()
             .when(self.popout && !self.tree_mode, |body| body.h_full())
+            .when(self.popout && self.tree_mode, |body| body.min_h_full())
             .when(!self.popout, |body| body.flex_1().min_h(px(0.0)).overflow_y_scroll())
             .flex()
             .flex_col()

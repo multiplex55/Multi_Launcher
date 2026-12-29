@@ -818,9 +818,48 @@ pub(super) fn render(
                 }
             })),
     );
+    let add = receipt.clone();
+    let actions = div().flex().flex_wrap().gap_2().child(
+        Button::new("cm-pipeline-add")
+            .label("Add pipeline")
+            .disabled(busy)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !action_current(view, &add, section, revision, window, cx) {
+                    return;
+                }
+                let Some(catalog) = view.catalog.clone() else {
+                    return;
+                };
+                let drafts = view.pipelines.snapshot(cx);
+                let value = SavedPipeline {
+                    id: unique_id("new-pipeline", &catalog, &drafts),
+                    label: "New Pipeline".into(),
+                    aliases: Vec::new(),
+                    stages: Vec::new(),
+                };
+                let row = make_row(view, &value, window, cx);
+                view.pipelines.rows.push(row);
+                changed(view, cx);
+            })),
+    );
+    let cancel_preview = receipt.clone();
+    let operation = view.preview.current_operation();
+    let actions = actions.child(
+        Button::new("cm-pipeline-cancel-preview")
+            .label("Cancel preview")
+            .disabled(operation.is_none())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if action_current(view, &cancel_preview, section, revision, window, cx)
+                    && operation.is_some_and(|id| view.preview.cancel_if_current(id))
+                {
+                    cx.notify();
+                }
+            })),
+    );
+    panel = panel.child(actions);
     for (index, row) in view.pipelines.rows.iter().enumerate() {
         let token = row.token;
-        let mut controls = div().flex().gap_2();
+        let mut controls = div().flex().flex_wrap().gap_2();
         let duplicate = receipt.clone();
         controls = controls.child(
             Button::new(SharedString::from(format!("cm-pipeline-duplicate-{token}")))
@@ -954,19 +993,16 @@ pub(super) fn render(
             .flex()
             .flex_col()
             .gap_1()
-            .child(Input::new(&row.id).readonly(busy).aria_label("Pipeline ID"))
-            .child(
-                Input::new(&row.label)
-                    .readonly(busy)
-                    .aria_label("Pipeline label"),
-            )
+            .child(manage::identity_fields(&row.id, &row.label, busy, "Pipeline ID", "Pipeline label"))
+            .child(Label::new("Aliases"))
             .child(
                 Input::new(&row.aliases)
                     .readonly(busy)
                     .aria_label("Pipeline aliases"),
             )
             .child(controls);
-        for stage in &row.stages {
+        for (index, stage) in row.stages.iter().enumerate() {
+            body = body.child(Label::new(format!("Stage {}", index + 1)));
             body = render_stage(view, body, token, stage, section, revision, cx);
         }
         let add_stage = receipt.clone();
@@ -1003,30 +1039,6 @@ pub(super) fn render(
         );
         panel = panel.child(body);
     }
-    let add = receipt.clone();
-    panel = panel.child(
-        Button::new("cm-pipeline-add")
-            .label("Add pipeline")
-            .disabled(busy)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if !action_current(view, &add, section, revision, window, cx) {
-                    return;
-                }
-                let Some(catalog) = view.catalog.clone() else {
-                    return;
-                };
-                let drafts = view.pipelines.snapshot(cx);
-                let value = SavedPipeline {
-                    id: unique_id("new-pipeline", &catalog, &drafts),
-                    label: "New Pipeline".into(),
-                    aliases: Vec::new(),
-                    stages: Vec::new(),
-                };
-                let row = make_row(view, &value, window, cx);
-                view.pipelines.rows.push(row);
-                changed(view, cx);
-            })),
-    );
     let save = receipt.clone();
     panel = panel.child(
         Button::new("cm-pipeline-save")
@@ -1035,20 +1047,6 @@ pub(super) fn render(
             .on_click(cx.listener(move |view, _, window, cx| {
                 if action_current(view, &save, section, revision, window, cx) {
                     submit(view, false, None, window, cx);
-                }
-            })),
-    );
-    let cancel_preview = receipt.clone();
-    let operation = view.preview.current_operation();
-    panel = panel.child(
-        Button::new("cm-pipeline-cancel-preview")
-            .label("Cancel preview")
-            .disabled(operation.is_none())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if action_current(view, &cancel_preview, section, revision, window, cx)
-                    && operation.is_some_and(|id| view.preview.cancel_if_current(id))
-                {
-                    cx.notify();
                 }
             })),
     );

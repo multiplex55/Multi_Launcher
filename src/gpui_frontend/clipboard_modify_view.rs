@@ -3097,7 +3097,7 @@ impl ClipboardModifyView {
     }
 
     #[inline(never)]
-    fn render_preview(&self, mut panel: Stateful<Div>) -> Stateful<Div> {
+    fn render_preview(&self, mut panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         if matches!(self.section, Section::Help | Section::ManageTemplates) {
             return panel;
         }
@@ -3124,6 +3124,27 @@ impl ClipboardModifyView {
         };
         if let Some(summary) = summary {
             panel = panel.child(Label::new(summary));
+        }
+        if matches!(self.section, Section::Modify | Section::Templates) {
+            let mount = self.mount.clone();
+            let section = self.section;
+            let revision = self.section_revision;
+            panel = panel.child(
+                Button::new("cm-wrap-preview")
+                    .label(if self.wrap { "Wrap preview: On" } else { "Wrap preview: Off" })
+                    .selected(self.wrap)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.blocked()
+                            && view.section == section
+                            && view.section_revision == revision
+                            && mount.is_current()
+                            && mount.matches(&view.mount)
+                        {
+                            view.wrap = !view.wrap;
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         let output = Label::new(text).id("cm-preview");
         panel = panel.child(if self.wrap {
@@ -3510,12 +3531,20 @@ impl Render for ClipboardModifyView {
             mount: mount.clone(),
         });
         if self.section == Section::Modify {
-            let body = self.render_preview(panel.child(Label::new("Result")));
+            let body = self.render_preview(panel.child(Label::new("Result")), cx);
             shell
                 .child(body)
                 .child(self.render_modify_footer(&mount, launcher_effect_pending, cx))
+        } else if self.section == Section::Templates {
+            if let Some(footer) = sections::template_footer(self, launcher_effect_pending, cx) {
+                shell
+                    .child(self.render_preview(panel.child(Label::new("Preview")), cx))
+                    .child(footer)
+            } else {
+                shell.child(panel)
+            }
         } else {
-            shell.child(self.render_preview(panel))
+            shell.child(self.render_preview(panel, cx))
         }
     }
 }
@@ -3583,7 +3612,6 @@ impl RenderOnce for ClipboardModifyToolbar {
             let add = mount.clone();
             let reset = mount.clone();
             let reload = mount.clone();
-            let wrap = mount.clone();
             let cancel_preview = mount.clone();
             let preview_operation = view.preview.current_operation();
             toolbar
@@ -3639,26 +3667,6 @@ impl RenderOnce for ClipboardModifyToolbar {
                             }
                             if reload.is_current() && reload.matches(&view.mount) {
                                 view.read_source(false, window, cx);
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("cm-wrap-preview")
-                        .label(if view.wrap {
-                            "Wrap preview: On"
-                        } else {
-                            "Wrap preview: Off"
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if view.blocked()
-                                || view.section != Section::Modify
-                                || view.section_revision != section_revision
-                            {
-                                return;
-                            }
-                            if wrap.is_current() && wrap.matches(&view.mount) {
-                                view.wrap = !view.wrap;
-                                cx.notify();
                             }
                         })),
                 )

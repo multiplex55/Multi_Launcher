@@ -29,19 +29,6 @@ impl Echo {
     }
 }
 
-fn ordinary_source(origin: LauncherResultActivationOrigin, source: ActivationSource) -> bool {
-    matches!(
-        (origin, source),
-        (
-            LauncherResultActivationOrigin::DeferredSearchEnter,
-            ActivationSource::Enter
-        ) | (
-            LauncherResultActivationOrigin::ResultWidget,
-            ActivationSource::Click | ActivationSource::Enter
-        )
-    )
-}
-
 struct Submission {
     query: String,
     generation: u64,
@@ -76,7 +63,10 @@ fn supported_first(
 ) -> bool {
     // Some async providers publish provisional rows even on a successful
     // refresh. Only a direct, reproducible provider result can run here.
-    use multi_launcher::commands::{JsonUtilityCommand, JsonUtilityIntent, XmlToolkitCommand};
+    use multi_launcher::commands::{
+        BatchRenameCommand, JsonUtilityCommand, JsonUtilityIntent, SearchReplaceCommand,
+        XmlToolkitCommand,
+    };
     let LauncherResultOrigin::Provider(name) = &row.origin else {
         return false;
     };
@@ -121,6 +111,35 @@ fn supported_first(
         ("convert_panel", Ok(Command::Dialog(DialogCommand::Convert))) => {
             (exact("conv") || exact("convert"))
                 && convert_panel::current_row(query, action, enabled, capabilities)
+        }
+        ("markdown_studio", Ok(Command::Dialog(DialogCommand::MarkdownStudio))) => {
+            exact("markdown studio")
+                && markdown_studio::provider_is_current(query, action, enabled, capabilities)
+        }
+        ("diagram_studio", Ok(Command::Dialog(DialogCommand::DiagramStudio))) => {
+            let plugin = multi_launcher::plugins::diagram_studio::DiagramStudioPlugin;
+            exact("diagram studio")
+                && search_providers::search_routed(
+                    [&plugin as &dyn multi_launcher::plugin::Plugin],
+                    query,
+                    enabled,
+                    capabilities,
+                )
+                .first()
+                .is_some_and(|(provider, current)| provider == name && current == action)
+        }
+        ("batch_rename", Ok(Command::BatchRename(BatchRenameCommand::Open))) => {
+            exact("rename")
+                && batch_rename::provider_is_current(query, action, enabled, capabilities)
+        }
+        ("search_replace", Ok(Command::SearchReplace(SearchReplaceCommand::Open))) => {
+            exact("replace")
+                && search_replace::provider_is_current(query, action, enabled, capabilities)
+        }
+        #[cfg(windows)]
+        ("file_operations", Ok(Command::Dialog(DialogCommand::FileOperationsCenter))) => {
+            (exact("fileops") || exact("file operations") || exact("file operations center"))
+                && file_operations_center::provider_is_current(query, action, enabled, capabilities)
         }
         _ => false,
     }
@@ -169,7 +188,7 @@ impl RootWindow {
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
-        if !ordinary_source(origin, source)
+        if !ordinary_result_activation_is_supported(origin, source)
             || self.saved_query_echo.is_some()
             || !self.saved_query_host_current(revision, window, cx)
         {
@@ -265,7 +284,7 @@ mod tests {
             (ResultWidget, ActivationSource::Enter),
             (ResultWidget, ActivationSource::Click),
         ] {
-            assert!(ordinary_source(origin, source));
+            assert!(ordinary_result_activation_is_supported(origin, source));
             let set = outcome(&command, source).unwrap();
             assert_eq!(query_set_outcome_text(&set), Some("  東 hash  "));
             assert_eq!(set.history, HistoryPolicy::Skip);
@@ -278,12 +297,12 @@ mod tests {
         ] {
             assert!(outcome(&command, other).is_none());
         }
-        assert!(!ordinary_source(DeferredGesture, ActivationSource::Enter));
-        assert!(!ordinary_source(
+        assert!(!ordinary_result_activation_is_supported(DeferredGesture, ActivationSource::Enter));
+        assert!(!ordinary_result_activation_is_supported(
             DashboardQuickTool,
             ActivationSource::Click
         ));
-        assert!(!ordinary_source(
+        assert!(!ordinary_result_activation_is_supported(
             DeferredSearchEnter,
             ActivationSource::Click
         ));
@@ -369,7 +388,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn saved_query_openers_require_exact_enabled_provider_rows() {
         use multi_launcher::{plugin::Plugin, plugins};
-        let cases: [(&str, &dyn Plugin); 7] = [
+        let cases: &[(&str, &dyn Plugin)] = &[
             ("hash", &plugins::hash_generator::HashGeneratorPlugin),
             ("activity", &plugins::activity::ActivityPlugin),
             ("regex", &plugins::regex_tester::RegexTesterPlugin),
@@ -377,8 +396,30 @@ mod tests {
             ("json", &plugins::json_utility::JsonUtilityPlugin),
             ("conv", &plugins::convert_panel::ConvertPanelPlugin),
             ("convert", &plugins::convert_panel::ConvertPanelPlugin),
+            (
+                "markdown studio",
+                &plugins::markdown_studio::MarkdownStudioPlugin,
+            ),
+            (
+                "diagram studio",
+                &plugins::diagram_studio::DiagramStudioPlugin,
+            ),
+            ("rename", &plugins::batch_rename::BatchRenamePlugin),
+            ("replace", &plugins::search_replace::SearchReplacePlugin),
+            #[cfg(windows)]
+            ("fileops", &plugins::file_operations::FileOperationsPlugin),
+            #[cfg(windows)]
+            (
+                "file operations",
+                &plugins::file_operations::FileOperationsPlugin,
+            ),
+            #[cfg(windows)]
+            (
+                "file operations center",
+                &plugins::file_operations::FileOperationsPlugin,
+            ),
         ];
-        for (query, plugin) in cases {
+        for &(query, plugin) in cases {
             let name = plugin.name().to_owned();
             let mut row = LauncherSearchResult {
                 action: plugin.search(query).remove(0),
@@ -408,6 +449,12 @@ mod tests {
             let mut forged = row.clone();
             forged.origin = LauncherResultOrigin::Saved;
             assert!(!supported_first(query, &forged, None, None));
+            let mut payload = row.clone();
+            payload.action.args = Some("unexpected".into());
+            assert!(!supported_first(query, &payload, None, None));
+            let mut nested = row.clone();
+            nested.action.action = "queryexec:hash".into();
+            assert!(!supported_first(query, &nested, None, None));
             row.action.label.push('!');
             assert!(!supported_first(query, &row, None, None));
         }

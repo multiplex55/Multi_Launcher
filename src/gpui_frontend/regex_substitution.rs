@@ -96,7 +96,7 @@ pub(super) fn render(
                 (format!("Invalid pattern: {}", error.message), None, None)
             }
             Some(SubstitutionEvaluationResult::Suspended(reason)) => (
-                format!("Replacement preview paused: {reason:?}"),
+                format!("Replacement preview paused: {}", super::regex_tester::suspension(reason)),
                 None,
                 None,
             ),

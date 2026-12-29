@@ -266,20 +266,26 @@ impl PluginEditorView {
         let binding = self.jump.as_ref().and_then(|panel| panel.bindings.get(&id));
         let focus = self.control_focus.get(&id);
         let control = control.when_some(focus, |control, focus| control.track_focus(focus));
-        if binding.is_none() {
-            return control.into_any_element();
+        let control = if binding.is_some() {
+            self.jump_wrap(
+                div()
+                    .min_h(px(jump_mode::jump_badge_height(
+                        appearance::current(cx).metrics,
+                    )))
+                    .flex()
+                    .items_center()
+                    .child(control),
+                &id,
+                cx,
+            )
+        } else {
+            control.into_any_element()
+        };
+        if let Some(focus) = self.reveal_focus(name, kind) {
+            self.reveal_rows.track(focus.clone(), control)
+        } else {
+            control
         }
-        self.jump_wrap(
-            div()
-                .min_h(px(jump_mode::jump_badge_height(
-                    appearance::current(cx).metrics,
-                )))
-                .flex()
-                .items_center()
-                .child(control),
-            &id,
-            cx,
-        )
     }
 
     pub(in crate::gpui_frontend) fn handle_plugin_jump(
@@ -306,7 +312,7 @@ impl PluginEditorView {
             || self
                 .jump_scope(
                     root,
-                    editor_rows(root, self.filter.read(cx).value().to_lowercase().trim()),
+                    editor_rows(root, &self.filter.read(cx).value().to_lowercase()),
                     cx,
                 )
                 .as_ref()

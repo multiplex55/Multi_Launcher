@@ -424,7 +424,7 @@ pub(super) fn render(
                     format!("Current pattern is invalid: {}", error.message)
                 }
                 Some(EvaluationResult::Suspended(reason)) => {
-                    format!("Syntax unavailable while evaluation is suspended: {reason:?}")
+                    format!("Syntax unavailable while evaluation is paused: {}", super::regex_tester::suspension(reason))
                 }
                 _ => "Syntax appears after the current pattern and flags finish evaluation.".into(),
             };

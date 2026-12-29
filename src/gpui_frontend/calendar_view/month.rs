@@ -12,6 +12,7 @@ struct Markers {
 
 pub(super) struct Picker {
     pub(super) focus: FocusHandle,
+    pub(super) selected_event: Option<AgendaReceipt>,
     loading: bool,
     markers: Option<Markers>,
 }
@@ -20,6 +21,7 @@ impl Picker {
     pub(super) fn new(focus: FocusHandle) -> Self {
         Self {
             focus,
+            selected_event: None,
             loading: false,
             markers: None,
         }
@@ -92,6 +94,23 @@ struct Selection {
     mode: AgendaMode,
 }
 
+pub(super) fn editor_source(
+    snapshot: &Arc<CheckedCalendarSnapshot>,
+    day: NaiveDate,
+    mode: AgendaMode,
+    selection: Option<&AgendaReceipt>,
+) -> Result<Option<(CalendarEvent, EventInstance)>, &'static str> {
+    let Some(receipt) = selection else {
+        return Ok(None);
+    };
+    let stale = "Calendar changed. Select the event again.";
+    if !details_receipt_is_current(snapshot, day, mode, receipt) {
+        return Err(stale);
+    }
+    let event = unique_event(snapshot, &receipt.instance).ok_or(stale)?;
+    Ok(Some((event.clone(), receipt.instance.clone())))
+}
+
 impl Selection {
     fn current(
         &self,
@@ -107,10 +126,52 @@ impl Selection {
             && Arc::ptr_eq(&self.source.slot, &view.owner)
             && self.source.current()
     }
+
+    fn open_editor(
+        &self,
+        view: &mut CalendarView,
+        edit_selected: bool,
+        window: &mut Window,
+        cx: &mut Context<CalendarView>,
+    ) {
+        if !self.current(view, window, cx) || !view.child_can_open(child::Kind::Editor, false, cx) {
+            return;
+        }
+        let snapshot = &self.source.snapshot;
+        let selected = view.month.selected_event.as_ref().filter(|_| edit_selected);
+        let (event, occurrence) = match editor_source(snapshot, self.day, self.mode, selected) {
+            Ok(source) => source.unzip(),
+            Err(error) => {
+                view.month.selected_event = None;
+                view.feedback = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+        view.revoke_details();
+        view.editor = Some(Editor::new(
+            snapshot.clone(),
+            self.day,
+            self.mode,
+            view.mount.clone(),
+            event,
+            occurrence,
+            RecurrenceScope::All,
+            window,
+            cx,
+        ));
+        view.feedback = None;
+        view.open_child(child::Kind::Editor, window, cx);
+        if let Some(editor) = &view.editor {
+            editor.focus(window, cx);
+        }
+        cx.notify();
+    }
 }
 
 impl CalendarView {
     pub(super) fn select_day(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
+        self.month.selected_event = None;
         if day != self.day && agenda_range(day, self.mode).is_some() {
             self.revoke_details();
             self.day = day;
@@ -149,7 +210,13 @@ impl CalendarView {
                 {
                     return;
                 }
-                if let Some(day) = key_destination(keys.day, event.keystroke.key.as_str())
+                if event.keystroke.key == "enter" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        keys.open_editor(view, true, window, cx);
+                    }
+                } else if let Some(day) = key_destination(keys.day, event.keystroke.key.as_str())
                     && keys.current(view, window, cx)
                 {
                     window.prevent_default();
@@ -158,6 +225,39 @@ impl CalendarView {
                     view.month.focus.focus(window, cx);
                 }
             }));
+        let add = selection.clone();
+        let agenda = div()
+            .flex()
+            .flex_col()
+            .flex_basis(px(184.))
+            .flex_grow(1.)
+            .min_w(px(0.))
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Label::new(match self.mode {
+                            AgendaMode::Day => "Agenda",
+                            AgendaMode::Week => "Week agenda",
+                        })
+                        .id("calendar-agenda-title"),
+                    )
+                    .child(
+                        Button::new("calendar-new-event")
+                            .small()
+                            .label("+ Add")
+                            .accessibility_label("Add event")
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                add.open_editor(view, false, window, cx);
+                            })),
+                    ),
+            )
+            .child(agenda);
         let mut header = div().flex().items_center().gap_1();
         for (id, caption, label, destination) in [
             (

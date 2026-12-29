@@ -1426,12 +1426,15 @@ fn draft_row_position(entries: &[TodoEntry], indices: &[usize], id: &str) -> Opt
 fn draft_reveal_offset(
     viewport: Bounds<Pixels>,
     field: Bounds<Pixels>,
-    offset: Pixels,
+    offset: Point<Pixels>,
     max_offset: Pixels,
-) -> Pixels {
+) -> Point<Pixels> {
     if viewport.size.height <= Pixels::ZERO || field.size.height <= Pixels::ZERO {
         return offset;
     }
+    // A wide tag or note can leave the list scrolled sideways. The editor
+    // starts at the row origin, including its field labels and Save button.
+    let mut offset = point(Pixels::ZERO, offset.y);
     let adjustment = if field.top() < viewport.top() || field.size.height > viewport.size.height {
         viewport.top() - field.top()
     } else if field.bottom() > viewport.bottom() {
@@ -1439,7 +1442,8 @@ fn draft_reveal_offset(
     } else {
         return offset;
     };
-    (offset + adjustment).clamp(-max_offset, Pixels::ZERO)
+    offset.y = (offset.y + adjustment).clamp(-max_offset, Pixels::ZERO);
+    offset
 }
 
 impl TodoView {
@@ -1552,6 +1556,7 @@ impl Render for TodoView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
@@ -1565,16 +1570,16 @@ impl Render for TodoView {
                         ),
                     )
                     .child(Label::new("Sort"))
-                    .child(Label::new("Filter")),
-            )
-            .child(
-                div().flex().items_center().mt(px(2.)).child(
-                    Input::new(&self.filter)
-                        .small()
-                        .w(px(180.))
-                        .aria_label("Filter todos")
-                        .readonly(blocked),
-                ),
+                    .child(Label::new("Filter"))
+                    .child(
+                        div().flex_1().min_w(px(72.)).max_w(px(180.)).child(
+                            Input::new(&self.filter)
+                                .small()
+                                .w_full()
+                                .aria_label("Filter todos")
+                                .readonly(blocked),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1681,16 +1686,15 @@ impl Render for TodoView {
                     else {
                         return;
                     };
-                    let mut offset = view.rows_scroll.offset();
+                    let offset = view.rows_scroll.offset();
                     let target = draft_reveal_offset(
                         view.rows_scroll.bounds(),
                         draft.text_input().read(cx).input_bounds(),
-                        offset.y,
+                        offset,
                         view.rows_scroll.max_offset().y,
                     );
-                    if target != offset.y {
-                        offset.y = target;
-                        view.rows_scroll.set_offset(offset);
+                    if target != offset {
+                        view.rows_scroll.set_offset(target);
                         cx.notify();
                     }
                 });
@@ -1968,7 +1972,7 @@ mod tests {
         let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(180.), px(height)));
         let viewport = bounds(100., 80.);
         let reveal = |top, height, offset| {
-            draft_reveal_offset(viewport, bounds(top, height), px(offset), px(60.))
+            draft_reveal_offset(viewport, bounds(top, height), point(px(0.), px(offset)), px(60.)).y
         };
         assert_eq!(reveal(132., 24., 0.), px(0.));
         assert_eq!(reveal(132., 24., -10.), px(-10.));
@@ -1977,6 +1981,18 @@ mod tests {
         assert_eq!(reveal(95., 24., -2.), px(0.));
         assert_eq!(reveal(170., 24., -55.), px(-60.));
         assert_eq!(reveal(110., 90., -10.), px(-20.));
+    }
+
+    #[test]
+    fn todo_draft_reveal_restores_row_origin_after_horizontal_scroll() {
+        let viewport = Bounds::new(point(px(40.), px(100.)), size(px(320.), px(80.)));
+        let field = Bounds::new(point(px(-60.), px(132.)), size(px(260.), px(24.)));
+        let offset = point(px(-140.), px(-10.));
+        assert_eq!(
+            draft_reveal_offset(viewport, field, offset, px(60.)),
+            point(px(0.), px(-10.))
+        );
+        assert_eq!(draft_reveal_offset(viewport, Bounds::default(), offset, px(60.)), offset);
     }
 
     #[test]

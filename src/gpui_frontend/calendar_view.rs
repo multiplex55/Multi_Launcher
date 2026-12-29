@@ -241,6 +241,32 @@ struct AgendaReceipt {
     instance: EventInstance,
 }
 
+fn saved_editor_receipt(
+    snapshot: Arc<CheckedCalendarSnapshot>,
+    id: &str,
+    saved_at: NaiveDateTime,
+    day: NaiveDate,
+    mode: AgendaMode,
+) -> Option<AgendaReceipt> {
+    if !snapshot.actionable { return None; }
+    let mut matching = snapshot.events.iter().filter(|event| event.id == id);
+    let source = matching.next()?;
+    if matching.next().is_some() || source.updated_at != Some(saved_at) { return None; }
+    // A series edit may have started on a later occurrence. Prefer that day
+    // over the series origin, unless the edit moved it to another date.
+    let occurrence_on = |date| agenda_instances(&snapshot.events, date, mode).into_iter()
+        .filter(move |instance| instance.source_event_id == id && instance.start.date() == date);
+    let mut candidates = occurrence_on(day).peekable();
+    if candidates.peek().is_none() && source.start.date() != day {
+        candidates = occurrence_on(source.start.date()).peekable();
+    }
+    let instance = candidates.next()?;
+    if candidates.next().is_some() { return None; }
+    let selected_day = instance.start.date();
+    let (range_start, range_end) = agenda_range(selected_day, mode)?;
+    Some(AgendaReceipt { snapshot, selected_day, mode, range_start, range_end, instance })
+}
+
 fn agenda_receipt_is_current(
     snapshot: &Arc<CheckedCalendarSnapshot>,
     selected_day: NaiveDate,
@@ -291,6 +317,8 @@ fn same_agenda_receipt(a: &AgendaReceipt, b: &AgendaReceipt) -> bool {
 
 struct Details {
     receipt: AgendaReceipt,
+    snooze_minutes: Entity<InputState>,
+    error: Option<String>,
     edit_scope: RecurrenceScope,
     delete_scope: RecurrenceScope,
     confirming_delete: bool,
@@ -298,6 +326,7 @@ struct Details {
 }
 #[derive(Clone, Copy)]
 enum DetailsAction {
+    Snooze,
     EditScope(RecurrenceScope),
     DeleteScope(RecurrenceScope),
     Edit,
@@ -305,6 +334,21 @@ enum DetailsAction {
     RequestDelete,
     CancelDelete,
     Delete,
+}
+
+fn snooze_mutation(instance: &EventInstance, text: &str) -> Result<CalendarMutation, &'static str> {
+    let minutes = text.trim().parse::<i64>().ok()
+        .filter(|value| (1..=1440).contains(value))
+        .ok_or("Enter a whole number of minutes from 1 to 1440.")?;
+    Ok(CalendarMutation::Snooze { occurrence: instance.clone(), minutes })
+}
+
+fn details_time(instance: &EventInstance) -> String {
+    if instance.all_day {
+        format!("{} (all day)", instance.start.format("%Y-%m-%d"))
+    } else {
+        format!("{} – {}", instance.start.format("%Y-%m-%d %H:%M"), instance.end.format("%Y-%m-%d %H:%M"))
+    }
 }
 #[derive(Clone)]
 enum OpenRoute {
@@ -412,7 +456,8 @@ impl CalendarView {
         let actual = if self.editor.is_some() { Some(child::Kind::Editor) }
             else if self.details.is_some() { Some(child::Kind::Details) } else { None };
         child::transfer_allowed(kind, actual, self.busy, self.pending_open.is_some(), self.mutation_lease.is_some(),
-            self.editor.as_ref().is_some_and(|e| e.composing(cx)),
+            self.editor.as_ref().is_some_and(|e| e.composing(cx))
+                || self.details.as_ref().is_some_and(|d| d.snooze_minutes.read(cx).has_active_composition()),
             self.editor.as_ref().is_some_and(|e| e.confirming_discard)
                 || self.details.as_ref().is_some_and(|d| d.confirming_delete))
     }
@@ -428,6 +473,8 @@ impl CalendarView {
     fn rebind_child(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &mut self.editor { editor.rebind(window, cx); }
         if let Some(details) = &mut self.details {
+            let minutes = details.snooze_minutes.read(cx).value().to_string();
+            details.snooze_minutes = cx.new(|cx| InputState::new(window, cx).default_value(minutes));
             details.lease.store(false, Ordering::Release);
             details.lease = Arc::new(AtomicBool::new(true));
         }
@@ -462,7 +509,8 @@ impl CalendarView {
         let kind = if self.editor.is_some() { child::Kind::Editor } else { child::Kind::Details };
         if !self.child_current(kind, window, cx) || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
         if self.editor.as_ref().is_some_and(|e| e.composing(cx) || e.confirming_discard)
-            || self.details.as_ref().is_some_and(|d| d.confirming_delete) { return; }
+            || self.details.as_ref().is_some_and(|d| d.confirming_delete
+                || d.snooze_minutes.read(cx).has_active_composition()) { return; }
         if let Some(editor) = &mut self.editor && editor.dirty(cx) {
             editor.confirm_discard(window, cx); cx.notify(); return;
         }
@@ -564,6 +612,7 @@ impl CalendarView {
             || window.has_active_prompt() || !snapshot.actionable
             || !self.owner.lock().ok().and_then(|slot| slot.clone()).and_then(Result::ok)
                 .is_some_and(|owner| Arc::ptr_eq(&snapshot, &owner.snapshot())) { return; }
+        self.month.selected_event = None;
         self.day = local.date();
         self.editor = Some(Editor::new_at(snapshot, self.day, self.mode, self.mount.clone(),
             None, None, RecurrenceScope::All, Some(local), window, cx));
@@ -648,6 +697,7 @@ impl CalendarView {
                     if view.mode != *selected {
                         view.revoke_details();
                         view.details = None;
+                        view.month.selected_event = None;
                         view.mode = *selected;
                         cx.notify();
                     }
@@ -1245,11 +1295,19 @@ impl CalendarView {
             || !details_receipt_is_current(&snapshot, self.day, self.mode, receipt) { return; }
         let Some(event) = unique_event(&snapshot, &receipt.instance).cloned() else { return; };
         let details = self.details.as_ref().expect("checked details");
+        if details.snooze_minutes.read(cx).has_active_composition() { return; }
         if details.confirming_delete && !matches!(action, DetailsAction::Delete | DetailsAction::CancelDelete) { return; }
         let edit_scope = details.edit_scope;
         let delete_scope = details.delete_scope;
         let confirming_delete = details.confirming_delete;
         match action {
+            DetailsAction::Snooze => {
+                let minutes = details.snooze_minutes.read(cx).value().to_string();
+                match snooze_mutation(&receipt.instance, &minutes) {
+                    Ok(mutation) => self.commit_mutation(snapshot, mutation, window, cx),
+                    Err(error) => self.details.as_mut().unwrap().error = Some(error.into()),
+                }
+            }
             DetailsAction::EditScope(scope) => self.details.as_mut().unwrap().edit_scope = scope,
             DetailsAction::DeleteScope(scope) => self.details.as_mut().unwrap().delete_scope = scope,
             DetailsAction::RequestDelete => self.details.as_mut().unwrap().confirming_delete = true,
@@ -1288,18 +1346,28 @@ impl CalendarView {
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let lease = Arc::new(AtomicBool::new(true));
         self.mutation_lease = Some(lease.clone());
+        if let Some(details) = &mut self.details { details.error = None; }
         self.feedback = None;
         let worker_lease = lease.clone();
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let worker_child = child_mount.clone();
+        let day = self.day;
+        let mode = self.mode;
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
-            owner.mutate_if_current(&snapshot, mutation, Local::now().naive_local(), || {
+            let editor_save = matches!(&mutation, CalendarMutation::Create(_) | CalendarMutation::Edit { .. });
+            let saved_at = Local::now().naive_local();
+            owner.mutate_if_current(&snapshot, mutation, saved_at, || {
                 worker_lease.load(Ordering::Acquire) && worker_mount.is_current() && worker_child.is_current()
                     && !admission.is_fenced() && current_foreground_identity() == Some(native.identity)
                     && visibility.request_revision.load(Ordering::Acquire) == revision
                     && json_utility::native_host_current(&visibility, revision, Some(native), popout)
+            }).map(|id| {
+                let id = id.filter(|_| editor_save)?;
+                let updated = owner.snapshot();
+                if Arc::ptr_eq(&updated, &snapshot) { return None; }
+                saved_editor_receipt(updated, &id, saved_at, day, mode)
             }).map_err(|error| error.to_string())
         });
         let host = window.window_handle();
@@ -1317,12 +1385,22 @@ impl CalendarView {
                         return;
                     }
                     match result {
-                        Ok(_) => {
+                        Ok(saved) => {
+                            view.month.selected_event = saved.filter(|receipt| {
+                                view.day == day && view.mode == mode
+                                    && view.owner.try_lock().ok().and_then(|slot| slot.clone())
+                                        .and_then(Result::ok)
+                                        .is_some_and(|live| Arc::ptr_eq(&live.snapshot(), &receipt.snapshot))
+                            });
+                            if let Some(receipt) = &view.month.selected_event {
+                                view.day = receipt.selected_day;
+                            }
                             view.feedback = Some("Calendar updated.".into());
                             view.finish_child(window, cx);
                         }
                         Err(error) => {
                             if let Some(editor) = &mut view.editor { editor.error = Some(error); }
+                            else if let Some(details) = &mut view.details { details.error = Some(error); }
                             else { view.feedback = Some(error); }
                         }
                     }
@@ -1426,7 +1504,10 @@ impl CalendarView {
                         })
                     {
                         view.day = receipt.instance.start.date();
+                        view.month.selected_event = Some(receipt.clone());
                         view.details = Some(Details {
+                            snooze_minutes: cx.new(|cx| InputState::new(window, cx).default_value("15")),
+                            error: None,
                             receipt: receipt.clone(),
                             edit_scope: RecurrenceScope::All,
                             delete_scope: RecurrenceScope::This,
@@ -1773,16 +1854,10 @@ impl Render for CalendarView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(160.))
-                    .overflow_y_scroll()
                     .child(Label::new(event.title.clone()).id("calendar-details-title"))
-                    .child(Label::new(format!(
-                        "{} – {}",
-                        details.receipt.instance.start.format("%Y-%m-%d %H:%M"),
-                        details.receipt.instance.end.format("%Y-%m-%d %H:%M")
-                    )).id("calendar-details-time"))
+                    .child(Label::new(details_time(&details.receipt.instance)).id("calendar-details-time"))
                     .children(event.notes.as_ref().map(|notes| Label::new(notes.clone()).id("calendar-details-notes")))
-                    .child(Label::new(format!("Tags: {}", event.tags.join(", "))).id("calendar-details-tags"));
+                    .child(Label::new(format!("Tags: {}", if event.tags.is_empty() { "—".into() } else { event.tags.join(", ") })).id("calendar-details-tags"));
                 if event.recurrence.is_some() {
                     for (index, (kind, selected)) in [("Edit", details.edit_scope), ("Delete", details.delete_scope)].into_iter().enumerate() {
                         let mut row = div().id(("calendar-scope", index)).flex().flex_wrap().gap_1()
@@ -1818,13 +1893,30 @@ impl Render for CalendarView {
                     let edit_lease = details_lease.clone();
                     let duplicate_lease = details_lease.clone();
                     let delete_lease = details_lease.clone();
-                    body = body.child(div().flex().gap_2()
+                    body = body.child(div().flex().flex_wrap().gap_2()
                         .child(Button::new("calendar-edit-event").label("Edit").disabled(self.mutation_lease.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| view.details_action(&edit, &edit_lease, DetailsAction::Edit, window, cx))))
                         .child(Button::new("calendar-duplicate-event").label("Duplicate").disabled(self.mutation_lease.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| view.details_action(&duplicate, &duplicate_lease, DetailsAction::Duplicate, window, cx))))
                         .child(Button::new("calendar-delete-event").label("Delete").disabled(self.mutation_lease.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| view.details_action(&delete, &delete_lease, DetailsAction::RequestDelete, window, cx)))));
+                    let snooze = details.receipt.clone();
+                    let snooze_lease = details_lease.clone();
+                    body = body.child(div().flex().flex_wrap().items_center().gap_1()
+                        .child(Label::new("Snooze (minutes)").id("calendar-snooze-label"))
+                        .child(div().w(px(80.)).child(Input::new(&details.snooze_minutes)
+                            .aria_label("Snooze minutes").disabled(self.mutation_lease.is_some())))
+                        .child(Button::new("calendar-snooze").label("Snooze")
+                            .disabled(self.mutation_lease.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.details_action(&snooze, &snooze_lease, DetailsAction::Snooze, window, cx);
+                            }))));
+                    if event.recurrence.is_some() {
+                        body = body.child(Label::new("Snooze moves the entire series.").id("calendar-snooze-series"));
+                    }
+                }
+                if let Some(error) = &details.error {
+                    body = body.child(Label::new(error.clone()).id("calendar-details-error"));
                 }
                 return panel.child(
                     div()
@@ -1948,44 +2040,14 @@ impl Render for CalendarView {
         if let Some(status) = &snapshot.status {
             panel = panel.child(Label::new(status.clone()).id("calendar-snapshot-status"));
         }
-        let mount = self.mount.clone();
-        let day = self.day;
-        let mode = self.mode;
-        let painted = snapshot.clone();
-        panel = panel.child(Button::new("calendar-new-event").label("New event")
-            .disabled(!snapshot.actionable)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
-                    || window.has_active_dialog(cx) || window.has_active_prompt() || view.editor.is_some()
-                    || view.details.is_some() || view.day != day || view.mode != mode
-                    || !view.child_can_open(child::Kind::Editor, false, cx) { return; }
-                let current = view.owner.lock().ok().and_then(|slot| slot.clone())
-                    .and_then(Result::ok).map(|owner| owner.snapshot());
-                if !painted.actionable || !current.as_ref().is_some_and(|live| Arc::ptr_eq(live, &painted)) { return; }
-                view.editor = Some(Editor::new(painted.clone(), day, mode, mount.clone(), None, None,
-                    RecurrenceScope::All, window, cx));
-                view.feedback = None;
-                view.open_child(child::Kind::Editor, window, cx);
-                view.editor.as_ref().unwrap().focus(window, cx);
-                cx.notify();
-            })));
         let mut agenda = div()
             .id("calendar-agenda")
             .flex()
             .flex_col()
-            .flex_basis(px(184.))
-            .flex_grow(1.)
             .min_w(px(0.))
             .gap_1()
             .max_h(px(220.))
-            .overflow_y_scroll()
-            .child(
-                Label::new(match self.mode {
-                    AgendaMode::Day => "Agenda",
-                    AgendaMode::Week => "Week agenda",
-                })
-                .id("calendar-agenda-title"),
-            );
+            .overflow_y_scroll();
         let range = agenda_range(self.day, self.mode);
         let instances = agenda_instances(&snapshot.events, self.day, self.mode);
         if instances.is_empty() {
@@ -2108,6 +2170,7 @@ impl RootWindow {
                 view.transfer_source = None;
                 view.open = true;
             }
+            view.month.selected_event = None;
             view.day = local.date();
             view.editor = Some(Editor::new_at(snapshot, view.day, view.mode, view.mount.clone(),
                 None, None, RecurrenceScope::All, Some(local), window, cx));
@@ -2406,6 +2469,7 @@ impl RootWindow {
                 view.transfer_source = None;
                 view.gesture_restore = None;
                 view.open = true;
+                view.month.selected_event = None;
                 view.day = now.date();
                 view.details = None;
                 view.feedback = None;
@@ -2491,6 +2555,61 @@ mod tests {
             updated_at: None,
             entity_refs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn calendar_editor_save_retains_enter_selection_only_for_checked_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        ).unwrap();
+        let owner = multi_launcher::plugins::calendar::CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        let before = owner.snapshot();
+        let created = event("meeting", time(5, 9, 30), time(5, 10, 15), false, None);
+        let saved_at = time(4, 12, 0);
+        let id = owner.mutate_if_current(&before, super::CalendarMutation::Create(created), saved_at, || true)
+            .unwrap().unwrap();
+        let saved = owner.snapshot();
+        let receipt = super::saved_editor_receipt(saved.clone(), &id, saved_at, date(5), AgendaMode::Day).unwrap();
+        let enter = super::month::editor_source;
+        let (mut selected, occurrence) = enter(&saved, date(5), AgendaMode::Day, Some(&receipt)).unwrap().unwrap();
+        assert_eq!(selected.id, id);
+        assert_eq!(occurrence.start, time(5, 9, 30));
+        assert!(super::saved_editor_receipt(before, &id, saved_at, date(5), AgendaMode::Day).is_none());
+        assert!(super::saved_editor_receipt(saved.clone(), "other", saved_at, date(5), AgendaMode::Day).is_none());
+        selected.start = time(6, 10, 0);
+        selected.end = Some(time(6, 10, 45));
+        let edited_at = time(4, 12, 5);
+        let edit = super::CalendarMutation::Edit {
+            occurrence, scope: super::RecurrenceScope::All, event: selected,
+        };
+        let edited_id = owner.mutate_if_current(&saved, edit, edited_at, || true).unwrap().unwrap();
+        let edited = owner.snapshot();
+        assert!(enter(&edited, date(5), AgendaMode::Day, Some(&receipt)).is_err());
+        assert!(super::saved_editor_receipt(edited.clone(), &id, saved_at, date(5), AgendaMode::Day).is_none());
+        let moved = super::saved_editor_receipt(edited.clone(), &edited_id, edited_at, date(5), AgendaMode::Day).unwrap();
+        assert_eq!(moved.selected_day, date(6));
+        assert_eq!(enter(&edited, date(6), AgendaMode::Day, Some(&moved)).unwrap().unwrap().1.start, time(6, 10, 0));
+        owner.shutdown();
+    }
+
+    #[test]
+    fn calendar_details_snooze_validates_range_and_preserves_occurrence() {
+        let event = event("meeting", time(5, 9, 30), time(5, 10, 15), false, None);
+        let instance = agenda_instances(&[event], date(5), AgendaMode::Day).remove(0);
+        assert_eq!(super::details_time(&instance), "2026-12-05 09:30 – 2026-12-05 10:15");
+        for (input, expected) in [("1", 1), (" 15 ", 15), ("1440", 1440)] {
+            let super::CalendarMutation::Snooze { occurrence, minutes } =
+                super::snooze_mutation(&instance, input).unwrap() else { panic!("expected snooze") };
+            assert_eq!(minutes, expected);
+            assert!(same_occurrence(&occurrence, &instance));
+        }
+        for input in ["", "0", "-1", "1.5", "bad", "1441", "99999999999999999999999"] {
+            assert!(super::snooze_mutation(&instance, input).is_err());
+        }
+        let mut all_day = instance;
+        all_day.all_day = true;
+        assert_eq!(super::details_time(&all_day), "2026-12-05 (all day)");
     }
 
     #[test]
@@ -2830,6 +2949,14 @@ mod tests {
             &receipt
         ));
         let occurrence_day = receipt.instance.start.date();
+        let source = super::month::editor_source;
+        assert!(source(&snapshot, occurrence_day, AgendaMode::Week, None).unwrap().is_none());
+        let (selected, occurrence) =
+            source(&snapshot, occurrence_day, AgendaMode::Week, Some(&receipt)).unwrap().unwrap();
+        assert_eq!(selected.title, "Meeting");
+        assert!(same_occurrence(&occurrence, &receipt.instance));
+        assert!(source(&snapshot, day, AgendaMode::Week, Some(&receipt)).is_err());
+        assert!(source(&snapshot, occurrence_day, AgendaMode::Day, Some(&receipt)).is_err());
         assert!(details_receipt_is_current(
             &snapshot,
             occurrence_day,
@@ -2866,6 +2993,7 @@ mod tests {
         std::fs::write(&path, b"[]").unwrap();
         owner.refresh().unwrap();
         let changed_snapshot = owner.snapshot();
+        assert!(source(&changed_snapshot, occurrence_day, AgendaMode::Week, Some(&receipt)).is_err());
         assert!(!owner.snapshot_is_current(&snapshot));
         assert!(!agenda_receipt_is_current(
             &changed_snapshot,

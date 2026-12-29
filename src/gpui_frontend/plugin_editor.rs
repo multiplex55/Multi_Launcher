@@ -220,6 +220,14 @@ fn capability_caption(leaf: PluginCapabilityLeaf) -> &'static str {
     if leaf == PluginCapabilityLeaf::FoldersShowFullPath { leaf.label() } else { leaf.id() }
 }
 
+fn filter_locked(operation: Option<PendingKind>) -> bool {
+    matches!(operation, Some(PendingKind::MembershipSave | PendingKind::CapabilitySave(_)))
+}
+
+fn reveal_offset(viewport: Bounds<Pixels>, control: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Pixels {
+    (offset + viewport.center().y - control.center().y).clamp(-max.max(px(0.)), px(0.))
+}
+
 fn inherited_siblings(provider: &dyn multi_launcher::plugin::Plugin, leaf: PluginCapabilityLeaf) -> Vec<String> {
     let mut siblings = provider.capabilities().iter().copied()
         .filter(|cap| *cap != leaf.id() && provider_capability_enabled(None, provider.name(), cap))
@@ -334,6 +342,7 @@ pub(super) struct PluginEditorView {
     membership_review: Option<u64>,
     membership_review_generation: u64,
     exact_reveal: Option<ExactReveal>,
+    reveal_rows: settings_navigation::measured::SearchRows,
     jump: Option<jump::Panel>,
     control_focus: std::collections::HashMap<String, FocusHandle>,
 }
@@ -527,6 +536,7 @@ impl PluginEditorView {
             membership_review: None,
             membership_review_generation: 0,
             exact_reveal: None,
+            reveal_rows: Default::default(),
             jump: None,
             control_focus: Default::default(),
         }
@@ -625,14 +635,20 @@ impl PluginEditorView {
             return;
         }
         let Some(row) = row else { return; };
-        if let Some(item) = self.scroll.bounds_for_item(row) {
+        focus.focus(window, cx);
+        // A wrapped provider description and its capabilities can exceed the
+        // viewport, so center the requested checkbox using this frame's bounds.
+        if let Some(control) = self.reveal_rows.focused(&focus, window) {
+            let offset = self.scroll.offset();
+            let y = reveal_offset(self.scroll.bounds(), control, offset.y, self.scroll.max_offset().y);
+            self.scroll.set_offset(point(offset.x, y));
+        } else if let Some(item) = self.scroll.bounds_for_item(row) {
             let viewport = self.scroll.bounds();
             let centered = viewport.center().y - item.center().y;
             self.scroll.set_offset(point(self.scroll.offset().x, centered.clamp(-self.scroll.max_offset().y, px(0.0))));
         } else {
             self.scroll.scroll_to_item(row);
         }
-        focus.focus(window, cx);
         if let Some(request) = &mut self.exact_reveal {
             request.delivered = true;
         }
@@ -1402,11 +1418,7 @@ impl PluginEditorView {
             };
             if providers.next().is_some()
                 || !provider_exposes_capability(provider, leaf)
-                || !(provider.name().to_lowercase().contains(rendered_filter.trim())
-                    || provider
-                        .description()
-                        .to_lowercase()
-                        .contains(rendered_filter.trim()))
+                || !matches_filter(provider.name(), provider.description(), rendered_filter)
                 || root
                     .enabled_plugins
                     .as_ref()
@@ -1664,12 +1676,14 @@ impl PluginEditorView {
 
 type EditorRow = (String, String, Vec<(PluginCapabilityLeaf, bool)>, bool);
 
+fn matches_filter(name: &str, description: &str, lowercase_filter: &str) -> bool {
+    name.to_lowercase().contains(lowercase_filter)
+        || description.to_lowercase().contains(lowercase_filter)
+}
+
 fn editor_rows(root: &RootWindow, filter: &str) -> Vec<EditorRow> {
     editor_providers(root.search_catalog.providers.plugins())
-        .filter(|provider| {
-            provider.name().to_lowercase().contains(filter)
-                || provider.description().to_lowercase().contains(filter)
-        })
+        .filter(|provider| matches_filter(provider.name(), provider.description(), filter))
         .map(|provider| {
             let name = provider.name();
             let capabilities = editor_capabilities(name).iter().copied()
@@ -1695,7 +1709,8 @@ impl Render for PluginEditorView {
         let query = self.filter.read(cx).value().to_lowercase();
         let session = self.session;
         let rendered_request = self.request;
-        let rows = self.root.upgrade().map(|root| editor_rows(root.read(cx), query.trim())).unwrap_or_default();
+        let rows = self.root.upgrade().map(|root| editor_rows(root.read(cx), &query)).unwrap_or_default();
+        self.reveal_rows = Default::default();
         let publisher = self.prepare_jump(&rows, cx);
         if let Some(request) = self.exact_reveal.as_ref()
             && !request.delivered && window.is_window_active()
@@ -1719,6 +1734,9 @@ impl Render for PluginEditorView {
                     let id = SharedString::from(format!("plugin-editor-{}-{name}", leaf.id()));
                     let control = Checkbox::new(id)
                         .checked(enabled)
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(leaf.id())).into()
+                        })
                         .disabled(!capability_editable(member, self.pending))
                         .accessibility_label(format!("{name} {}", leaf.label()))
                         .self_start()
@@ -1825,7 +1843,7 @@ impl Render for PluginEditorView {
                 });
                 div()
                     .id(SharedString::from(format!("plugin-editor-row-{name}")))
-                    .flex().flex_col().min_w_0()
+                    .flex().flex_col().flex_shrink_0().min_w_0()
                     .child(div().flex().flex_wrap().items_center().gap_x(px(4.0))
                         .min_h(px(32.0)).min_w_0()
                         .when_some(membership_control, |row, control| row.child(control))
@@ -1885,7 +1903,8 @@ impl Render for PluginEditorView {
             .child(div().flex().flex_wrap().items_center().gap_1()
                 .child(Label::new("Filter:").text_size(px(14.0)))
                 .child(div().w(px(280.0)).max_w_full()
-                    .child(self.jump_wrap(Input::new(&self.filter).small().h(px(24.0)).aria_label("Filter plugins"), "filter", cx))))
+                    .child(self.jump_wrap(Input::new(&self.filter).small().h(px(24.0))
+                        .disabled(filter_locked(self.pending_kind)).aria_label("Filter plugins"), "filter", cx))))
             .child(
                 div()
                     .id("plugin-editor-rows")
@@ -2150,6 +2169,35 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_editor_filter_preserves_spaces_and_locks_only_for_writes() {
+        use super::{PendingKind::*, PluginCapabilityLeaf, filter_locked, matches_filter};
+        let matches = |query: &str| matches_filter("MultiManager", "Manage Windows", &query.to_lowercase());
+        assert!(matches("MULTI"));
+        assert!(matches(" WINDOWS"));
+        assert!(matches(""));
+        assert!(!matches(" Multi"));
+        assert!(!matches("windows "));
+        assert!(!filter_locked(None));
+        assert!(!filter_locked(Some(MembershipRead)));
+        assert!(filter_locked(Some(MembershipSave)));
+        assert!(filter_locked(Some(CapabilitySave(PluginCapabilityLeaf::Search))));
+    }
+
+    #[test]
+    fn plugin_editor_exact_reveal_centers_each_checkbox_in_a_short_scrolled_host() {
+        use super::{Bounds, point, px, reveal_offset, size};
+        let rect = |top, height| Bounds::new(point(px(0.), px(top)), size(px(200.), px(height)));
+        let viewport = rect(100., 60.);
+        let centered = |top| reveal_offset(viewport, rect(top, 24.), px(-100.), px(400.));
+        // Two controls in the same tall provider have different reveal offsets.
+        assert_eq!(centered(70.), px(-52.));
+        assert_eq!(centered(190.), px(-172.));
+        assert_eq!(centered(118.), px(-100.));
+        assert_eq!(centered(-50.), px(0.));
+        assert_eq!(centered(580.), px(-400.));
+    }
+
     #[test]
     fn pending_search_save_blocks_only_its_provider_until_settlement() {
         use super::LauncherResultOrigin::*;
