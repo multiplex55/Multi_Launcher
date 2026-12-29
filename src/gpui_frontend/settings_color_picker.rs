@@ -60,6 +60,8 @@ pub(super) struct ColorPickerSettings {
     draft: Option<[u8; 4]>,
     channels: [Entity<InputState>; 4],
     picker: popup::Picker,
+    save_focus: FocusHandle,
+    discard_focus: FocusHandle,
     colors: popup::projection::PopupColors,
     popup_channels: Option<popup::channels::NumericChannels>,
     channel_subscriptions: Vec<Subscription>,
@@ -97,6 +99,8 @@ impl ColorPickerSettings {
             draft: None,
             channels,
             picker,
+            save_focus: cx.focus_handle(),
+            discard_focus: cx.focus_handle(),
             colors: popup::projection::PopupColors::for_app(cx),
             popup_channels: None,
             channel_subscriptions,
@@ -180,8 +184,14 @@ impl ColorPickerSettings {
         self.input_enabled()
     }
 
+    pub(super) fn popup_focused(&self, window: &Window, cx: &App) -> bool {
+        self.picker.focused_popup(window, cx)
+    }
+
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.picker.focus.contains_focused(window, cx)
+        self.save_focus.is_focused(window)
+            || self.discard_focus.is_focused(window)
+            || self.picker.focus.contains_focused(window, cx)
             || self
                 .channels
                 .iter()
@@ -773,7 +783,13 @@ mod tests {
 
 impl Render for ColorPickerSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use settings_editor::{MainSection, jump};
         let enabled = self.input_enabled();
+        let discard = enabled && self.dirty(cx);
+        let save = discard && self.current_channels(cx).is_some();
+        let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let jump = frame.as_ref().filter(|_| enabled && !self.popup_focused(window, cx));
+        let section = MainSection::ColorPicker;
         let picker = self.swatch(window, cx);
         let mut panel = div()
             .id("settings-color-picker")
@@ -781,7 +797,9 @@ impl Render for ColorPickerSettings {
             .flex_col()
             .gap_2()
             .child(Label::new("Default sRGBA color"))
-            .child(div().flex().items_center().gap_2().child(picker))
+            .child(div().flex().items_center().gap_2().child(jump::field(
+                jump, section, 1, TargetKind::Button, self.picker.focus.clone(), picker, cx,
+            )))
             .child(Label::new("Exact channel values, 0–255"))
             .child(div().flex().items_center().gap_2().children(
                 CHANNELS.into_iter().enumerate().map(|(index, channel)| {
@@ -792,12 +810,14 @@ impl Render for ColorPickerSettings {
                         .items_center()
                         .gap_1()
                         .child(Label::new(channel))
-                        .child(
+                        .child(jump::field(
+                            jump, section, 2 + index as u16, TargetKind::TextEntry, input.focus_handle(cx),
                             Input::new(&input)
                                 .aria_label(format!("{channel} color channel, 0 to 255"))
                                 .disabled(!enabled)
                                 .w(px(68.0)),
-                        )
+                            cx,
+                        ))
                 }),
             ))
             .child(
@@ -805,20 +825,24 @@ impl Render for ColorPickerSettings {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
+                    .child(jump::field(
+                        jump.filter(|_| save), section, 6, TargetKind::Button, self.save_focus.clone(),
                         Button::new("color-picker-settings-save")
                             .label("Save Color Picker")
-                            .disabled(
-                                !enabled || !self.dirty(cx) || self.current_channels(cx).is_none(),
-                            )
+                            .track_focus(&self.save_focus)
+                            .disabled(!save)
                             .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-                    )
-                    .child(
+                        cx,
+                    ))
+                    .child(jump::field(
+                        jump.filter(|_| discard), section, 7, TargetKind::Button, self.discard_focus.clone(),
                         Button::new("color-picker-settings-discard")
                             .label("Discard")
-                            .disabled(!enabled || !self.dirty(cx))
+                            .track_focus(&self.discard_focus)
+                            .disabled(!discard)
                             .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
-                    ),
+                        cx,
+                    )),
             );
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));

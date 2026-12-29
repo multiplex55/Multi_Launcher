@@ -34,6 +34,9 @@ pub(super) struct ScreenshotSettings {
     directory: Entity<InputState>,
     _directory_subscription: Subscription,
     focus: [FocusHandle; 3],
+    browse_focus: FocusHandle,
+    save_focus: FocusHandle,
+    discard_focus: FocusHandle,
     reading: bool,
     picker: bool,
     reconciliation: bool,
@@ -77,6 +80,9 @@ impl ScreenshotSettings {
             directory,
             _directory_subscription: directory_subscription,
             focus: std::array::from_fn(|_| cx.focus_handle()),
+            browse_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
+            discard_focus: cx.focus_handle(),
             reading: false,
             picker: false,
             reconciliation,
@@ -163,6 +169,9 @@ impl ScreenshotSettings {
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.directory.focus_handle(cx).is_focused(window)
             || self.focus.iter().any(|focus| focus.is_focused(window))
+            || self.browse_focus.is_focused(window)
+            || self.save_focus.is_focused(window)
+            || self.discard_focus.is_focused(window)
     }
 
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
@@ -588,23 +597,31 @@ impl Render for ScreenshotSettings {
         let palette = appearance::current(cx).palette;
         let mut panel = div().id("settings-screenshot").flex().flex_col().gap_2();
         let enabled = self.input_enabled();
+        let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let jump = frame.as_ref().filter(|_| enabled);
+        let section = settings_editor::MainSection::Screenshot;
         panel = panel.child(Label::new("Screenshot save directory")).child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
+                .child(div().flex_1().min_w_0().child(settings_editor::jump::field(
+                    jump, section, 1, TargetKind::TextEntry, self.directory.focus_handle(cx),
                     Input::new(&self.directory)
                         .aria_label("Screenshot save directory")
                         .disabled(!enabled)
-                        .flex_1(),
-                )
-                .child(
+                        .w_full(),
+                    cx,
+                )))
+                .child(settings_editor::jump::field(
+                    jump, section, 2, TargetKind::Button, self.browse_focus.clone(),
                     Button::new("screenshot-settings-browse")
+                        .track_focus(&self.browse_focus)
                         .label("Browse")
                         .disabled(!enabled)
                         .on_click(cx.listener(|view, _, window, cx| view.browse(window, cx))),
-                ),
+                    cx,
+                )),
         );
         if let Some(draft) = self.draft.as_ref() {
             let fields = [
@@ -623,7 +640,8 @@ impl Render for ScreenshotSettings {
                 let mount = self.mount.clone();
                 let weak = cx.entity().downgrade();
                 let focused = self.focus[index].is_focused(window);
-                panel = panel.child(
+                panel = panel.child(settings_editor::jump::field(
+                    jump, section, index as u16 + 3, TargetKind::Checkbox, self.focus[index].clone(),
                     Checkbox::new(SharedString::from(format!("screenshot-setting-{index}")))
                         .checked(fields[index])
                         .disabled(!enabled)
@@ -675,28 +693,37 @@ impl Render for ScreenshotSettings {
                                         .justify_center()
                                         .child(if fields[index] { "✓" } else { "" }),
                                 )
-                                .child(Label::new(label)),
+                                .child(Label::new(label).id(("screenshot-setting-label", index))),
                         ),
-                );
+                    cx,
+                ));
             }
         }
+        let can_commit = enabled && self.dirty();
+        let commit_jump = jump.filter(|_| can_commit);
         panel = panel.child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
+                .child(settings_editor::jump::field(
+                    commit_jump, section, 6, TargetKind::Button, self.save_focus.clone(),
                     Button::new("screenshot-settings-save")
+                        .track_focus(&self.save_focus)
                         .label("Save Screenshot Settings")
-                        .disabled(!enabled || !self.dirty())
+                        .disabled(!can_commit)
                         .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-                )
-                .child(
+                    cx,
+                ))
+                .child(settings_editor::jump::field(
+                    commit_jump, section, 7, TargetKind::Button, self.discard_focus.clone(),
                     Button::new("screenshot-settings-discard")
+                        .track_focus(&self.discard_focus)
                         .label("Discard")
-                        .disabled(!enabled || !self.dirty())
+                        .disabled(!can_commit)
                         .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
-                ),
+                    cx,
+                )),
         );
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));

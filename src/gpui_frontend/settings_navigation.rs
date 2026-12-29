@@ -3,7 +3,10 @@ use super::*;
 use gpui_kit::base::Selectable;
 use settings_editor::MainSection;
 use gesture_settings::GestureTarget;
-use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, SettingsCatalog, ids};
+use multi_launcher::settings_editor::catalog::{
+    BuiltinPluginEditorControl, SettingsAvailability, SettingsCatalog, SettingsCatalogEntry,
+    SettingsControlId, SettingsOwner, ids,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 enum SearchTarget {
@@ -411,6 +414,7 @@ impl DeliverySerial {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SearchAvailability {
+    Busy,
     Enabled,
     MalformedNoteOptions,
     PluginRequiresEnabled,
@@ -419,7 +423,7 @@ enum SearchAvailability {
 impl SearchAvailability {
     fn disabled_reason(self) -> Option<&'static str> {
         match self {
-            Self::Enabled => None,
+            Self::Enabled | Self::Busy => None,
             Self::MalformedNoteOptions => Some("Stored Notes options are malformed; edit the stored value before changing this option. The original value is preserved."),
             Self::PluginRequiresEnabled => None,
         }
@@ -434,7 +438,47 @@ fn search_result_availability(target: Target, enabled: bool, note_options_malfor
 
 // Matches MAX_VISIBLE_SETTINGS_SEARCH_RESULTS in the stock Settings renderer.
 const PAGE_SIZE: usize = 8;
-type SearchRow = (SearchTarget, String, SearchAvailability);
+// Several catalog entries can resolve to the same typed destination. Keep the
+// first matching entry's identity, including when a prerequisite disables it.
+type SearchRow = (SearchTarget, SettingsControlId, SearchAvailability);
+
+fn result_context(entry: &SettingsCatalogEntry, availability: SearchAvailability) -> Vec<(&'static str, String)> {
+    let owner = match &entry.owner {
+        SettingsOwner::Application => "Application",
+        SettingsOwner::Plugin { name, .. } => name.as_str(),
+        SettingsOwner::Theme => "Theme",
+        SettingsOwner::Mouse => "Mouse",
+        SettingsOwner::BrightnessDialog => "Brightness",
+    };
+    let mut lines = vec![
+        ("breadcrumb", format!("{owner} · {}", entry.breadcrumb.join(" › "))),
+        ("help", entry.help.clone()),
+    ];
+    if !entry.synonyms.is_empty() {
+        lines.push(("synonyms", format!("Also: {}", entry.synonyms.join(", "))));
+    }
+    let reason = match availability {
+        SearchAvailability::PluginRequiresEnabled => Some(format!("Enable {owner} in Plugin Settings first")),
+        SearchAvailability::MalformedNoteOptions => availability.disabled_reason().map(str::to_owned),
+        SearchAvailability::Enabled | SearchAvailability::Busy => match &entry.availability {
+            SettingsAvailability::Conditional { prerequisite } => Some(prerequisite.clone()),
+            _ => None,
+        },
+    };
+    if let Some(reason) = reason { lines.push(("availability", reason)); }
+    lines
+}
+
+fn result_row(entry: &SettingsCatalogEntry, availability: SearchAvailability, button: AnyElement) -> Div {
+    let id = entry.id.as_str();
+    let context = result_context(entry, availability).into_iter().map(|(part, text)| {
+        Label::new(text).id(format!("settings-result-{id}-{part}"))
+            .text_size(px(12.)).whitespace_normal()
+    });
+    div().flex().flex_wrap().items_start().gap_1().w_full().min_w_0().flex_shrink_0()
+        .child(button)
+        .child(div().flex().flex_col().flex_grow(1.).w(px(210.)).max_w_full().min_w_0().children(context))
+}
 
 #[derive(Default)]
 struct ResultPages {
@@ -447,6 +491,18 @@ struct ResultPages {
 }
 
 impl ResultPages {
+    fn retained_busy_row(&self, epoch: u64, id: &SettingsControlId, busy: bool) -> Option<SearchAvailability> {
+        (busy && self.epoch == epoch && self.rows.iter().any(|(_, existing, state)| {
+            existing == id && matches!(state, SearchAvailability::Enabled | SearchAvailability::Busy)
+        })).then_some(SearchAvailability::Busy)
+    }
+
+    fn page_destination(&self, next: bool) -> Option<usize> {
+        if self.suspended { return None; }
+        let destination = if next { self.page + 1 } else { self.page.checked_sub(1)? };
+        (destination < self.count()).then_some(destination)
+    }
+
     fn count(&self) -> usize { self.rows.len().div_ceil(PAGE_SIZE) }
 
     fn visible(&self) -> &[SearchRow] {
@@ -509,6 +565,8 @@ pub(super) struct SettingsNavigation {
     enter_latched: bool,
     focus: FocusHandle,
     results_focus: HashMap<SearchTarget, FocusHandle>,
+    page_focus: [FocusHandle; 2],
+    last_reveal: Option<(WindowId, u64, FocusHandle)>,
     pages: ResultPages,
     catalog: SettingsCatalog,
     plugin_catalog: std::cell::OnceCell<SettingsCatalog>,
@@ -583,6 +641,8 @@ impl SettingsNavigation {
             enter_latched: false,
             focus: cx.focus_handle(),
             results_focus: HashMap::new(),
+            page_focus: std::array::from_fn(|_| cx.focus_handle()),
+            last_reveal: None,
             pages: ResultPages::default(),
             catalog: SettingsCatalog::default(),
             plugin_catalog: std::cell::OnceCell::new(),
@@ -653,6 +713,7 @@ impl SettingsNavigation {
         self.focus.contains_focused(window, cx)
             || self.input.focus_handle(cx).is_focused(window)
             || self.results_focus.values().any(|focus| focus.is_focused(window))
+            || self.page_focus.iter().any(|focus| focus.is_focused(window))
     }
     pub(super) fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
@@ -692,14 +753,60 @@ impl SettingsNavigation {
         }
     }
 
-    fn page_button(&self, next: bool, cx: &mut Context<Self>) -> Button {
+    // Use the existing outer Settings viewport. Only reveal on a focus change,
+    // so scrolling away from the focused result remains possible.
+    fn reveal_search_focus(&mut self, window: &Window, cx: &Context<Self>) -> Option<FocusHandle> {
+        let focus = window.focused(cx).filter(|focus| self.owns_focus(window, cx)
+            && !self.pages.suspended && *focus != self.focus);
+        let next = focus.clone().map(|focus| (window.window_handle().window_id(), self.pages.generation, focus));
+        if self.last_reveal == next { return None; }
+        self.last_reveal = next;
+        focus
+    }
+
+    fn reveal_row(&self, row: Div, focus: Option<&FocusHandle>, cx: &Context<Self>) -> Div {
+        let Some(focus) = focus.cloned() else { return row; };
+        let nav = cx.weak_entity();
         let generation = self.pages.generation;
-        let page = self.pages.page;
-        let destination = if next { page + 1 } else { page.saturating_sub(1) };
-        let disabled = destination == page || destination >= self.pages.count();
+        let epoch = self.query_epoch;
+        row.on_children_prepainted(move |bounds, window, _| {
+            let Some(bounds) = bounds.into_iter().reduce(|a, b| a.union(&b)) else { return; };
+            let nav = nav.clone();
+            let focus = focus.clone();
+            window.on_next_frame(move |window, app| {
+                if !focus.is_focused(window) || !window.is_window_active() || window.has_active_dialog(app)
+                    || window.has_active_prompt()
+                { return; }
+                let Some(nav) = nav.upgrade() else { return; };
+                let view = nav.read(app);
+                if view.pages.generation != generation || view.query_epoch != epoch || !view.mount.is_current()
+                { return; }
+                let Some(root) = view.root.upgrade() else { return; };
+                let root = root.read(app);
+                if root.settings_editor.showing_theme() || !root.settings_editor.is_current(view.frame_mount)
+                    || !root.settings_editor.shell_receipt().is_some_and(|shell|
+                        root.settings_shell_host_current(&shell, window.window_handle().window_id(), app))
+                { return; }
+                let scroll = &root.settings_panel_scroll;
+                let offset = scroll.offset();
+                let y = reveal_control_offset(scroll.bounds(), bounds, offset.y, scroll.max_offset().y);
+                if y != offset.y {
+                    scroll.set_offset(point(offset.x, y));
+                    window.refresh();
+                }
+            });
+        })
+    }
+
+    fn page_button(&self, next: bool, jump: Option<&settings_editor::jump::PanelJump>, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.pages.generation;
+        let destination = self.pages.page_destination(next);
+        let disabled = destination.is_none();
+        let focus = self.page_focus[next as usize].clone();
         let (epoch, query) = self.query_snapshot(cx);
         let issued = self.mount.clone();
-        Button::new(if next { "settings-next-results" } else { "settings-previous-results" })
+        let button = Button::new(if next { "settings-next-results" } else { "settings-previous-results" })
+            .track_focus(&focus).tab_stop(!disabled)
             .small().label(if next { "Next results" } else { "Previous results" }).disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if disabled || !window.is_window_active() || window.has_active_dialog(cx)
@@ -712,11 +819,15 @@ impl SettingsNavigation {
                     || root.settings_navigation.as_ref().is_none_or(|nav| nav.entity_id() != cx.entity_id())
                     || root.capture_settings_operation(cx.entity_id(), issued.clone(), epoch,
                         window.window_handle().window_id(), cx).is_none() { return; }
+                let Some(destination) = destination.filter(|page| view.pages.page_destination(next) == Some(*page)) else { return; };
                 view.pages.select_page(destination);
                 view.delivery_serial.issue();
                 view.focus_filter(window, cx);
                 cx.notify();
-            }))
+            }));
+        if let Some(jump) = jump.filter(|_| !disabled) {
+            jump.wrap(button, settings_editor::jump::Role::SearchPage { epoch, generation, next }, focus, cx)
+        } else { button.into_any_element() }
     }
 
     fn submit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -774,6 +885,14 @@ impl SettingsNavigation {
         self.matches_for(root.read(cx), cx)
     }
 
+    pub(super) fn jump_page_current(
+        &self, root: &RootWindow, epoch: u64, generation: u64, next: bool, focus: &FocusHandle, cx: &App,
+    ) -> bool {
+        self.query_epoch == epoch && self.mount.is_current()
+            && &self.page_focus[next as usize] == focus && self.pages.page_destination(next).is_some()
+            && self.matches_for(root, cx).is_some_and(|rows| self.pages.current(generation, epoch, &rows))
+    }
+
     // The Jump controller already holds the root update. Validate against that
     // owner, including catalog changes that have not painted a new page yet.
     pub(super) fn jump_result_current(
@@ -803,8 +922,22 @@ impl SettingsNavigation {
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
-                let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)?;
-                seen.insert(target).then(|| (SearchTarget::Main(target), entry.label.clone(), availability))
+                let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)
+                    .or_else(|| {
+                        // Removing existing hits during a save shifts the control under the pointer.
+                        let section = target.main_section()?;
+                        if !root.settings_section_present(section) { return None; }
+                        let busy = match section {
+                            MainSection::Diff => root.settings_diff.as_ref()?.read(cx).busy(),
+                            MainSection::Stopwatch => root.settings_stopwatch.as_ref()?.read(cx).busy(),
+                            MainSection::Calculator => root.settings_calculator.as_ref()?.read(cx).busy(),
+                            MainSection::Shell => root.settings_shell.as_ref()?.read(cx).busy(),
+                            MainSection::BrowserTabs => root.settings_browser_tabs.as_ref()?.read(cx).busy(),
+                            _ => return None,
+                        };
+                        self.pages.retained_busy_row(self.query_epoch, &entry.id, busy)
+                    })?;
+                seen.insert(target).then(|| (SearchTarget::Main(target), entry.id.clone(), availability))
             })
             .collect();
         let catalog = self.plugin_catalog.get_or_init(|| {
@@ -818,7 +951,7 @@ impl SettingsNavigation {
                 } else {
                     SearchAvailability::PluginRequiresEnabled
                 };
-                (SearchTarget::Plugin(target), entry.label.clone(), availability)
+                (SearchTarget::Plugin(target), entry.id.clone(), availability)
             })
         }));
         Some(matches)
@@ -1450,6 +1583,7 @@ impl Render for SettingsNavigation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pages(cx);
         let generation = self.pages.generation;
+        let reveal = self.reveal_search_focus(window, cx);
         let matches = self.pages.visible().to_vec();
         for (target, _, availability) in &matches {
             let handle = self.results_focus
@@ -1471,6 +1605,7 @@ impl Render for SettingsNavigation {
         };
         let mut panel = div()
             .id("settings-navigation")
+            .flex_shrink_0().min_w_0()
             .track_focus(&self.focus)
             .flex()
             .flex_col()
@@ -1496,52 +1631,45 @@ impl Render for SettingsNavigation {
                 }
             }))
             .child(Label::new("Search settings").font_weight(gpui_kit::FontWeight::SEMIBOLD))
-            .child(filter)
+            .child(self.reveal_row(div().w_full().child(filter),
+                reveal.as_ref().filter(|focus| **focus == self.input.focus_handle(cx)), cx))
             .child(Label::new("Enter focuses or opens the selected setting without changing it. With search focused, Escape clears it. Unavailable results stay disabled and are never enabled automatically.").text_sm());
         if !self.pages.suspended && !query.trim().is_empty() && matches.is_empty() {
             panel = panel.child(Label::new("No matching settings.").text_sm());
         }
         if self.pages.count() > 1 {
-            panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
-                .child(self.page_button(false, cx))
+            let pager = div().flex().flex_wrap().items_center().gap_2()
+                .child(self.page_button(false, jump.as_ref(), cx))
                 .child(Label::new(format!("Page {} of {}", self.pages.page + 1, self.pages.count())))
-                .child(self.page_button(true, cx)));
+                .child(self.page_button(true, jump.as_ref(), cx));
+            panel = panel.child(self.reveal_row(pager, reveal.as_ref().filter(|focus| self.page_focus.contains(focus)), cx));
         }
-        for (row, (target, label, availability)) in matches.into_iter().enumerate() {
+        for (row, (target, id, availability)) in matches.into_iter().enumerate() {
             let selected = self.pages.selected.as_ref() == Some(&target);
-            let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
+            let catalog = match &target {
+                SearchTarget::Main(_) => Some(&self.catalog),
+                SearchTarget::Plugin(_) => self.plugin_catalog.get(),
+            };
+            let Some(entry) = catalog.and_then(|catalog| catalog.entry(id.as_str())) else { continue; };
+            let row_id = SharedString::from(format!("settings-result-row-{}", id.as_str()));
+            let button = Button::new(SharedString::from(format!("settings-result-{}", id.as_str())))
+                .small().label(entry.label.clone()).selected(selected);
             if availability != SearchAvailability::Enabled {
-                let reason = match (&target, availability) {
-                    (SearchTarget::Plugin(plugin), SearchAvailability::PluginRequiresEnabled) => {
-                        format!("Enable {} in Plugin Settings first", plugin.name)
-                    }
-                    _ => availability.disabled_reason().unwrap_or("").to_owned(),
-                };
-                panel = panel.child(div().id(row_id).flex().flex_col().gap_1()
-                    .child(Button::new(SharedString::from(format!("settings-result-{target:?}")))
-                        .label(label).selected(selected).disabled(true).tab_stop(false))
-                    .child(Label::new(reason).id("prerequisite")));
+                panel = panel.child(result_row(entry, availability, button.disabled(true).tab_stop(false).into_any_element()).id(row_id));
                 continue;
             }
             let Some(focus) = self.results_focus.get(&target).cloned() else {
                 continue;
             };
             let jump_focus = focus.clone();
+            let reveal_focus = reveal.as_ref().filter(|handle| **handle == focus);
             let issued = self.mount.clone();
             let expected_query = query.clone();
             let weak = cx.entity().downgrade();
             let root = self.root.clone();
             let host = self.host.clone();
             let frame_mount = self.frame_mount;
-            let plugin_description = match &target {
-                SearchTarget::Main(_) => None,
-                SearchTarget::Plugin(target) => self.plugin_catalog.get()
-                    .and_then(|catalog| catalog.entry(target.id.as_str()))
-                    .map(|entry| (target.name.clone(), entry.help.clone(), entry.synonyms.join(", "))),
-            };
-            let button = Button::new(SharedString::from(format!("settings-result-{target:?}")))
-                    .label(label)
-                    .selected(selected)
+            let button = button
                     .tab_stop(true)
                     .track_focus(&focus)
                     .on_click(move |_, window, app| {
@@ -1590,22 +1718,13 @@ impl Render for SettingsNavigation {
                     });
             // Preserve Button's native fresh Enter click and the same checked
             // navigation receipt as a pointer click. Jump only moves focus.
-            let button = if plugin_description.is_some() { button.small() } else { button };
+
             let button = if let Some(jump) = jump.as_ref()
                 && self.pages.jump_target(epoch, generation, row).is_some()
             {
                 jump.wrap(button, settings_editor::jump::Role::SearchResult { epoch, generation, row }, jump_focus, cx)
             } else { button.into_any_element() };
-            panel = if let Some((name, help, synonyms)) = plugin_description {
-                panel.child(div().id(row_id).flex().items_start().gap_1()
-                    .child(button)
-                    .child(div().flex().flex_col().min_w_0()
-                        .child(Label::new(format!("{name} · Plugin Settings")).id("breadcrumb").text_size(px(12.0)))
-                        .child(Label::new(help).id("help").text_size(px(12.0)).whitespace_normal())
-                        .child(Label::new(format!("Also: {synonyms}")).id("synonyms").text_size(px(12.0)).whitespace_normal())))
-            } else {
-                panel.child(button)
-            };
+            panel = panel.child(self.reveal_row(result_row(entry, availability, button), reveal_focus, cx).id(row_id));
         }
         panel
     }
@@ -1623,8 +1742,60 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         SettingsCatalog::default().entries().iter().filter_map(|entry| {
             let target = Target::from_id(entry.id.as_str())?;
-            seen.insert(target).then(|| (super::SearchTarget::Main(target), entry.label.clone(), SearchAvailability::Enabled))
+            seen.insert(target).then(|| (super::SearchTarget::Main(target), entry.id.clone(), SearchAvailability::Enabled))
         }).take(19).collect()
+    }
+
+    #[test]
+    fn settings_result_context_preserves_stock_details_and_disabled_reasons() {
+        let catalog = SettingsCatalog::default();
+        let diff = catalog.entry("plugin.diff.pane_split").unwrap();
+        let lines = super::result_context(diff, SearchAvailability::Enabled);
+        assert_eq!(lines[0].1, format!("diff · {}", diff.breadcrumb.join(" › ")));
+        assert_eq!(lines[1].1, diff.help);
+        assert_eq!(lines[2].1, format!("Also: {}", diff.synonyms.join(", ")));
+        assert_eq!(lines, super::result_context(diff, SearchAvailability::Busy));
+        let notes = catalog.entry("plugin.notes.external_open").unwrap();
+        let malformed = super::result_context(notes, SearchAvailability::MalformedNoteOptions);
+        assert_eq!(malformed[1].1, notes.help);
+        assert_eq!(malformed.last().unwrap().1, SearchAvailability::MalformedNoteOptions.disabled_reason().unwrap());
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let plugins = SettingsCatalog::for_installed_builtins(providers.plugins());
+        let entry = plugins.search("hash search").into_iter().find(|entry| {
+            SettingsCatalog::plugin_editor_control(entry).is_some_and(|target| target.name == "hash_generator")
+        }).unwrap();
+        let disabled = super::result_context(entry, SearchAvailability::PluginRequiresEnabled);
+        assert_eq!(disabled[1].1, entry.help);
+        assert_eq!(disabled.last().unwrap().1, "Enable hash_generator in Plugin Settings first");
+        assert_eq!(disabled.iter().any(|line| line.0 == "synonyms"), !entry.synonyms.is_empty());
+    }
+
+    #[test]
+    fn settings_page_jump_tracks_enabled_direction_and_busy_rows_keep_their_positions() {
+        let mut rows = settings_page_rows();
+        let mut pages = super::ResultPages::default();
+        pages.sync_host(1, Some(rows.clone()));
+        assert_eq!(pages.page_destination(false), None);
+        assert_eq!(pages.page_destination(true), Some(1));
+        pages.select_page(1);
+        let generation = pages.generation;
+        assert_eq!(pages.page_destination(false), Some(0));
+        assert_eq!(pages.page_destination(true), Some(2));
+        let id = rows[8].1.clone();
+        assert_eq!(pages.retained_busy_row(2, &id, true), None);
+        assert_eq!(pages.retained_busy_row(1, &id, false), None);
+        rows[8].2 = pages.retained_busy_row(1, &id, true).unwrap();
+        pages.sync_host(1, Some(rows.clone()));
+        assert_eq!(pages.visible()[0].1, id);
+        assert!(!pages.enabled(&rows[8].0));
+        assert!(!pages.current(generation, 1, &rows));
+        assert_eq!(pages.jump_target(1, pages.generation, 0), None);
+        assert_eq!(pages.retained_busy_row(1, &id, true), Some(SearchAvailability::Busy));
+        pages.select_page(2);
+        assert_eq!(pages.page_destination(true), None);
+        pages.sync_host(1, None);
+        assert_eq!(pages.page_destination(false), None);
+        assert_eq!(pages.page_destination(true), None);
     }
 
     #[test]

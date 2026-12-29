@@ -35,6 +35,10 @@ fn clear_omni_wait(status: &mut Option<String>) {
 }
 
 pub(super) const WAIT: &str = "Wait for Omni Search settings to finish.";
+const CATEGORIES: [&str; 6] = [
+    "Search apps", "Search notes", "Search todos", "Search calendar events",
+    "Search folders", "Search bookmarks",
+];
 pub(super) struct SettingsOmni {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -47,7 +51,8 @@ pub(super) struct SettingsOmni {
     reconciliation: bool,
     pending: Option<SettingsBooleanSaveToken>,
     status: Option<String>,
-    focus: Vec<FocusHandle>,
+    focus: [FocusHandle; CATEGORIES.len()],
+    save_focus: FocusHandle,
 }
 impl SettingsOmni {
     pub fn new(
@@ -70,7 +75,8 @@ impl SettingsOmni {
             reconciliation,
             pending: None,
             status: None,
-            focus: (0..6).map(|_| cx.focus_handle()).collect(),
+            focus: std::array::from_fn(|_| cx.focus_handle()),
+            save_focus: cx.focus_handle(),
         }
     }
     pub fn busy(&self) -> bool {
@@ -105,7 +111,7 @@ impl SettingsOmni {
         true
     }
     pub(super) fn owns_focus(&self, window: &Window) -> bool {
-        self.focus.iter().any(|focus| focus.is_focused(window))
+        self.save_focus.is_focused(window) || self.focus.iter().any(|focus| focus.is_focused(window))
     }
     fn clear_wait(&self, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |root, cx| {
@@ -347,6 +353,9 @@ impl Render for SettingsOmni {
             .flex_col()
             .gap_2();
         if let Some(values) = self.draft.as_ref() {
+            let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+            let jump = frame.as_ref().filter(|_| self.can_focus());
+            let section = settings_editor::MainSection::Omni;
             let checked = [
                 values.include_apps,
                 values.include_notes,
@@ -355,21 +364,12 @@ impl Render for SettingsOmni {
                 values.include_folders,
                 values.include_bookmarks,
             ];
-            for (index, label) in [
-                "Search apps",
-                "Search notes",
-                "Search todos",
-                "Search calendar events",
-                "Search folders",
-                "Search bookmarks",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (index, label) in CATEGORIES.into_iter().enumerate() {
                 let mount = self.mount.clone();
                 let weak = cx.entity().downgrade();
                 let focused = self.focus[index].is_focused(window);
-                panel = panel.child(
+                panel = panel.child(settings_editor::jump::field(
+                    jump, section, index as u16 + 1, TargetKind::Checkbox, self.focus[index].clone(),
                     Checkbox::new(SharedString::from(format!("omni-category-{index}")))
                         .checked(checked[index])
                         .disabled(!self.input_enabled())
@@ -424,16 +424,20 @@ impl Render for SettingsOmni {
                                         .justify_center()
                                         .child(if checked[index] { "✓" } else { "" }),
                                 )
-                                .child(Label::new(label)),
+                                .child(Label::new(label).id(("omni-category-label", index))),
                         ),
-                );
+                    cx,
+                ));
             }
-            panel = panel.child(
+            panel = panel.child(settings_editor::jump::field(
+                jump, section, CATEGORIES.len() as u16 + 1, TargetKind::Button, self.save_focus.clone(),
                 Button::new("settings-omni-save")
+                    .track_focus(&self.save_focus)
                     .label("Save Omni Search")
                     .disabled(!self.input_enabled())
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-            );
+                cx,
+            ));
         }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));

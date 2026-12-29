@@ -151,6 +151,55 @@ impl RootWindow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JumpGate {
+    Edit,
+    Refresh,
+    Save,
+    Discard,
+}
+
+impl JumpGate {
+    fn available(self, enabled: bool, refreshing: bool, dirty: bool, invalid: bool) -> bool {
+        enabled && match self {
+            Self::Edit => true,
+            Self::Refresh => !refreshing,
+            Self::Save => dirty && !invalid,
+            Self::Discard => dirty,
+        }
+    }
+}
+
+#[derive(Default)]
+struct JumpControls {
+    buttons: Vec<FocusHandle>,
+    bindings: Vec<(JumpGate, FocusHandle)>,
+    slot_base: u16,
+}
+
+fn jump_slot(base: u16, index: usize) -> Option<u16> {
+    base.checked_add(u16::try_from(index).ok()?)?.checked_add(1)
+}
+
+impl JumpControls {
+    fn button(&mut self, index: usize, cx: &mut App) -> FocusHandle {
+        if index >= self.buttons.len() {
+            self.buttons.resize_with(index + 1, || cx.focus_handle());
+        }
+        self.buttons[index].clone()
+    }
+
+    fn invalidate(&mut self) {
+        // Rule editors reuse their InputStates. Keep their previous hint IDs
+        // out of the replacement rows even when the focus handles are equal.
+        if let Some(last) = self.bindings.len().checked_sub(1) {
+            self.slot_base = jump_slot(self.slot_base, last).unwrap_or(0);
+        }
+        self.bindings.clear();
+        self.buttons.clear();
+    }
+}
+
 pub(super) struct Section {
     kind: Kind,
     root: WeakEntity<RootWindow>,
@@ -169,6 +218,7 @@ pub(super) struct Section {
     enabled_focus: FocusHandle,
     target_focus: FocusHandle,
     unit_focus: FocusHandle,
+    jump_controls: JumpControls,
     selected: Option<usize>,
     desktops: Option<Result<VirtualDesktopSnapshot, String>>,
     invalid: bool,
@@ -298,6 +348,7 @@ impl Section {
             enabled_focus: cx.focus_handle(),
             target_focus: cx.focus_handle(),
             unit_focus: cx.focus_handle(),
+            jump_controls: JumpControls::default(),
             selected: None,
             desktops: None,
             invalid: false,
@@ -502,6 +553,16 @@ impl Section {
             || self.enabled_focus.is_focused(window)
             || self.target_focus.is_focused(window)
             || self.unit_focus.is_focused(window)
+            || self.jump_controls.buttons.iter().any(|focus| focus.is_focused(window))
+    }
+    pub(super) fn jump_field_current(&self, slot: u16, focus: &FocusHandle, _: &App) -> bool {
+        let Some(index) = slot.checked_sub(self.jump_controls.slot_base).and_then(|n| n.checked_sub(1)) else { return false };
+        self.jump_controls.bindings.get(usize::from(index)).is_some_and(|(gate, handle)| {
+            handle == focus && gate.available(
+                !self.busy() && self.mount.is_current() && self.draft.is_some(),
+                self.refreshing, self.dirty(), self.invalid,
+            )
+        })
     }
     pub(super) fn transfer_controls(&self, cx: &App) -> Vec<InputControl> {
         self.inputs
@@ -532,6 +593,7 @@ impl Section {
         controls
     }
     pub(super) fn install_controls(&mut self, controls: &[InputControl], cx: &mut Context<Self>) {
+        self.jump_controls.invalidate();
         self.inputs = controls.iter().map(|c| c.input.clone()).collect();
         self.subscribe(cx);
     }
@@ -554,6 +616,7 @@ impl Section {
                     return;
                 }
                 view.refreshing = false;
+                view.jump_controls.invalidate();
                 view.desktops = Some(result);
                 cx.notify();
             });
@@ -565,6 +628,7 @@ impl Section {
         if self.busy() || !self.mount.is_current() {
             return;
         }
+        self.jump_controls.invalidate();
         self.selected = Some(index);
         self.sync_inputs(window, cx);
         cx.notify();
@@ -597,6 +661,7 @@ impl Section {
                 target,
                 ..Default::default()
             });
+            self.jump_controls.invalidate();
             self.selected = Some(v.auto_switch_rules.len() - 1);
             self.sync_inputs(window, cx);
             self.status = None;
@@ -613,6 +678,7 @@ impl Section {
             }
             normalize_ids(&mut v.auto_switch_rules);
             v.auto_switch_rules.remove(index);
+            self.jump_controls.invalidate();
             self.selected = None;
             self.sync_inputs(window, cx);
             self.status = None;
@@ -637,6 +703,7 @@ impl Section {
             return;
         }
         self.draft = self.baseline.clone();
+        self.jump_controls.invalidate();
         self.selected = None;
         self.invalid = false;
         self.status = None;
@@ -648,6 +715,38 @@ impl Section {
 impl Render for Section {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
+        let dirty = self.dirty();
+        let section = match self.kind {
+            Kind::Network => settings_editor::MainSection::Network,
+            Kind::Virtual => settings_editor::MainSection::VirtualDesktop,
+        };
+        let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let title = self.title();
+        // Restart the range before a large list could lose its trailing hints.
+        let rules = match &self.draft {
+            Some(Draft::Virtual(v)) => v.auto_switch_rules.len(),
+            _ => 0,
+        };
+        let desktops = self.desktops.as_ref().and_then(|result| result.as_ref().ok())
+            .map_or(0, |snapshot| snapshot.desktops.len());
+        if jump_slot(self.jump_controls.slot_base, rules + desktops + 11).is_none() {
+            self.jump_controls.slot_base = 0;
+        }
+        let slot_base = self.jump_controls.slot_base;
+        self.jump_controls.bindings.clear();
+        let mut button_index = 0;
+        let mut button_focus = |cx: &mut App| {
+            let focus = self.jump_controls.button(button_index, cx);
+            button_index += 1;
+            focus
+        };
+        let mut bindings = Vec::new();
+        let mut field = |gate: JumpGate, kind, focus: FocusHandle, element: AnyElement, app: &App| {
+            bindings.push((gate, focus.clone()));
+            let Some(slot) = jump_slot(slot_base, bindings.len() - 1) else { return element };
+            let available = gate.available(enabled, self.refreshing, dirty, self.invalid);
+            settings_editor::jump::field(frame.as_ref().filter(|_| available), section, slot, kind, focus, element, app)
+        };
         let mut panel = div()
             .id(("virtual-network-settings", self.kind as usize))
             .flex()
@@ -669,13 +768,15 @@ impl Render for Section {
                 panel = panel
                     .child(Label::new("Refresh rate (seconds, 0.1–60)"))
                     .child(
-                        Input::new(&self.inputs[0])
+                        field(JumpGate::Edit, TargetKind::TextEntry, self.inputs[0].focus_handle(cx), Input::new(&self.inputs[0])
                             .aria_label("Network refresh rate")
-                            .disabled(!enabled),
+                            .disabled(!enabled).into_any_element(), cx),
                     );
                 let current = *unit;
                 for option in [NetUnit::Auto, NetUnit::B, NetUnit::Kb, NetUnit::Mb] {
-                    let mut button = Button::new(("network-unit", option as usize))
+                    let focus = if option == NetUnit::Auto { self.unit_focus.clone() } else { button_focus(cx) };
+                    let button = Button::new(("network-unit", option as usize))
+                        .track_focus(&focus)
                         .label(format!(
                             "{}{}",
                             if current == option { "✓ " } else { "" },
@@ -691,25 +792,27 @@ impl Render for Section {
                                 cx.notify();
                             }
                         }));
-                    if option == NetUnit::Auto {
-                        button = button.track_focus(&self.unit_focus);
-                    }
-                    panel = panel.child(button);
+                    panel = panel.child(field(JumpGate::Edit, TargetKind::Button, focus, button.into_any_element(), cx));
                 }
             }
             Some(Draft::Virtual(v)) => {
+                let refresh = button_focus(cx);
                 panel = panel.child(Label::new("Launch window discovery timeout (ms, 1000–30000)"))
-                    .child(Input::new(&self.inputs[0]).aria_label("Launch window discovery timeout").disabled(!enabled))
+                    .child(field(JumpGate::Edit, TargetKind::TextEntry, self.inputs[0].focus_handle(cx),
+                        Input::new(&self.inputs[0]).aria_label("Launch window discovery timeout").disabled(!enabled).into_any_element(), cx))
                     .child(Label::new("Application auto-switch rules"))
                     .child(Label::new("Rules are opt-in and react when a matching application becomes foreground."))
-                    .child(Button::new("vd-refresh").label("Refresh desktops").disabled(!enabled || self.refreshing)
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_desktops(cx))));
+                    .child(field(JumpGate::Refresh, TargetKind::Button, refresh.clone(),
+                        Button::new("vd-refresh").track_focus(&refresh).label("Refresh desktops").disabled(!enabled || self.refreshing)
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh_desktops(cx))).into_any_element(), cx));
                 if let Some(Err(error)) = &self.desktops {
                     panel = panel.child(Label::new(format!("Desktop list unavailable: {error}")));
                 }
                 for (index, rule) in v.auto_switch_rules.iter().enumerate() {
-                    panel = panel.child(
+                    let focus = button_focus(cx);
+                    panel = panel.child(field(JumpGate::Edit, TargetKind::Button, focus.clone(),
                         Button::new(("vd-rule", index))
+                            .track_focus(&focus)
                             .label(format!(
                                 "{} {} {}",
                                 if self.selected == Some(index) {
@@ -727,15 +830,14 @@ impl Render for Section {
                             .disabled(!enabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.select_rule(index, window, cx)
-                            })),
-                    );
+                            })).into_any_element(), cx));
                 }
                 if let Some((index, rule)) = self
                     .selected
                     .and_then(|i| v.auto_switch_rules.get(i).map(|r| (i, r)))
                 {
                     let owner = cx.weak_entity();
-                    panel = panel.child(
+                    panel = panel.child(field(JumpGate::Edit, TargetKind::Checkbox, self.enabled_focus.clone(),
                         Checkbox::new("vd-rule-enabled")
                             .accessibility_label("Enabled")
                             .checked(rule.enabled)
@@ -759,19 +861,19 @@ impl Render for Section {
                                     cx.notify();
                                 });
                             })
-                            .child(settings_editor::checkbox_content("Enabled", rule.enabled, cx)),
-                    );
+                            .child(settings_editor::checkbox_content("Enabled", rule.enabled, cx).id("vd-enabled-content"))
+                            .into_any_element(), cx));
                     for (i, label) in [
                         (1, "Application/process"),
                         (2, "Process path (optional)"),
                         (3, "Window title contains (optional)"),
                         (4, "Window class (optional)"),
                     ] {
-                        panel = panel.child(Label::new(label)).child(
+                        panel = panel.child(Label::new(label)).child(field(JumpGate::Edit, TargetKind::TextEntry,
+                            self.inputs[i].focus_handle(cx),
                             Input::new(&self.inputs[i])
                                 .aria_label(label)
-                                .disabled(!enabled),
-                        );
+                                .disabled(!enabled).into_any_element(), cx));
                     }
                     let selected = rule
                         .target
@@ -790,7 +892,9 @@ impl Render for Section {
                                 id: desktop.id.clone(),
                                 cached_name: desktop.name.clone(),
                             };
-                            let mut button = Button::new(("vd-target", desktop.index as usize))
+                            let focus = if position == 0 { self.target_focus.clone() } else { button_focus(cx) };
+                            let button = Button::new(("vd-target", position))
+                                .track_focus(&focus)
                                 .label(format!(
                                     "Desktop {} — {}",
                                     desktop.index,
@@ -800,47 +904,47 @@ impl Render for Section {
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.set_target(binding.clone(), cx)
                                 }));
-                            if position == 0 {
-                                button = button.track_focus(&self.target_focus);
-                            }
-                            panel = panel.child(button);
+                            panel = panel.child(field(JumpGate::Edit, TargetKind::Button, focus, button.into_any_element(), cx));
                         }
                     }
-                    panel = panel.child(
+                    let remove = button_focus(cx);
+                    panel = panel.child(field(JumpGate::Edit, TargetKind::Button, remove.clone(),
                         Button::new("vd-remove")
+                            .track_focus(&remove)
                             .label("Remove rule")
                             .disabled(!enabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.remove_rule(index, window, cx)
-                            })),
-                    );
+                            })).into_any_element(), cx));
                 }
-                panel = panel.child(
+                panel = panel.child(field(JumpGate::Edit, TargetKind::Button, self.focus.clone(),
                     Button::new("vd-add")
                         .label("Add rule")
                         .disabled(!enabled)
                         .track_focus(&self.focus)
-                        .on_click(cx.listener(|view, _, window, cx| view.add_rule(window, cx))),
-                );
+                        .on_click(cx.listener(|view, _, window, cx| view.add_rule(window, cx))).into_any_element(), cx));
             }
             None => {}
         }
         if self.invalid {
             panel = panel.child(Label::new("Enter a value in the indicated range."));
         }
+        let save = button_focus(cx);
+        let discard = button_focus(cx);
         panel = panel
-            .child(
-                Button::new("virtual-network-save")
-                    .label(format!("Save {} Settings", self.title()))
-                    .disabled(!enabled || !self.dirty() || self.invalid)
-                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-            )
-            .child(
-                Button::new("virtual-network-discard")
+            .child(field(JumpGate::Save, TargetKind::Button, save.clone(),
+                Button::new(("virtual-network-save", self.kind as usize))
+                    .track_focus(&save)
+                    .label(format!("Save {title} Settings"))
+                    .disabled(!enabled || !dirty || self.invalid)
+                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))).into_any_element(), cx))
+            .child(field(JumpGate::Discard, TargetKind::Button, discard.clone(),
+                Button::new(("virtual-network-discard", self.kind as usize))
+                    .track_focus(&discard)
                     .label("Discard changes")
-                    .disabled(!enabled || !self.dirty())
-                    .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
-            );
+                    .disabled(!enabled || !dirty)
+                    .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))).into_any_element(), cx));
+        self.jump_controls.bindings = bindings;
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));
         }
@@ -886,6 +990,35 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn virtual_network_jump_skips_disabled_controls_and_allows_invalid_discard() {
+        use super::JumpGate::*;
+        for gate in [Edit, Refresh, Save, Discard] {
+            assert!(!gate.available(false, false, true, false));
+            assert!(gate.available(true, false, true, false));
+        }
+        assert!(!Refresh.available(true, true, true, false));
+        assert!(!Save.available(true, false, false, false));
+        assert!(!Discard.available(true, false, false, false));
+        assert!(!Save.available(true, false, true, true));
+        assert!(Discard.available(true, false, true, true));
+        assert!(Edit.available(true, true, false, true));
+    }
+
+    #[test]
+    fn virtual_network_jump_replacement_rows_do_not_reuse_prior_slots() {
+        use super::jump_slot;
+        let original: Vec<_> = (0..15).map(|i| jump_slot(0, i).unwrap()).collect();
+        let base = *original.last().unwrap();
+        for index in 0..17 {
+            let slot = jump_slot(base, index).unwrap();
+            assert!(!original.contains(&slot));
+            assert_eq!(usize::from(slot - base - 1), index);
+        }
+        assert_eq!(jump_slot(u16::MAX, 0), None);
+        assert_eq!(jump_slot(0, usize::MAX), None);
+    }
+
     #[test]
     fn virtual_runtime_invalidation_distinguishes_uncertain_and_failed_saves() {
         use super::{virtual_save_may_have_changed_rules, Draft, Kind, ScopedSettingsError};
@@ -1247,6 +1380,7 @@ impl Section {
                     Ok(draft) => {
                         view.baseline = Some(draft.clone());
                         view.draft = Some(draft.clone());
+                        view.jump_controls.invalidate();
                         view.sync_inputs(window, cx);
                         view.status = Some(format!("{} Settings saved.", view.title()));
                         saved = Some(draft);

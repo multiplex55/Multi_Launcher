@@ -2019,7 +2019,9 @@ impl SearchSettings {
         let mut row = div()
             .id("settings-search-save-acknowledgement")
             .flex()
-            .flex_wrap()
+            .flex_col()
+            .max_h(px(66.0))
+            .overflow_y_scroll()
             .gap_2()
             .min_w(px(0.0))
             .max_w_full();
@@ -2027,7 +2029,7 @@ impl SearchSettings {
             row = row.child(Label::new("Reading Search and Launcher settings…"));
         }
         if let Some(status) = &self.status {
-            row = row.child(Label::new(status.clone()).id("settings-search-status"));
+            row = row.child(Label::new(status.clone()).id("settings-search-status").whitespace_normal().flex_shrink_0());
         }
         row.into_any_element()
     }

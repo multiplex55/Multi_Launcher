@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 pub(in crate::gpui_frontend) enum Role {
     Dock,
     Filter,
+    SearchPage { epoch: u64, generation: u64, next: bool },
     SearchResult { epoch: u64, generation: u64, row: usize },
     ExpandAll(bool),
     Section(MainSection),
@@ -46,11 +47,19 @@ impl Role {
         let (name, order) = match self {
             Self::Dock => ("dock", 0),
             Self::Filter => return ("filter".into(), TextEntry, SECTION_STRIDE),
+            Self::SearchPage { epoch, generation, next } => {
+                let direction = if next { "next" } else { "previous" };
+                return (
+                    format!("page-{epoch}-{generation}-{direction}"),
+                    Button,
+                    SECTION_STRIDE + 1 + u64::from(next),
+                );
+            }
             Self::SearchResult { epoch, generation, row } => {
                 return (
                     format!("result-{epoch}-{generation}-{row}"),
                     Button,
-                    SECTION_STRIDE + 1 + row as u64,
+                    SECTION_STRIDE + 3 + row as u64,
                 );
             }
             Self::ExpandAll(true) => ("expand-all", 2),
@@ -403,6 +412,7 @@ impl RootWindow {
         }
         if !jump.current(self, window, cx)
             || self.settings_transition_busy(cx)
+            || self.settings_color_picker.as_ref().is_some_and(|v| v.read(cx).popup_focused(window, cx))
             || self.settings_transfer_controls(cx).is_none_or(|controls| {
                 controls
                     .iter()
@@ -436,6 +446,13 @@ impl RootWindow {
                     core.id(role.spec().0) == *id
                         && self.settings_owner_focus_handle.contains(focus, window)
                         && match *role {
+                            Role::Field(MainSection::VirtualDesktop, slot, _) => self.settings_virtual_desktop
+                                .as_ref().is_some_and(|v| v.read(cx).jump_field_current(slot, focus, cx)),
+                            Role::Field(MainSection::Network, slot, _) => self.settings_network
+                                .as_ref().is_some_and(|v| v.read(cx).jump_field_current(slot, focus, cx)),
+                            Role::SearchPage { epoch, generation, next } => self.settings_navigation
+                                .as_ref().is_some_and(|nav| nav.read(cx)
+                                    .jump_page_current(self, epoch, generation, next, focus, cx)),
                             Role::SearchResult { epoch, generation, row } => self.settings_navigation
                                 .as_ref().is_some_and(|nav| nav.read(cx)
                                     .jump_result_current(self, epoch, generation, row, focus, cx)),
@@ -578,6 +595,22 @@ mod tests {
         assert!(roles[3].suppresses_held_activation());
         assert!(!roles[5].suppresses_held_activation());
         assert!(!Role::Filter.suppresses_held_activation());
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_page_buttons_precede_rows_and_expire_with_the_page() {
+        let page = |epoch, generation, next| Role::SearchPage { epoch, generation, next };
+        let previous = page(2, 4, false);
+        let next = page(2, 4, true);
+        let first = Role::SearchResult { epoch: 2, generation: 4, row: 0 };
+        assert!(Role::Filter.spec().2 < previous.spec().2);
+        assert!(previous.spec().2 < next.spec().2);
+        assert!(next.spec().2 < first.spec().2);
+        assert_ne!(previous.spec().0, next.spec().0);
+        assert_ne!(next.spec().0, page(3, 4, true).spec().0);
+        assert_ne!(next.spec().0, page(2, 5, true).spec().0);
+        assert!(next.suppresses_held_activation());
+        assert!(!next.in_scope(true));
     }
 
     #[::core::prelude::v1::test]

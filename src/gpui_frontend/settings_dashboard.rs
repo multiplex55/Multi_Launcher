@@ -462,6 +462,9 @@ impl DashboardSettingsView {
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
+        if self.retry_focus.is_focused(window) {
+            state.settings_owner_focus_handle.clone().focus(window, cx);
+        }
         self.read(path, workers, permit, revision, window, cx);
         cx.notify();
     }

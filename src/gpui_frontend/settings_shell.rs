@@ -20,6 +20,8 @@ pub(super) struct ShellSettings {
     pending: Option<SettingsBooleanSaveToken>,
     status: Option<String>,
     focus: FocusHandle,
+    save_focus: FocusHandle,
+    retry_focus: FocusHandle,
 }
 
 impl ShellSettings {
@@ -43,6 +45,8 @@ impl ShellSettings {
             pending: None,
             status: None,
             focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
+            retry_focus: cx.focus_handle(),
         }
     }
 
@@ -51,7 +55,7 @@ impl ShellSettings {
     }
 
     pub(super) fn can_focus(&self) -> bool {
-        self.mount.is_current() && !self.reading
+        self.mount.is_current() && !self.busy() && self.draft.is_some()
     }
 
     pub(super) fn dirty(&self) -> bool {
@@ -64,6 +68,11 @@ impl ShellSettings {
         self.dirty()
             .then(|| self.baseline.zip(self.draft))
             .flatten()
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) || self.save_focus.is_focused(window)
+            || self.retry_focus.is_focused(window)
     }
 
     pub(super) fn focus_control(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -220,6 +229,11 @@ impl ShellSettings {
         let path = state.settings_path.clone();
         let workers = state.settings_save_workers.clone();
         let revision = state.root_visibility.request_revision.load(Ordering::Acquire);
+        // Retry unmounts as soon as reading starts. Keep keyboard ownership in
+        // this Settings host without moving focus on asynchronous completion.
+        if self.retry_focus.is_focused(window) {
+            state.settings_owner_focus_handle.clone().focus(window, cx);
+        }
         self.read(path, workers, permit, revision, window, cx);
         cx.notify();
     }
@@ -333,7 +347,11 @@ fn acknowledgement_matches(expected: bool, actual: &ScopedSettingsAcknowledgemen
 
 impl Render for ShellSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
+        let enabled = self.can_focus();
+        let save_enabled = enabled && self.dirty();
+        let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
+        let section = settings_editor::MainSection::Shell;
+        let ring = appearance::to_hsla(appearance::current(cx).palette.focus);
         let checked = self.draft.unwrap_or(false);
         let owner = cx.weak_entity();
         let mut panel = div()
@@ -341,34 +359,46 @@ impl Render for ShellSettings {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
+            .child(settings_editor::jump::field(
+                frame.as_ref().filter(|_| enabled), section, 1, TargetKind::Checkbox, self.focus.clone(),
                 Checkbox::new("shell-open-in-wezterm")
                     .accessibility_label("Open shell commands in WezTerm")
                     .checked(checked)
                     .disabled(!enabled)
                     .track_focus(&self.focus)
+                    .border_1()
+                    .rounded(px(3.0))
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(move |style| style.border_color(ring))
                     .on_change(move |state, _, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             view.preview(state == CheckboxState::Checked, window, cx);
                         });
                     })
                     .child(settings_editor::checkbox_content("Open shell commands in WezTerm", checked, cx)),
-            )
-            .child(
+                cx,
+            ))
+            .child(settings_editor::jump::field(
+                frame.as_ref().filter(|_| save_enabled), section, 2, TargetKind::Button, self.save_focus.clone(),
                 Button::new("shell-settings-save")
+                    .track_focus(&self.save_focus)
                     .label("Save Shell Settings")
-                    .disabled(!enabled || !self.dirty())
+                    .disabled(!save_enabled)
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-            );
+                cx,
+            ));
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()));
         }
         if !self.busy() && self.draft.is_none() && self.mount.is_current() {
-            panel = panel.child(
+            panel = panel.child(settings_editor::jump::field(
+                frame.as_ref(), section, 3, TargetKind::Button, self.retry_focus.clone(),
                 Button::new("shell-settings-retry-read")
+                    .track_focus(&self.retry_focus)
                     .label("Retry reading Shell Settings")
                     .on_click(cx.listener(|view, _, window, cx| view.retry_read(window, cx))),
-            );
+                cx,
+            ));
         }
         panel
     }
