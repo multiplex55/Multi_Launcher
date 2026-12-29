@@ -228,6 +228,8 @@ pub enum ScopedSetting {
     VirtualDesktopRules,
     NetworkRefresh,
     NetworkUnit,
+    StopwatchPrecision,
+    StopwatchRefreshRate,
     FileSearchConfiguration,
     NoteSaveOnClose,
     NoteConfirmDiscard,
@@ -451,6 +453,7 @@ impl ScopedSetting {
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
             Self::NetworkRefresh | Self::NetworkUnit => ("plugin_settings", Some("network")),
+            Self::StopwatchPrecision | Self::StopwatchRefreshRate => ("plugin_settings", Some("stopwatch")),
             Self::FileSearchConfiguration => ("plugin_settings", Some("file_search")),
             Self::NoteSaveOnClose => ("note_save_on_close", None),
             Self::NoteConfirmDiscard => ("note_confirm_discard_unsaved_changes", None),
@@ -551,6 +554,8 @@ impl ScopedSetting {
             Self::VirtualDesktopRules => VirtualDesktopRules(settings.plugin_settings.get("virtual_desktop")
                 .and_then(|v| serde_json::from_value::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(v.clone()).ok())
                 .unwrap_or_default().auto_switch_rules),
+            Self::StopwatchPrecision => Count(settings.stopwatch_preferences().precision as usize),
+            Self::StopwatchRefreshRate => Float(settings.stopwatch_preferences().refresh_rate),
             Self::NetworkRefresh => Float(settings.plugin_settings.get("network")
                 .and_then(|v| serde_json::from_value::<crate::plugins::network::NetworkPluginSettings>(v.clone()).ok())
                 .map_or(settings.net_refresh, |v| v.refresh_rate)),
@@ -615,6 +620,8 @@ impl ScopedSetting {
             }
             (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::NetworkUnit, NetworkUnit(_)) => true,
+            (Self::StopwatchPrecision, Count(value)) => *value <= 9,
+            (Self::StopwatchRefreshRate, Float(value)) => value.is_finite() && (0.0..=5.0).contains(value),
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
             (Self::TimerRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::QueryScale | Self::ListScale, Float(v)) => v.is_finite() && (0.5..=5.0).contains(v),
@@ -1451,6 +1458,12 @@ impl Settings {
 }
 
 impl Settings {
+    pub fn stopwatch_preferences(&self) -> crate::plugins::stopwatch::StopwatchPluginSettings {
+        self.plugin_settings.get("stopwatch")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
     pub fn read_mouse_gesture_settings(
         path: impl AsRef<Path>,
     ) -> Result<MouseGestureSettings, ScopedSettingsError> {
@@ -1587,7 +1600,8 @@ impl Settings {
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
         let specialized_field = [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
-            ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit].into_iter().find(|field| seen.contains(field));
+            ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit,
+            ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate].into_iter().find(|field| seen.contains(field));
         let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
@@ -1738,13 +1752,22 @@ impl Settings {
                 let plugins = root.get("plugin_settings").map(|v| super::omni_preferences::unique_object(v.get()))
                     .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
                 for (key, fields) in [("virtual_desktop", [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules]),
-                    ("network", [ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit])] {
+                    ("network", [ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit]),
+                    ("stopwatch", [ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate])] {
                     if fields.iter().any(|field| seen.contains(field)) {
                         if let Some(raw) = plugins.get(key) {
                             super::omni_preferences::unique_object(raw.get()).map_err(|e| ScopedSettingsError::Store(format!("Invalid {key} settings: {e}")))?;
                             if key == "virtual_desktop" {
                                 serde_json::from_str::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(raw.get())
                                     .map_err(|e| ScopedSettingsError::Store(format!("Invalid Virtual Desktop settings: {e}")))?;
+                            } else if key == "stopwatch" {
+                                serde_json::from_str::<crate::plugins::stopwatch::StopwatchPluginSettings>(raw.get())
+                                    .map_err(|e| ScopedSettingsError::Store(format!("Invalid Stopwatch settings: {e}")))?;
+                                for field in fields {
+                                    if !field.valid(&field.value(&settings)) {
+                                        return Err(ScopedSettingsError::Invalid(field));
+                                    }
+                                }
                             } else {
                                 let network = super::omni_preferences::unique_object(raw.get())
                                     .map_err(|e| ScopedSettingsError::Store(e.to_string()))?;
@@ -1822,9 +1845,12 @@ impl Settings {
         }};
         for change in pending {
             if matches!(change.field, ScopedSetting::VirtualDesktopTimeout | ScopedSetting::VirtualDesktopRules
-                | ScopedSetting::NetworkRefresh | ScopedSetting::NetworkUnit) {
+                | ScopedSetting::NetworkRefresh | ScopedSetting::NetworkUnit
+                | ScopedSetting::StopwatchPrecision | ScopedSetting::StopwatchRefreshRate) {
                 let plugin = if matches!(change.field, ScopedSetting::VirtualDesktopTimeout | ScopedSetting::VirtualDesktopRules) {
                     "virtual_desktop"
+                } else if matches!(change.field, ScopedSetting::StopwatchPrecision | ScopedSetting::StopwatchRefreshRate) {
+                    "stopwatch"
                 } else { "network" };
                 let mut plugins = root.get("plugin_settings").map(|v| super::omni_preferences::unique_object(v.get()))
                     .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
@@ -1833,11 +1859,15 @@ impl Settings {
                 if plugin == "network" {
                     config.entry("refresh_rate".into()).or_insert(ScopedSetting::NetworkRefresh.value(&settings).raw()?);
                     config.entry("unit".into()).or_insert(ScopedSetting::NetworkUnit.value(&settings).raw()?);
+                } else if plugin == "stopwatch" && !plugins.contains_key(plugin) {
+                    config.insert("precision".into(), ScopedSetting::StopwatchPrecision.value(&settings).raw()?);
+                    config.insert("refresh_rate".into(), ScopedSetting::StopwatchRefreshRate.value(&settings).raw()?);
                 }
                 let key = match change.field {
                     ScopedSetting::VirtualDesktopTimeout => "launch_timeout_ms",
                     ScopedSetting::VirtualDesktopRules => "auto_switch_rules",
-                    ScopedSetting::NetworkRefresh => "refresh_rate",
+                    ScopedSetting::StopwatchPrecision => "precision",
+                    ScopedSetting::NetworkRefresh | ScopedSetting::StopwatchRefreshRate => "refresh_rate",
                     _ => "unit",
                 };
                 if let ScopedSettingValue::VirtualDesktopRules(rules) = &change.desired {
@@ -2887,6 +2917,74 @@ mod tests {
             &[change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false))],
         ).unwrap();
         assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, false));
+    }
+
+    #[test]
+    fn stopwatch_sparse_creation_round_trips_stock_settings_and_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for (edit, precision, rate) in [
+            (change(Field::StopwatchPrecision, Value::Count(2), Value::Count(0)), 0, 1.0),
+            (change(Field::StopwatchPrecision, Value::Count(2), Value::Count(9)), 9, 1.0),
+            (change(Field::StopwatchRefreshRate, Value::Float(1.0), Value::Float(0.0)), 2, 0.0),
+            (change(Field::StopwatchRefreshRate, Value::Float(1.0), Value::Float(5.0)), 2, 5.0),
+        ] {
+            std::fs::write(&path, b"{}").unwrap();
+            let ack = Settings::save_scoped_preferences_checked(&path, &[edit]).unwrap();
+            assert_eq!(ack.values.len(), 1);
+            let saved = Settings::read_current(&path).unwrap();
+            let config: crate::plugins::stopwatch::StopwatchPluginSettings =
+                serde_json::from_value(saved.plugin_settings["stopwatch"].clone()).unwrap();
+            assert_eq!((config.precision, config.refresh_rate), (precision, rate));
+        }
+    }
+
+    #[test]
+    fn stopwatch_disjoint_saves_preserve_unknown_fields_and_reject_stale_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"other":{"opaque":123456789012345678901},"stopwatch":{"precision":2,"refresh_rate":1.0,"future":17}}}"#).unwrap();
+        let precision = change(Field::StopwatchPrecision, Value::Count(2), Value::Count(4));
+        let refresh = change(Field::StopwatchRefreshRate, Value::Float(1.0), Value::Float(0.5));
+        Settings::save_scoped_preferences_checked(&path, &[precision]).unwrap();
+        Settings::save_scoped_preferences_checked(&path, &[refresh]).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(settings.plugin_settings["stopwatch"]["future"], 17);
+        let config = settings.stopwatch_preferences();
+        assert_eq!((config.precision, config.refresh_rate), (4, 0.5));
+        for stale in [
+            change(Field::StopwatchPrecision, Value::Count(2), Value::Count(3)),
+            change(Field::StopwatchRefreshRate, Value::Float(1.0), Value::Float(0.0)),
+        ] {
+            let field = stale.field;
+            assert_eq!(Settings::save_scoped_preferences_checked(&path, &[stale]), Err(ScopedSettingsError::Conflict(field)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn stopwatch_rejects_invalid_inputs_and_malformed_or_duplicate_sources() {
+        assert!(!Field::StopwatchPrecision.valid(&Value::Count(10)));
+        for rate in [-0.1, 5.1, f32::NAN, f32::INFINITY] {
+            assert!(!Field::StopwatchRefreshRate.valid(&Value::Float(rate)));
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for plugin in [
+            r#"{"precision":2}"#,
+            r#"{"precision":2,"refresh_rate":"1"}"#,
+            r#"{"precision":2,"refresh_rate":6}"#,
+            r#"{"precision":2,"precision":2,"refresh_rate":1}"#,
+            r#"{},"stopwatch":{"precision":2,"refresh_rate":1}"#,
+        ] {
+            let raw = format!(r#"{{"plugin_settings":{{"stopwatch":{plugin}}}}}"#);
+            std::fs::write(&path, &raw).unwrap();
+            let edit = change(Field::StopwatchPrecision, Value::Count(2), Value::Count(3));
+            assert!(Settings::save_scoped_preferences_checked(&path, &[edit]).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
     }
 
     fn change(field: Field, baseline: Value, desired: Value) -> Change {

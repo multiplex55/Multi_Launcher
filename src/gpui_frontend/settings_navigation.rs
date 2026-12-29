@@ -84,6 +84,8 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    StopwatchPrecision,
+    StopwatchRefreshRate,
     ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     NetworkRefresh,
@@ -220,6 +222,8 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "plugin.stopwatch.precision" => Self::StopwatchPrecision,
+            "plugin.stopwatch.refresh_rate" => Self::StopwatchRefreshRate,
             "plugin.shell.open_in_wezterm" => Self::ShellOpenInWezTerm,
             "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
             "plugin.network.refresh_rate" => Self::NetworkRefresh,
@@ -298,6 +302,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::StopwatchPrecision | Self::StopwatchRefreshRate => Some(MainSection::Stopwatch),
             Self::ShellOpenInWezTerm => Some(MainSection::Shell),
             Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
             Self::NetworkRefresh | Self::NetworkUnit => Some(MainSection::Network),
@@ -470,6 +475,12 @@ impl ResultPages {
     fn enabled(&self, target: &SearchTarget) -> bool {
         !self.suspended && self.visible().iter().any(|row| &row.0 == target && row.2 == SearchAvailability::Enabled)
     }
+
+    fn jump_target(&self, epoch: u64, generation: u64, row: usize) -> Option<&SearchTarget> {
+        if self.suspended || epoch != self.epoch || generation != self.generation { return None; }
+        let (target, _, availability) = self.visible().get(row)?;
+        (*availability == SearchAvailability::Enabled).then_some(target)
+    }
 }
 
 pub(super) struct SettingsNavigation {
@@ -506,6 +517,7 @@ impl SettingsNavigation {
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+        stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
         shell: Option<Entity<settings_shell::ShellSettings>>,
         dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
         browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
@@ -537,6 +549,7 @@ impl SettingsNavigation {
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(stopwatch) = stopwatch { watchers.push(cx.observe(&stopwatch, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(shell) = shell { watchers.push(cx.observe(&shell, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(dashboard) = dashboard { watchers.push(cx.observe(&dashboard, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
@@ -744,7 +757,21 @@ impl SettingsNavigation {
 
     fn matches(&self, cx: &App) -> Option<Vec<SearchRow>> {
         let root = self.root.upgrade()?;
-        let root = root.read(cx);
+        self.matches_for(root.read(cx), cx)
+    }
+
+    // The Jump controller already holds the root update. Validate against that
+    // owner, including catalog changes that have not painted a new page yet.
+    pub(super) fn jump_result_current(
+        &self, root: &RootWindow, epoch: u64, generation: u64, row: usize, focus: &FocusHandle, cx: &App,
+    ) -> bool {
+        self.query_epoch == epoch && self.mount.is_current()
+            && self.pages.jump_target(epoch, generation, row)
+                .is_some_and(|target| self.results_focus.get(target) == Some(focus))
+            && self.matches_for(root, cx).as_ref() == Some(&self.pages.rows)
+    }
+
+    fn matches_for(&self, root: &RootWindow, cx: &App) -> Option<Vec<SearchRow>> {
         if !root.settings_editor.is_current(self.frame_mount)
             || root.settings_editor.shell_receipt().is_none_or(|shell| {
                 !root.settings_shell_host_current(&shell, shell.window, cx)
@@ -1265,6 +1292,9 @@ impl NavigationDelivery {
                 MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
+                MainSection::Stopwatch => root.settings_stopwatch.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
                 MainSection::Radial => root.settings_radial.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
@@ -1389,6 +1419,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Network) => root.settings_network.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::BrowserTabs) => root.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Stopwatch) => root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Shell) => root.settings_shell.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
@@ -1414,7 +1445,7 @@ impl Render for SettingsNavigation {
         let query = self.input.read(cx).value().to_string();
         let filter = Input::new(&self.input).aria_label("Search settings");
         let jump = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
-        let filter = if let Some(jump) = jump {
+        let filter = if let Some(jump) = &jump {
             let focus = self.input.focus_handle(cx);
             jump.wrap(filter, settings_editor::jump::Role::Filter, focus, cx)
         } else {
@@ -1458,7 +1489,7 @@ impl Render for SettingsNavigation {
                 .child(Label::new(format!("Page {} of {}", self.pages.page + 1, self.pages.count())))
                 .child(self.page_button(true, cx)));
         }
-        for (target, label, availability) in matches {
+        for (row, (target, label, availability)) in matches.into_iter().enumerate() {
             let selected = self.pages.selected.as_ref() == Some(&target);
             let row_id = SharedString::from(format!("settings-result-row-{target:?}"));
             if availability != SearchAvailability::Enabled {
@@ -1477,6 +1508,7 @@ impl Render for SettingsNavigation {
             let Some(focus) = self.results_focus.get(&target).cloned() else {
                 continue;
             };
+            let jump_focus = focus.clone();
             let issued = self.mount.clone();
             let expected_query = query.clone();
             let weak = cx.entity().downgrade();
@@ -1538,9 +1570,17 @@ impl Render for SettingsNavigation {
                             navigate(root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, window, app);
                         });
                     });
+            // Preserve Button's native fresh Enter click and the same checked
+            // navigation receipt as a pointer click. Jump only moves focus.
+            let button = if plugin_description.is_some() { button.small() } else { button };
+            let button = if let Some(jump) = jump.as_ref()
+                && self.pages.jump_target(epoch, generation, row).is_some()
+            {
+                jump.wrap(button, settings_editor::jump::Role::SearchResult { epoch, generation, row }, jump_focus, cx)
+            } else { button.into_any_element() };
             panel = if let Some((name, help, synonyms)) = plugin_description {
                 panel.child(div().id(row_id).flex().items_start().gap_1()
-                    .child(button.small())
+                    .child(button)
                     .child(div().flex().flex_col().min_w_0()
                         .child(Label::new(format!("{name} · Plugin Settings")).id("breadcrumb").text_size(px(12.0)))
                         .child(Label::new(help).id("help").text_size(px(12.0)).whitespace_normal())
@@ -1567,6 +1607,31 @@ mod tests {
             let target = Target::from_id(entry.id.as_str())?;
             seen.insert(target).then(|| (super::SearchTarget::Main(target), entry.label.clone(), SearchAvailability::Enabled))
         }).take(19).collect()
+    }
+
+    #[test]
+    fn settings_result_jump_excludes_disabled_suspended_and_superseded_rows() {
+        let mut rows = settings_page_rows();
+        rows[1].2 = SearchAvailability::PluginRequiresEnabled;
+        let mut pages = super::ResultPages::default();
+        pages.sync_host(1, Some(rows.clone()));
+        let first = pages.generation;
+        assert_eq!(pages.jump_target(1, first, 0), Some(&rows[0].0));
+        assert_eq!(pages.jump_target(1, first, 1), None);
+        assert_eq!(pages.jump_target(1, first, 8), None);
+        assert_eq!(pages.jump_target(2, first, 0), None);
+        assert!(!pages.sync_host(1, Some(rows.clone())));
+        assert_eq!(pages.jump_target(1, first, 2), Some(&rows[2].0));
+        pages.select_page(1);
+        assert_eq!(pages.jump_target(1, first, 0), None);
+        let second = pages.generation;
+        assert_eq!(pages.jump_target(1, second, 0), Some(&rows[8].0));
+        rows[8].2 = SearchAvailability::PluginRequiresEnabled;
+        pages.sync_host(1, Some(rows.clone()));
+        assert_eq!(pages.jump_target(1, second, 1), None);
+        assert_eq!(pages.jump_target(1, pages.generation, 0), None);
+        pages.sync_host(1, None);
+        assert_eq!(pages.jump_target(1, pages.generation, 1), None);
     }
 
     #[test]
@@ -2086,6 +2151,21 @@ mod tests {
     }
 
     #[test]
+    fn stopwatch_settings_search_routes_precision_and_refresh_to_distinct_controls() {
+        let catalog = SettingsCatalog::default();
+        for (query, id, target) in [
+            ("Stopwatch precision", "plugin.stopwatch.precision", Target::StopwatchPrecision),
+            ("Stopwatch refresh rate", "plugin.stopwatch.refresh_rate", Target::StopwatchRefreshRate),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id)
+                .expect("the stock Stopwatch setting is searchable");
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Stopwatch));
+        }
+        assert_eq!(MainSection::ORDER[9], MainSection::Stopwatch);
+    }
+
+    #[test]
     fn calculator_save_on_enter_routes_stock_settings_search_to_its_mounted_control() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         let entry = catalog.search("calculator save on enter").into_iter()
@@ -2167,6 +2247,8 @@ mod tests {
         assert_eq!(target_scroll_item(Target::OmniCategories), Some(9));
         assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
         assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(9));
+        assert_eq!(target_scroll_item(Target::StopwatchPrecision), Some(9));
+        assert_eq!(target_scroll_item(Target::StopwatchRefreshRate), Some(9));
         assert_eq!(target_scroll_item(Target::DashboardEditor), Some(7));
         assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
     }

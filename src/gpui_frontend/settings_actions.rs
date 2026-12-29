@@ -36,6 +36,17 @@ fn actions_footer_status(section: SaveSection, status: Option<&str>) -> Option<&
 
 const CLIPBOARD_LAYOUT_FIELDS: [Field; 4] = [Field::ClipboardModifyWidth, Field::ClipboardModifyHeight, Field::ClipboardModifyNavigationWidth, Field::ClipboardModifySplitRatio];
 
+// Label defaults to its caller's source location. A shared constructor must
+// give sibling headings distinct identities when Windows accessibility is active.
+const ACTION_HEADINGS: [(&str, &str); 6] = [
+    ("actions-after-run-heading", "After running an action"),
+    ("actions-safety-heading", "Safety"),
+    ("pad-recovery-heading", "Draft recovery"),
+    ("actions-notifications-heading", "Notifications and errors"),
+    ("actions-diagnostics-heading", "Diagnostics and refresh"),
+    ("actions-clipboard-heading", "Clipboard Modify layout"),
+];
+
 fn clipboard_layout_ids(index: usize) -> [ElementId; 2] {
     // These are siblings in the scroll panel. Label's default call-site ID
     // would collide on the second iteration when accessibility is active.
@@ -1116,22 +1127,26 @@ impl ActionsSettings {
         }
         let target = outline_settings_focus(target, self.draft.as_ref().is_some_and(|draft| draft.note_outline_enabled));
         let target = timer_settings_focus(target, self.draft.as_ref().is_some_and(|draft| draft.disable_timer_updates));
+        let (duration_row, after_diagnostics) = action_optional_rows(
+            self.draft.as_ref().is_some_and(|draft| draft.toasts) && self.duration_slider.is_some(),
+            self.debug_logging_control.is_some(),
+        );
         let (index, focus) = match target {
-            PreserveCommand => (0, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
+            PreserveCommand => (1, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
             ClearQuery => (
                 1,
                 self.checkbox_focus.get(&Field::ClearQueryAfterRun).cloned(),
             ),
-            HideWindow => (2, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
+            HideWindow => (1, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
             RequireConfirmDestructive => (3, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
             CalculationPadRememberSource => (4, self.checkbox_focus.get(&Field::CalculationPadRememberSource).cloned()),
-            ClipboardHideAfterApply => (5, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
+            ClipboardHideAfterApply => (12 + after_diagnostics, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
             Toasts => (6, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
             Inline => (
-                7,
+                7 + duration_row,
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
-            ErrorToasts => (8, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
+            ErrorToasts => (7 + duration_row, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
             NoteSaveOnClose => (0, self.checkbox_focus.get(&Field::NoteSaveOnClose).cloned()),
             NoteShowDetails => (0, self.checkbox_focus.get(&Field::NoteShowDetails).cloned()),
@@ -1148,7 +1163,7 @@ impl ActionsSettings {
                     ClipboardNavigationWidth => 5,
                     _ => 6,
                 };
-                (5, self.note_number_controls.get(&index)
+                (14 + after_diagnostics + (index - 3) * 2, self.note_number_controls.get(&index)
                     .filter(|control| control.window == window.window_handle().window_id())
                     .map(|control| control.input.focus_handle(cx)))
             }
@@ -1176,13 +1191,13 @@ impl ActionsSettings {
             NoteExternalOpen => (0, self.note_external_open_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
-            TimerRefresh => (10, Some(self.timer_rate.focus_handle(cx))),
-            DisableTimerUpdates => (9, self.checkbox_focus.get(&Field::DisableTimerUpdates).cloned()),
-            Duration => (12, self.duration_slider.as_ref()
+            TimerRefresh => (10 + after_diagnostics, Some(self.timer_rate.focus_handle(cx))),
+            DisableTimerUpdates => (9 + after_diagnostics, self.checkbox_focus.get(&Field::DisableTimerUpdates).cloned()),
+            Duration => (7, self.duration_slider.as_ref()
                 .filter(|slider| slider.window == window.window_handle().window_id())
                 .map(|_| self.duration_slider_focus.clone())),
-            DurationValue => (12, Some(self.duration.focus_handle(cx))),
-            DebugLogging => (13, self.debug_logging_control.as_ref()
+            DurationValue => (7, Some(self.duration.focus_handle(cx))),
+            DebugLogging => (9 + duration_row, self.debug_logging_control.as_ref()
                 .filter(|control| control.window == window.window_handle().window_id())
                 .map(|control| control.select.focus_handle(cx))),
             _ => return false,
@@ -2408,15 +2423,22 @@ fn reveal_action_row(viewport: Bounds<Pixels>, mut row: Bounds<Pixels>, offset: 
     (next, row)
 }
 
+// Fallback scroll indexes count direct panel children. Debug logging adds a
+// selector and a restart notice, while both duration controls share one row.
+fn action_optional_rows(duration: bool, debug: bool) -> (usize, usize) {
+    let duration = usize::from(duration);
+    (duration, duration + 2 * usize::from(debug))
+}
+
 // Slots are tied to controls, including when the optional toast row is absent.
 fn action_jump_kind(order: u16, busy: bool, timer_disabled: bool) -> Option<TargetKind> {
     if busy { return None; }
     match order {
-        1..=9 | 13 => Some(TargetKind::Checkbox),
-        10 => Some(TargetKind::Slider),
-        11 | 15..=18 => Some(TargetKind::TextEntry),
-        12 => Some(TargetKind::ComboBox),
-        14 if !timer_disabled => Some(TargetKind::TextEntry),
+        1..=6 | 9 | 10 | 12 | 14 => Some(TargetKind::Checkbox),
+        7 => Some(TargetKind::Slider),
+        8 | 15..=18 => Some(TargetKind::TextEntry),
+        11 => Some(TargetKind::ComboBox),
+        13 if !timer_disabled => Some(TargetKind::TextEntry),
         19..=24 => Some(TargetKind::Button),
         _ => None,
     }
@@ -2453,46 +2475,12 @@ impl Render for ActionsSettings {
                 let Some(kind) = action_jump_kind(order, busy, timer_disabled) else { return element; };
                 jump::field(jump.as_ref(), MainSection::ActionsFeedback, order, kind, focus, element, app)
             };
-            for (slot, (field, label, checked)) in [
-                (Field::PreserveCommand, "Preserve command after run", draft.preserve),
-                (
-                    Field::ClearQueryAfterRun,
-                    "Clear query after run",
-                    draft.clear,
-                ),
-                (
-                    Field::HideAfterRun,
-                    "Hide window after running action",
-                    draft.hide,
-                ),
-                (
-                    Field::RequireConfirmDestructive,
-                    "Require confirm for destructive actions",
-                    draft.require_confirm_destructive,
-                ),
-                (
-                    Field::CalculationPadRememberSource,
-                    "Remember last Calculation Pad source",
-                    draft.remember_pad_source,
-                ),
-                (
-                    Field::ClipboardModifyHideAfterApply,
-                    "Hide Launcher after applying template or pipeline",
-                    draft.clipboard_hide,
-                ),
-                (
-                    Field::EnableToasts,
-                    "Enable toast notifications",
-                    draft.toasts,
-                ),
-                (Field::ShowInlineErrors, "Show inline errors", draft.inline),
-                (Field::ShowErrorToasts, "Show error toasts", draft.errors),
-            ].into_iter().enumerate() {
+            let [after_run, safety, recovery, notifications, diagnostics, clipboard_heading] =
+                ACTION_HEADINGS.map(|(id, label)| Label::new(label).id(id).font_weight(FontWeight::SEMIBOLD));
+            let checkbox = |order: u16, field: Field, label: &'static str, checked: bool| {
                 let weak = cx.entity().downgrade();
                 let mount = self.mount.clone();
-                let Some(focus) = self.checkbox_focus.get(&field).cloned() else {
-                    continue;
-                };
+                let focus = self.checkbox_focus[&field].clone();
                 let palette = appearance::current(cx).palette;
                 let focused = focus.is_focused(window);
                 let checkbox = Checkbox::new(SharedString::from(format!("actions-setting-{field:?}")))
@@ -2537,17 +2525,23 @@ impl Render for ActionsSettings {
                                     .items_center().justify_center().child(if checked { "✓" } else { "" }))
                                 .child(Label::new(label).id(format!("actions-setting-label-{field:?}"))),
                         );
-                let checkbox = bind(1 + slot as u16, focus, checkbox.into_any_element(), cx);
-                panel = if field == Field::CalculationPadRememberSource {
-                    panel.child(div().id("settings-pad-recovery").flex().flex_col().flex_shrink_0().gap_1()
-                        .child(Label::new("Draft recovery").id("pad-recovery-heading").font_weight(FontWeight::SEMIBOLD))
-                        .child(checkbox)
-                        .child(Label::new("Restored source remains an unsaved draft. Saved Calculation Pad documents are kept separately.")
-                            .id("pad-recovery-description").text_sm().whitespace_normal()))
-                } else {
-                    panel.child(checkbox)
-                };
-            }
+                bind(order, focus, checkbox.into_any_element(), cx)
+            };
+            panel = panel
+                .child(after_run)
+                .child(div().flex().flex_wrap().items_center().gap_2().flex_shrink_0()
+                    .child(checkbox(1, Field::HideAfterRun, "Hide window after running action", draft.hide))
+                    .child(checkbox(2, Field::PreserveCommand, "Preserve command after run", draft.preserve))
+                    .child(checkbox(3, Field::ClearQueryAfterRun, "Clear query after run", draft.clear)))
+                .child(safety)
+                .child(checkbox(4, Field::RequireConfirmDestructive, "Require confirm for destructive actions", draft.require_confirm_destructive))
+                .child(div().id("settings-pad-recovery").flex().flex_col().flex_shrink_0().gap_1()
+                    .child(recovery)
+                    .child(checkbox(5, Field::CalculationPadRememberSource, "Remember last Calculation Pad source", draft.remember_pad_source))
+                    .child(Label::new("Restored source remains an unsaved draft. Saved Calculation Pad documents are kept separately.")
+                        .id("pad-recovery-description").text_sm().whitespace_normal()))
+                .child(notifications)
+                .child(checkbox(6, Field::EnableToasts, "Enable toast notifications", draft.toasts));
             let clipboard_layout = draft.clipboard_layout.clone();
             if draft.toasts {
                 if let Some(slider) = &self.duration_slider {
@@ -2569,31 +2563,37 @@ impl Render for ActionsSettings {
                     panel = panel.child(Self::measure_row(self.action_rows.clone(), self.duration_slider_focus.clone(), div())
                         .id("settings-toast-duration-row").flex().flex_wrap().items_center().gap_2().flex_shrink_0()
                         .child(Label::new("Toast duration (s)"))
-                        .child(bind(10, self.duration_slider_focus.clone(), slider.into_any_element(), cx))
-                        .child(bind(11, self.duration.focus_handle(cx), numeric.into_any_element(), cx)));
+                        .child(bind(7, self.duration_slider_focus.clone(), slider.into_any_element(), cx))
+                        .child(bind(8, self.duration.focus_handle(cx), numeric.into_any_element(), cx)));
                 }
             }
-            panel = panel.child(Label::new("Diagnostics and refresh"));
+            panel = panel
+                .child(div().flex().flex_wrap().items_center().gap_2().flex_shrink_0()
+                    .child(checkbox(9, Field::ShowInlineErrors, "Show inline errors", draft.inline))
+                    .child(checkbox(10, Field::ShowErrorToasts, "Show error toasts", draft.errors)))
+                .child(diagnostics);
             if let Some(select) = &debug_logging {
                 panel = panel.child(Self::measure_row(self.action_rows.clone(), select.focus_handle(cx), div())
                     .flex().items_center().gap_2().flex_shrink_0()
                     .child(Label::new("Debug logging"))
-                    .child(bind(12, select.focus_handle(cx),
+                    .child(bind(11, select.focus_handle(cx),
                         Select::new(select).id("settings-debug-logging").accessibility_label("Debug logging")
                             .w(px(120.0)).disabled(busy).into_any_element(), cx)));
                 panel = panel.child(Label::new("Debug logging changes take effect after restart.").text_sm());
             }
+            let clipboard_hide = checkbox(14, Field::ClipboardModifyHideAfterApply,
+                "Hide Launcher after applying template or pipeline", draft.clipboard_hide);
             let timer_focus = self.checkbox_focus[&Field::DisableTimerUpdates].clone();
             let timer = section_checkbox(self, Field::DisableTimerUpdates, "settings-disable-timer-updates",
                 "Disable timer auto refresh", draft.disable_timer_updates, cx).into_any_element();
             panel = panel.child(Self::measure_row(self.action_rows.clone(), timer_focus.clone(), div())
-                .child(bind(13, timer_focus, timer, cx)));
+                .child(bind(12, timer_focus, timer, cx)));
             panel = panel.child(Self::measure_row(self.action_rows.clone(), self.timer_rate.focus_handle(cx), div())
                 .flex().items_center().gap_2().flex_shrink_0()
                 .child(Label::new("Timer refresh rate (s)"))
-                .child(bind(14, self.timer_rate.focus_handle(cx), div().w(px(110.0)).child(Input::new(&self.timer_rate)
+                .child(bind(13, self.timer_rate.focus_handle(cx), div().w(px(110.0)).child(Input::new(&self.timer_rate)
                     .aria_label("Timer refresh rate (s)").disabled(draft.disable_timer_updates).readonly(busy)).into_any_element(), cx)));
-            panel = panel.child(Label::new("Clipboard Modify layout"));
+            panel = panel.child(clipboard_heading).child(clipboard_hide);
             for (index, label) in [
                 "Dialog width (320–2400)",
                 "Dialog height (240–1600)",
@@ -2603,8 +2603,9 @@ impl Render for ActionsSettings {
                 let input = self.note_number_input(index + 3, clipboard_layout[index].clone(), window, cx);
                 let [label_id, input_id] = clipboard_layout_ids(index);
                 panel = panel.child(Label::new(label).id(label_id))
-                    .child(bind(15 + index as u16, input.focus_handle(cx),
-                        Input::new(&input).id(input_id).aria_label(label).into_any_element(), cx));
+                    .child(Self::measure_row(self.action_rows.clone(), input.focus_handle(cx), div())
+                        .child(bind(15 + index as u16, input.focus_handle(cx),
+                            Input::new(&input).id(input_id).aria_label(label).into_any_element(), cx)));
             }
             if let Some(root) = self.root.upgrade() {
                 let root = root.read(cx);
@@ -3061,18 +3062,7 @@ impl RenderOnce for NotesSettings {
                 .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
                     "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(view.render_outline_depth(&outline_depth, cx))
-                .child(div().child("Legacy note options"))
-                .child(section_checkbox(view, Field::NoteShowDetails, "notes.show_details",
-                    "Show note details by default", show_details, cx))
-                .child(view.measure_note_row(limit_input.focus_handle(cx), div().flex().items_center().gap_2())
-                    .child(Input::new(&limit_input).aria_label("Tag/link preview limit"))
-                    .child(Label::new("Tag/link preview limit")))
-                .child(view.measure_note_row(width_input.focus_handle(cx), div().flex().items_center().gap_2())
-                    .child(Input::new(&width_input).aria_label("Note panel width"))
-                    .child(Label::new("Note panel width")))
-                .child(view.measure_note_row(height_input.focus_handle(cx), div().flex().items_center().gap_2())
-                    .child(Input::new(&height_input).aria_label("Note panel height"))
-                    .child(Label::new("Note panel height")))
+                .child(Label::new("Legacy note options").font_weight(FontWeight::SEMIBOLD))
                 .child(section_checkbox(view, Field::NoteSaveOnClose, "notes.save_on_close",
                     "Save note on close (Esc)", save_on_close, cx))
                 .child(section_checkbox(view, Field::NoteConfirmDiscard, "notes.confirm_discard",
@@ -3081,6 +3071,18 @@ impl RenderOnce for NotesSettings {
                     "Always overwrite existing notes", always_overwrite, cx))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
+                .child(section_checkbox(view, Field::NoteShowDetails, "notes.show_details",
+                    "Show note details by default", show_details, cx))
+                .child(view.measure_note_row(limit_input.focus_handle(cx), div().flex().items_center().gap_2())
+                    .child(Label::new("Tag/link preview limit"))
+                    .child(div().w(px(96.)).child(Input::new(&limit_input).aria_label("Tag/link preview limit"))))
+                .child(div().flex().flex_wrap().items_center().gap_2()
+                    .child(view.measure_note_row(width_input.focus_handle(cx), div().flex().items_center().gap_2())
+                        .child(Label::new("Note panel W"))
+                        .child(div().w(px(96.)).child(Input::new(&width_input).aria_label("Note panel width"))))
+                    .child(view.measure_note_row(height_input.focus_handle(cx), div().flex().items_center().gap_2())
+                        .child(Label::new("H"))
+                        .child(div().w(px(96.)).child(Input::new(&height_input).aria_label("Note panel height")))))
                 .when(external_open.is_none(), |panel| panel.child(Label::new(
                     "Stored Notes options are malformed; the original value is preserved.")
                     .text_color(rgb(0xcd9146))))
@@ -3174,14 +3176,25 @@ mod tests {
     }
 
     #[test]
+    fn actions_fallback_offsets_count_optional_rows_without_splitting_wrapped_controls() {
+        use super::action_optional_rows;
+        assert_eq!(action_optional_rows(false, false), (0, 0));
+        assert_eq!(action_optional_rows(true, false), (1, 1));
+        assert_eq!(action_optional_rows(false, true), (0, 2));
+        assert_eq!(action_optional_rows(true, true), (1, 3));
+    }
+
+    #[test]
     fn actions_jump_distinguishes_duration_controls_and_skips_disabled_fields() {
         use super::{action_jump_kind, TargetKind};
-        assert_eq!(action_jump_kind(10, false, false), Some(TargetKind::Slider));
-        assert_eq!(action_jump_kind(11, false, false), Some(TargetKind::TextEntry));
-        assert_eq!(action_jump_kind(12, false, false), Some(TargetKind::ComboBox));
-        assert_eq!(action_jump_kind(13, false, true), Some(TargetKind::Checkbox));
-        assert_eq!(action_jump_kind(14, false, true), None);
-        assert_eq!(action_jump_kind(14, false, false), Some(TargetKind::TextEntry));
+        for slot in [1, 2, 3, 4, 5, 6, 9, 10, 12, 14] {
+            assert_eq!(action_jump_kind(slot, false, true), Some(TargetKind::Checkbox));
+        }
+        assert_eq!(action_jump_kind(7, false, false), Some(TargetKind::Slider));
+        assert_eq!(action_jump_kind(8, false, false), Some(TargetKind::TextEntry));
+        assert_eq!(action_jump_kind(11, false, false), Some(TargetKind::ComboBox));
+        assert_eq!(action_jump_kind(13, false, true), None);
+        assert_eq!(action_jump_kind(13, false, false), Some(TargetKind::TextEntry));
         for slot in 1..=24 {
             assert!(action_jump_kind(slot, false, false).is_some());
             assert!(action_jump_kind(slot, true, false).is_none());
@@ -3282,6 +3295,14 @@ mod tests {
         }]);
         assert_eq!(resolve_duration("3.25", baseline.duration, true), Ok(3.25));
         assert!(resolve_duration("5.01", baseline.duration, true).is_err());
+    }
+
+    #[test]
+    fn actions_headings_have_distinct_accessibility_ids_at_the_shared_label_call_site() {
+        let mut ids = std::collections::HashSet::new();
+        for (id, label) in super::ACTION_HEADINGS {
+            assert!(ids.insert(super::ElementId::from(id)), "duplicate heading ID for {label}");
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 pub(in crate::gpui_frontend) enum Role {
     Dock,
     Filter,
+    SearchResult { epoch: u64, generation: u64, row: usize },
     ExpandAll(bool),
     Section(MainSection),
     Theme,
@@ -45,6 +46,13 @@ impl Role {
         let (name, order) = match self {
             Self::Dock => ("dock", 0),
             Self::Filter => return ("filter".into(), TextEntry, SECTION_STRIDE),
+            Self::SearchResult { epoch, generation, row } => {
+                return (
+                    format!("result-{epoch}-{generation}-{row}"),
+                    Button,
+                    SECTION_STRIDE + 1 + row as u64,
+                );
+            }
             Self::ExpandAll(true) => ("expand-all", 2),
             Self::ExpandAll(false) => ("collapse-all", 3),
             Self::UtilityChoice(index, key) => {
@@ -427,6 +435,12 @@ impl RootWindow {
                 .find(|(role, focus)| {
                     core.id(role.spec().0) == *id
                         && self.settings_owner_focus_handle.contains(focus, window)
+                        && match *role {
+                            Role::SearchResult { epoch, generation, row } => self.settings_navigation
+                                .as_ref().is_some_and(|nav| nav.read(cx)
+                                    .jump_result_current(self, epoch, generation, row, focus, cx)),
+                            _ => true,
+                        }
                 })
                 .map(|(_, focus)| focus.clone())
         });
@@ -549,6 +563,21 @@ mod tests {
         assert!(roles[3].suppresses_held_activation());
         assert!(!roles[5].suppresses_held_activation());
         assert!(!Role::Filter.suppresses_held_activation());
+    }
+
+    #[::core::prelude::v1::test]
+    fn search_result_jump_orders_rows_and_rejects_reused_page_positions() {
+        let result = |epoch, generation, row| Role::SearchResult { epoch, generation, row };
+        let first = result(1, 3, 0);
+        let last = result(1, 3, 7);
+        assert!(Role::Filter.spec().2 < first.spec().2);
+        assert!(first.spec().2 < last.spec().2);
+        assert!(last.spec().2 < Role::ExpandAll(true).spec().2);
+        assert_ne!(first.spec().0, result(2, 3, 0).spec().0);
+        assert_ne!(first.spec().0, result(1, 4, 0).spec().0);
+        assert_ne!(first.spec().0, last.spec().0);
+        assert!(first.suppresses_held_activation());
+        assert!(!first.in_scope(true));
     }
 
     #[::core::prelude::v1::test]

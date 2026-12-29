@@ -616,6 +616,21 @@ pub(super) fn routed_stock_rows(
 }
 
 impl RootWindow {
+    pub(super) fn apply_stopwatch_preferences(&mut self, precision: u32, refresh_rate: f32, cx: &mut Context<Self>) {
+        multi_launcher::plugin::Plugin::apply_settings(
+            &mut self.search_catalog.providers.stopwatch,
+            &serde_json::json!({ "precision": precision, "refresh_rate": refresh_rate }),
+        );
+        // An outstanding timer carries the previous interval. Retire its serial
+        // before republishing rows, even when the same watches are still running.
+        self.stopwatch_search_refresh.cancel();
+        let query = self.query.read(cx).value().to_string();
+        if request(&query).is_some() {
+            self.refresh_launcher_results_with_viewport(query, false, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn gesture_stopwatch_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> Option<SearchRow> {
         if self.plugin_membership_uncertain || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
             || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "stopwatch")
@@ -1327,6 +1342,22 @@ mod tests {
                 multi_launcher::commands::TimerCommand::StopwatchStart(name)
             )) if name == "Sprint"
         ));
+    }
+
+    #[test]
+    fn stopwatch_settings_apply_stock_precision_and_disable_or_resume_refresh() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::stopwatch::{StopwatchPlugin, format_duration};
+        let mut plugin = StopwatchPlugin::default();
+        let original = plugin.default_settings().unwrap();
+        let elapsed = std::time::Duration::from_millis(1234);
+        plugin.apply_settings(&serde_json::json!({"precision": 0, "refresh_rate": 0.0}));
+        assert_eq!(format_duration(elapsed), "00:00:01");
+        assert!(super::refresh_interval().is_none());
+        plugin.apply_settings(&serde_json::json!({"precision": 3, "refresh_rate": 0.25}));
+        assert_eq!(format_duration(elapsed), "00:00:01.234");
+        assert_eq!(super::refresh_interval(), Some(std::time::Duration::from_millis(250)));
+        plugin.apply_settings(&original);
     }
 
     #[test]

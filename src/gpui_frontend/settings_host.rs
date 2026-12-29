@@ -864,6 +864,7 @@ pub(super) enum InputSlot {
     ThemeName,
     DashboardPath,
     DashboardLocation,
+    StopwatchRefresh,
     FileSearch(settings_file_search::Control),
     FileSearchRow(settings_file_search::Control, u64),
 }
@@ -906,7 +907,7 @@ pub(super) struct ValidatedInputPair {
 }
 
 const AFTER_SEARCH: usize = 1 + settings_search::SEARCH_INPUT_COUNT;
-const FILE_SEARCH_START: usize = AFTER_SEARCH + 18;
+const FILE_SEARCH_START: usize = AFTER_SEARCH + 19;
 
 fn fixed_slots() -> [InputSlot; FILE_SEARCH_START + settings_file_search::INPUTS.len()] {
     let remaining: [InputSlot; FILE_SEARCH_START - AFTER_SEARCH] = [
@@ -922,6 +923,7 @@ fn fixed_slots() -> [InputSlot; FILE_SEARCH_START + settings_file_search::INPUTS
         InputSlot::VirtualNetwork(3), InputSlot::VirtualNetwork(4), InputSlot::VirtualNetwork(5),
         InputSlot::ThemeHex, InputSlot::ThemeName,
         InputSlot::DashboardPath, InputSlot::DashboardLocation,
+        InputSlot::StopwatchRefresh,
     ];
     std::array::from_fn(|index| match index {
         0 => InputSlot::Navigation,
@@ -1203,6 +1205,7 @@ impl RootWindow {
             || self.settings_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
@@ -2799,7 +2802,8 @@ impl RootWindow {
     controls.extend(self.settings_network.as_ref()?.read(cx).transfer_controls(cx));
         controls.extend(self.settings_theme.as_ref()?.read(cx).transfer_controls(cx));
         controls.extend(self.settings_dashboard.as_ref()?.read(cx).native_transfer_controls(cx));
-    controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
+        controls.push(self.settings_stopwatch.as_ref()?.read(cx).native_transfer_control(cx));
+        controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
         Some(controls)
     }
 
@@ -2837,6 +2841,7 @@ impl RootWindow {
         controls.extend(self.settings_network.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         controls.extend(self.settings_theme.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         controls.extend(self.settings_dashboard.clone()?.update(cx, |view, cx| view.stage_native_transfer_controls(window, cx)));
+        controls.push(self.settings_stopwatch.clone()?.update(cx, |view, cx| view.stage_native_transfer_control(window, cx)));
         controls.extend(self.settings_file_search.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         Some(controls)
     }
@@ -2936,6 +2941,7 @@ impl RootWindow {
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -2960,6 +2966,8 @@ impl RootWindow {
         let screenshot = remaining[3].input.clone();
         let color_picker_controls = &remaining[4..8];
         let dashboard = &remaining[16..18];
+        let stopwatch = remaining[18].input.clone();
+        let stopwatch_owner = self.settings_stopwatch.clone().ok_or_else(|| "Stopwatch Settings closed before input commit.".to_owned())?;
         let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
@@ -2979,6 +2987,7 @@ impl RootWindow {
         self.settings_theme.clone().ok_or_else(|| "Theme Settings closed before input commit.".to_owned())?
             .update(cx, |view, cx| view.install_controls(&remaining[14..16], cx));
         dashboard_owner.update(cx, |view, cx| view.install_native_transfer_controls(dashboard, cx));
+        stopwatch_owner.update(cx, |view, cx| view.install_native_transfer_control(stopwatch, window, cx));
         file_search_owner.update(cx, |view, cx| view.install_controls(&controls[FILE_SEARCH_START..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
@@ -2996,6 +3005,7 @@ impl RootWindow {
             && self.settings_virtual_desktop.is_some() && self.settings_network.is_some()
             && self.settings_theme.is_some()
             && self.settings_dashboard.is_some()
+            && self.settings_stopwatch.is_some()
             && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[FILE_SEARCH_START..]))
     }
 }
@@ -3079,7 +3089,7 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 43);
+        assert_eq!(slots.len(), 44);
         for index in 0..16 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
@@ -3088,7 +3098,11 @@ mod tests {
         assert_eq!(&slots[25..31], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
         assert_eq!(&slots[31..33], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
         assert_eq!(&slots[33..35], &[InputSlot::DashboardPath, InputSlot::DashboardLocation]);
-        assert_eq!(&slots[35..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(slots[35], InputSlot::StopwatchRefresh);
+        assert_eq!(&slots[36..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        let mut missing_stopwatch = slots.to_vec();
+        missing_stopwatch.remove(35);
+        assert!(!input_slot_contract_matches(&missing_stopwatch, &missing_stopwatch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

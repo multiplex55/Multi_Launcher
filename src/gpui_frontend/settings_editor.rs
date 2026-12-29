@@ -238,6 +238,7 @@ pub(super) enum MainSection {
     Screenshot,
     ColorPicker,
     Calculator,
+    Stopwatch,
     Shell,
     BrowserTabs,
     Radial,
@@ -251,10 +252,10 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 19] = [
+    pub(super) const ORDER: [Self; 20] = [
         Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults,
         Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker,
-        Self::Calculator, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
+        Self::Calculator, Self::Stopwatch, Self::Shell, Self::BrowserTabs, Self::Radial, Self::MouseGestures, Self::Notes, Self::FileSearch, Self::Mouse, Self::VirtualDesktop, Self::Network, Self::Dashboard,
     ];
 
     fn index(self) -> usize {
@@ -271,7 +272,7 @@ impl MainSection {
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Dashboard => Stock::Dashboard,
             Self::Radial => Stock::Radial,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Shell
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Stopwatch | Self::Shell
             | Self::VirtualDesktop | Self::Network | Self::BrowserTabs | Self::MouseGestures | Self::Notes | Self::FileSearch | Self::Mouse => Stock::Plugins,
         }.default_open()
     }
@@ -296,6 +297,7 @@ impl MainSection {
             Self::Screenshot => "screenshot",
             Self::ColorPicker => "color_picker",
             Self::Calculator => "calculator",
+            Self::Stopwatch => "stopwatch",
             Self::Shell => "shell",
             Self::BrowserTabs => "browser_tabs",
             Self::VirtualDesktop => "virtual_desktop",
@@ -697,6 +699,7 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::Stopwatch => self.settings_stopwatch.is_some(),
             MainSection::Shell => self.settings_shell.is_some(),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.is_some(),
             MainSection::Network => self.settings_network.is_some(),
@@ -721,6 +724,7 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::ColorPicker => self.settings_color_picker.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty(cx)),
             MainSection::Calculator => self.settings_calculator.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
+            MainSection::Stopwatch => self.settings_stopwatch.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty(cx)),
             MainSection::Shell => self.settings_shell.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::BrowserTabs => self.settings_browser_tabs.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
             MainSection::VirtualDesktop => self.settings_virtual_desktop.as_ref().is_some_and(|v| v.read(cx).busy() || v.read(cx).dirty()),
@@ -945,6 +949,7 @@ impl RootWindow {
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).busy()))
             || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -1019,6 +1024,7 @@ impl RootWindow {
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
             calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
+            stopwatch: visible.then(|| self.settings_stopwatch.clone()).flatten(),
             shell: visible.then(|| self.settings_shell.clone()).flatten(),
             theme: visible.then(|| self.settings_theme.clone()).flatten(),
             virtual_desktop: visible.then(|| self.settings_virtual_desktop.clone()).flatten(),
@@ -1176,6 +1182,7 @@ pub(super) struct SettingsEditorPanel {
     pub screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+    pub stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
     pub shell: Option<Entity<settings_shell::ShellSettings>>,
     pub theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
     pub browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
@@ -1575,6 +1582,7 @@ impl RenderOnce for SettingsEditorPanel {
                                     .settings_color_picker
                                     .as_ref()
                                     .is_some_and(|view| view.read(cx).busy())
+                                || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                                 || !root.native_window.is_some_and(|native| {
                                     current_foreground_identity() == Some(native.identity)
                                         && json_utility::native_host_current(
@@ -1630,7 +1638,7 @@ impl RenderOnce for SettingsEditorPanel {
                             }
                         });
                     });
-        let bodies = [
+        let bodies: [Option<AnyElement>; MainSection::ORDER.len()] = [
             self.hotkey.map(IntoElement::into_any_element),
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
             projection(settings_search::Projection::Launcher).map(|launcher| {
@@ -1659,6 +1667,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
             self.calculator.map(IntoElement::into_any_element),
+            self.stopwatch.map(IntoElement::into_any_element),
             self.shell.map(IntoElement::into_any_element),
             self.browser_tabs.map(IntoElement::into_any_element),
             self.radial.map(IntoElement::into_any_element),
@@ -2034,6 +2043,7 @@ impl RenderOnce for AttachedFrame {
                 || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
                 || root.settings_host.transition_pending()
                 || root.settings_host.recovery_pending();
             Some(floating_frame(
@@ -2431,6 +2441,22 @@ mod tests {
         assert_eq!(MainSection::MouseGestures.scroll_item(without), None);
         assert_eq!(MainSection::MouseGestures.scroll_item(|_| true), MainSection::Notes.scroll_item(without));
         assert_eq!(MainSection::Notes.scroll_item(|_| true), Some(9));
+    }
+
+    #[test]
+    fn stopwatch_plugin_section_follows_stock_disclosure_and_registry_order() {
+        let stopwatch = MainSection::Stopwatch;
+        assert_eq!(stopwatch.plugin_name(), Some("stopwatch"));
+        assert!(!stopwatch.default_open());
+        assert_eq!(stopwatch.scroll_item(|section| section != stopwatch), None);
+        assert_eq!(stopwatch.scroll_item(|_| true), MainSection::Calculator.scroll_item(|_| true));
+        let plugins: Vec<_> = MainSection::plugin_order().collect();
+        assert_eq!(plugins.iter().filter(|section| **section == stopwatch).count(), 1);
+        assert!(plugins.iter().position(|section| *section == MainSection::MouseGestures).unwrap()
+            < plugins.iter().position(|section| *section == stopwatch).unwrap());
+        for (index, section) in MainSection::ORDER.into_iter().enumerate() {
+            assert_eq!(section.index(), index);
+        }
     }
 
     #[test]

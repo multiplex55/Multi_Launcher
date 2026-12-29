@@ -62,6 +62,7 @@ mod settings_omni;
 mod settings_screenshot;
 mod settings_color_picker;
 mod settings_calculator;
+mod settings_stopwatch;
 mod settings_shell;
 mod settings_dashboard;
 mod theme_settings;
@@ -3266,6 +3267,7 @@ struct RootWindow {
     settings_screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     settings_color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     settings_calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
+    settings_stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
     settings_shell: Option<Entity<settings_shell::ShellSettings>>,
     settings_dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
     settings_theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
@@ -5376,6 +5378,7 @@ enum RootCloseBlocker {
     SettingsScreenshotSave,
     SettingsColorPickerSave,
     SettingsCalculatorSave,
+    SettingsStopwatchSave,
     SettingsShellSave,
     SettingsDashboardSave,
     SettingsThemeSave,
@@ -5399,6 +5402,7 @@ enum RootCloseBlocker {
     SettingsScreenshotDraft,
     SettingsColorPickerDraft,
     SettingsCalculatorDraft,
+    SettingsStopwatchDraft,
     SettingsShellDraft,
     SettingsDashboardDraft,
     SettingsThemeDraft,
@@ -6516,6 +6520,7 @@ struct RestartDrafts {
     settings_screenshot: Option<(multi_launcher::plugins::screenshot::ScreenshotPluginSettings, multi_launcher::plugins::screenshot::ScreenshotPluginSettings)>,
     settings_color_picker: Option<([u8; 4], [u8; 4])>,
     settings_calculator: Option<(bool, bool)>,
+    settings_stopwatch: Option<(u32, String, u32, String)>,
     settings_shell: Option<(bool, bool)>,
     settings_dashboard: Option<Vec<multi_launcher::settings::ScopedSettingChange>>,
     settings_browser_tabs: Option<(bool, bool)>,
@@ -6794,7 +6799,7 @@ fn describe_restart_drafts(drafts: &RestartDrafts) -> String {
     if drafts.settings_radial_dirty {
         names.push("unsaved Radial Settings");
     }
-    if drafts.settings_file_search_dirty || drafts.settings_virtual_network_dirty || drafts.settings_search.as_ref().is_some_and(|draft| draft.dirty()) || drafts.settings_hotkey.as_ref().is_some_and(|(baseline, draft)| baseline.as_deref().unwrap_or("") != draft.as_str()) || drafts.settings_omni.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_screenshot.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_color_picker.is_some() || drafts.settings_calculator.is_some() || drafts.settings_shell.is_some() || drafts.settings_dashboard.is_some() || drafts.settings_browser_tabs.is_some() { names.push("unsaved Settings preference"); }
+    if drafts.settings_file_search_dirty || drafts.settings_virtual_network_dirty || drafts.settings_search.as_ref().is_some_and(|draft| draft.dirty()) || drafts.settings_hotkey.as_ref().is_some_and(|(baseline, draft)| baseline.as_deref().unwrap_or("") != draft.as_str()) || drafts.settings_omni.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_screenshot.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_color_picker.is_some() || drafts.settings_calculator.is_some() || drafts.settings_stopwatch.is_some() || drafts.settings_shell.is_some() || drafts.settings_dashboard.is_some() || drafts.settings_browser_tabs.is_some() { names.push("unsaved Settings preference"); }
     if drafts.file_search_open {
         names.push("File Search form and results");
     }
@@ -10880,7 +10885,9 @@ impl RootWindow {
         if [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).dirty())) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_calculator::WAIT.to_owned()); }
+        if self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_stopwatch::WAIT.to_owned()); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
+        if self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_shell::WAIT.to_owned()); }
         if self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_dashboard::WAIT.to_owned()); }
         if self.settings_shell.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
@@ -11615,6 +11622,7 @@ impl RootWindow {
                 settings_screenshot: self.settings_screenshot.as_ref().and_then(|view| view.read(cx).restart_draft()),
                 settings_color_picker: self.settings_color_picker.as_ref().and_then(|view| view.read(cx).restart_draft(cx)),
                 settings_calculator: self.settings_calculator.as_ref().and_then(|view| view.read(cx).restart_draft()),
+                settings_stopwatch: self.settings_stopwatch.as_ref().and_then(|view| view.read(cx).restart_draft(cx)),
                 settings_shell: self.settings_shell.as_ref().and_then(|view| view.read(cx).restart_draft()),
                 settings_dashboard: self.settings_dashboard.as_ref().and_then(|view| view.read(cx).restart_draft()),
                 settings_browser_tabs: self.settings_browser_tabs.as_ref().and_then(|view| view.read(cx).restart_draft()),
@@ -12944,6 +12952,7 @@ impl RootWindow {
         self.open_settings_screenshot(window, cx);
         self.open_settings_color_picker(window, cx);
         self.open_settings_calculator(window, cx);
+        self.open_settings_stopwatch(window, cx);
         self.open_settings_shell(window, cx);
         self.open_settings_dashboard(window, cx);
         self.open_settings_theme(window, cx);
@@ -12960,13 +12969,14 @@ impl RootWindow {
         let screenshot = self.settings_screenshot.clone();
         let color_picker = self.settings_color_picker.clone();
         let calculator = self.settings_calculator.clone();
+        let stopwatch = self.settings_stopwatch.clone();
         let shell = self.settings_shell.clone();
         let dashboard = self.settings_dashboard.clone();
         let browser_tabs = self.settings_browser_tabs.clone();
         let radial = self.settings_radial.clone();
         let settings_host = self.settings_editor.host_owner();
         let file_search = self.settings_file_search.clone();
-        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, settings_host, mount, search, actions, hotkey, omni, screenshot, color_picker, calculator, shell, dashboard, browser_tabs, radial, file_search, window, cx)));
+        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, settings_host, mount, search, actions, hotkey, omni, screenshot, color_picker, calculator, stopwatch, shell, dashboard, browser_tabs, radial, file_search, window, cx)));
         self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
         self.raise_floating_workspace_window(settings_editor::FLOATING_KEY, mount, window, cx);
         if let Some(navigation) = self.settings_navigation.clone() {
@@ -12981,6 +12991,7 @@ impl RootWindow {
             return false;
         }
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx))
+            || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).composing(window, cx))
             || self.settings_navigation.as_ref().is_some_and(|view| view.read(cx).filter_composing(window, cx))
         {
             // Let the focused input handle composition cancellation.
@@ -13166,6 +13177,9 @@ impl RootWindow {
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_calculator::WAIT.into()); cx.notify(); return;
         }
+        if self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy()) {
+            self.settings_editor.status = Some(settings_stopwatch::WAIT.into()); cx.notify(); return;
+        }
         if self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_dashboard::WAIT.into()); cx.notify(); return;
         }
@@ -13239,6 +13253,7 @@ impl RootWindow {
         if let Some(view) = self.settings_screenshot.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_color_picker.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_calculator.take() { view.update(cx, |view, _| view.retire()); }
+        if let Some(view) = self.settings_stopwatch.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_shell.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_dashboard.take() { view.update(cx, |view, _| view.retire()); }
         self.release_theme_preview(cx);
@@ -19299,6 +19314,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsVirtualNetworkDraft) => { self.restart_status = Some(settings_virtual_network::DIRTY.into()); }
             Some(RootCloseBlocker::SettingsBrowserTabsDraft) => { self.restart_status = Some("Save Browser Tabs Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsCalculatorSave) => { self.restart_status = Some(settings_calculator::WAIT.to_owned()); }
+            Some(RootCloseBlocker::SettingsStopwatchSave) => { self.restart_status = Some(settings_stopwatch::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsShellSave) => { self.restart_status = Some(settings_shell::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsDashboardSave) => { self.restart_status = Some(settings_dashboard::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsThemeSave) => { self.restart_status = Some("Wait for Theme Settings to finish.".to_owned()); }
@@ -19307,6 +19323,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsFileSearchSave) => { self.restart_status = Some(settings_file_search::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsFileSearchDraft) => { self.restart_status = Some(settings_file_search::DIRTY.to_owned()); }
             Some(RootCloseBlocker::SettingsCalculatorDraft) => { self.restart_status = Some("Save Calculator Settings or cancel Settings before closing.".into()); }
+            Some(RootCloseBlocker::SettingsStopwatchDraft) => { self.restart_status = Some("Save Stopwatch Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsShellDraft) => { self.restart_status = Some("Save Shell Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsDashboardDraft) => { self.restart_status = Some("Save Dashboard Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsThemeDraft) => { self.restart_status = Some("Save Theme Settings or cancel Settings before closing.".into()); }
@@ -19872,7 +19889,9 @@ impl RootWindow {
         if [&self.settings_virtual_desktop, &self.settings_network].into_iter().any(|v| v.as_ref().is_some_and(|v| v.read(cx).dirty())) { return Some(RootCloseBlocker::SettingsVirtualNetworkDraft); }
         if self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsBrowserTabsDraft); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsCalculatorSave); }
+        if self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsStopwatchSave); }
         if self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsCalculatorDraft); }
+        if self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::SettingsStopwatchDraft); }
         if self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsShellSave); }
         if self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsDashboardSave); }
         if self.settings_shell.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsShellDraft); }
@@ -24193,6 +24212,9 @@ pub(crate) fn run_foundation_window(
     let calendar_slot = Arc::new(Mutex::new(None));
     let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
+    if let Some(settings) = startup_settings.plugin_settings.get("stopwatch") {
+        multi_launcher::plugin::Plugin::apply_settings(&mut launcher_search_catalog.providers.stopwatch, settings);
+    }
     if !multi_launcher::settings::provider_search_capability_enabled(enabled_capabilities.as_ref(), "notes") {
         launcher_search_catalog.refresh_commands(enabled_plugins.as_ref(), enabled_capabilities.as_ref());
     }
@@ -24858,6 +24880,7 @@ pub(crate) fn run_foundation_window(
                 settings_screenshot: None,
                 settings_color_picker: None,
                 settings_calculator: None,
+                settings_stopwatch: None,
                 settings_shell: None,
                 settings_dashboard: None,
                 settings_theme: None,
@@ -25818,6 +25841,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsVirtualNetworkDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_virtual_network::DIRTY.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsBrowserTabsDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Browser Tabs Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsCalculatorSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_calculator::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::SettingsStopwatchSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_stopwatch::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsShellSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_shell::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsDashboardSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_dashboard::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsThemeSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Theme Settings to finish.".to_owned()); cx.notify(); }); false }
@@ -25826,6 +25850,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsFileSearchSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_file_search::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsFileSearchDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_file_search::DIRTY.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsCalculatorDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Calculator Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::SettingsStopwatchDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Stopwatch Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsShellDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Shell Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsDashboardDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Dashboard Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsThemeDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Theme Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
