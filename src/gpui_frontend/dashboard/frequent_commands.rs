@@ -135,7 +135,7 @@ impl Origin {
         usage_path: &str,
         accept_usage: impl FnOnce(&HashMap<String, u32>) -> bool,
     ) -> anyhow::Result<()> {
-        let layout = DashboardLayout::reload(self.source.path(), &WidgetRegistry::with_defaults())?;
+        let layout = DashboardLayout::reload(&self.source.path(), &WidgetRegistry::with_defaults())?;
         anyhow::ensure!(self.matches_slot(&super::project(&layout)), "Frequent command slot changed.");
         let actions = load_actions(actions_path)?;
         let usage = load_usage(usage_path)?;

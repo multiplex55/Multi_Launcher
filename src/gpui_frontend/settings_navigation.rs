@@ -17,9 +17,11 @@ pub(super) enum Target {
     Mouse(&'static str),
     DashboardEditor,
     DashboardEnabled,
+    DashboardConfigPath,
     DashboardDefaultLocation,
     DashboardShowWhenEmpty,
     DashboardReduceWork,
+    DashboardDiagnostics,
     LauncherHotkey,
     QuitHotkey,
     HelpHotkey,
@@ -146,9 +148,11 @@ impl Target {
             "mouse_gestures.ignore_window_titles" => Self::Gesture(GestureTarget::IgnoreWindowTitles),
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
             ids::DASHBOARD_ENABLED => Self::DashboardEnabled,
+            ids::DASHBOARD_PATH => Self::DashboardConfigPath,
             ids::DASHBOARD_DEFAULT_LOCATION => Self::DashboardDefaultLocation,
             ids::DASHBOARD_SHOW_WHEN_EMPTY => Self::DashboardShowWhenEmpty,
             ids::DASHBOARD_REDUCE_WORK => Self::DashboardReduceWork,
+            ids::DASHBOARD_DIAGNOSTICS => Self::DashboardDiagnostics,
             ids::LAUNCHER_THEME_SETTINGS => Self::Theme,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
             ids::HOTKEY_QUIT_ENABLED | ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey,
@@ -279,7 +283,7 @@ impl Target {
     pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
             Self::Gesture(_) => None,
-            Self::DashboardEditor | Self::DashboardEnabled | Self::DashboardDefaultLocation | Self::DashboardShowWhenEmpty | Self::DashboardReduceWork => Some(MainSection::Dashboard),
+            Self::DashboardEditor | Self::DashboardEnabled | Self::DashboardConfigPath | Self::DashboardDefaultLocation | Self::DashboardShowWhenEmpty | Self::DashboardReduceWork | Self::DashboardDiagnostics => Some(MainSection::Dashboard),
             Self::Mouse(_) => Some(MainSection::Mouse),
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
@@ -313,9 +317,11 @@ impl Target {
         use multi_launcher::settings::ScopedSetting as Field;
         Some(match self {
             Self::DashboardEnabled => Field::DashboardEnabled,
+            Self::DashboardConfigPath => Field::DashboardConfigPath,
             Self::DashboardDefaultLocation => Field::DashboardDefaultLocation,
             Self::DashboardShowWhenEmpty => Field::DashboardShowWhenEmpty,
             Self::DashboardReduceWork => Field::ReduceDashboardWorkWhenUnfocused,
+            Self::DashboardDiagnostics => Field::ShowDashboardDiagnostics,
             _ => return None,
         })
     }
@@ -2143,9 +2149,11 @@ mod tests {
         use super::ids;
         for (id, target, field) in [
             (ids::DASHBOARD_ENABLED, Target::DashboardEnabled, Field::DashboardEnabled),
+            (ids::DASHBOARD_PATH, Target::DashboardConfigPath, Field::DashboardConfigPath),
             (ids::DASHBOARD_DEFAULT_LOCATION, Target::DashboardDefaultLocation, Field::DashboardDefaultLocation),
             (ids::DASHBOARD_SHOW_WHEN_EMPTY, Target::DashboardShowWhenEmpty, Field::DashboardShowWhenEmpty),
             (ids::DASHBOARD_REDUCE_WORK, Target::DashboardReduceWork, Field::ReduceDashboardWorkWhenUnfocused),
+            (ids::DASHBOARD_DIAGNOSTICS, Target::DashboardDiagnostics, Field::ShowDashboardDiagnostics),
         ] {
             assert_eq!(Target::from_id(id), Some(target));
             assert_eq!(target.main_section(), Some(MainSection::Dashboard));
@@ -2154,6 +2162,12 @@ mod tests {
         let catalog = SettingsCatalog::default();
         assert!(catalog.search("dashboard default location").iter().any(|entry|
             Target::from_id(entry.id.as_str()) == Some(Target::DashboardDefaultLocation)
+        ));
+        assert!(catalog.search("dashboard configuration path").iter().any(|entry|
+            Target::from_id(entry.id.as_str()) == Some(Target::DashboardConfigPath)
+        ));
+        assert!(catalog.search("dashboard diagnostics").iter().any(|entry|
+            Target::from_id(entry.id.as_str()) == Some(Target::DashboardDiagnostics)
         ));
         assert_eq!(Target::DashboardEditor.main_section(), Some(MainSection::Dashboard));
         assert_eq!(Target::DashboardEditor.dashboard_field(), None);

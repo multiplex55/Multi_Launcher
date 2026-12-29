@@ -8,7 +8,7 @@ use multi_launcher::settings::{
 
 pub(super) const WAIT: &str = "Wait for Dashboard Settings to finish.";
 
-const FIELDS: [(Field, &str); 3] = [
+const FIELDS: [(Field, &str); 4] = [
     (
         Field::DashboardEnabled,
         "Enable dashboard when query is empty",
@@ -21,14 +21,18 @@ const FIELDS: [(Field, &str); 3] = [
         Field::ReduceDashboardWorkWhenUnfocused,
         "Reduce dashboard work when not focused",
     ),
+    (
+        Field::ShowDashboardDiagnostics,
+        "Show dashboard diagnostics (dev)",
+    ),
 ];
 
 fn field_index(field: Field) -> Option<usize> {
     FIELDS.iter().position(|(candidate, _)| *candidate == field)
 }
 
-fn values_from_settings(settings: &Settings) -> Option<[bool; 3]> {
-    let mut values = [false; 3];
+fn values_from_settings(settings: &Settings) -> Option<[bool; 4]> {
+    let mut values = [false; 4];
     for (index, (field, _)) in FIELDS.iter().enumerate() {
         let Value::Bool(value) = field.value(settings) else {
             return None;
@@ -38,7 +42,7 @@ fn values_from_settings(settings: &Settings) -> Option<[bool; 3]> {
     Some(values)
 }
 
-fn changes(baseline: [bool; 3], draft: [bool; 3]) -> Vec<Change> {
+fn changes(baseline: [bool; 4], draft: [bool; 4]) -> Vec<Change> {
     FIELDS
         .iter()
         .enumerate()
@@ -52,16 +56,31 @@ fn changes(baseline: [bool; 3], draft: [bool; 3]) -> Vec<Change> {
         .collect()
 }
 
-fn location_change(baseline: &Option<String>, text: &str) -> Option<Change> {
+fn text_change(field: Field, baseline: &Option<String>, text: &str) -> Option<Change> {
     if text == baseline.as_deref().unwrap_or("") {
         return None;
     }
     let desired = (!text.trim().is_empty()).then(|| text.to_owned());
     (desired != *baseline).then(|| Change {
-        field: Field::DashboardDefaultLocation,
+        field,
         baseline: Value::OptionalText(baseline.clone()),
         desired: Value::OptionalText(desired),
     })
+}
+
+fn location_change(baseline: &Option<String>, text: &str) -> Option<Change> {
+    text_change(Field::DashboardDefaultLocation, baseline, text)
+}
+
+fn path_change(baseline: &Option<String>, text: &str) -> Option<Change> {
+    if text == baseline.as_deref().unwrap_or("dashboard.json") {
+        return None;
+    }
+    text_change(Field::DashboardConfigPath, baseline, text)
+}
+
+fn dashboard_diagnostics_available(debug_logging: bool) -> bool {
+    debug_logging || cfg!(debug_assertions)
 }
 
 fn acknowledgement_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> bool {
@@ -95,8 +114,14 @@ pub(super) struct DashboardSettingsView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     attempt: u64,
-    baseline: Option<[bool; 3]>,
-    draft: Option<[bool; 3]>,
+    baseline: Option<[bool; 4]>,
+    draft: Option<[bool; 4]>,
+    diagnostics_available: bool,
+    baseline_path: Option<String>,
+    path_text: String,
+    path_input: Entity<InputState>,
+    pending_path_text: Option<String>,
+    _path_subscription: Subscription,
     baseline_location: Option<String>,
     location_text: String,
     location_input: Entity<InputState>,
@@ -105,7 +130,7 @@ pub(super) struct DashboardSettingsView {
     reading: bool,
     pending: Option<SettingsBooleanSaveToken>,
     status: Option<String>,
-    focus: [FocusHandle; 3],
+    focus: [FocusHandle; 4],
 }
 
 impl DashboardSettingsView {
@@ -117,6 +142,8 @@ impl DashboardSettingsView {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
+        let path_input = cx.new(|cx| InputState::new(window, cx));
+        let path_subscription = Self::subscribe_path(&path_input, cx);
         let location_input = cx.new(|cx| InputState::new(window, cx));
         let location_subscription = Self::subscribe_location(&location_input, cx);
         Self {
@@ -127,6 +154,12 @@ impl DashboardSettingsView {
             attempt: 0,
             baseline: None,
             draft: None,
+            diagnostics_available: cfg!(debug_assertions),
+            baseline_path: None,
+            path_text: String::new(),
+            path_input,
+            pending_path_text: None,
+            _path_subscription: path_subscription,
             baseline_location: None,
             location_text: String::new(),
             location_input,
@@ -137,6 +170,19 @@ impl DashboardSettingsView {
             status: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
         }
+    }
+
+    fn subscribe_path(input: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(input, |view: &mut Self, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) || view.busy() || !view.mount.is_current()
+                || view.path_input.entity_id() != input.entity_id() || view.draft.is_none()
+            {
+                return;
+            }
+            view.path_text = input.read(cx).value().to_string();
+            view.status = None;
+            cx.notify();
+        })
     }
 
     fn subscribe_location(input: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
@@ -152,39 +198,48 @@ impl DashboardSettingsView {
         })
     }
 
-    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
-        settings_host::InputControl {
-            slot: settings_host::InputSlot::DashboardLocation,
-            input: self.location_input.clone(),
-            readonly: self.location_input.read(cx).presentation().is_readonly(),
-        }
+    pub(super) fn native_transfer_controls(&self, cx: &App) -> [settings_host::InputControl; 2] {
+        [
+            (&self.path_input, settings_host::InputSlot::DashboardPath),
+            (&self.location_input, settings_host::InputSlot::DashboardLocation),
+        ].map(|(input, slot)| settings_host::InputControl {
+            slot,
+            input: input.clone(),
+            readonly: input.read(cx).presentation().is_readonly(),
+        })
     }
 
-    pub(super) fn stage_native_transfer_control(
+    pub(super) fn stage_native_transfer_controls(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> settings_host::InputControl {
-        let value = self.location_input.read(cx).value().to_string();
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx);
-            input.set_value(value, window, cx);
-            input.set_readonly(true, cx);
-            input
-        });
-        settings_host::InputControl {
-            slot: settings_host::InputSlot::DashboardLocation,
-            input,
-            readonly: self.location_input.read(cx).presentation().is_readonly(),
-        }
+    ) -> [settings_host::InputControl; 2] {
+        self.native_transfer_controls(cx).map(|control| {
+            let value = control.input.read(cx).value().to_string();
+            let input = cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_value(value, window, cx);
+                input.set_readonly(true, cx);
+                input
+            });
+            settings_host::InputControl { input, ..control }
+        })
     }
 
-    pub(super) fn install_native_transfer_control(
+    pub(super) fn install_native_transfer_controls(
         &mut self,
-        input: Entity<InputState>,
+        inputs: &[settings_host::InputControl],
         cx: &mut Context<Self>,
     ) {
-        self.location_input = input;
+        let [path, location] = inputs else { return; };
+        if path.slot != settings_host::InputSlot::DashboardPath
+            || location.slot != settings_host::InputSlot::DashboardLocation
+        {
+            return;
+        }
+        self.path_input = path.input.clone();
+        self._path_subscription = Self::subscribe_path(&self.path_input, cx);
+        self.location_input = location.input.clone();
         self._location_subscription = Self::subscribe_location(&self.location_input, cx);
     }
 
@@ -196,7 +251,10 @@ impl DashboardSettingsView {
         self.baseline
             .zip(self.draft)
             .is_some_and(|(baseline, draft)| baseline != draft)
-            || (self.draft.is_some() && location_change(&self.baseline_location, &self.location_text).is_some())
+            || (self.draft.is_some() && (
+                path_change(&self.baseline_path, &self.path_text).is_some()
+                || location_change(&self.baseline_location, &self.location_text).is_some()
+            ))
     }
 
     pub(super) fn restart_draft(&self) -> Option<Vec<Change>> {
@@ -204,6 +262,7 @@ impl DashboardSettingsView {
             .zip(self.draft)
             .map(|(baseline, draft)| changes(baseline, draft))
             ?;
+        changes.extend(path_change(&self.baseline_path, &self.path_text));
         changes.extend(location_change(&self.baseline_location, &self.location_text));
         (!changes.is_empty()).then_some(changes)
     }
@@ -212,15 +271,17 @@ impl DashboardSettingsView {
         self.mount.is_current()
             && !self.reading
             && self.draft.is_some()
-            && (field_index(field).is_some() || field == Field::DashboardDefaultLocation)
+            && (field_index(field).is_some_and(|index| index != 3 || self.diagnostics_available)
+                || matches!(field, Field::DashboardConfigPath | Field::DashboardDefaultLocation))
     }
 
     pub(super) fn focus_control(&self, field: Field, window: &mut Window, cx: &mut App) -> bool {
         if !self.can_focus(field) {
             return false;
         }
-        if field == Field::DashboardDefaultLocation {
-            self.location_input.read(cx).focus_handle(cx).focus(window, cx);
+        if matches!(field, Field::DashboardConfigPath | Field::DashboardDefaultLocation) {
+            let input = if field == Field::DashboardConfigPath { &self.path_input } else { &self.location_input };
+            input.read(cx).focus_handle(cx).focus(window, cx);
             return true;
         }
         let Some(index) = field_index(field) else {
@@ -305,10 +366,18 @@ impl DashboardSettingsView {
                 }
                 view.reading = false;
                 match result {
-                    Ok(settings) => match (values_from_settings(&settings), Field::DashboardDefaultLocation.value(&settings)) {
-                        (Some(values), Value::OptionalText(location)) => {
+                    Ok(settings) => match (
+                        values_from_settings(&settings),
+                        Field::DashboardConfigPath.value(&settings),
+                        Field::DashboardDefaultLocation.value(&settings),
+                    ) {
+                        (Some(values), Value::OptionalText(path), Value::OptionalText(location)) => {
                             view.baseline = Some(values);
                             view.draft = Some(values);
+                            view.diagnostics_available = dashboard_diagnostics_available(settings.debug_logging);
+                            view.baseline_path = path.clone();
+                            view.path_text = path.unwrap_or_else(|| "dashboard.json".into());
+                            view.pending_path_text = Some(view.path_text.clone());
                             view.baseline_location = location.clone();
                             view.location_text = location.unwrap_or_default();
                             view.pending_location_text = Some(view.location_text.clone());
@@ -329,7 +398,9 @@ impl DashboardSettingsView {
     }
 
     fn preview(&mut self, index: usize, value: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.mount.is_current() || index >= FIELDS.len() {
+        if self.busy() || !self.mount.is_current() || index >= FIELDS.len()
+            || (index == 3 && !self.diagnostics_available)
+        {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -402,6 +473,9 @@ impl DashboardSettingsView {
             return;
         };
         let mut changes = changes(baseline, desired);
+        let path_change = path_change(&self.baseline_path, &self.path_text);
+        let desired_path = path_change.as_ref().map(|change| change.desired.clone());
+        changes.extend(path_change);
         let location = location_change(&self.baseline_location, &self.location_text);
         let desired_location = location.as_ref().map(|change| change.desired.clone());
         changes.extend(location);
@@ -428,6 +502,16 @@ impl DashboardSettingsView {
         {
             return;
         }
+        let path_guard = if desired_path.is_some() {
+            let Some(guard) = state.reserve_dashboard_path_change(cx) else {
+                self.status = Some("Close the Dashboard editor and wait for its operations before changing the config path.".into());
+                cx.notify();
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let Some(permit) = state.restart_admission.admit() else {
             return;
         };
@@ -460,6 +544,7 @@ impl DashboardSettingsView {
         let section = cx.entity_id();
         cx.spawn(async move |_, cx| {
             let _permit = permit;
+            let _path_guard = path_guard;
             let result = loop {
                 match receiver.try_recv() {
                     Ok(result) => break result,
@@ -470,6 +555,16 @@ impl DashboardSettingsView {
             workers.acknowledge_boolean_preference_save(token.id());
             let accepted = result.as_ref().is_ok_and(|ack| acknowledgement_matches(&changes, ack));
             if accepted {
+                let resolved_path = if let Some(Value::OptionalText(path)) = &desired_path {
+                    let path = path.clone();
+                    Some(cx.background_executor().spawn(async move {
+                        multi_launcher::dashboard::config::DashboardConfig::path_for(
+                            path.as_deref().unwrap_or("dashboard.json"),
+                        )
+                    }).await)
+                } else {
+                    None
+                };
                 let _ = root.update(cx, |root, cx| {
                     if root.settings_path == path {
                         let (enabled, show, reduce) = merge_acknowledged(root.dashboard_source.visibility(), &changes);
@@ -477,7 +572,14 @@ impl DashboardSettingsView {
                             (Field::DashboardDefaultLocation, Value::OptionalText(location)) => Some(location.clone()),
                             _ => None,
                         }).unwrap_or_else(|| root.dashboard_source.default_location());
-                        root.apply_dashboard_preferences(enabled, show, reduce, location, cx);
+                        if let Some(value) = changes.iter().find_map(|change| match (&change.field, &change.desired) {
+                            (Field::ShowDashboardDiagnostics, Value::Bool(value)) => Some(*value),
+                            _ => None,
+                        }) {
+                            root.show_dashboard_diagnostics = value;
+                            cx.notify();
+                        }
+                        root.apply_dashboard_preferences(enabled, show, reduce, location, resolved_path, cx);
                     }
                 });
             }
@@ -495,6 +597,9 @@ impl DashboardSettingsView {
                 match result {
                     Ok(_) if accepted => {
                         view.baseline = Some(desired);
+                        if let Some(Value::OptionalText(path)) = desired_path {
+                            view.baseline_path = path;
+                        }
                         if let Some(Value::OptionalText(location)) = desired_location {
                             view.baseline_location = location;
                         }
@@ -515,12 +620,18 @@ impl DashboardSettingsView {
 
 impl Render for DashboardSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(text) = self.pending_path_text.take() {
+            self.path_input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
         if let Some(text) = self.pending_location_text.take() {
             self.location_input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
         let mut panel = div().id("settings-dashboard").flex().flex_col().items_start().gap_2();
         for (index, (_, label)) in FIELDS.iter().enumerate() {
+            if index == 3 && !self.diagnostics_available {
+                continue;
+            }
             let owner = cx.weak_entity();
             let checked = self.draft.is_some_and(|draft| draft[index]);
             panel = panel.child(
@@ -537,6 +648,11 @@ impl Render for DashboardSettingsView {
                     .child(settings_editor::checkbox_content(label, checked, cx)),
             );
             if index == 0 {
+                panel = panel.child(div().flex().flex_wrap().items_center().gap_2().max_w_full()
+                    .child(Label::new("Dashboard config path"))
+                    .child(div().w(px(280.0)).max_w_full().child(
+                        Input::new(&self.path_input).aria_label("Dashboard config path").disabled(!enabled),
+                    )));
                 panel = panel.child(div().flex().flex_wrap().items_center().gap_2().max_w_full()
                     .child(Label::new("Default location"))
                     .child(div().w(px(280.0)).max_w_full().child(
@@ -591,9 +707,37 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, changes, field_index,
-        location_change, merge_acknowledged,
+        Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, changes,
+        dashboard_diagnostics_available, field_index, location_change, merge_acknowledged, path_change, text_change,
     };
+
+    #[test]
+    fn dashboard_path_preserves_nonblank_text_and_clears_whitespace() {
+        let baseline = Some("dashboard.json".to_owned());
+        assert!(text_change(Field::DashboardConfigPath, &baseline, "dashboard.json").is_none());
+        let changed = text_change(Field::DashboardConfigPath, &baseline, "  custom.json  ").unwrap();
+        assert_eq!(changed.field, Field::DashboardConfigPath);
+        assert_eq!(changed.baseline, Value::OptionalText(baseline.clone()));
+        assert_eq!(changed.desired, Value::OptionalText(Some("  custom.json  ".into())));
+        assert_eq!(text_change(Field::DashboardConfigPath, &baseline, " \t ").unwrap().desired,
+            Value::OptionalText(None));
+        assert!(text_change(Field::DashboardConfigPath, &None, " ").is_none());
+        assert!(path_change(&None, "dashboard.json").is_none());
+        assert!(path_change(&None, " ").is_none());
+        assert_eq!(path_change(&Some("custom.json".into()), " ").unwrap().desired,
+            Value::OptionalText(None));
+    }
+
+    #[test]
+    fn dashboard_diagnostics_is_gated_and_persists_only_when_changed() {
+        assert_eq!(dashboard_diagnostics_available(false), cfg!(debug_assertions));
+        assert!(dashboard_diagnostics_available(true));
+        let changes = changes([true, true, false, false], [true, true, false, true]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, Field::ShowDashboardDiagnostics);
+        assert_eq!(changes[0].desired, Value::Bool(true));
+        assert_eq!(merge_acknowledged((true, true, false), &changes), (true, true, false));
+    }
 
     #[test]
     fn dashboard_default_location_preserves_nonblank_text_and_clears_whitespace() {
@@ -611,7 +755,7 @@ mod tests {
 
     #[test]
     fn dashboard_changes_acknowledge_only_exact_dirty_fields() {
-        let changes = changes([true, false, true], [false, false, false]);
+        let changes = changes([true, false, true, false], [false, false, false, false]);
         assert_eq!(changes.len(), 2);
         let mut ack = ScopedSettingsAcknowledgement {
             values: vec![
@@ -638,7 +782,7 @@ mod tests {
 
     #[test]
     fn dashboard_acknowledgement_preserves_untouched_live_values() {
-        let changes = changes([true, false, true], [false, false, false]);
+        let changes = changes([true, false, true, false], [false, false, false, false]);
         assert_eq!(
             merge_acknowledged((true, true, true), &changes),
             (false, true, false)

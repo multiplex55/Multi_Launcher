@@ -1133,7 +1133,7 @@ impl Origin {
         };
         self.bookmark_command().is_some()
             && self.layout_current()
-            && DashboardLayout::reload(self.scope.source.path(), &WidgetRegistry::with_defaults())
+            && DashboardLayout::reload(&self.scope.source.path(), &WidgetRegistry::with_defaults())
                 .is_ok_and(|layout| self.scope.contains(&super::project(&layout)))
             && persisted_bookmarks_match(store, page)
             && self.layout_current()
@@ -1208,7 +1208,7 @@ impl Origin {
         };
         self.folder_command().is_some()
             && self.layout_current()
-            && DashboardLayout::reload(self.scope.source.path(), &WidgetRegistry::with_defaults())
+            && DashboardLayout::reload(&self.scope.source.path(), &WidgetRegistry::with_defaults())
                 .is_ok_and(|layout| self.scope.contains(&super::project(&layout)))
             && persisted_page_matches(store, page)
             && self.layout_current()
@@ -1233,7 +1233,7 @@ impl Origin {
         store: &str,
     ) -> anyhow::Result<()> {
         let layout =
-            DashboardLayout::reload(self.scope.source.path(), &WidgetRegistry::with_defaults())?;
+            DashboardLayout::reload(&self.scope.source.path(), &WidgetRegistry::with_defaults())?;
         let saved = multi_launcher::actions::load_actions(store)?;
         anyhow::ensure!(
             self.document_receipt().is_some()

@@ -47,6 +47,10 @@ struct Write {
 }
 
 impl Lane {
+    pub(super) fn belongs_to(&self, path: &std::path::Path) -> bool {
+        self.path == path
+    }
+
     pub(super) fn new(path: PathBuf, store: DashboardEditorPresentationStore) -> Self {
         Self {
             path,

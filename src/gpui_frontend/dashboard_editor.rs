@@ -845,7 +845,7 @@ impl Editor {
         };
         let receiver = match root
             .settings_save_workers
-            .begin_dashboard_editor_read(root.dashboard_source.path().to_owned())
+            .begin_dashboard_editor_read(root.dashboard_source.path())
         {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -2989,7 +2989,43 @@ impl FloatingEditor {
     }
 }
 
+// Keep the layout editor fenced through acknowledgement even if the Settings
+// window disappears while the writer or directory resolution is in flight.
+#[derive(Default)]
+pub(super) struct PathChangeGate(std::rc::Rc<std::cell::Cell<bool>>);
+
+pub(super) struct PathChange(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl PathChangeGate {
+    fn reserve(&self, editor_busy: bool) -> Option<PathChange> {
+        if editor_busy || self.0.replace(true) {
+            return None;
+        }
+        Some(PathChange(self.0.clone()))
+    }
+}
+
+impl Drop for PathChange {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl RootWindow {
+    pub(super) fn reserve_dashboard_path_change(&self, cx: &App) -> Option<PathChange> {
+        let busy = self.dashboard_editor_popup.is_some()
+            || !self.dashboard_editor_retiring.is_empty()
+            || self.settings_dashboard_handoff.is_some()
+            || self.dashboard_layouts_blocks_close(cx)
+            || self.dashboard_scratchpad_blocks_close()
+            || self.dashboard_disclosure_exit_needed(cx)
+            || self.dashboard_editor.as_ref().is_some_and(|view| {
+                let editor = view.read(cx);
+                editor.open || editor.blocks_close(cx)
+            });
+        self.dashboard_path_change.reserve(busy)
+    }
+
     pub(super) fn dashboard_disclosure_exit_needed(&self, cx: &App) -> bool {
         self.dashboard_editor.as_ref().is_some_and(|view| {
             let lane = &view.read(cx).presentation;
@@ -3024,12 +3060,17 @@ impl RootWindow {
     }
 
     fn dashboard_editor_presentation(&self, cx: &App) -> Arc<presentation::Lane> {
-        self.dashboard_editor.as_ref().map(|view| view.read(cx).presentation.clone()).unwrap_or_else(|| {
-            Arc::new(presentation::Lane::new(
-                self.dashboard_source.path().to_owned(),
-                multi_launcher::dashboard::DashboardEditorPresentationStore::for_profile(self.app_data_root.path()),
-            ))
-        })
+        let path = self.dashboard_source.path();
+        if let Some(view) = &self.dashboard_editor {
+            let lane = &view.read(cx).presentation;
+            if lane.belongs_to(&path) {
+                return lane.clone();
+            }
+        }
+        Arc::new(presentation::Lane::new(
+            path,
+            multi_launcher::dashboard::DashboardEditorPresentationStore::for_profile(self.app_data_root.path()),
+        ))
     }
 
     pub(super) fn recover_dashboard_editor(&mut self, cx: &mut Context<Self>) {
@@ -3069,6 +3110,9 @@ impl RootWindow {
         receipt: settings_editor::SettingsShellReceipt,
         cx: &mut Context<Self>,
     ) {
+        if self.dashboard_path_change.0.get() {
+            return;
+        }
         let (Some(host), Some(native)) = (self.root_window, self.native_window) else {
             return;
         };
@@ -3149,7 +3193,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.restart_admission.is_fenced()
+        if self.dashboard_path_change.0.get()
+            || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()
         {
@@ -3230,6 +3275,19 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_path_change_excludes_editor_and_releases_on_abandoned_save() {
+        let gate = super::PathChangeGate::default();
+        assert!(gate.reserve(true).is_none());
+        assert!(!gate.0.get());
+        let guard = gate.reserve(false).unwrap();
+        assert!(gate.0.get());
+        assert!(gate.reserve(false).is_none());
+        drop(guard);
+        assert!(!gate.0.get());
+        assert!(gate.reserve(false).is_some());
+    }
+
     use super::{
         Bounds, DashboardDraft, GridConfig, PaintedDraft, PaintedSlot, Placement, PreviewPlacement,
         current_provider, point, preview_cell, preview_selection_is_current, px, size,

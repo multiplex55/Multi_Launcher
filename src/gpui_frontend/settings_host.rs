@@ -809,6 +809,7 @@ pub(super) enum InputSlot {
     VirtualNetwork(u8),
     ThemeHex,
     ThemeName,
+    DashboardPath,
     DashboardLocation,
     FileSearch(settings_file_search::Control),
     FileSearchRow(settings_file_search::Control, u64),
@@ -851,7 +852,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-fn fixed_slots() -> [InputSlot; 32 + settings_file_search::INPUTS.len()] {
+fn fixed_slots() -> [InputSlot; 33 + settings_file_search::INPUTS.len()] {
     let existing = [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -879,7 +880,7 @@ fn fixed_slots() -> [InputSlot; 32 + settings_file_search::INPUTS.len()] {
         InputSlot::VirtualNetwork(0), InputSlot::VirtualNetwork(1), InputSlot::VirtualNetwork(2),
         InputSlot::VirtualNetwork(3), InputSlot::VirtualNetwork(4), InputSlot::VirtualNetwork(5),
         InputSlot::ThemeHex, InputSlot::ThemeName,
-        InputSlot::DashboardLocation,
+        InputSlot::DashboardPath, InputSlot::DashboardLocation,
     ];
     std::array::from_fn(|index| existing.get(index).copied().unwrap_or_else(|| {
         InputSlot::FileSearch(settings_file_search::INPUTS[index - existing.len()])
@@ -2726,7 +2727,7 @@ impl RootWindow {
         controls.extend(self.settings_virtual_desktop.as_ref()?.read(cx).transfer_controls(cx));
     controls.extend(self.settings_network.as_ref()?.read(cx).transfer_controls(cx));
         controls.extend(self.settings_theme.as_ref()?.read(cx).transfer_controls(cx));
-        controls.push(self.settings_dashboard.as_ref()?.read(cx).native_transfer_control(cx));
+        controls.extend(self.settings_dashboard.as_ref()?.read(cx).native_transfer_controls(cx));
     controls.extend(self.settings_file_search.as_ref()?.read(cx).transfer_controls(cx));
         Some(controls)
     }
@@ -2764,7 +2765,7 @@ impl RootWindow {
         controls.extend(self.settings_virtual_desktop.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         controls.extend(self.settings_network.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         controls.extend(self.settings_theme.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
-        controls.push(self.settings_dashboard.clone()?.update(cx, |view, cx| view.stage_native_transfer_control(window, cx)));
+        controls.extend(self.settings_dashboard.clone()?.update(cx, |view, cx| view.stage_native_transfer_controls(window, cx)));
         controls.extend(self.settings_file_search.clone()?.update(cx, |view, cx| view.stage_controls(window, cx)));
         Some(controls)
     }
@@ -2880,7 +2881,7 @@ impl RootWindow {
         let hotkey = controls[17].input.clone();
         let screenshot = controls[18].input.clone();
         let color_picker_controls = &controls[19..23];
-        let dashboard = controls[31].input.clone();
+        let dashboard = &controls[31..33];
         let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
@@ -2899,8 +2900,8 @@ impl RootWindow {
         self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&controls[28..29], cx));
         self.settings_theme.clone().ok_or_else(|| "Theme Settings closed before input commit.".to_owned())?
             .update(cx, |view, cx| view.install_controls(&controls[29..31], cx));
-        dashboard_owner.update(cx, |view, cx| view.install_native_transfer_control(dashboard, cx));
-        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[32..], cx));
+        dashboard_owner.update(cx, |view, cx| view.install_native_transfer_controls(dashboard, cx));
+        file_search_owner.update(cx, |view, cx| view.install_controls(&controls[33..], cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
@@ -2917,7 +2918,7 @@ impl RootWindow {
             && self.settings_virtual_desktop.is_some() && self.settings_network.is_some()
             && self.settings_theme.is_some()
             && self.settings_dashboard.is_some()
-            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[32..]))
+            && self.settings_file_search.as_ref().is_some_and(|section| section.read(cx).manifest_matches(&slots[33..]))
     }
 }
 
@@ -2984,7 +2985,7 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 40);
+        assert_eq!(slots.len(), 41);
         for index in 0..14 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
@@ -2992,8 +2993,8 @@ mod tests {
         assert_eq!(&slots[19..23], &(0..4).map(InputSlot::ColorPickerChannel).collect::<Vec<_>>());
         assert_eq!(&slots[23..29], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
         assert_eq!(&slots[29..31], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
-        assert_eq!(slots[31], InputSlot::DashboardLocation);
-        assert_eq!(&slots[32..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(&slots[31..33], &[InputSlot::DashboardPath, InputSlot::DashboardLocation]);
+        assert_eq!(&slots[33..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

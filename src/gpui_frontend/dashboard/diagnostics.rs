@@ -37,8 +37,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn clear(&mut self) { *self = Self::default(); }
 
-    fn sync(&mut self, snapshot: &Snapshot, visible: bool) {
-        if !visible || !configured(&snapshot.slots) { self.clear(); return; }
+    fn sync(&mut self, snapshot: &Snapshot, visible: bool, developer_mode: bool) {
+        if !visible || !(developer_mode || configured(&snapshot.slots)) { self.clear(); return; }
         if self.generation != Some(snapshot.generation) {
             self.clear();
             self.generation = Some(snapshot.generation);
@@ -93,7 +93,7 @@ fn duration(value: Duration) -> String {
 
 impl RootWindow {
     pub(super) fn sample_dashboard_diagnostics(&mut self, snapshot: &Snapshot, visible: bool) {
-        self.dashboard_ui.diagnostics.sync(snapshot, visible);
+        self.dashboard_ui.diagnostics.sync(snapshot, visible, self.show_dashboard_diagnostics);
         let now = Instant::now();
         if !self.dashboard_ui.diagnostics.due(now) { return; }
         let clipboard = self.dashboard_source.current_clipboard_history().map(|rows| rows.rows_with_version().1.len());
@@ -151,19 +151,23 @@ mod tests {
         };
         let now = Instant::now();
         let mut state = State::default();
-        state.sync(&snapshot, true);
+        state.sync(&snapshot, true, false);
         state.record(&snapshot.slots[1].identity, now, now);
         snapshot.slots.pop();
-        state.sync(&snapshot, true);
+        state.sync(&snapshot, true, false);
         state.sample(now, Counts::default());
         assert!(state.snapshot.as_ref().unwrap().widget_refreshes.is_empty());
         snapshot.generation += 1;
-        state.sync(&snapshot, false);
+        state.sync(&snapshot, false, false);
         assert!(!state.due(now + DIAGNOSTICS_REFRESH_INTERVAL));
-        state.sync(&snapshot, true);
+        state.sync(&snapshot, true, false);
         assert!(state.due(now));
         snapshot.slots.clear();
-        state.sync(&snapshot, true);
+        state.sync(&snapshot, true, true);
+        assert!(state.due(now));
+        state.sync(&snapshot, false, true);
+        assert!(!state.due(now));
+        state.sync(&snapshot, true, false);
         assert!(!state.due(now));
     }
 }

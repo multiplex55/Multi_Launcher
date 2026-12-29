@@ -536,7 +536,7 @@ impl Origin {
     fn durable_catalog_at(&self, expected: &[Action], actions_path: &str, favorites_path: &str)
         -> anyhow::Result<(ActionIdLookup, Vec<FavEntry>)>
     {
-        let layout = DashboardLayout::reload(self.source.path(), &WidgetRegistry::with_defaults())?;
+        let layout = DashboardLayout::reload(&self.source.path(), &WidgetRegistry::with_defaults())?;
         anyhow::ensure!(super::project(&layout).iter().any(|slot| {
             slot.identity == self.slot
                 && matches!(&slot.widget, Widget::PinnedCommands(config) if config == self.config.as_ref())

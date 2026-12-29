@@ -3487,9 +3487,11 @@ struct RootWindow {
     calendar_results: calendar_results::Owner,
     calendar_membership_epoch: Arc<AtomicU64>,
     dashboard_source: Arc<dashboard::Source>,
+    show_dashboard_diagnostics: bool,
     dashboard_editor: Option<Entity<dashboard_editor::Editor>>,
     dashboard_editor_popup: Option<utility_mount::UtilityPopup>,
     dashboard_editor_retiring: Vec<RetiringHashWindow>,
+    dashboard_path_change: dashboard_editor::PathChangeGate,
     dashboard_timer_rows: Vec<multi_launcher::plugins::timer_session::TimerRow>,
     dashboard_ticking: bool,
     dashboard_epoch: u64,
@@ -24286,6 +24288,7 @@ pub(crate) fn run_foundation_window(
     let todo_wake = Arc::new(HashWakeSignal::default());
     let calendar_wake = Arc::new(HashWakeSignal::default());
     let dashboard_wake = Arc::new(HashWakeSignal::default());
+    let show_dashboard_diagnostics = startup_settings.show_dashboard_diagnostics;
     let dashboard_source = Arc::new(dashboard::Source::start(
         dashboard_settings,
         startup_settings.reduce_dashboard_work_when_unfocused,
@@ -25015,9 +25018,11 @@ pub(crate) fn run_foundation_window(
                 calendar_results: calendar_results::Owner::default(),
                 calendar_membership_epoch: Arc::new(AtomicU64::new(0)),
                 dashboard_source: dashboard_source_for_root.clone(),
+                show_dashboard_diagnostics,
                 dashboard_editor: None,
                 dashboard_editor_popup: None,
                 dashboard_editor_retiring: Vec::new(),
+                dashboard_path_change: Default::default(),
                 dashboard_timer_rows: Vec::new(),
                 dashboard_ticking: false,
                 dashboard_epoch: 0,

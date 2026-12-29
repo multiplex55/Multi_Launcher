@@ -662,24 +662,24 @@ impl LayoutReader {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Visibility {
+#[derive(Clone)]
+struct SourcePolicy {
     enabled: bool,
     show_when_empty: bool,
     reduce_work_when_unfocused: bool,
+    path: Arc<std::path::PathBuf>,
     revision: u64,
 }
 
-impl Visibility {
-    fn shows_dashboard(self) -> bool {
+impl SourcePolicy {
+    fn shows_dashboard(&self) -> bool {
         self.enabled && self.show_when_empty
     }
 }
 
 pub(super) struct Source {
     default_location: Mutex<Option<String>>,
-    visibility: Arc<Mutex<Visibility>>,
-    path: std::path::PathBuf,
+    policy: Arc<Mutex<SourcePolicy>>,
     clipboard_path: std::path::PathBuf,
     clipboard_epoch: Arc<AtomicU64>,
     clipboard_history: Arc<Mutex<Option<clipboard_history::Snapshot>>>,
@@ -753,16 +753,18 @@ impl Source {
         clipboard_path: std::path::PathBuf,
         wake: Arc<HashWakeSignal>,
     ) -> Self {
-        let path =
-            DashboardConfig::path_for(settings.config_path.as_deref().unwrap_or("dashboard.json"));
+        let path = Arc::new(
+            DashboardConfig::path_for(settings.config_path.as_deref().unwrap_or("dashboard.json")),
+        );
         let state = Arc::new(Mutex::new(None::<Arc<Snapshot>>));
         let clipboard_epoch = Arc::new(AtomicU64::new(1));
         let clipboard_history = Arc::new(Mutex::new(None));
         let system_snapshot = Arc::new(system_snapshot::Bridge::default());
-        let visibility = Arc::new(Mutex::new(Visibility {
+        let policy = Arc::new(Mutex::new(SourcePolicy {
             enabled: settings.enabled,
             show_when_empty: settings.show_when_query_empty,
             reduce_work_when_unfocused,
+            path: path.clone(),
             revision: 0,
         }));
         let active = Arc::new(AtomicBool::new(true));
@@ -770,29 +772,29 @@ impl Source {
         let pinned_favorites_epoch = Arc::new(AtomicU64::new(1));
         let (sender, receiver) = sync_channel::<()>(1);
         let worker = {
-            let path = path.clone();
+            let mut path = path;
             let clipboard_path = clipboard_path.clone();
             let clipboard_epoch = clipboard_epoch.clone();
             let clipboard_history = clipboard_history.clone();
             let system_snapshot = system_snapshot.clone();
             let state = state.clone();
-            let visibility = visibility.clone();
+            let shared_policy = policy.clone();
             let active = active.clone();
             let pinned_choices_subscribers = pinned_choices_subscribers.clone();
             let pinned_favorites_epoch = pinned_favorites_epoch.clone();
             let wake = wake.clone();
             let sender = sender.clone();
             std::thread::spawn(move || {
-                let install = || {
+                let install = |path: &std::path::Path| {
                     let callback_active = active.clone();
                     let callback_sender = sender.clone();
-                    multi_launcher::common::json_watch::watch_json(&path, move || {
+                    multi_launcher::common::json_watch::watch_json(path, move || {
                         if callback_active.load(Ordering::Acquire) {
                             let _ = callback_sender.try_send(());
                         }
                     })
                 };
-                let mut watcher = install();
+                let mut watcher = install(&path);
                 let mut clipboard_watch = clipboard_history::Watch::new(clipboard_path, clipboard_epoch, clipboard_history);
                 let mut system_worker = system_snapshot::Worker::default();
                 let mut favorite_watcher = None;
@@ -800,22 +802,38 @@ impl Source {
                 let mut last_favorites = None;
                 let registry = WidgetRegistry::with_defaults();
                 let mut reader = LayoutReader::default();
-                let mut layout = reader.read(&path, &registry);
-                if let Err(error) = &watcher {
-                    layout
-                        .warnings
-                        .push(format!("Dashboard watch failed: {error}"));
-                }
-                let mut generation = 1u64;
-                let mut visibility_revision = 0;
-                let mut slots = project(&layout);
+                let mut previous: Option<DashboardLayout> = None;
+                let mut generation = 0u64;
+                let mut policy_revision = 0;
+                let mut slots = Vec::new();
                 loop {
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
-                    let policy = *visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if policy.revision != visibility_revision {
-                        visibility_revision = policy.revision;
+                    let policy = shared_policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    // A rapid A → B → A switch can coalesce into one wake. The
+                    // path identity still changes, so discard all prior file state.
+                    if !Arc::ptr_eq(&path, &policy.path) {
+                        path = policy.path.clone();
+                        watcher = install(&path);
+                        reader = LayoutReader::default();
+                        previous = None;
+                        slots.clear();
+                    } else if previous.is_some() && watcher.is_err() {
+                        watcher = install(&path);
+                    }
+                    let mut layout = reader.read(&path, &registry);
+                    if let Err(error) = &watcher {
+                        layout.warnings.push(format!("Dashboard watch failed: {error}"));
+                    }
+                    if previous.as_ref().is_none_or(|last| last.config != layout.config || last.slots != layout.slots) {
+                        let mut projected = project(&layout);
+                        let retained = retain_widget_runtime_config(&slots, &mut projected);
+                        system_worker.remap_slots(retained);
+                        slots = projected;
+                    }
+                    if policy.revision != policy_revision || previous.as_ref() != Some(&layout) {
+                        policy_revision = policy.revision;
                         generation = generation.wrapping_add(1);
                     }
                     let dashboard_enabled = policy.shows_dashboard();
@@ -867,16 +885,17 @@ impl Source {
                         pinned_favorites,
                         pinned_favorites_stamp,
                     };
+                    previous = Some(layout);
                     let mut published = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !active.load(Ordering::Acquire) {
                         break;
                     }
-                    // Visibility may change while projecting the layout. Never
+                    // The path or visibility may change during projection. Never
                     // republish receipts retired by a concurrent settings save.
-                    if visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision
-                        != visibility_revision
+                    if shared_policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision
+                        != policy_revision
                     {
                         continue;
                     }
@@ -886,32 +905,13 @@ impl Source {
                     if receiver.recv().is_err() || !active.load(Ordering::Acquire) {
                         break;
                     }
-                    if watcher.is_err() {
-                        watcher = install();
-                    }
-                    let mut next = reader.read(&path, &registry);
-                    if let Err(error) = &watcher {
-                        next.warnings
-                            .push(format!("Dashboard watch failed: {error}"));
-                    }
-                    if next != layout {
-                        if next.config != layout.config || next.slots != layout.slots {
-                            let mut projected = project(&next);
-                            let retained_clipboard = retain_widget_runtime_config(&slots, &mut projected);
-                            system_worker.remap_slots(retained_clipboard);
-                            slots = projected;
-                        }
-                        generation = generation.wrapping_add(1);
-                        layout = next;
-                    }
                 }
                 drop(watcher);
             })
         };
         Self {
             default_location: Mutex::new(settings.default_location),
-            visibility,
-            path,
+            policy,
             clipboard_path,
             clipboard_epoch,
             clipboard_history,
@@ -926,8 +926,8 @@ impl Source {
         }
     }
 
-    fn policy(&self) -> Visibility {
-        *self.visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn policy(&self) -> SourcePolicy {
+        self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub(super) fn visibility(&self) -> (bool, bool, bool) {
@@ -952,21 +952,32 @@ impl Source {
             .as_deref() == Some(displayed)
     }
 
-    fn set_preferences(&self, enabled: bool, show_when_empty: bool, reduce: bool, location: Option<String>) -> bool {
+    fn set_preferences(
+        &self,
+        enabled: bool,
+        show_when_empty: bool,
+        reduce: bool,
+        location: Option<String>,
+        path: Option<std::path::PathBuf>,
+    ) -> bool {
         // Take the same publication lock as worker-side action claims before
         // retiring the old generation, including a rapid off/on round trip.
         let mut published = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut policy = self.visibility.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut policy = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut current = self.default_location.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed_path = path.filter(|next| next != policy.path.as_ref());
         if !self.active.load(Ordering::Acquire)
-            || (*current == location && (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
+            || (changed_path.is_none() && *current == location && (policy.enabled, policy.show_when_empty, policy.reduce_work_when_unfocused)
                 == (enabled, show_when_empty, reduce))
         {
             return false;
         }
-        if policy.shows_dashboard() != (enabled && show_when_empty) {
+        if changed_path.is_some() || policy.shows_dashboard() != (enabled && show_when_empty) {
             policy.revision = policy.revision.wrapping_add(1);
             *published = None;
+        }
+        if let Some(path) = changed_path {
+            policy.path = Arc::new(path);
         }
         *current = location;
         drop(current);
@@ -990,8 +1001,8 @@ impl Source {
         TempfilesMutationOrigin { card, state: self.state.clone(), active: self.active.clone() }
     }
 
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
+    pub fn path(&self) -> std::path::PathBuf {
+        self.policy().path.as_ref().clone()
     }
 
     pub fn request_reload(&self) {
@@ -1100,10 +1111,11 @@ impl RootWindow {
         show_when_empty: bool,
         reduce: bool,
         location: Option<String>,
+        path: Option<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
         let was_visible = self.dashboard_body_owned(cx);
-        if !self.dashboard_source.set_preferences(enabled, show_when_empty, reduce, location) {
+        if !self.dashboard_source.set_preferences(enabled, show_when_empty, reduce, location, path) {
             return;
         }
         self.invalidate_dashboard_actions();
@@ -1683,7 +1695,8 @@ impl RootWindow {
             .overflow_hidden();
         let mut entries: Vec<_> = snapshot.slots.iter().enumerate().collect();
         entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
-        let measure_diagnostics = system_visible && diagnostics::configured(&snapshot.slots);
+        let measure_diagnostics = system_visible
+            && (self.show_dashboard_diagnostics || diagnostics::configured(&snapshot.slots));
         for (slot_index, slot) in entries {
             // Measure GPUI card construction only while Diagnostics is visible.
             let diagnostic_start = measure_diagnostics.then(std::time::Instant::now);
@@ -2661,39 +2674,112 @@ mod tests {
         let first = wait_for_publication(None);
         assert_eq!(source.visibility(), (false, true, true));
         assert!(source.current_clipboard_history().is_none());
-        assert!(!source.set_preferences(false, true, true, Some("fixture".into())));
-        assert!(source.set_preferences(true, true, true, Some("fixture".into())));
+        assert!(!source.set_preferences(false, true, true, Some("fixture".into()), None));
+        assert!(source.set_preferences(true, true, true, Some("fixture".into()), None));
         let visible = wait_for_publication(Some(first.generation));
         assert_eq!(source.current_clipboard_history().unwrap().rows_with_version().1[0], "fixture row");
-        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into()), None));
         assert!(!source.reduce_work_when_unfocused());
         assert!(source.claim(|snapshot| snapshot.generation == visible.generation));
 
-        assert!(source.set_preferences(true, false, false, Some("fixture".into())));
+        assert!(source.set_preferences(true, false, false, Some("fixture".into()), None));
         assert!(source.enabled());
         assert!(!source.policy().shows_dashboard());
         assert!(!source.claim(|snapshot| snapshot.generation == visible.generation));
         let hidden = wait_for_publication(Some(visible.generation));
         assert!(source.current_clipboard_history().is_none());
-        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
-        assert!(source.set_preferences(false, true, false, Some("fixture".into())));
-        assert!(source.set_preferences(true, true, false, Some("fixture".into())));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into()), None));
+        assert!(source.set_preferences(false, true, false, Some("fixture".into()), None));
+        assert!(source.set_preferences(true, true, false, Some("fixture".into()), None));
         let restored = wait_for_publication(Some(hidden.generation));
         assert_ne!(visible.generation, restored.generation);
         assert!(source.current_clipboard_history().is_some());
         assert_eq!(source.path(), path);
         assert_eq!(source.default_location().as_deref(), Some("fixture"));
-        assert!(source.set_preferences(true, true, false, Some("London".into())));
+        assert!(source.set_preferences(true, true, false, Some("London".into()), None));
         assert_eq!(source.default_location().as_deref(), Some("London"));
         assert!(!source.default_location_current("fixture"));
         assert!(source.default_location_current("London"));
         assert!(source.claim(|snapshot| snapshot.generation == restored.generation));
-        assert!(source.set_preferences(true, true, false, None));
+        assert!(source.set_preferences(true, true, false, None, None));
         assert_eq!(source.default_location(), None);
         assert!(!source.default_location_current("London"));
         source.shutdown();
-        assert!(!source.set_preferences(false, false, true, Some("fixture".into())));
+        assert!(!source.set_preferences(false, false, true, Some("fixture".into()), None));
         assert_eq!(std::fs::read(path).unwrap(), layout);
+    }
+
+    #[test]
+    fn dashboard_path_switch_retires_claims_and_rebinds_the_live_watcher() {
+        use multi_launcher::common::atomic_file::save_atomic;
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let missing = dir.path().join("absent.json");
+        let timers = br#"{"slots":[{"widget":"timers","row":0,"col":0}]}"#;
+        let tools = br#"{"slots":[{"widget":"quick_tools","row":0,"col":0}]}"#;
+        let weather = br#"{"slots":[{"widget":"weather_site","row":0,"col":0}]}"#;
+        std::fs::write(&first, timers).unwrap();
+        std::fs::write(&second, tools).unwrap();
+        let settings = multi_launcher::settings::DashboardSettings {
+            enabled: true,
+            show_when_query_empty: true,
+            default_location: Some("Oslo".into()),
+            config_path: Some(first.to_string_lossy().into_owned()),
+        };
+        let source = Source::start(
+            settings, false, dir.path().join("history.json"), Arc::new(HashWakeSignal::default()),
+        );
+        let switch = |path: &std::path::Path| {
+            source.set_preferences(true, true, false, Some("Oslo".into()), Some(path.to_owned()))
+        };
+        let wait = |matches: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(snapshot) = source.snapshot() && matches(&snapshot) {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline, "Dashboard path switch timed out");
+                std::thread::yield_now();
+            }
+        };
+        let initial = wait(&|_| true);
+        assert!(matches!(&initial.slots[0].widget, Widget::Timers(_)));
+        assert!(!switch(&first));
+        assert!(source.claim(|snapshot| snapshot.generation == initial.generation));
+        assert!(switch(&second));
+        assert!(!source.claim(|snapshot| snapshot.generation == initial.generation));
+        let switched = wait(&|_| true);
+        assert!(matches!(&switched.slots[0].widget, Widget::QuickTools { .. }));
+        assert_eq!(source.path(), second);
+        assert_eq!(source.visibility(), (true, true, false));
+        assert_eq!(source.default_location().as_deref(), Some("Oslo"));
+
+        // Force a wake after changing only the retired file, then rely on
+        // actual watcher delivery for the new one.
+        save_atomic(&first, weather).unwrap();
+        source.request_reload();
+        let unchanged = wait(&|snapshot| !std::ptr::eq(snapshot, switched.as_ref()));
+        assert_eq!(unchanged.generation, switched.generation);
+        assert!(matches!(&unchanged.slots[0].widget, Widget::QuickTools { .. }));
+        save_atomic(&second, timers).unwrap();
+        let updated = wait(&|snapshot| snapshot.generation != switched.generation);
+        assert!(matches!(&updated.slots[0].widget, Widget::Timers(_)));
+
+        assert!(switch(&first));
+        assert!(switch(&second));
+        assert!(!source.claim(|snapshot| snapshot.generation == updated.generation));
+        let restored = wait(&|_| true);
+        assert_ne!(restored.generation, updated.generation);
+        assert!(matches!(&restored.slots[0].widget, Widget::Timers(_)));
+
+        assert!(switch(&missing));
+        let fresh = wait(&|_| true);
+        assert_eq!(fresh.layout, DashboardLayout::initial(&missing, &WidgetRegistry::with_defaults()));
+        assert!(!missing.exists());
+        source.shutdown();
+        assert!(!switch(&first));
+        assert_eq!(source.path(), missing);
     }
 
     #[test]
