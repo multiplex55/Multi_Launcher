@@ -1407,6 +1407,82 @@ mod tests {
     }
 
     #[test]
+    fn playback_shortcut_stock_reload_and_restore_keep_exact_routes_after_drain() {
+        use super::super::{PendingRouteHandoffs, RouteHandoff};
+        use KeyTransition::{Down, Up};
+
+        for routes in [vec![], vec![route(PlaybackShortcut::Cancel, "F14")]] {
+            let (mut hook, mut previous, _wake) = replacement_hook(routes.clone());
+            for _ in 0..2 {
+                let old = previous.generation;
+                hook.bridge.publish_scope(old, Some(SCOPE));
+                let held = hook.reducer.process(
+                    key(CANCEL, Down), Some(FOCUS), 5, ShortcutAdmission::All, old, &hook.bridge,
+                );
+                assert_eq!(held, !routes.is_empty());
+                let notice = hook.bridge.take_current();
+                let (reload, ticket) = hook.bridge.prepare_replacement(&previous, routes.clone()).unwrap();
+                assert!(hook.bridge.installation().is_none());
+                hook.stage_route_reload(reload, Some(old.observer)).unwrap();
+                let (policy, policy_applied) = mpsc::sync_channel(1);
+                let (drain, completion) = mpsc::sync_channel(1);
+                let handoff = RouteHandoff {
+                    policy_applied,
+                    completion,
+                    playback: Some(std::cell::RefCell::new(ticket)),
+                };
+                let mut pending = PendingRouteHandoffs::default();
+                pending.applied(hook.reducer.has_owned_cycle(), policy, drain);
+                assert_eq!(handoff.try_policy_applied(), Some(Ok(())));
+                assert!(hook.bridge.installation().is_none());
+                if held {
+                    assert!(handoff.try_complete().is_none());
+                    assert!(!hook.bridge.is_current(notice.unwrap()));
+                }
+                assert_eq!(hook.reducer.process(
+                    key(CANCEL, Up), Some(FOCUS), 5, ShortcutAdmission::All, hook.generation, &hook.bridge,
+                ), held);
+                assert_eq!(pending.acknowledge_if_drained(hook.reducer.has_owned_cycle()), held);
+                assert_eq!(handoff.try_complete(), Some(Ok(())));
+                previous = hook.bridge.installation().unwrap();
+                assert_eq!(previous.routes, routes);
+                assert_eq!(previous.generation, hook.generation);
+                assert_eq!(hook.generation.routes, old.routes + 1);
+                assert_eq!(hook.generation.observer, old.observer);
+                assert!(!hook.bridge.replacement_fenced());
+                hook.bridge.publish_scope(old, Some(SCOPE));
+                assert!(!hook.bridge.admit(hook.generation, PlaybackShortcut::Cancel, FOCUS));
+            }
+        }
+    }
+
+    #[test]
+    fn playback_shortcut_stock_reload_rejects_drift_and_lost_acknowledgement() {
+        for case in 0..4 {
+            let (mut hook, previous, _wake) = replacement_hook(vec![]);
+            let desired = if case == 0 {
+                vec![route(PlaybackShortcut::Cancel, "F14")]
+            } else {
+                vec![]
+            };
+            let (reload, mut ticket) = hook.bridge.prepare_replacement(&previous, desired).unwrap();
+            let observer = (case != 1).then_some(GENERATION.observer);
+            let staged = hook.stage_route_reload(reload, observer);
+            assert_eq!(staged.is_ok(), case >= 2);
+            if case == 3 {
+                drop(ticket);
+            } else {
+                if case == 2 {
+                    hook.bridge.invalidate();
+                }
+                assert!(matches!(ticket.try_complete(), Some(Err(_))));
+            }
+            assert!(hook.bridge.installation().is_none());
+            assert!(hook.bridge.replacement_fenced());
+        }
+    }
+
+    #[test]
     fn playback_shortcut_replacement_installs_from_empty_only_after_exact_receipt() {
         let (mut hook, empty, _wake) = replacement_hook(Vec::new());
         let routes = vec![route(PlaybackShortcut::Cancel, "F14")];

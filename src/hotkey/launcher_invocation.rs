@@ -1186,6 +1186,7 @@ impl From<AdapterOutcome> for ServiceNotice {
 pub struct RouteHandoff {
     policy_applied: std::sync::mpsc::Receiver<Result<(), String>>,
     completion: std::sync::mpsc::Receiver<Result<(), String>>,
+    playback: Option<std::cell::RefCell<playback_shortcuts::PlaybackShortcutReplacementTicket>>,
 }
 
 impl RouteHandoff {
@@ -1205,7 +1206,16 @@ impl RouteHandoff {
     /// cycle. Legacy admission must wait for this acknowledgement.
     pub fn try_complete(&self) -> Option<Result<(), String>> {
         match self.completion.try_recv() {
-            Ok(result) => Some(result),
+            Ok(Ok(())) => {
+                let Some(ticket) = &self.playback else { return Some(Ok(())); };
+                // The hook stages its exact reducer before acknowledging the
+                // policy. Only the drained receipt may reopen playback.
+                Some(match ticket.borrow_mut().try_complete() {
+                    Some(Ok(_)) => Ok(()),
+                    _ => Err("Playback shortcut reload was not acknowledged.".into()),
+                })
+            }
+            Ok(Err(error)) => Some(Err(error)),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
                 "launcher route handoff channel closed before acknowledgement".into(),
@@ -1323,6 +1333,27 @@ struct PlaybackShortcutHook {
 
 #[cfg(any(all(windows, not(test)), test))]
 impl PlaybackShortcutHook {
+    fn stage_route_reload(
+        &mut self,
+        reload: playback_shortcuts::PreparedPlaybackShortcutReplacement,
+        observer: Option<u64>,
+    ) -> Result<(), String> {
+        let playback_shortcuts::PreparedPlaybackShortcutReplacement { receipt, reply, .. } = reload;
+        let bridge = self.bridge.clone();
+        // Routes are unchanged. Preserve held keys and accepted releases in
+        // this reducer while retiring scopes and notices from its old revision.
+        if self.replacement.is_some()
+            || observer != Some(self.generation.observer)
+            || self.generation != receipt.previous.generation
+            || self.reducer.routes() != receipt.previous.routes.as_slice()
+            || receipt.installed.routes != receipt.previous.routes
+            || !bridge.stage_replacement(&receipt, || self.generation = receipt.installed.generation)
+        {
+            return Err("The playback shortcut installation changed during reload.".into());
+        }
+        reply.send(Ok(receipt)).map_err(|_| "The playback reload receipt was abandoned.".into())
+    }
+
     fn retire(&mut self, reason: LifecycleCancellation, held: impl Fn(u32) -> bool) {
         self.bridge.invalidate();
         if let Some(replacement) = self.replacement.take() {
@@ -1434,6 +1465,7 @@ enum ServiceCommand {
         InvocationConfig,
         Vec<RelatedBinding>,
         LifecycleCancellation,
+        Option<playback_shortcuts::PreparedPlaybackShortcutReplacement>,
         std::sync::mpsc::SyncSender<Result<(), String>>,
         std::sync::mpsc::SyncSender<Result<(), String>>,
     ),
@@ -1671,23 +1703,35 @@ impl LauncherInvocationService {
         reason: LifecycleCancellation,
     ) -> Result<RouteHandoff, String> {
         crate::paste_sequence::admission::physical_paste_bridge().suspend_route_policy();
-        if let Some(bridge) = self.playback_shortcuts() {
-            bridge.invalidate();
-        }
         let (policy_acknowledge, policy_applied) = std::sync::mpsc::sync_channel(1);
         let (acknowledge, completion) = std::sync::mpsc::sync_channel(1);
         #[cfg(all(windows, not(test)))]
         {
+            let (reload, playback) = match self.playback_shortcuts() {
+                Some(bridge) if reason.preserves_input_continuity() => {
+                    LauncherInvocationAdapter::validate_config(&config)?;
+                    let current = bridge.installation().ok_or("Playback shortcut routes are unavailable.")?;
+                    let (reload, ticket) = bridge.prepare_replacement(&current, current.routes.clone())
+                        .map_err(|_| "Could not fence playback shortcuts for reload.")?;
+                    (Some(reload), Some(std::cell::RefCell::new(ticket)))
+                }
+                bridge => {
+                    if let Some(bridge) = bridge { bridge.invalidate(); }
+                    (None, None)
+                }
+            };
             self.send_command(ServiceCommand::Reload(
                 config,
                 related,
                 reason,
+                reload,
                 policy_acknowledge,
                 acknowledge,
             ))?;
             Ok(RouteHandoff {
                 policy_applied,
                 completion,
+                playback,
             })
         }
         #[cfg(any(not(windows), test))]
@@ -1698,6 +1742,7 @@ impl LauncherInvocationService {
             Ok(RouteHandoff {
                 policy_applied,
                 completion,
+                playback: None,
             })
         }
     }
@@ -2121,10 +2166,13 @@ mod native_service {
         unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) < 0 }
     }
     fn cancel_lifecycle(state: &mut State, reason: LifecycleCancellation) -> Vec<InvocationIntent> {
-        crate::paste_sequence::admission::physical_paste_bridge().invalidate();
         if let Some(hook) = &mut state.playback_shortcuts {
             hook.retire(reason, key_held);
         }
+        cancel_other_inputs(state, reason)
+    }
+    fn cancel_other_inputs(state: &mut State, reason: LifecycleCancellation) -> Vec<InvocationIntent> {
+        crate::paste_sequence::admission::physical_paste_bridge().invalidate();
         state
             .physical_paste
             .invalidate(reason.preserves_input_continuity());
@@ -2918,13 +2966,23 @@ mod native_service {
                                         config,
                                         related,
                                         reason,
+                                        reload,
                                         policy_acknowledgement,
                                         acknowledgement,
                                     ) => {
                                         let item_inputs = config.item_inputs.clone();
-                                        match LauncherInvocationAdapter::validate_config(&config) {
-                                            Ok(()) => {
-                                                let intents = cancel_lifecycle(state, reason);
+                                        let applied = LauncherInvocationAdapter::validate_config(&config).and_then(|()| {
+                                            if let Some(reload) = reload {
+                                                let hook = state.playback_shortcuts.as_mut()
+                                                    .ok_or("The playback shortcut observer retired during reload.")?;
+                                                hook.stage_route_reload(reload, crate::paste_sequence::admission::physical_paste_bridge().live_observer_epoch())?;
+                                                Ok(cancel_other_inputs(state, reason))
+                                            } else {
+                                                Ok(cancel_lifecycle(state, reason))
+                                            }
+                                        });
+                                        match applied {
+                                            Ok(intents) => {
                                                 state.adapter.config = config;
                                                 state.related = related
                                                     .into_iter()

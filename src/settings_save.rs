@@ -834,6 +834,11 @@ fn next_utility_size_revision(
 #[derive(Clone)]
 pub struct SettingsSaveWorkerRegistry(Arc<Mutex<WorkerRegistryState>>, Arc<Mutex<()>>);
 
+type MainPlaybackResult = Result<
+    (crate::settings::MainPreferencesAcknowledgement, crate::settings::PlaybackChordSnapshot),
+    crate::settings::ScopedSettingsError,
+>;
+
 #[derive(Clone, Debug)]
 pub struct LauncherHotkeySaveAcknowledgement<S = crate::settings::LauncherHotkeySnapshot> {
     pub snapshot: S,
@@ -943,18 +948,35 @@ impl SettingsSaveWorkerRegistry {
         &self,
         save: impl FnOnce(&SettingsBooleanSaveToken) -> (Result<crate::settings::PluginMembershipAcknowledgement, crate::settings::PluginMembershipError>, T) + Send + 'static,
     ) -> Result<(Receiver<(Result<crate::settings::PluginMembershipAcknowledgement, crate::settings::PluginMembershipError>, T)>, SettingsBooleanSaveToken), String> {
+        self.begin_route_worker(save, |error| matches!(error, crate::settings::PluginMembershipError::Canceled), "plugin membership")
+    }
+
+    /// Return the observer's effective installation even when the draft is refused.
+    pub fn begin_main_playback_save<T: Send + 'static>(
+        &self,
+        save: impl FnOnce(&SettingsBooleanSaveToken) -> (MainPlaybackResult, T) + Send + 'static,
+    ) -> Result<(Receiver<(MainPlaybackResult, T)>, SettingsBooleanSaveToken), String> {
+        self.begin_route_worker(save, |error| matches!(error, crate::settings::ScopedSettingsError::Cancelled), "playback shortcut")
+    }
+
+    fn begin_route_worker<A: Send + 'static, E: std::fmt::Display + Send + 'static, T: Send + 'static>(
+        &self,
+        save: impl FnOnce(&SettingsBooleanSaveToken) -> (Result<A, E>, T) + Send + 'static,
+        cancelled: fn(&E) -> bool,
+        label: &str,
+    ) -> Result<(Receiver<(Result<A, E>, T)>, SettingsBooleanSaveToken), String> {
         let token = self.reserve_preference_token()?;
         let worker_token = token.clone();
         let registry = self.clone();
         let (sender, receiver) = mpsc::channel();
         if let Err(error) = self.spawn(move || {
             let result = save(&worker_token);
-            let failure = result.0.as_ref().err().filter(|error| !matches!(error, crate::settings::PluginMembershipError::Canceled)).map(ToString::to_string);
+            let failure = result.0.as_ref().err().filter(|error| !cancelled(error)).map(ToString::to_string);
             registry.complete_preference_token(worker_token.id(), failure);
             let _ = sender.send(result);
         }) {
             self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).boolean_preference_pending.remove(&token.id());
-            return Err(format!("could not start plugin membership route writer: {error}"));
+            return Err(format!("could not start {label} route writer: {error}"));
         }
         Ok((receiver, token))
     }
@@ -3699,6 +3721,24 @@ mod tests {
     use std::time::Instant;
 
     type TestSaveResult = (Result<SettingsSaveCompletion, String>, bool);
+
+    #[test]
+    fn settings_footer_playback_worker_returns_installation_and_retains_unverified_failures() {
+        use crate::settings::ScopedSettingsError;
+        for (failure, clean) in [
+            (ScopedSettingsError::Cancelled, true),
+            (ScopedSettingsError::CommittedUnverified("observer disconnected".into()), false),
+        ] {
+            let registry = SettingsSaveWorkerRegistry::default();
+            let error = failure.clone();
+            let (receiver, token) = registry.begin_main_playback_save(move |token| {
+                (Err(error), token.id())
+            }).unwrap();
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), (Err(failure), token.id()));
+            registry.begin_shutdown();
+            assert_eq!(registry.join_all_checked().is_clean(), clean);
+        }
+    }
 
     #[test]
     fn retired_membership_authority_does_not_poison_worker_drain() {

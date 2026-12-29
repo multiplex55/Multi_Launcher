@@ -25,6 +25,28 @@ fn normalize_playback_chords(chords: [Option<String>; 2]) -> [Option<String>; 2]
     }))
 }
 
+type FooterPlayback = (PlaybackChordSnapshot, PlaybackChordSnapshot);
+type FooterActions = (settings_footer::Participant, Option<FooterPlayback>);
+
+fn footer_playback(
+    baseline: &Values, desired: &Values, exact: Option<&Result<PlaybackChordSnapshot, String>>,
+) -> Result<Option<FooterPlayback>, String> {
+    let chords = desired.playback_chords();
+    if chords == baseline.playback_chords() {
+        return Ok(None);
+    }
+    if !cfg!(windows) {
+        return Err("Playback shortcut edits require Windows.".into());
+    }
+    let before = exact.ok_or("Reopen Settings to read the playback shortcuts.")?.as_ref()
+        .map_err(|reason| format!("Could not validate the saved playback shortcuts: {reason}"))?;
+    if before.chords != baseline.playback_chords() {
+        return Err("Playback shortcuts changed. Reopen Settings before saving.".into());
+    }
+    let expected = before.replacement(chords).map_err(|error| error.to_string())?;
+    Ok(Some((before.clone(), expected)))
+}
+
 pub(super) const WAIT: &str = "Wait for Actions and Feedback settings to finish.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,11 +240,22 @@ impl Values {
     }
 
     fn footer_changes(&mut self, baseline: &Self, duration: &str, timer: &str) -> Result<Vec<Change>, &'static str> {
-        if self.playback_chords() != baseline.playback_chords() {
-            return Err("Use Save Playback Settings for Next or Cancel shortcut changes before saving Settings.");
-        }
         self.validate_actions(baseline, duration, timer)?;
         self.validate_notes(baseline)?;
+        if self.playback_chords() != baseline.playback_chords() {
+            let chords = normalize_playback_chords(self.playback_chords());
+            for (index, chord) in chords.iter().enumerate() {
+                if chord.as_deref().is_some_and(|value| parse_hotkey(value).is_none()) {
+                    return Err(if index == 0 { "Enter a valid Next shortcut." } else { "Enter a valid Cancel shortcut." });
+                }
+            }
+            if let [Some(next), Some(cancel)] = &chords
+                && parse_hotkey(next) == parse_hotkey(cancel)
+            {
+                return Err("Choose different Next and Cancel shortcuts.");
+            }
+            self.set_playback_chords(chords);
+        }
         Ok(baseline.changes(self))
     }
 
@@ -1761,7 +1794,7 @@ impl ActionsSettings {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Option<settings_footer::Participant>, String> {
+    ) -> Result<Option<FooterActions>, String> {
         if self.busy() || !self.mount.is_current() {
             return Err(WAIT.into());
         }
@@ -1773,12 +1806,16 @@ impl ActionsSettings {
         let changes = desired.footer_changes(
             baseline, self.duration.read(cx).value().as_ref(), self.timer_rate.read(cx).value().as_ref(),
         )?;
-        if changes.is_empty() {
+        let playback = footer_playback(baseline, &desired, self.playback_chord_baseline.as_ref())?;
+        let expected = playback.as_ref().map(|(_, expected)| expected.clone());
+        let reset_inputs = self.draft.as_ref().is_some_and(|draft| draft.playback_chords() != desired.playback_chords());
+        if changes.is_empty() && playback.is_none() {
             // Canonicalize equivalent input spellings, including disabled timer and toast fields.
             if self.restart_draft(cx).dirty() {
                 self.duration.update(cx, |input, cx| input.set_value(baseline.duration.to_string(), window, cx));
                 self.timer_rate.update(cx, |input, cx| input.set_value(baseline.timer_refresh.to_string(), window, cx));
                 self.draft = Some(baseline.clone());
+                if reset_inputs { self.playback_chord_controls = None; }
                 self.note_number_controls.clear();
                 self.outline_depth_control = None;
                 cx.notify();
@@ -1799,7 +1836,7 @@ impl ActionsSettings {
         let check_root = root.clone();
         let check_receipt = receipt.clone();
         let frozen = changes.clone();
-        Ok(Some(settings_footer::Participant {
+        let participant = settings_footer::Participant {
             readback: None,
             changes: changes.clone(),
             freeze: Box::new(move |token, cx| {
@@ -1833,6 +1870,12 @@ impl ActionsSettings {
                         Ok(ack) if ack_matches(&changes, &ack) => {
                             let current = view.baseline.as_ref()?;
                             let saved = footer_saved_values(current, desired, &changes);
+                            if expected.is_some() || reset_inputs {
+                                view.playback_chord_controls = None;
+                            }
+                            if let Some(exact) = expected {
+                                view.playback_chord_baseline = Some(Ok(exact));
+                            }
                             view.pending_duration_sync = Some((receipt, saved.duration.to_string(),
                                 Some(saved.timer_refresh.to_string())));
                             view.baseline = Some(saved.clone());
@@ -1840,6 +1883,8 @@ impl ActionsSettings {
                             Some(ack)
                         }
                         Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
+                            view.playback_chord_baseline = None;
+                            view.playback_chord_controls = None;
                             view.baseline = None;
                             view.draft = None;
                             view.status = Some("Could not verify Settings. Reopen Settings and restart to reconcile live behavior.".into());
@@ -1857,7 +1902,8 @@ impl ActionsSettings {
             }),
             // Pad reservations belong to the transaction and settle independently of this view.
             abort: Box::new(|_| {}),
-        }))
+        };
+        Ok(Some((participant, playback)))
     }
 
     fn save(&mut self, section: SaveSection, window: &mut Window, cx: &mut Context<Self>) {
@@ -3390,7 +3436,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_footer_rejects_invalid_hidden_fields_and_dirty_shortcuts_before_dispatch() {
+    fn settings_footer_rejects_invalid_hidden_fields_and_invalid_shortcuts_before_dispatch() {
         let mut settings = Settings::default();
         settings.paste_sequence.next_hotkey = None;
         settings.paste_sequence.cancel_hotkey = None;
@@ -3416,10 +3462,37 @@ mod tests {
         assert!(draft.footer_changes(&baseline, "NaN", "0.5").is_err());
         assert!(draft.footer_changes(&baseline, "1.5", "0.0").is_err());
         assert!(validate(&mut draft).is_ok());
-        for chords in [[Some(String::new()), None], [None, Some("F12".into())]] {
+        for chords in [[Some("NotARealKey".into()), None], [Some("F12".into()), Some("F12".into())]] {
             draft.set_playback_chords(chords);
-            assert!(validate(&mut draft).unwrap_err().contains("Save Playback Settings"));
+            assert!(validate(&mut draft).is_err());
         }
+    }
+
+    #[test]
+    fn settings_footer_playback_chord_only_uses_raw_baseline_and_normalized_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+        let (settings, opened) = Settings::read_current_with_playback_chords(&path).unwrap();
+        let baseline = Values::from_settings(&settings);
+        let mut draft = baseline.clone();
+        draft.set_playback_chords([Some("  ".into()), Some(" F12 ".into())]);
+        let changes = draft.footer_changes(
+            &baseline, &baseline.duration.to_string(), &baseline.timer_refresh.to_string(),
+        ).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(draft.playback_chords(), [None, Some("F12".into())]);
+        assert!(super::footer_playback(&baseline, &draft, None).is_err());
+        let planned = super::footer_playback(&baseline, &draft, Some(&opened));
+        if cfg!(windows) {
+            let (before, expected) = planned.unwrap().unwrap();
+            assert_eq!(before, opened.unwrap());
+            assert_eq!(expected, before.replacement(draft.playback_chords()).unwrap());
+            assert!(super::footer_playback(&baseline, &draft, Some(&Ok(expected))).is_err());
+        } else {
+            assert!(planned.is_err());
+        }
+        assert!(super::footer_playback(&baseline, &baseline, None).unwrap().is_none());
     }
 
     #[test]

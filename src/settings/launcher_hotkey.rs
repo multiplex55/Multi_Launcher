@@ -4,7 +4,7 @@ use std::io::Write;
 
 #[path = "main_route.rs"]
 mod main_route;
-pub use main_route::{MainRouteEdit, MainRouteSnapshot};
+pub use main_route::{MainRouteEdit, MainRouteSnapshot, PreparedMainPlayback};
 pub(crate) use main_route::PreparedMainRoute;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,23 +446,8 @@ impl Settings {
         let mut document = playback_document(bytes.as_deref())?;
         anyhow::ensure!(playback_snapshot(&settings, &document)? == *expected, "Playback shortcuts changed on disk.");
         anyhow::ensure!(expected.positional == replacement.positional, "Playback Settings representation changed.");
-        let candidate = match &mut document {
-            RawDocument::Object(root) => {
-                let members = patch_playback_members(playback_members(root.get("paste_sequence").map(Box::as_ref))?, replacement)?;
-                if members.is_empty() { root.remove("paste_sequence"); }
-                else { root.insert("paste_sequence".into(), serde_json::value::to_raw_value(&members)?); }
-                serde_json::to_vec(root)?
-            }
-            RawDocument::Positional(values) => {
-                let fields = super::omni_preferences::ordered_fields(&settings)?;
-                let index = fields.iter().position(|(name, _)| name == "paste_sequence")
-                    .context("missing playback settings position")?;
-                let members = patch_playback_members(playback_members(values.get(index).map(Box::as_ref))?, replacement)?;
-                while values.len() <= index { values.push(fields[values.len()].1.clone()); }
-                values[index] = serde_json::value::to_raw_value(&members)?;
-                serde_json::to_vec(values)?
-            }
-        };
+        patch_playback_document(&settings, &mut document, replacement)?;
+        let candidate = document.bytes()?;
         let settings = parse_effective_settings(path, &candidate)?;
         let committed = playback_snapshot(&settings, &document)?;
         anyhow::ensure!(committed == *replacement, "Invalid playback shortcut replacement.");
@@ -470,6 +455,36 @@ impl Settings {
         write_if_current(path, &bytes, &candidate, current, "Settings changed or playback shortcut save was cancelled.")?;
         Ok((committed, settings))
     }
+}
+
+impl RawDocument {
+    fn bytes(&self) -> serde_json::Result<Vec<u8>> {
+        match self {
+            Self::Object(root) => serde_json::to_vec(root),
+            Self::Positional(values) => serde_json::to_vec(values),
+        }
+    }
+}
+
+fn patch_playback_document(
+    settings: &Settings, document: &mut RawDocument, replacement: &PlaybackChordSnapshot,
+) -> anyhow::Result<()> {
+    match document {
+        RawDocument::Object(root) => {
+            let members = patch_playback_members(playback_members(root.get("paste_sequence").map(Box::as_ref))?, replacement)?;
+            if members.is_empty() { root.remove("paste_sequence"); }
+            else { root.insert("paste_sequence".into(), serde_json::value::to_raw_value(&members)?); }
+        }
+        RawDocument::Positional(values) => {
+            let fields = super::omni_preferences::ordered_fields(settings)?;
+            let index = fields.iter().position(|(name, _)| name == "paste_sequence")
+                .context("missing playback settings position")?;
+            let members = patch_playback_members(playback_members(values.get(index).map(Box::as_ref))?, replacement)?;
+            while values.len() <= index { values.push(fields[values.len()].1.clone()); }
+            values[index] = serde_json::value::to_raw_value(&members)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn source(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {

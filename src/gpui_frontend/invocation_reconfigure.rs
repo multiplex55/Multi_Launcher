@@ -4,7 +4,12 @@ use multi_launcher::hotkey::reconfiguration::{
     AppliedHotkeyReconfiguration, HotkeyReconfigurationError as Error, HotkeyReconfigurationId,
     HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
 };
-use multi_launcher::settings::{JumpPreferences, PlaybackChordSnapshot, Settings};
+use multi_launcher::settings::{
+    JumpPreferences, MainPreferencesAcknowledgement, OmniPreferencesSnapshot, PlaybackChordSnapshot,
+    PreparedMainPlayback, ScopedSettingChange, ScopedSettingsError, ScreenshotPreferencesSnapshot,
+    Settings, SettingsBooleanSaveToken,
+};
+use multi_launcher::plugins::{omni_search::OmniSearchSettings, screenshot::ScreenshotPluginSettings};
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
     PlaybackShortcutInstallation, PlaybackShortcutReducer, PlaybackShortcutReplacementError, PlaybackShortcutRoute,
 };
@@ -643,7 +648,7 @@ fn playback_chord_transaction(
     path: &str, prior: &PlaybackChordSnapshot, desired: PlaybackChords, previous: &PlaybackShortcutInstallation,
     validate: impl Fn(&Settings) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
     current: impl Fn() -> bool, fence: impl Fn(),
-    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+    replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
 ) -> PlaybackChordOutcome {
     let candidate = match prior.replacement(desired) {
         Ok(candidate) => candidate,
@@ -669,26 +674,126 @@ fn playback_chord_transaction(
             return (Err(PlaybackChordEditError::uncertain(error)), None);
         }
     };
-    let inverse = |reason: String, confirmed: PlaybackShortcutInstallation| match Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current) {
-        Ok(_) => (Err(PlaybackChordEditError::refused(reason)), Some(confirmed)),
-        Err(error) => (Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))), None),
-    };
     let canonical_current = || Settings::with_exact_playback_chords(path, &written, |settings| {
         Ok(current() && validate(settings)? == routes)
     }).unwrap_or(false);
+    let (result, installation) = settle_playback_change(previous, &routes, canonical_current,
+        || Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current).map(|_| ()),
+        replace);
+    (result.map(|()| written), installation)
+}
+
+fn settle_playback_change(
+    previous: &PlaybackShortcutInstallation, routes: &[PlaybackShortcutRoute],
+    canonical_current: impl Fn() -> bool,
+    rollback: impl FnOnce() -> anyhow::Result<()>,
+    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> (Result<(), PlaybackChordEditError>, Option<PlaybackShortcutInstallation>) {
+    let inverse = |reason: String, confirmed: PlaybackShortcutInstallation| match rollback() {
+        Ok(()) => (Err(PlaybackChordEditError::refused(reason)), Some(confirmed)),
+        Err(error) => (Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))), None),
+    };
+    let exact = |from: &PlaybackShortcutInstallation, installed: &PlaybackShortcutInstallation, expected: &[PlaybackShortcutRoute]| {
+        installed.generation.observer == from.generation.observer
+            && from.generation.routes.checked_add(1) == Some(installed.generation.routes)
+            && installed.routes == expected
+    };
     if !canonical_current() {
         return inverse("Shortcut reservations changed before installation.".into(), previous.clone());
     }
-    match replace(previous, &routes) {
+    match replace(previous, routes) {
         PlaybackReplacement::NotApplied(reason) => inverse(reason, previous.clone()),
         PlaybackReplacement::Unknown(reason) => (Err(PlaybackChordEditError::uncertain(reason)), None),
-        PlaybackReplacement::Applied(installed) if canonical_current() => (Ok(written), Some(installed)),
+        PlaybackReplacement::Applied(installed) if !exact(previous, &installed, routes) =>
+            (Err(PlaybackChordEditError::uncertain("Unexpected playback installation receipt.")), None),
+        PlaybackReplacement::Applied(installed) if canonical_current() => (Ok(()), Some(installed)),
         PlaybackReplacement::Applied(installed) => match replace(&installed, &previous.routes) {
-            PlaybackReplacement::Applied(restored) if restored.routes == previous.routes =>
+            PlaybackReplacement::Applied(restored) if exact(&installed, &restored, &previous.routes) =>
                 inverse("Shortcut reservations changed during installation. Prior shortcuts restored.".into(), restored),
             _ => (Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")), None),
         },
     }
+}
+
+type MainPlaybackOutcome = (
+    Result<(MainPreferencesAcknowledgement, PlaybackChordSnapshot), ScopedSettingsError>,
+    Option<PlaybackShortcutInstallation>,
+);
+
+fn main_playback_error(error: anyhow::Error) -> ScopedSettingsError {
+    error.downcast::<ScopedSettingsError>().unwrap_or_else(|error| ScopedSettingsError::Store(error.to_string()))
+}
+
+fn main_playback_transaction(
+    prepared: PreparedMainPlayback, token: &SettingsBooleanSaveToken, previous: &PlaybackShortcutInstallation,
+    validate: impl Fn(&Settings) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
+    current: impl Fn() -> bool, fence: impl Fn(),
+    replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> MainPlaybackOutcome {
+    let routes = match validate(prepared.settings()) {
+        Ok(routes) => routes,
+        Err(error) => return (Err(main_playback_error(error)), Some(previous.clone())),
+    };
+    // A main Save must not silently retire an independently owned saved Start.
+    if previous.routes.iter().any(|route| matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+        && !routes.contains(route))
+    {
+        return (Err(ScopedSettingsError::Store("A saved playback shortcut changed before Save.".into())), Some(previous.clone()));
+    }
+    if let Err(error) = prepared.install(token, &|| {
+        if !current() { return false; }
+        fence();
+        true
+    }) {
+        let error = main_playback_error(error);
+        let confirmed = (!matches!(error, ScopedSettingsError::CommittedUnverified(_))).then(|| previous.clone());
+        return (Err(error), confirmed);
+    }
+    let canonical_current = || current()
+        && validate(prepared.settings()).is_ok_and(|now| now == routes)
+        && prepared.canonical_current();
+    let (result, installation) = settle_playback_change(previous, &routes, canonical_current,
+        || prepared.rollback(), replace);
+    let result = result.map(|()| prepared.into_receipt()).map_err(|error| {
+        if error.uncertain { ScopedSettingsError::CommittedUnverified(error.message) }
+        else { ScopedSettingsError::Store(error.message) }
+    });
+    (result, installation)
+}
+
+pub(super) fn save_main_playback(
+    owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
+    baseline: PlaybackChordSnapshot, expected: PlaybackChordSnapshot, admission: &RestartAdmission,
+    paused: Option<&PlaybackShortcutInstallation>, changes: &[ScopedSettingChange],
+    omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+    screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+    token: &SettingsBooleanSaveToken,
+) -> MainPlaybackOutcome {
+    let Some((_, previous)) = owner.playback_installation() else {
+        return (Err(ScopedSettingsError::Store("The playback shortcut observer is unavailable.".into())), None);
+    };
+    if paused.is_some_and(|paused| paused != &previous) {
+        return (Err(ScopedSettingsError::CommittedUnverified("The paused playback installation changed before Save.".into())), None);
+    }
+    let Some(active) = owner.active_routes() else {
+        return (Err(ScopedSettingsError::Store("The launcher shortcut owner is unavailable.".into())), Some(previous));
+    };
+    let prepared = match Settings::prepare_main_playback(std::path::Path::new(path), changes, omni, screenshot, &baseline, &expected) {
+        Ok(prepared) => prepared,
+        Err(error) => return (Err(main_playback_error(error)), Some(previous)),
+    };
+    let fenced = std::cell::Cell::new(false);
+    let result = main_playback_transaction(prepared, token, &previous,
+        |settings| validated_playback_edit(root, settings, active, &previous),
+        || !admission.is_fenced() && owner.active_routes() == Some(active),
+        || if !fenced.replace(true) { physical_paste_bridge().begin_source_publication(); },
+        |expected, routes| replace_playback_installation(owner, expected, routes),
+    );
+    if fenced.get() && result.1.is_some() {
+        physical_paste_bridge().finish_source_publication();
+        let _ = settle_passive_policy(owner, root, path, admission);
+    }
+    result
 }
 
 pub(super) fn save_playback_chords(
@@ -1754,6 +1859,101 @@ mod tests {
             let canonical = store.load().unwrap();
             assert_eq!(canonical.sequence(id).is_none(), lost_receipt);
             assert_eq!(canonical.sequences().len(), if stale { 2 } else if lost_receipt { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn settings_footer_playback_mixed_install_refusal_and_restoration_require_exact_receipts() {
+        use super::{PlaybackReplacement, ScopedSettingsError};
+        use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case { Apply, Refuse, Lost, WrongGeneration, Restore, LostRestore, Concurrent, SavedStart }
+        use Case::*;
+        for case in [Apply, Refuse, Lost, WrongGeneration, Restore, LostRestore, Concurrent, SavedStart] {
+            let (directory, path, mut previous) = shortcut_transaction_fixture();
+            if case == SavedStart {
+                let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+                let mut sequences = store.load().unwrap();
+                let id = sequences.upsert(SequenceDraft::new("Saved", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+                previous.routes.push(super::PlaybackShortcutRoute {
+                    shortcut: super::invocation::PlaybackShortcut::Start(id),
+                    hotkey: super::parse_hotkey("F13").unwrap(),
+                });
+            }
+            let original = std::fs::read(&path).unwrap();
+            let before = Settings::playback_chord_snapshot(&path).unwrap();
+            let after = before.replacement([Some("F13".into()), None]).unwrap();
+            let change = ScopedSettingChange {
+                field: ScopedSetting::PasteSequencesEscapeCancelEnabled,
+                baseline: ScopedSettingValue::Bool(true), desired: ScopedSettingValue::Bool(false),
+            };
+            let prepared = Settings::prepare_main_playback(std::path::Path::new(&path), &[change], None, None, &before, &after).unwrap();
+            let workers = multi_launcher::SettingsSaveWorkerRegistry::default();
+            let prior = previous.clone();
+            let worker_path = path.clone();
+            let (receiver, token) = workers.begin_main_playback_save(move |token| {
+                let swapped = std::cell::Cell::new(false);
+                let fenced = std::cell::Cell::new(false);
+                super::main_playback_transaction(prepared, token, &prior,
+                    fake_playback_route_validation,
+                    || !swapped.get() || !matches!(case, Restore | LostRestore),
+                    || fenced.set(true),
+                    |from, routes| {
+                        assert!(fenced.get());
+                        let restoring = swapped.replace(true);
+                        if restoring {
+                            assert!(matches!(case, Restore | LostRestore));
+                            assert_eq!(from.generation.routes, prior.generation.routes + 1);
+                            assert_eq!(routes, prior.routes);
+                            if case == LostRestore { return PlaybackReplacement::Unknown("Lost restore".into()); }
+                        } else {
+                            assert_eq!(from, &prior);
+                            let stored = Settings::read_current(&worker_path).unwrap();
+                            assert_eq!(stored.paste_sequence.next_hotkey.as_deref(), Some("F13"));
+                            assert!(!stored.paste_sequence.escape_cancel_enabled);
+                            match case {
+                                SavedStart => panic!("must not retire a saved Start"),
+                                Refuse => return PlaybackReplacement::NotApplied("Rejected".into()),
+                                Lost => return PlaybackReplacement::Unknown("Lost".into()),
+                                Concurrent => {
+                                    std::fs::write(&worker_path, b"{}").unwrap();
+                                    return PlaybackReplacement::NotApplied("Rejected".into());
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut installed = from.clone();
+                        if case != WrongGeneration { installed.generation.routes += 1; }
+                        installed.routes = routes.to_vec();
+                        PlaybackReplacement::Applied(installed)
+                    })
+            }).unwrap();
+            let (result, effective) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            workers.acknowledge_boolean_preference_save(token.id());
+            match case {
+                Apply => {
+                    let (ack, actual) = result.unwrap();
+                    assert_eq!(actual, after);
+                    assert_eq!(ack.scoped.values, [(ScopedSetting::PasteSequencesEscapeCancelEnabled, ScopedSettingValue::Bool(false))]);
+                    assert_eq!(effective.unwrap().generation.routes, previous.generation.routes + 1);
+                }
+                Refuse | Restore | SavedStart => {
+                    assert!(matches!(result, Err(ScopedSettingsError::Store(_))), "{case:?}");
+                    let installation = effective.unwrap();
+                    assert_eq!(installation.routes, previous.routes);
+                    assert_eq!(installation.generation.routes, previous.generation.routes + if case == Restore { 2 } else { 0 });
+                    assert_eq!(std::fs::read(&path).unwrap(), original);
+                }
+                Lost | LostRestore | WrongGeneration | Concurrent => {
+                    assert!(matches!(result, Err(ScopedSettingsError::CommittedUnverified(_))), "{case:?}");
+                    assert!(effective.is_none());
+                    if case == Concurrent {
+                        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+                    } else {
+                        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap(), after);
+                    }
+                }
+            }
         }
     }
 

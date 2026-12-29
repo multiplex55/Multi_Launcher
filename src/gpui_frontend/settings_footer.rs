@@ -11,6 +11,8 @@ use multi_launcher::settings::{
 };
 use multi_launcher::{LauncherHotkeySaveEvent, LauncherHotkeySaveTicket, MainRouteReceipt};
 use std::path::PathBuf;
+#[cfg(windows)]
+mod playback;
 
 type Outcome = Result<Ack, SaveError>;
 type Freeze = Box<dyn FnOnce(&SettingsBooleanSaveToken, &mut App)>;
@@ -52,6 +54,8 @@ impl RoutePlan {
 
 enum Writer {
     Preferences(Receiver<Result<MainAck, SaveError>>),
+    #[cfg(windows)]
+    Playback(playback::Pending),
     Route {
         ticket: LauncherHotkeySaveTicket<MainRouteReceipt>,
         wake: Arc<HashWakeSignal>,
@@ -75,6 +79,8 @@ impl Writer {
             )
         };
         match self {
+            #[cfg(windows)]
+            Self::Playback(pending) => pending.receive(cx).await,
             Self::Preferences(receiver) => loop {
                 match receiver.try_recv() {
                     Ok(result) => {
@@ -482,7 +488,17 @@ pub(super) fn save(
             };
         }
         prepare!(settings_search);
-        prepare!(settings_actions);
+        let actions = root
+            .read(cx)
+            .settings_actions
+            .clone()
+            .map(|view| view.update(cx, |view, cx| view.prepare_footer(window, cx)))
+            .transpose()?
+            .flatten();
+        let playback = actions.and_then(|(plan, playback)| {
+            plans.push(plan);
+            playback
+        });
         prepare!(settings_dashboard);
         prepare!(settings_shell);
         prepare!(settings_mkmacro);
@@ -524,8 +540,19 @@ pub(super) fn save(
             .transpose()?
             .flatten();
         let route = select_route(shortcut, jump)?;
+        if playback.is_some() && route.is_some() {
+            return Err(
+                "Save playback shortcuts separately from Hotkeys or Jump. No settings were saved."
+                    .into(),
+            );
+        }
         let changes = combined_changes(plans.iter().map(|plan| plan.changes.as_slice()))?;
-        if changes.is_empty() && omni.is_none() && screenshot.is_none() && route.is_none() {
+        if changes.is_empty()
+            && omni.is_none()
+            && screenshot.is_none()
+            && route.is_none()
+            && playback.is_none()
+        {
             return Err("No Settings changes to save.".into());
         }
         let controls = root
@@ -555,6 +582,16 @@ pub(super) fn save(
                     let token = ticket.token();
                     (Writer::Route { ticket, wake }, token)
                 })
+        } else if let Some(chords) = playback {
+            #[cfg(windows)]
+            {
+                playback::begin(&root, chords, changes.clone(), categories, capture, cx)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = chords;
+                Err("Playback shortcut editing requires Windows.".into())
+            }
         } else {
             workers
                 .begin_main_preferences_save(path.clone(), changes.clone(), categories, capture)
@@ -608,8 +645,9 @@ pub(super) fn save(
     let route = route.map(|plan| plan.freeze(&token, cx));
     cx.spawn(async move |cx| {
         let _permit = permit;
+        let plain = matches!(&writer, Writer::Preferences(_));
         let receipt = writer.receive(route.as_ref(), cx).await;
-        if route.is_none() || !matches!(&receipt, Err(SaveError::CommittedUnverified(_))) {
+        if plain || !matches!(&receipt, Err(SaveError::CommittedUnverified(_))) {
             workers.acknowledge_boolean_preference_save(token.id());
         }
         let mut result = match &receipt {

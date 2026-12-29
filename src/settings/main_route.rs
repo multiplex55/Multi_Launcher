@@ -22,6 +22,18 @@ pub(crate) struct PreparedMainRoute {
     pub(crate) settings: Settings,
     pub(crate) route: MainRouteSnapshot,
     pub(crate) preferences: MainPreferencesAcknowledgement,
+    file: PreparedFile,
+}
+
+/// One effective Settings candidate, retained across playback observer settlement.
+pub struct PreparedMainPlayback {
+    settings: Settings,
+    chords: PlaybackChordSnapshot,
+    preferences: MainPreferencesAcknowledgement,
+    file: PreparedFile,
+}
+
+struct PreparedFile {
     path: PathBuf,
     original: Vec<u8>,
     candidate: Vec<u8>,
@@ -156,17 +168,125 @@ impl Settings {
             &parse_effective_settings(path, &draft.bytes)?,
             &mut document,
         )?;
-        let candidate = match &document {
-            RawDocument::Object(root) => serde_json::to_vec(root)?,
-            RawDocument::Positional(values) => serde_json::to_vec(values)?,
-        };
-        let settings = parse_effective_settings(path, &candidate)?;
+        let (file, settings, preferences) =
+            PreparedFile::verified(path, original, &document, draft.ack)?;
         let route = route.verified_snapshot(&settings, &document)?;
-        let mut preferences = draft.ack;
         anyhow::ensure!(
             playback_snapshot(&settings, &document)?.chords == playback.chords,
             "The combined edit changed playback shortcuts."
         );
+        Ok(PreparedMainRoute {
+            settings,
+            route,
+            preferences,
+            file,
+        })
+    }
+
+    pub fn prepare_main_playback(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+        screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+        baseline: &PlaybackChordSnapshot,
+        expected: &PlaybackChordSnapshot,
+    ) -> anyhow::Result<PreparedMainPlayback> {
+        let _transaction = transaction_guard();
+        let original = source(path)?
+            .context("Save Settings before combining playback shortcuts with other preferences.")?;
+        let before = parse_effective_settings(path, &original)?;
+        anyhow::ensure!(
+            playback_snapshot(&before, &playback_document(Some(&original))?)? == *baseline,
+            "Playback shortcuts changed since opening Settings."
+        );
+        anyhow::ensure!(
+            baseline.chords != expected.chords
+                && baseline.replacement(expected.chords.clone())? == *expected,
+            "Invalid playback shortcut replacement."
+        );
+        let draft = Self::main_preferences_candidate(
+            path,
+            Some(&original),
+            changes,
+            omni,
+            screenshot,
+            PreferenceScope::Route,
+        )?;
+        // The staged parent also contains this save's visibility and Escape edits.
+        let mut document = playback_document(Some(&draft.bytes))?;
+        patch_playback_document(&before, &mut document, expected)?;
+        let (file, settings, preferences) =
+            PreparedFile::verified(path, original, &document, draft.ack)?;
+        let chords = playback_snapshot(&settings, &document)?;
+        anyhow::ensure!(
+            chords == *expected,
+            "Playback shortcuts did not match the requested replacement."
+        );
+        Ok(PreparedMainPlayback {
+            settings,
+            chords,
+            preferences,
+            file,
+        })
+    }
+}
+
+impl PreparedMainRoute {
+    pub(crate) fn install(&self, current: &dyn Fn() -> bool) -> anyhow::Result<Settings> {
+        self.file.install(current)?;
+        Ok(self.settings.clone())
+    }
+
+    pub(crate) fn rollback(&self) -> anyhow::Result<()> {
+        self.file.rollback()
+    }
+}
+
+impl PreparedMainPlayback {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn install(
+        &self,
+        token: &SettingsBooleanSaveToken,
+        current: &dyn Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        if !token.mark_waiting_for_settings() {
+            return Err(ScopedSettingsError::Cancelled.into());
+        }
+        let result = self
+            .file
+            .install(&|| current() && token.begin_irrevocable_commit());
+        if token.is_canceled() {
+            return Err(ScopedSettingsError::Cancelled.into());
+        }
+        result
+    }
+
+    pub fn canonical_current(&self) -> bool {
+        let _transaction = transaction_guard();
+        std::fs::read(&self.file.path).is_ok_and(|bytes| bytes == self.file.candidate)
+    }
+
+    pub fn rollback(&self) -> anyhow::Result<()> {
+        self.file.rollback()
+    }
+
+    pub fn into_receipt(self) -> (MainPreferencesAcknowledgement, PlaybackChordSnapshot) {
+        (self.preferences, self.chords)
+    }
+}
+
+impl PreparedFile {
+    fn verified(
+        path: &Path,
+        original: Vec<u8>,
+        document: &RawDocument,
+        mut preferences: MainPreferencesAcknowledgement,
+    ) -> anyhow::Result<(Self, Settings, MainPreferencesAcknowledgement)> {
+        let candidate = document.bytes()?;
+        let settings = parse_effective_settings(path, &candidate)?;
         anyhow::ensure!(
             preferences
                 .scoped
@@ -189,24 +309,22 @@ impl Settings {
             );
         }
         preferences.scoped.persisted = true;
-        Ok(PreparedMainRoute {
+        Ok((
+            Self {
+                path: path.to_owned(),
+                original,
+                candidate,
+            },
             settings,
-            route,
             preferences,
-            path: path.to_owned(),
-            original,
-            candidate,
-        })
-    }
-}
-
-impl PreparedMainRoute {
-    pub(crate) fn install(&self, current: &dyn Fn() -> bool) -> anyhow::Result<Settings> {
-        self.exchange(&self.original, &self.candidate, current)?;
-        Ok(self.settings.clone())
+        ))
     }
 
-    pub(crate) fn rollback(&self) -> anyhow::Result<()> {
+    fn install(&self, current: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        self.exchange(&self.original, &self.candidate, current)
+    }
+
+    fn rollback(&self) -> anyhow::Result<()> {
         self.exchange(&self.candidate, &self.original, &|| true)
     }
 
@@ -250,6 +368,157 @@ mod tests {
     fn help(path: &Path) -> MainRouteEdit {
         let rows = Settings::shortcut_edit_snapshots(path).unwrap();
         MainRouteEdit::Shortcut(rows[2].clone(), Some("Ctrl+F9".into()))
+    }
+
+    fn playback_edit(path: &Path) -> (PlaybackChordSnapshot, PlaybackChordSnapshot) {
+        let baseline = Settings::playback_chord_snapshot(path).unwrap();
+        let expected = baseline
+            .replacement([Some("Ctrl+F9".into()), None])
+            .unwrap();
+        (baseline, expected)
+    }
+
+    #[test]
+    fn settings_footer_playback_merges_staged_members_and_returns_cold_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let source = br#"{"query_autocomplete":false,"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":true,"keep_dialog_visible_during_playback":false,"opaque":123456789012345678901},"plugin_settings":{"omni_search":{"include_folders":true}},"screenshot_dir":"old"}"#;
+        std::fs::write(&path, source).unwrap();
+        let (before, expected) = playback_edit(&path);
+        let omni = Settings::omni_preferences_snapshot(&path).unwrap();
+        let mut categories = omni.values.clone();
+        categories.include_folders = false;
+        let screenshot = Settings::screenshot_preferences_snapshot(&path).unwrap();
+        let mut capture = screenshot.values.clone();
+        capture.screenshot_dir = "test-output".into();
+        let changes = [
+            search_edit(),
+            ScopedSettingChange {
+                field: ScopedSetting::PasteSequencesEscapeCancelEnabled,
+                baseline: ScopedSettingValue::Bool(true),
+                desired: ScopedSettingValue::Bool(false),
+            },
+            ScopedSettingChange {
+                field: ScopedSetting::PasteSequencesKeepDialogVisible,
+                baseline: ScopedSettingValue::Bool(false),
+                desired: ScopedSettingValue::Bool(true),
+            },
+        ];
+        let prepared = Settings::prepare_main_playback(
+            &path,
+            &changes,
+            Some(&(omni, categories)),
+            Some(&(screenshot, capture)),
+            &before,
+            &expected,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        assert!(!prepared.settings().paste_sequence.escape_cancel_enabled);
+        assert!(
+            prepared
+                .settings()
+                .paste_sequence
+                .keep_dialog_visible_during_playback
+        );
+        let token = SettingsBooleanSaveToken::new(1);
+        prepared.install(&token, &|| true).unwrap();
+        assert!(!token.request_cancel());
+        assert!(prepared.canonical_current());
+        let (ack, written) = prepared.into_receipt();
+        assert_eq!(ack.scoped.values.len(), changes.len());
+        assert!(ack.scoped.persisted);
+        assert_eq!(
+            ack.omni,
+            Some(Settings::omni_preferences_snapshot(&path).unwrap())
+        );
+        assert_eq!(
+            ack.screenshot,
+            Some(Settings::screenshot_preferences_snapshot(&path).unwrap())
+        );
+        assert_eq!(written, expected);
+        assert_eq!(written, Settings::playback_chord_snapshot(&path).unwrap());
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("123456789012345678901")
+        );
+    }
+
+    #[test]
+    fn settings_footer_playback_positional_install_honors_cancellation_and_exact_inverse() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        settings.query_autocomplete = false;
+        let source = legacy_positional_settings(&settings);
+        std::fs::write(&path, &source).unwrap();
+        let (before, expected) = playback_edit(&path);
+        let prepared = Settings::prepare_main_playback(
+            &path,
+            &[search_edit()],
+            None,
+            None,
+            &before,
+            &expected,
+        )
+        .unwrap();
+        let cancel = SettingsBooleanSaveToken::new(2);
+        let error = prepared
+            .install(&cancel, &|| cancel.request_cancel())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScopedSettingsError>(),
+            Some(&ScopedSettingsError::Cancelled)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        prepared
+            .install(&SettingsBooleanSaveToken::new(3), &|| true)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().first(), Some(&b'['));
+        assert!(Settings::read_current(&path).unwrap().query_autocomplete);
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap(), expected);
+        prepared.rollback().unwrap();
+        assert!(!prepared.canonical_current());
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn settings_footer_playback_refuses_missing_or_stale_inputs_and_intervening_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let (missing, replacement) = playback_edit(&path);
+        assert!(
+            Settings::prepare_main_playback(&path, &[], None, None, &missing, &replacement)
+                .is_err()
+        );
+        assert!(!path.exists());
+        let source = r#"{"paste_sequence":{"next_hotkey":"Ctrl+\u00468","cancel_hotkey":null}}"#;
+        std::fs::write(&path, source).unwrap();
+        let (before, expected) = playback_edit(&path);
+        let prepare =
+            || Settings::prepare_main_playback(&path, &[], None, None, &before, &expected);
+        let prepared = prepare().unwrap();
+        std::fs::write(&path, source.replace(r"\u00468", "F8")).unwrap();
+        assert!(prepare().is_err());
+        assert!(
+            prepared
+                .install(&SettingsBooleanSaveToken::new(4), &|| panic!(
+                    "stale install"
+                ))
+                .is_err()
+        );
+        std::fs::write(&path, source).unwrap();
+        prepared
+            .install(&SettingsBooleanSaveToken::new(5), &|| true)
+            .unwrap();
+        let newer = format!("{}\n", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &newer).unwrap();
+        assert!(!prepared.canonical_current());
+        assert!(prepared.rollback().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[test]
