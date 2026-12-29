@@ -112,6 +112,27 @@ impl CropSource {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CropConfirmation {
+    SaveAs(PathBuf),
+    OverwriteSource(PathBuf),
+}
+
+impl CropConfirmation {
+    fn destination(&self) -> &Path {
+        match self {
+            Self::SaveAs(path) | Self::OverwriteSource(path) => path,
+        }
+    }
+
+    fn question(&self) -> String {
+        match self {
+            Self::SaveAs(path) => format!("Replace {}?", path.display()),
+            Self::OverwriteSource(path) => format!("Overwrite {}?", path.display()),
+        }
+    }
+}
+
 pub(super) struct ImageCrop {
     pub(super) mount: MountIdentity,
     pub(super) focus: FocusHandle,
@@ -122,7 +143,7 @@ pub(super) struct ImageCrop {
     zoom: Option<f32>,
     pan: CropPoint,
     drag: Option<Drag>,
-    confirmation: Option<PathBuf>,
+    confirmation: Option<CropConfirmation>,
     error: Option<String>,
 }
 
@@ -864,7 +885,9 @@ impl RootWindow {
                     {
                         match result {
                             Ok(()) => root.retire_image_crop(window, cx),
-                            Err(CropWriteError::Collision(path)) => crop.confirmation = Some(path),
+                            Err(CropWriteError::Collision(path)) => {
+                                crop.confirmation = Some(CropConfirmation::SaveAs(path));
+                            }
                             Err(CropWriteError::Failed(error)) => crop.error = Some(error),
                         }
                     }
@@ -879,7 +902,7 @@ impl RootWindow {
     fn confirm_crop(
         &mut self,
         mount: MountIdentity,
-        path: &Path,
+        pending: &CropConfirmation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -887,15 +910,15 @@ impl RootWindow {
             || self
                 .image_crop
                 .as_ref()
-                .and_then(|crop| crop.confirmation.as_deref())
-                != Some(path)
+                .and_then(|crop| crop.confirmation.as_ref())
+                != Some(pending)
         {
             return;
         }
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
-        self.save_crop(mount, path.to_path_buf(), true, permit, window, cx);
+        self.save_crop(mount, pending.destination().to_path_buf(), true, permit, window, cx);
     }
 }
 
@@ -1255,8 +1278,7 @@ fn build_frame(
         )
         .child(div().child("Left drag creates, moves or resizes · Middle drag pans · Wheel zooms"));
     let footer =
-        if let Some(path) = crop.confirmation.clone() {
-            let target = format!("Replace {}?", path.display());
+        if let Some(pending) = crop.confirmation.clone() {
             div()
                 .id("image-crop-confirmation")
                 .flex()
@@ -1266,20 +1288,25 @@ fn build_frame(
                 .child(
                     div()
                         .id("image-crop-overwrite-destination")
-                        .max_h(px(54.0))
-                        .overflow_y_scroll()
-                        .child(target),
+                        .flex()
+                        .flex_col()
+                        .max_h(px(84.0))
+                        .overflow_scroll()
+                        .child(div().flex_shrink_0().child(pending.question()))
+                        .child(div().flex_shrink_0().child("The existing file will not be changed until you confirm.")),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             Button::new("image-crop-confirm-overwrite")
-                                .label("Overwrite")
+                                .label("Confirm Replacement")
+                                .danger()
                                 .tab_stop(true)
                                 .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.confirm_crop(mount, &path, window, cx)
+                                    root.confirm_crop(mount, &pending, window, cx)
                                 })),
                         )
                         .child(
@@ -1328,8 +1355,7 @@ fn build_frame(
                                     .as_mut()
                                     .filter(|crop| crop.confirmation.is_none())
                             {
-                                crop.selection = full_selection(crop.source.pixels.dimensions());
-                                crop.drag = None;
+                                crop.reset();
                                 cx.notify();
                             }
                         })),
@@ -1358,7 +1384,7 @@ fn build_frame(
                                     && crop.source.context.source_path() == Some(path.as_path())
                                 {
                                     crop.drag = None;
-                                    crop.confirmation = Some(path.clone());
+                                    crop.confirmation = Some(CropConfirmation::OverwriteSource(path.clone()));
                                     cx.notify();
                                 }
                             })),
@@ -1474,6 +1500,19 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crop_confirmation_distinguishes_source_from_save_as_at_the_same_destination() {
+        use super::{CropConfirmation, PathBuf};
+        let path = PathBuf::from("photo 旅行.png");
+        let save_as = CropConfirmation::SaveAs(path.clone());
+        let overwrite = CropConfirmation::OverwriteSource(path.clone());
+        assert_ne!(save_as, overwrite);
+        assert_eq!(save_as.destination(), path.as_path());
+        assert_eq!(overwrite.destination(), path.as_path());
+        assert_eq!(save_as.question(), "Replace photo 旅行.png?");
+        assert_eq!(overwrite.question(), "Overwrite photo 旅行.png?");
+    }
+
     use super::{
         ActivationSource, Bounds, CropPoint, CropTransform, ImageCropRect, InstalledSearchRoute,
         Pixels, crop_transform, display_bounds, display_to_source, fit_zoom, fit_zoom_for_viewport,

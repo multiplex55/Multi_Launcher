@@ -6,6 +6,9 @@ pub(super) struct State {
     pub(super) body: ScrollHandle,
     pub(super) results: ScrollHandle,
     pub(super) copy: [FocusHandle; MAX_TARGETS],
+    pub(super) swap: [FocusHandle; MAX_TARGETS],
+    pub(super) remove: [FocusHandle; MAX_TARGETS],
+    pub(super) add: FocusHandle,
     pub(super) favorite: [FocusHandle; MAX_TARGETS + 1],
     pub(super) format: FocusHandle,
     pub(super) fewer: FocusHandle,
@@ -21,6 +24,9 @@ impl State {
             body: ScrollHandle::new(),
             results: ScrollHandle::new(),
             copy: std::array::from_fn(|_| cx.focus_handle()),
+            swap: std::array::from_fn(|_| cx.focus_handle()),
+            remove: std::array::from_fn(|_| cx.focus_handle()),
+            add: cx.focus_handle(),
             favorite: std::array::from_fn(|_| cx.focus_handle()),
             format: cx.focus_handle(),
             fewer: cx.focus_handle(),
@@ -29,6 +35,11 @@ impl State {
             last: None,
             changed: false,
         }
+    }
+
+    pub(super) fn reveal_add_after_layout(&mut self) {
+        // Adding a row moves the focused button without changing its identity.
+        self.last = None;
     }
 
     pub(super) fn begin_frame(&mut self, focus: Option<FocusHandle>) {

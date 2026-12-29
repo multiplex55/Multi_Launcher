@@ -1,4 +1,4 @@
-//! File-only retained Image Comparison. One session and budget survive warm reopen.
+//! Retained Image Comparison. One session and budget survive warm reopen.
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
@@ -320,6 +320,24 @@ impl RootWindow {
         }
         cx.notify();
         true
+    }
+
+    fn image_compare_shortcut(&mut self, receipt: &MountReceipt, event: &KeyDownEvent,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+            || !self.image_compare.view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.mount.matches(receipt) && view.owns_focus(window, cx)
+            })
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        if !event.is_held && !self.image_compare.picker_pending() {
+            self.close_image_compare(receipt, window, cx);
+        }
     }
 
     pub(super) fn handle_image_compare_escape(
@@ -649,7 +667,7 @@ impl CompareView {
             }
         });
         self._zoom_subscription = cx.subscribe_in(&self.zoom_slider, window, |view, _, event: &SliderEvent, window, cx| {
-            if !view.current(window, cx) || view.frame.is_none() { return; }
+            if !view.current(window, cx) { return; }
             if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
                 view.camera.zoom_to(value / 100.);
                 cx.notify();
@@ -676,7 +694,7 @@ impl CompareView {
         });
         let zoom_slider = cx.new(|_| SliderState::new().min(10.).max(800.).step(1.).default_value(100.));
         let zoom_subscription = cx.subscribe_in(&zoom_slider, window, |view, _, event: &SliderEvent, window, cx| {
-            if !view.current(window, cx) || view.frame.is_none() { return; }
+            if !view.current(window, cx) { return; }
             if let SliderEvent::Change(SliderValue::Single(value)) | SliderEvent::Release(SliderValue::Single(value)) = event {
                 view.camera.zoom_to(value / 100.);
                 cx.notify();
@@ -701,7 +719,7 @@ impl CompareView {
             open_focus: cx.focus_handle(),
             frame: None,
             failed: None,
-            mode: Mode::Difference,
+            mode: Mode::Wipe,
             wipe: 0.5,
             camera: Camera::default(),
             zoom_slider,
@@ -919,13 +937,13 @@ impl CompareView {
         } else if key.is_some() && self.frame.as_ref().map(|frame| frame.key) != key {
             messages.push("Preparing comparison…".to_owned());
         }
-        if messages.is_empty() {
-            return None;
+        if let Some(hint) = comparison_hint(
+            self.frame.is_some(), self.frame_current(key), !messages.is_empty(),
+            snapshot.input(ImageSide::A).is_some() || snapshot.input(ImageSide::B).is_some(),
+        ) {
+            messages.push(hint.to_owned());
         }
-        if self.frame.is_some() {
-            messages.push("Showing the previous comparison.".to_owned());
-        }
-        Some(messages.join("  "))
+        (!messages.is_empty()).then(|| messages.join("  "))
     }
 }
 
@@ -1006,18 +1024,37 @@ fn transfer_allowed(open: bool, picker_or_paste: bool, loading: bool, frame_sett
     open && !picker_or_paste && !loading && frame_settled && mount_current && !fenced
 }
 
-fn input_label(snapshot: &ImageCompareSnapshot, side: ImageSide, name: &str) -> String {
-    let Some(input) = snapshot.input(side) else {
-        return format!("Current input {name}: none");
-    };
+fn close_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    key == "w" && modifiers == (Modifiers { control: true, ..Modifiers::default() })
+}
+
+fn wipe_endpoint(side: ImageSide) -> f32 {
+    match side {
+        ImageSide::A => 0.,
+        ImageSide::B => 1.,
+    }
+}
+
+fn comparison_hint(presented: bool, current: bool, has_status: bool, has_input: bool) -> Option<&'static str> {
+    if presented && !current {
+        Some("Showing the previous comparison.")
+    } else if !presented && has_input && !has_status {
+        Some("Waiting for both images and their comparison…")
+    } else {
+        None
+    }
+}
+
+fn input_label(snapshot: &ImageCompareSnapshot, side: ImageSide, name: &str) -> Option<String> {
+    let input = snapshot.input(side)?;
     let (w, h) = input.dimensions();
-    format!("Current input {name}: {} ({w} × {h})", input.display_name())
+    Some(format!("Current input {name}: {} ({w} × {h})", input.display_name()))
 }
 
 impl Render for CompareView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.session.snapshot();
-        let mut inputs = div().flex().items_center().gap_1();
+        let mut inputs = div().flex().flex_wrap().items_center().gap_1();
         for (side, id, label, paste_id, paste) in [
             (
                 ImageSide::A,
@@ -1069,34 +1106,25 @@ impl Render for CompareView {
                     }
                 })));
         }
-        let mut modes = div().flex().items_center().gap_1();
+        let key = self.frame.as_ref().map(|frame| frame.key);
+        let mut modes = div().flex().flex_wrap().items_center().gap_1();
         for (mode, id, label) in [
             (Mode::A, "image-mode-a", "A"),
             (Mode::B, "image-mode-b", "B"),
+            (Mode::Wipe, "image-mode-wipe", "Wipe"),
             (Mode::Difference, "image-mode-difference", "Difference"),
         ] {
-            if mode == Mode::Difference {
-                modes = modes.child(
-                    Button::new("image-mode-wipe")
-                        .small()
-                        .label("Wipe")
-                        .disabled(self.picking || self.frame.is_none())
-                        .on_click(cx.listener(move |state, _, window, cx| {
-                            if state.current(window, cx) { state.mode = Mode::Wipe; cx.notify(); }
-                        })),
-                );
-            }
-            let key = self.frame.as_ref().map(|frame| frame.key);
+            let mount = self.mount.clone();
             modes = modes.child(
                 Button::new(id)
                     .small()
                     .label(label)
                     .when(self.mode == mode, |button| button.primary())
                     .when(self.mode != mode, |button| button.ghost())
-                    .disabled(self.picking || self.frame.is_none())
+                    .disabled(self.picking || self.rehosting)
                     .on_click(cx.listener(move |state, _, window, cx| {
                         if state.current(window, cx)
-                            && key.is_some()
+                            && mount.is_current() && state.mount.matches(&mount)
                             && state.frame.as_ref().map(|frame| frame.key) == key
                         {
                             state.mode = mode;
@@ -1105,38 +1133,42 @@ impl Render for CompareView {
                     })),
             );
         }
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h(px(0.))
-            .p_2()
-            .gap_1()
-            .overflow_hidden()
-            .when(self.popout, |element| element.track_focus(&self.focus).key_context("ImageComparePane"))
-            .child(
-                div().flex().child(
-                    Button::new("image-pop-out")
-                        .small()
-                        .label(if self.popout { "Dock" } else { "Pop Out" })
-                        .disabled(self.rehosting || !self.rehost_ready())
-                        .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
-                ),
-            )
-            .child(inputs)
-            .child(modes)
-            .child(
-                Label::new(format!(
-                    "{}    {}",
-                    input_label(&snapshot, ImageSide::A, "A"),
-                    input_label(&snapshot, ImageSide::B, "B")
-                ))
-                .id("image-compare-inputs"),
-            );
-        if let Some(key) = self.frame.as_ref().map(|frame| frame.key) {
-            body = body.child(div().flex().items_center().gap_1()
+        if self.mode == Mode::Wipe {
+            modes = modes.child(div().flex().flex_wrap().items_center().gap_1()
+                .child(Label::new("A to B wipe"))
+                .child(Slider::new(&self.wipe_slider).accessibility_label("A to B wipe")
+                    .disabled(self.picking || self.rehosting)
+                    .w(px(180.)).h(px(24.)).flex().items_center()
+                    .child(SliderTrack::new(&self.wipe_slider).w_full().h(px(24.)).flex().items_center()
+                        .child(SliderIndicator::new(&self.wipe_slider).relative().w_full().h(px(8.))
+                            .bg(cx.theme().primary).rounded(px(4.))
+                            .child(SliderThumb::new(&self.wipe_slider).absolute()
+                                .left(gpui::relative(self.wipe)).top(px(-7.)).ml(px(-8.))
+                                .w(px(16.)).h(px(22.)).rounded(px(4.)).bg(cx.theme().primary)))))
+                .child(Label::new(format!("{}%", (self.wipe * 100.).round() as u32))));
+            for (side, id, label) in [(ImageSide::A, "image-wipe-a", "A end"), (ImageSide::B, "image-wipe-b", "B end")] {
+                let mount = self.mount.clone();
+                modes = modes.child(Button::new(id).small().label(label)
+                    .disabled(self.picking || self.rehosting)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.current(window, cx) && view.mode == Mode::Wipe
+                            && mount.is_current() && view.mount.matches(&mount)
+                            && view.frame.as_ref().map(|frame| frame.key) == key
+                        {
+                            view.wipe = wipe_endpoint(side);
+                            let value = view.wipe * 100.;
+                            view.wipe_slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                            cx.notify();
+                        }
+                    })));
+            }
+        }
+        {
+            let mount = self.mount.clone();
+            modes = modes.child(div().flex().items_center().gap_1()
                 .child(Label::new("Zoom"))
                 .child(Slider::new(&self.zoom_slider).accessibility_label("Image zoom")
+                    .disabled(self.picking || self.rehosting)
                     .w(px(180.)).h(px(24.)).flex().items_center()
                     .child(SliderTrack::new(&self.zoom_slider).w_full().h(px(24.)).flex().items_center()
                         .child(SliderIndicator::new(&self.zoom_slider).relative().w_full().h(px(8.))
@@ -1147,8 +1179,9 @@ impl Render for CompareView {
                                 .rounded(px(4.)).bg(cx.theme().primary)))))
                 .child(Label::new(format!("{:.2}×", self.camera.zoom)))
                 .child(Button::new("image-zoom-reset").label("Fit").small()
+                    .disabled(self.picking || self.rehosting)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current(window, cx) && view.frame_current(Some(key)) {
+                        if view.current(window, cx) && view.mount.matches(&mount) && mount.is_current() && view.frame.as_ref().map(|frame| frame.key) == key {
                             view.camera = Camera::default();
                             view.pan = None;
                             view.sync_zoom(window, cx);
@@ -1156,28 +1189,50 @@ impl Render for CompareView {
                         }
                     }))));
         }
-        if self.mode == Mode::Wipe && self.frame.is_some() {
-            body = body.child(div().flex().items_center().gap_1()
-                .child(Label::new("A to B wipe"))
-                .child(Slider::new(&self.wipe_slider).accessibility_label("A to B wipe")
-                    .w(px(180.)).h(px(24.)).flex().items_center()
-                    .child(SliderTrack::new(&self.wipe_slider).w_full().h(px(24.)).flex().items_center()
-                        .child(SliderIndicator::new(&self.wipe_slider).relative().w_full().h(px(8.))
-                            .bg(cx.theme().primary).rounded(px(4.))
-                            .child(SliderThumb::new(&self.wipe_slider).absolute()
-                                .left(gpui::relative(self.wipe)).top(px(-7.)).ml(px(-8.))
-                                .w(px(16.)).h(px(22.)).rounded(px(4.)).bg(cx.theme().primary)))))
-                .child(Label::new(format!("{}%", (self.wipe * 100.).round() as u32))));
+        let close_root = self.root.clone();
+        let close_mount = self.mount.clone();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .p_2()
+            .gap_1()
+            .overflow_hidden()
+            .when(self.popout, |element| element.track_focus(&self.focus).key_context("ImageComparePane")
+                .capture_key_down(move |event: &KeyDownEvent, window, app| {
+                    if close_shortcut(&event.keystroke.key, event.keystroke.modifiers) {
+                        let _ = close_root.update(app, |root, cx| root.image_compare_shortcut(&close_mount, event, window, cx));
+                    }
+                }))
+            .child(
+                div().flex().child(
+                    Button::new("image-pop-out")
+                        .small()
+                        .label(if self.popout { "Dock" } else { "Pop Out" })
+                        .disabled(self.rehosting || !self.rehost_ready())
+                        .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
+                ),
+            )
+            .child(inputs)
+            .child(modes);
+        let mut inputs = div().flex().flex_wrap().gap_2().id("image-compare-inputs");
+        for (side, name) in [(ImageSide::A, "A"), (ImageSide::B, "B")] {
+            if let Some(label) = input_label(&snapshot, side, name) {
+                inputs = inputs.child(Label::new(label)
+                    .id(SharedString::from(format!("image-input-{name}"))).whitespace_normal().max_w_full());
+            }
         }
+        body = body.child(inputs);
         if let Some(status) = self.status(&snapshot) {
             body = body.child(
                 Label::new(status)
                     .id("image-compare-status")
+                    .whitespace_normal()
                     .text_color(cx.theme().warning),
             );
-        }
-        if let Some(frame) = &self.frame {
-            let mut legend = div().flex().items_center().gap_1();
+        } else if let Some(frame) = &self.frame {
+            let mut legend = div().flex().flex_wrap().items_center().gap_1();
             // Label defaults to its call site. Siblings built here need
             // separate identities in GPUI's accessibility tree.
             for (id, color, name) in [
@@ -1243,6 +1298,7 @@ pub(super) fn render_current_frame(
     let title_text = "Image Comparison";
     let focus = state.focus.clone();
     let resize_focus = state.resize_focus.clone();
+    let close_mount = state.mount.clone();
     let title_drag = div()
         .id("image-compare-title-drag")
         .flex()
@@ -1339,6 +1395,9 @@ pub(super) fn render_current_frame(
         )
         .track_focus(&focus)
         .key_context("ImageComparePane")
+        .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            root.image_compare_shortcut(&close_mount, event, window, cx);
+        }))
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
             root.capture_root_pointer_down(cx);
         }))
@@ -1367,6 +1426,28 @@ pub(super) fn render_current_frame(
 mod tests {
     use super::{FileRequest, ImageLoadStatus, ImageSide, MountOwner, PasteLease, Picker};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    #[test]
+    fn comparison_status_distinguishes_waiting_stale_and_current_pairs() {
+        use super::comparison_hint;
+        assert_eq!(comparison_hint(false, false, false, false), None);
+        assert_eq!(comparison_hint(false, false, false, true), Some("Waiting for both images and their comparison…"));
+        assert_eq!(comparison_hint(false, false, true, true), None);
+        assert_eq!(comparison_hint(true, false, true, true), Some("Showing the previous comparison."));
+        assert_eq!(comparison_hint(true, true, true, true), None);
+    }
+
+    #[test]
+    fn image_compare_close_requires_exact_control_w() {
+        use super::{Modifiers, close_shortcut};
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        assert!(close_shortcut("w", ctrl));
+        assert!(!close_shortcut("w", Modifiers::default()));
+        assert!(!close_shortcut("w", Modifiers { shift: true, ..ctrl }));
+        assert!(!close_shortcut("w", Modifiers { alt: true, ..ctrl }));
+        assert!(!close_shortcut("w", Modifiers { platform: true, ..ctrl }));
+        assert!(!close_shortcut("s", ctrl));
+    }
 
     #[::core::prelude::v1::test]
     fn transfer_requires_current_settled_source_without_pending_effects() {

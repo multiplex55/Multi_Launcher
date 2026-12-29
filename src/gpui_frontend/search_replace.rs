@@ -679,6 +679,10 @@ impl SearchReplaceView {
         cx.notify();
     }
 
+    fn can_restore_popup(&self, mount: MountIdentity, host: WindowId) -> bool {
+        self.current(mount) && self.is_mounted_in(host, false) && !self.host_close_blocked()
+    }
+
     pub(super) fn request_rehost(&mut self, target: bool, cx: &mut Context<Self>) {
         if !self.open || self.rehosting || self.picker.is_some() || self.confirmation.is_some() || self.confirming
             || self.admission.is_fenced() || self.popout == target || !self.host_mount.is_current() { return; }
@@ -1511,6 +1515,13 @@ impl Render for SearchReplaceView {
     }
 }
 
+fn restore_popup_on_open(
+    already_open: bool,
+    preference: Option<multi_launcher::settings::RememberedPresentation>,
+) -> bool {
+    !already_open && preference == Some(multi_launcher::settings::RememberedPresentation::Popout)
+}
+
 impl RootWindow {
     pub(super) fn sync_search_replace_workspace_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
         let mount = self.root_window.and_then(|host| {
@@ -1539,6 +1550,7 @@ impl RootWindow {
             return;
         }
         if self.search_replace_popup.is_some() { self.reveal_hosted_popup::<SearchReplaceView>(window, cx); return; }
+        let already_open = self.search_replace_view.as_ref().is_some_and(|view| view.read(cx).open);
         let mount = if let Some(view) = &self.search_replace_view {
             view.update(cx, |view, cx| {
                 if !view.open {
@@ -1570,6 +1582,33 @@ impl RootWindow {
         };
         self.sync_search_replace_workspace_mount(cx);
         self.raise_floating_workspace_window(KEY, mount, window, cx);
+        let preference = multi_launcher::settings::UtilityToolKey::parse(
+            <SearchReplaceView as utility_host::HostedUtility>::KEY,
+        ).ok().and_then(|key| self.utility_presentations.preference(key));
+        if restore_popup_on_open(already_open, preference)
+            && let Some(view) = &self.search_replace_view
+            && view.read(cx).owns_focus(window, cx)
+            && let Some(origin) = self.raised_file_origin(window, cx)
+        {
+            let id = view.entity_id();
+            let receipt = view.read(cx).host_mount.clone();
+            cx.spawn(async move |root, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.cold_utility_origin_current::<SearchReplaceView>(&origin, cx)
+                        || !root.floating_workspace.is_mounted(KEY, mount)
+                        || root.search_replace_popup.is_some() { return; }
+                    let Some(view) = root.search_replace_view.clone().filter(|view| view.entity_id() == id) else { return };
+                    if !view.update(cx, |view, cx| {
+                        if !view.can_restore_popup(mount, origin.host.window_id())
+                            || view.native != Some(origin.native) || !receipt.matches(&view.host_mount) { return false; }
+                        view.rehosting = true;
+                        cx.notify();
+                        true
+                    }) { return; }
+                    root.start_hosted_rehost::<SearchReplaceView>(true, None, receipt, None, Some(origin), cx);
+                });
+            }).detach();
+        }
         cx.notify();
     }
 
@@ -1811,6 +1850,15 @@ mod tests {
         }
     }
     #[test]
+    fn search_replace_remembers_popup_only_on_fresh_open() {
+        use multi_launcher::settings::RememberedPresentation::{Docked, Popout};
+        assert!(super::restore_popup_on_open(false, Some(Popout)));
+        assert!(!super::restore_popup_on_open(false, Some(Docked)));
+        assert!(!super::restore_popup_on_open(false, None));
+        assert!(!super::restore_popup_on_open(true, Some(Popout)));
+    }
+
+    #[test]
     fn search_replace_host_transfer_preserves_draft_and_revokes_old_mount() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -1849,7 +1897,10 @@ mod tests {
             view.scope.regex = true;
             view.review = Some(review);
             let old = view.host_mount.clone();
+            let host_id = window.window_handle().window_id();
+            assert!(view.can_restore_popup(mount, host_id));
             view.picker = Some(Arc::new(AtomicBool::new(true)));
+            assert!(!view.can_restore_popup(mount, host_id));
             view.request_rehost(true, cx);
             assert!(!view.rehosting);
             view.picker = None;
@@ -1857,6 +1908,7 @@ mod tests {
             view.replace_mount(host, None, cx);
             assert!(!old.is_current());
             assert!(!view.current(mount));
+            assert!(!view.can_restore_popup(mount, host_id));
             assert!(view.scope.recursive && view.scope.regex);
             assert!(view.review.as_ref().unwrap().approved.contains(&id));
             assert!(view.review.as_ref().unwrap().candidate.is_some());
@@ -1871,6 +1923,7 @@ mod tests {
             let current = view.mount;
             view.begin_apply(current, cx);
             assert!(view.confirmation.is_some());
+            assert!(!view.can_restore_popup(current, host_id));
             let revision = view.confirmation_revision;
             view.request_rehost(true, cx);
             assert!(!view.rehosting);

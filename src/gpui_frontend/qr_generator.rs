@@ -326,6 +326,10 @@ enum QrFeedback {
 }
 
 impl QrFeedback {
+    fn is_error(self) -> bool {
+        matches!(self, Self::SavePath | Self::SaveFailed | Self::ClipboardFailed)
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::Saved => "Saved QR PNG",
@@ -620,14 +624,17 @@ impl Render for QrGeneratorView {
         let save_pending = self.pending_save.is_some();
         let correction = self.correction;
         let advanced = self.advanced_open;
-        let feedback = self.feedback.map(QrFeedback::message);
+        let feedback = self.feedback;
+        let root = self.root.clone();
+        let view_id = cx.entity_id();
         let editor = self.editor.clone();
         let preview_image = match &preview.output {
             QrPreviewOutput::Ready { image, .. } => Some(Arc::clone(image)),
             _ => None,
         };
         let preview_message = match status {
-            QrPreviewStatus::Empty => Some("Enter or paste text to generate a QR code."),
+            QrPreviewStatus::Empty | QrPreviewStatus::GenerationFailed(QrGenerationError::EmptyPayload) =>
+                Some("Enter or paste text to generate a QR code."),
             QrPreviewStatus::GenerationFailed(QrGenerationError::CapacityExceeded) => {
                 Some("Text exceeds QR capacity. Shorten text or choose lower error correction.")
             }
@@ -635,8 +642,7 @@ impl Render for QrGeneratorView {
             | QrPreviewStatus::DisplayFailed => {
                 Some("Unable to generate QR. Edit the text and try again.")
             }
-            QrPreviewStatus::GenerationFailed(QrGenerationError::EmptyPayload)
-            | QrPreviewStatus::Ready => None,
+            QrPreviewStatus::Ready => None,
         };
         let save_png = cx.listener(move |view, _, window, cx| {
             if view.is_current(mount)
@@ -674,6 +680,7 @@ impl Render for QrGeneratorView {
             .child(
                 Textarea::new(&editor)
                     .h(px(132.0))
+                    .flex_shrink_0()
                     .w_full()
                     .min_w(px(0.0))
                     .aria_label("Text or URL"),
@@ -746,6 +753,8 @@ impl Render for QrGeneratorView {
                     .when_some(preview_message, |preview, message| {
                         preview.child(
                             Label::new(message)
+                                .id("qr-generator-preview-message")
+                                .when(status != QrPreviewStatus::Empty, |label| label.text_color(cx.theme().danger))
                                 .w_full()
                                 .min_w(px(0.0))
                                 .whitespace_normal(),
@@ -753,10 +762,20 @@ impl Render for QrGeneratorView {
                     })
                     .when_some(preview_image, |preview, image| {
                         preview.child(
-                            img(image)
-                                .w(px(PREVIEW_MAX_SIDE))
-                                .max_w_full()
-                                .flex_shrink_0(),
+                            // Size the square before laying out the image. An explicit
+                            // image width otherwise fixes its intrinsic height before
+                            // the narrow host's width constraint is applied.
+                            div()
+                                .w_full()
+                                .max_w(px(PREVIEW_MAX_SIDE))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .aspect_square()
+                                        .child(img(image).absolute().inset_0().size_full()),
+                                ),
                         )
                     }),
             )
@@ -781,12 +800,25 @@ impl Render for QrGeneratorView {
                     ),
             )
             .child(div().w_full().h(px(1.0)).flex_shrink_0().bg(cx.theme().border))
-            .children(feedback.map(|message| {
-                Label::new(message)
+            .children(feedback.map(|feedback| {
+                Label::new(feedback.message())
+                    .id("qr-generator-feedback")
+                    .when(feedback.is_error(), |label| label.text_color(cx.theme().danger))
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
-            }));
+            }))
+            .child(
+                Button::new("qr-generator-close")
+                    .label("Close")
+                    .self_start()
+                    .flex_shrink_0()
+                    .on_click(move |_, window, app| {
+                        let _ = root.update(app, |root, cx| {
+                            root.close_qr_generator(view_id, mount, window, cx);
+                        });
+                    }),
+            );
         body.into_any_element()
     }
 }
@@ -997,6 +1029,17 @@ pub(super) fn render_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qr_feedback_distinguishes_failed_operations_from_success() {
+        use super::QrFeedback::*;
+        for feedback in [SavePath, SaveFailed, ClipboardFailed] {
+            assert!(feedback.is_error());
+        }
+        for feedback in [Saved, Pasted, CopiedText, CopiedQr] {
+            assert!(!feedback.is_error());
+        }
+    }
+
     use super::{
         QrEffectIdentity, QrPngPublishError, QrPngPublishOutcome, QrPngSaveReceipt,
         QrPngSaveRequest, QrPreviewCache, QrPreviewRefresh, QrPreviewStatus, QrRenderKey,

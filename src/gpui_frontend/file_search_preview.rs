@@ -9,6 +9,24 @@ pub(super) const WAIT: &str = "Wait for the File Search preview action to finish
 const MAX_LINES: usize = 12;
 const MAX_LINE_CHARS: usize = 240;
 
+fn column_navigation(offset: usize, last_column: usize, key: &str) -> Option<usize> {
+    match key {
+        "left" => Some(offset.saturating_sub(MAX_LINE_CHARS)),
+        "right" => {
+            let next = offset.saturating_add(MAX_LINE_CHARS);
+            Some(if next <= last_column { next } else { offset })
+        }
+        _ => None,
+    }
+}
+
+fn initial_preview_offsets(index: usize, count: usize, match_column: Option<usize>) -> (usize, usize) {
+    let line = index.saturating_sub(MAX_LINES / 2).min(count.saturating_sub(MAX_LINES));
+    // Match columns are one-based. Leave a short prefix visible even in the attached pane.
+    let column = match_column.unwrap_or(1).saturating_sub(1).saturating_sub(12);
+    (line, column)
+}
+
 fn line_segments(line: &PreviewLine, start: usize) -> Vec<(String, bool)> {
     let total = line.text.chars().count();
     let selected = line.match_ranges.first().map(|range| (range.start_column.saturating_sub(1), range.end_column.saturating_sub(1)));
@@ -423,11 +441,8 @@ impl FileSearchPreview {
         if let Some(offset) = line_navigation(old_line, preview.lines.len(), key) {
             self.line_offset = offset;
         } else {
-            match key {
-                "left" => self.column_offset = old_column.saturating_sub(MAX_LINE_CHARS),
-                "right" => self.column_offset = old_column.saturating_add(MAX_LINE_CHARS).min(self.max_column),
-                _ => return false,
-            }
+            let Some(offset) = column_navigation(old_column, self.max_column, key) else { return false; };
+            self.column_offset = offset;
         }
         if old_line != self.line_offset || old_column != self.column_offset {
             self.refresh_lines(old_line != self.line_offset);
@@ -449,9 +464,10 @@ impl FileSearchPreview {
             let match_present = found.as_ref().is_some_and(|found| preview.lines.get(selected_index)
                 .is_some_and(|line| line.line_number == found.line_number && line.text == found.line));
             if !match_present { for line in &mut preview.lines { line.match_ranges.clear(); } }
-            let column = preview.lines.get(selected_index).and_then(|line| line.match_ranges.first())
-                .map_or(0, |range| range.start_column.saturating_sub(81));
-            Some((preview, selected_index.saturating_sub(1), column, match_present))
+            let match_column = preview.lines.get(selected_index).and_then(|line| line.match_ranges.first())
+                .map(|range| range.start_column);
+            let (line, column) = initial_preview_offsets(selected_index, preview.lines.len(), match_column);
+            Some((preview, line, column, match_present))
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -526,8 +542,7 @@ impl FileSearchPreview {
                 if self.found.is_some() && !self.match_present {
                     pane = pane.child(Label::new("The selected match is no longer present in the loaded file.").id("file-search-preview-stale-match"));
                 }
-                let coverage = if preview.metadata.is_directory { "Directory" } else if self.found.is_some()
-                    && matches!(preview.coverage, PreviewCoverage::Complete | PreviewCoverage::MatchContextOnly) { "Match context" } else { match preview.coverage {
+                let coverage = if preview.metadata.is_directory { "Directory" } else { match preview.coverage {
                     PreviewCoverage::Complete => "Complete", PreviewCoverage::BeginningOnly => "Beginning",
                     PreviewCoverage::MatchContextOnly => "Match context", PreviewCoverage::BinaryUnsupported => "Binary",
                     PreviewCoverage::Unsupported => "Unsupported", PreviewCoverage::ReadError => "Read error",
@@ -545,20 +560,29 @@ impl FileSearchPreview {
                 pane.child(Label::new(message.clone()).id("file-search-preview-action-feedback"))
             })
             .when_some(line_count, |pane, line_count| {
-                pane.child(self.render_lines(line_count))
+                pane.child(self.render_lines(line_count, cx))
                     .when(line_count > 0, |pane| pane.child(self.render_navigation(line_count, cx)))
             })
             .into_any_element()
     }
 
     #[inline(never)]
-    fn render_lines(&self, line_count: usize) -> AnyElement {
+    fn render_lines(&self, line_count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let receipt = self.action_receipt();
         let mut lines = div()
             .id("file-search-preview-lines")
             .flex()
             .flex_col()
             .max_h(px(360.0))
-            .overflow_y_scroll()
+            .min_w_0()
+            .overflow_scroll()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                if view.scope_current() && view.action_is_current(&receipt)
+                    && view.host() == window.window_handle().window_id() && !window.has_active_dialog(cx)
+                {
+                    view.focus(window, cx);
+                }
+            }))
             .track_scroll(&self.scroll);
         if line_count > 0 {
             lines = lines.child(Label::new(format!("Lines {}–{} · {line_count} loaded · Column {}",
@@ -567,14 +591,15 @@ impl FileSearchPreview {
                 .id("file-search-preview-visible-range"));
         }
         for (number, segments) in &self.rendered {
-            let mut row = div().id(("file-search-preview-line", *number)).flex().gap_1()
-                .child(Label::new(format!("{number}")).id("line-number"));
+            let mut row = div().id(("file-search-preview-line", *number)).flex().flex_shrink_0()
+                .self_start().min_w_full().font_family("Consolas").whitespace_nowrap()
+                .child(Label::new(format!("{number}")).id("line-number").mr_2().flex_shrink_0());
             for (text, matched) in segments {
-                row = row.child(div().when(*matched, |segment| segment.bg(rgb(0x8d6b13))).child(text.clone()));
+                row = row.child(div().flex_shrink_0().when(*matched, |segment| segment.bg(rgb(0x8d6b13))).child(text.clone()));
             }
             lines = lines.child(row);
         }
-        lines.vertical_scrollbar(&self.scroll).into_any_element()
+        lines.vertical_scrollbar(&self.scroll).horizontal_scrollbar(&self.scroll).into_any_element()
     }
 
     #[inline(never)]
@@ -614,7 +639,7 @@ impl FileSearchPreview {
                 .into_any_element(),
             Button::new("preview-right")
                 .label("Next columns")
-                .disabled(self.column_offset.saturating_add(MAX_LINE_CHARS) > self.max_column)
+                .disabled(column_navigation(self.column_offset, self.max_column, "right") == Some(self.column_offset))
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("right", cx); }))
                 .into_any_element(),
         ]
@@ -895,6 +920,21 @@ mod tests {
         owner.retire();
         assert!(copy_if_current(&clipboard, "private", &|| receipt.is_current()).is_err());
         assert!(clipboard.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_navigation_centers_matches_and_stops_at_the_last_column_page() {
+        use super::{column_navigation, initial_preview_offsets};
+        assert_eq!(initial_preview_offsets(0, 0, None), (0, 0));
+        assert_eq!(initial_preview_offsets(3, 7, Some(1)), (0, 0));
+        assert_eq!(initial_preview_offsets(40, 100, Some(501)), (40 - MAX_LINES / 2, 488));
+        assert_eq!(initial_preview_offsets(99, 100, None), (100 - MAX_LINES, 0));
+        assert_eq!(column_navigation(0, MAX_LINE_CHARS - 1, "right"), Some(0));
+        assert_eq!(column_navigation(0, MAX_LINE_CHARS, "right"), Some(MAX_LINE_CHARS));
+        assert_eq!(column_navigation(488, 510, "right"), Some(488));
+        assert_eq!(column_navigation(488, 510, "left"), Some(488 - MAX_LINE_CHARS));
+        assert_eq!(column_navigation(5, 510, "left"), Some(0));
+        assert_eq!(column_navigation(5, 510, "escape"), None);
     }
 
     #[test]

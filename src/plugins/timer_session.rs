@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::notifications::{
-    Content, FactId, InboxCommand, InboxCommandOutcome, InboxService, InboxServiceSnapshot,
+    Category, Content, FactId, InboxCommand, InboxCommandOutcome, InboxService, InboxServiceSnapshot, Source,
     PersistenceStatus, Record, SubmitError,
 };
 use crate::platform::app_data::AppDataRoot;
@@ -99,7 +99,29 @@ pub enum InboxPersistence {
 pub struct InboxReadRequest {
     id: InboxFactId,
     request: u64,
-    read: bool,
+    expected: InboxFlag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxFlag {
+    Read(bool),
+    Pinned(bool),
+}
+
+impl InboxFlag {
+    pub fn matches(self, row: InboxRecord<'_>) -> bool {
+        match self {
+            Self::Read(value) => row.read() == value,
+            Self::Pinned(value) => row.pinned() == value,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Read(value) => Self::Read(!value),
+            Self::Pinned(value) => Self::Pinned(!value),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +132,7 @@ pub struct InboxClearTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClearScope {
+    Dismiss(InboxFactId),
     Source(InboxFactId),
     App(InboxFactId, String),
     All,
@@ -118,6 +141,7 @@ enum ClearScope {
 impl InboxClearTarget {
     pub fn prompt(&self) -> &'static str {
         match self.scope {
+            ClearScope::Dismiss(_) => "Dismiss this notification from the local Inbox?",
             ClearScope::Source(_) => "Clear this source from the local Inbox?",
             ClearScope::App(..) => "Clear this app from the local Inbox?",
             ClearScope::All => "Clear all local Inbox records?",
@@ -126,7 +150,7 @@ impl InboxClearTarget {
 
     pub fn matches_selection(&self, selected: Option<&InboxFactId>) -> bool {
         match &self.scope {
-            ClearScope::Source(id) | ClearScope::App(id, _) => selected == Some(id),
+            ClearScope::Dismiss(id) | ClearScope::Source(id) | ClearScope::App(id, _) => selected == Some(id),
             ClearScope::All => true,
         }
     }
@@ -139,6 +163,12 @@ pub struct InboxClearRequest {
 }
 
 impl InboxRecord<'_> {
+    pub fn dismiss(&self) -> InboxClearTarget {
+        InboxClearTarget { session: self.session, scope: ClearScope::Dismiss(self.id()) }
+    }
+
+    pub fn pinned(&self) -> bool { self.record.pinned }
+
     pub fn clear_source(&self) -> InboxClearTarget {
         InboxClearTarget { session: self.session, scope: ClearScope::Source(self.id()) }
     }
@@ -165,6 +195,30 @@ pub struct InboxSnapshot {
     published: Arc<InboxServiceSnapshot>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboxSource(Source);
+
+impl InboxSource {
+    pub const ALL: [Self; 8] = [
+        Self(Source::Launcher), Self(Source::Timer), Self(Source::Macro), Self(Source::Activity),
+        Self(Source::Calendar), Self(Source::HotFolder), Self(Source::Transfer), Self(Source::Windows),
+    ];
+
+    pub fn label(self) -> String { format!("{:?}", self.0) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboxCategory(Category);
+
+impl InboxCategory {
+    pub const ALL: [Self; 5] = [
+        Self(Category::Reminder), Self(Category::Completed), Self(Category::Failed),
+        Self(Category::Warning), Self(Category::Information),
+    ];
+
+    pub fn label(self) -> String { format!("{:?}", self.0) }
+}
+
 #[derive(Clone, Copy)]
 pub struct InboxRecord<'a> {
     session: [u8; 16],
@@ -172,6 +226,9 @@ pub struct InboxRecord<'a> {
 }
 
 impl<'a> InboxRecord<'a> {
+    pub fn source(&self) -> InboxSource { InboxSource(self.record.id.source()) }
+    pub fn category(&self) -> InboxCategory { InboxCategory(self.record.category) }
+
     pub fn id(&self) -> InboxFactId {
         InboxFactId {
             session: self.session,
@@ -223,6 +280,12 @@ impl<'a> InboxRecord<'a> {
 }
 
 impl InboxSnapshot {
+    pub fn dropped_events(&self) -> u64 { self.published.dropped_events }
+    pub fn omitted(&self) -> u64 { self.published.inbox.omitted() }
+    pub fn calendar_warning(&self) -> bool { self.published.calendar_warning }
+    pub fn windows_started_at(&self) -> Option<i64> { self.published.windows_capture.started_at }
+    pub fn windows_incomplete(&self) -> bool { self.published.windows_capture.incomplete }
+
     pub fn clear_target_current(&self, target: &InboxClearTarget) -> bool {
         self.clear_command(target).is_some()
     }
@@ -234,6 +297,10 @@ impl InboxSnapshot {
     fn clear_command(&self, target: &InboxClearTarget) -> Option<InboxCommand> {
         if self.session != target.session { return None; }
         match &target.scope {
+            ClearScope::Dismiss(id) => {
+                self.record(id)?;
+                Some(InboxCommand::Dismiss(id.fact.clone()))
+            }
             ClearScope::Source(id) => {
                 self.record(id)?;
                 Some(InboxCommand::ClearSource(id.fact.source()))
@@ -306,7 +373,7 @@ impl InboxSnapshot {
         Some(match receipt.outcome {
             InboxCommandOutcome::StoreFailed => InboxReadOutcome::WriteFailed,
             InboxCommandOutcome::Applied
-                if self.record(&pending.id).is_some_and(|row| row.read() == pending.read) =>
+                if self.record(&pending.id).is_some_and(|row| pending.expected.matches(row)) =>
             {
                 if self.persistence() == InboxPersistence::MemoryOnly {
                     InboxReadOutcome::MemoryOnly
@@ -372,20 +439,27 @@ impl TimerSession {
     /// Submit only an explicit read change for an exact, currently displayed fact.
     /// The worker checks retention and commits the canonical store before publishing.
     pub fn set_inbox_read(&self, id: &InboxFactId, read: bool) -> Result<InboxReadRequest, String> {
+        self.set_inbox_flag(id, InboxFlag::Read(read))
+    }
+
+    pub fn set_inbox_flag(&self, id: &InboxFactId, expected: InboxFlag) -> Result<InboxReadRequest, String> {
         if id.session != self.session {
             return Err("This notification belongs to a previous session.".into());
         }
         let inbox = self.inbox.try_lock().map_err(|_| "Inbox is busy.")?;
         let inbox = inbox.as_ref().ok_or("Inbox is closed.")?;
         let request = inbox
-            .submit(InboxCommand::SetRead { id: id.fact.clone(), read })
+            .submit(match expected {
+                InboxFlag::Read(read) => InboxCommand::SetRead { id: id.fact.clone(), read },
+                InboxFlag::Pinned(pinned) => InboxCommand::SetPinned { id: id.fact.clone(), pinned },
+            })
             .map_err(|error| match error {
                 SubmitError::Full => "Inbox is busy.",
                 SubmitError::Closed => "Inbox is closed.",
                 SubmitError::Invalid => "Invalid notification.",
                 SubmitError::Exhausted => "Inbox request limit reached.",
             })?;
-        Ok(InboxReadRequest { id: id.clone(), request, read })
+        Ok(InboxReadRequest { id: id.clone(), request, expected })
     }
 
     pub fn clear_inbox(&self, target: &InboxClearTarget) -> Result<InboxClearRequest, String> {
@@ -702,12 +776,42 @@ mod tests {
             content: Content::External { generation: 1, title: None, body: None }, related: None,
         };
         let row = InboxRecord { session: [1; 16], record: &record };
+        assert_eq!(row.source().label(), "Windows");
+        assert_eq!(row.category().label(), "Information");
+        assert!(super::InboxSource::ALL.contains(&row.source()));
+        assert!(super::InboxCategory::ALL.contains(&row.category()));
         let target = row.clear_app().unwrap();
         assert!(target.matches_selection(Some(&row.id())));
         assert!(!target.matches_selection(None));
         assert!(matches!(target.scope, ClearScope::App(_, ref app) if app == "Example.App"));
         assert!(matches!(row.clear_source().scope, ClearScope::Source(_)));
         assert!(!row.read());
+    }
+
+    #[test]
+    fn inbox_pin_and_dismiss_are_local_and_receipt_bound() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session = TimerSession::start(AppDataRoot::from_path(dir.path()), Arc::new(|| {})).unwrap();
+        let before = completed_timer_inbox(&session);
+        let row = before.records().next().unwrap();
+        let id = row.id();
+        let dismiss = row.dismiss();
+        assert!(dismiss.matches_selection(Some(&id)));
+        assert!(!dismiss.matches_selection(None));
+        for pinned in [true, false] {
+            let request = session.set_inbox_flag(&id, super::InboxFlag::Pinned(pinned)).unwrap();
+            let after = wait_for_inbox(&session, |view| view.read_outcome(&request).is_some());
+            assert_eq!(after.read_outcome(&request), Some(InboxReadOutcome::Applied));
+            assert_eq!(after.record(&id).unwrap().pinned(), pinned);
+            assert!(!after.record(&id).unwrap().read());
+        }
+        let clear = session.clear_inbox(&dismiss).unwrap();
+        let after = wait_for_inbox(&session, |view| view.clear_outcome(&clear).is_some());
+        assert_eq!(after.clear_outcome(&clear), Some(InboxReadOutcome::Applied));
+        assert!(after.record(&id).is_none());
+        assert!(session.clear_inbox(&dismiss).is_err());
+        session.shutdown().unwrap();
     }
 
     #[test]

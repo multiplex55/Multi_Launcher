@@ -35,6 +35,14 @@ fn bytes(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".into(), |n| format!("{n} B"))
 }
 
+fn memory_labels((working, private): (Option<u64>, Option<u64>), pinboard: Option<u64>) -> [String; 3] {
+    [
+        format!("Current process working set: {}", bytes(working)),
+        format!("Current process private bytes (Windows): {}", bytes(private)),
+        format!("Pinboard-accounted image bytes (global): {}", bytes(pinboard)),
+    ]
+}
+
 fn format_elapsed(elapsed: Option<Duration>) -> String {
     elapsed.map_or_else(|| "Elapsed unknown".into(), |d| format!("{:.1}s", d.as_secs_f32()))
 }
@@ -156,6 +164,8 @@ pub(super) struct ActivityView {
     measured_visible: Rc<Cell<bool>>,
     rows: Vec<ActivityRow>,
     snapshot: ActivitySnapshot,
+    memory: (Option<u64>, Option<u64>),
+    sampling: bool,
     filter: Entity<InputState>,
     cancel_status: Option<&'static str>,
     refresh_epoch: u64,
@@ -333,6 +343,7 @@ impl ActivityView {
         Self { open: false, root, center, hash_session, visibility, focus, close_focus: cx.focus_handle(),
             return_focus: None, return_scroll: None, scroll: ScrollHandle::new(), root_scroll,
             viewport_visible: false, measured_visible: Rc::new(Cell::new(false)), rows: Vec::new(), snapshot: ActivitySnapshot::default(), filter, cancel_status: None,
+            memory: (None, None), sampling: false,
             refresh_epoch: 0, escape_waiting: false, _subscriptions: subscriptions }
     }
 
@@ -371,6 +382,24 @@ impl ActivityView {
         }
         self.snapshot = self.center.snapshot();
         self.rows = self.snapshot.rows.clone();
+        if !self.sampling {
+            self.sampling = true;
+            let sample = cx.background_executor().spawn(async {
+                multi_launcher::activity::sample_current_process_memory()
+            });
+            cx.spawn(async move |weak, cx| {
+                let memory = sample.await;
+                let _ = weak.update(cx, |view, cx| {
+                    view.sampling = false;
+                    if refresh_is_current(view.open, view.visibility.active.load(Ordering::Acquire),
+                        view.visibility.visible.load(Ordering::Acquire), view.viewport_visible && view.measured_visible.get(),
+                        epoch, view.refresh_epoch) && view.memory != memory {
+                        view.memory = memory;
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
         cx.notify();
         true
     }
@@ -390,6 +419,7 @@ impl ActivityView {
         self.measured_visible.set(false);
         self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
         self.rows.clear();
+        self.memory = (None, None);
         self.cancel_status = None;
         let origin = self.return_focus.take();
         let offset = self.return_scroll.take();
@@ -469,6 +499,7 @@ impl Render for ActivityView {
             .current_request_id().map(|id| id.get());
         let needle = self.filter.read(cx).value().to_string();
         let root = self.root.upgrade();
+        let pinboard = root.as_ref().map(|root| root.read(cx).pinboard.read(cx).image_bytes() as u64);
         let rows = self.rows.iter().filter(|row| matches_filter(row, &needle)).map(|row| {
             let key = row.key;
             let can_navigate = root.as_ref().is_some_and(|root| navigation_receipt(root.read(cx), key, cx).is_some());
@@ -481,12 +512,13 @@ impl Render for ActivityView {
             div().id(SharedString::from(row_id)).flex().flex_row().flex_wrap().items_center().gap_2().w_full()
                 .child(Label::new(format!("{} · {} · {} · {} · {}{}", key.owner().label(), row.operation.label(),
                     row.lifecycle.label(), row.retirement.label(), format_elapsed(row.elapsed), progress)).id(SharedString::from(label_id)))
-                .child(Label::new(format!("Owner-accounted: {} · Estimate: {}", bytes(row.resources.owner_accounted_bytes), bytes(row.resources.estimated_bytes))))
-                .children(row.diagnostic.map(|d| Label::new(d.label())))
+                .child(Label::new(format!("Owner-accounted: {} · Estimate: {}", bytes(row.resources.owner_accounted_bytes), bytes(row.resources.estimated_bytes)))
+                    .id(format!("activity-resources-{}", key.operation_id().get())))
+                .children(row.diagnostic.map(|d| Label::new(d.label()).id(format!("activity-diagnostic-{}", key.operation_id().get()))))
                 .when(!can_navigate && key.owner() == ActivityOwner::Screenshot, |line|
-                    line.child(Label::new("No screenshot editor is open.")))
+                    line.child(Label::new("No screenshot editor is open.").id(format!("activity-no-editor-{}", key.operation_id().get()))))
                 .when(cfg!(windows) && !can_navigate && key.owner() == ActivityOwner::FileTransfer, |line|
-                    line.child(Label::new("Transfer activity has expired.")))
+                    line.child(Label::new("Transfer activity has expired.").id(format!("activity-expired-{}", key.operation_id().get()))))
                 .when(can_navigate, |line| line.child(
                     Button::new(SharedString::from(format!("activity-open-{}", key.operation_id().get())))
                         .label("Open owner tool").on_click(cx.listener(move |this, _, window, cx| this.navigate(key, view_id, epoch, window, cx)))
@@ -510,13 +542,18 @@ impl Render for ActivityView {
             }))
             .flex().flex_col().gap_2().w_full().p_3()
             .child(Label::new("Activity"))
-            .child(Input::new(&self.filter).small().aria_label("Filter activity"))
-            .child(Button::new("activity-clear").label("Clear history")
-                .on_click(cx.listener(move |this, _, window, cx| this.clear_history(view_id, epoch, window, cx))))
-            .child(Button::new("activity-copy").label("Copy sanitized diagnostics")
-                .on_click(cx.listener(move |this, _, window, cx| this.copy_diagnostics(view_id, epoch, window, cx))))
-            .children(self.snapshot.omissions_by_owner.iter().map(|omitted|
-                Label::new(format!("{}: {} active and {} terminal facts omitted", omitted.owner.label(), omitted.active, omitted.terminal))))
+            .child(div().flex().flex_wrap().gap_2().items_center()
+                .child(Label::new("Filter").id("activity-filter-label"))
+                .child(Input::new(&self.filter).small().aria_label("Filter activity").w(px(190.)))
+                .child(Button::new("activity-clear").small().label("Clear history")
+                    .on_click(cx.listener(move |this, _, window, cx| this.clear_history(view_id, epoch, window, cx))))
+                .child(Button::new("activity-copy").small().label("Copy sanitized diagnostics")
+                    .on_click(cx.listener(move |this, _, window, cx| this.copy_diagnostics(view_id, epoch, window, cx)))))
+            .children(memory_labels(self.memory, pinboard).into_iter().enumerate()
+                .map(|(index, text)| Label::new(text).id(("activity-memory", index))))
+            .children(self.snapshot.omissions_by_owner.iter().enumerate().map(|(index, omitted)|
+                Label::new(format!("{}: {} active and {} terminal facts omitted", omitted.owner.label(), omitted.active, omitted.terminal))
+                    .id(("activity-omitted", index))))
             .child(Button::new("activity-close").label("Close").tab_stop(true).track_focus(&self.close_focus)
                 .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
             .children(self.cancel_status.map(|status| Label::new(status).id("activity-cancel-status")))
@@ -537,6 +574,14 @@ impl Render for ActivityView {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn activity_memory_labels_distinguish_unknown_zero_and_accounted_bytes() {
+        assert_eq!(super::memory_labels((Some(2048), None), Some(0)), [
+            "Current process working set: 2048 B",
+            "Current process private bytes (Windows): unknown",
+            "Pinboard-accounted image bytes (global): 0 B",
+        ]);
+    }
     use super::{cancel_exact_hash, eligible_cancel, provider_is_current, refresh_is_current, row_element_ids};
     use multi_launcher::{commands::{Command, DialogCommand, parse_action}, plugin::Plugin, plugins::activity::ActivityPlugin};
     use std::collections::{HashMap, HashSet};

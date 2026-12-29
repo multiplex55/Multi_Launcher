@@ -1,9 +1,11 @@
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
 use std::time::{Duration, Instant};
 
-use crate::activity::{ActivityCenter, ActivityKey, ActivityOwner, ActivityRow, ActivitySnapshot};
+use crate::activity::{
+    ActivityCenter, ActivityKey, ActivityOwner, ActivityRow, ActivitySnapshot,
+    sample_current_process_memory,
+};
 use eframe::egui;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 pub(crate) const ACTIVITY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -329,30 +331,6 @@ fn render_resources(ui: &mut egui::Ui, row: &ActivityRow) {
             format_bytes(resources.estimated_bytes)
         ));
     });
-}
-
-fn sample_current_process_memory() -> (Option<u64>, Option<u64>) {
-    let pid = sysinfo::Pid::from_u32(std::process::id());
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing().with_memory(),
-    );
-    let Some(process) = system.process(pid) else {
-        return (None, None);
-    };
-    (Some(process.memory()), process_private_bytes(process))
-}
-
-#[cfg(windows)]
-fn process_private_bytes(process: &sysinfo::Process) -> Option<u64> {
-    Some(process.virtual_memory())
-}
-
-#[cfg(not(windows))]
-fn process_private_bytes(_process: &sysinfo::Process) -> Option<u64> {
-    None
 }
 
 fn format_bytes(value: Option<u64>) -> String {

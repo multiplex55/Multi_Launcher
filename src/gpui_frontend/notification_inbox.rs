@@ -8,7 +8,7 @@ use multi_launcher::plugins::{
     notification_inbox::NotificationInboxPlugin,
     timer_session::{
         InboxClearRequest, InboxClearTarget, InboxFactId, InboxPersistence, InboxReadOutcome, InboxReadRequest, InboxSnapshot,
-        TimerSession,
+        InboxCategory, InboxFlag, InboxSource, TimerSession,
     },
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -165,6 +165,45 @@ impl ReadFilter {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    #[default]
+    Date,
+    Source,
+    Category,
+    App,
+}
+
+impl Group {
+    fn key(self, timestamp: &str, source: InboxSource, category: InboxCategory, app: Option<&str>) -> String {
+        match self {
+            Self::Date => timestamp.chars().take(10).collect(),
+            Self::Source => source.label(),
+            Self::Category => category.label(),
+            Self::App => app.unwrap_or("Application sources").to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Filters {
+    days: Option<i64>,
+    source: Option<InboxSource>,
+    category: Option<InboxCategory>,
+    group: Group,
+}
+
+impl Filters {
+    fn matches(self, now: i64, occurred: i64, source: InboxSource, category: InboxCategory,
+        app: Option<&str>, app_query: &str) -> bool {
+        self.days.is_none_or(|days| now.checked_sub(occurred)
+            .is_some_and(|age| (0..=days * 86_400).contains(&age)))
+            && self.source.is_none_or(|value| value == source)
+            && self.category.is_none_or(|value| value == category)
+            && (app_query.is_empty() || app.is_some_and(|name| name.to_lowercase().contains(app_query)))
+    }
+}
+
 fn date(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
@@ -201,9 +240,11 @@ pub(super) struct InboxView {
     clear_pending: Option<InboxClearRequest>,
     notice: Option<String>,
     filter: ReadFilter,
+    filters: Filters,
     page: usize,
     search: Entity<InputState>,
-    _subscription: Subscription,
+    app_filter: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl InboxView {
@@ -231,8 +272,11 @@ impl InboxView {
                 .placeholder("Search notifications")
                 .validate(|value, _| value.chars().count() <= 256)
         });
-        let subscription = cx.subscribe_in(
-            &search,
+        let app_filter = cx.new(|cx| InputState::new(window, cx)
+            .placeholder("Filter Windows app")
+            .validate(|value, _| value.chars().count() <= 256));
+        let subscriptions = [&search, &app_filter].map(|field| cx.subscribe_in(
+            field,
             window,
             move |view, _, event: &InputEvent, _, cx| {
                 if view.is_current(mount) && matches!(event, InputEvent::Change) {
@@ -240,7 +284,7 @@ impl InboxView {
                     cx.notify();
                 }
             },
-        );
+        ));
         Self {
             open: true,
             mount,
@@ -258,9 +302,11 @@ impl InboxView {
             clear_pending: None,
             notice: None,
             filter: ReadFilter::All,
+            filters: Filters::default(),
             page: 0,
             search,
-            _subscription: subscription,
+            app_filter,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -374,6 +420,7 @@ impl InboxView {
             || window.has_active_prompt()
             || window.has_active_dialog(cx)
             || self.search.read(cx).has_active_composition()
+            || self.app_filter.read(cx).has_active_composition()
         {
             return false;
         }
@@ -400,7 +447,7 @@ impl InboxView {
         &mut self,
         mount: MountIdentity,
         id: &InboxFactId,
-        was_read: bool,
+        rendered: InboxFlag,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -433,7 +480,7 @@ impl InboxView {
             cx.notify();
             return;
         };
-        if snapshot.record(id).is_none_or(|row| row.read() != was_read) {
+        if snapshot.record(id).is_none_or(|row| !rendered.matches(row)) {
             self.notice = Some(STALE.into());
         } else {
             // Hold restart admission through the nonblocking enqueue. Forced quit
@@ -443,7 +490,7 @@ impl InboxView {
             };
             let Some(submission) = root
                 .restart_admission
-                .claim_if_unfenced(|| self.session.set_inbox_read(id, !was_read))
+                .claim_if_unfenced(|| self.session.set_inbox_flag(id, rendered.toggled()))
             else {
                 return;
             };
@@ -591,6 +638,21 @@ impl Render for InboxView {
         if let Some(message) = status {
             pane = pane.child(Label::new(message).id("inbox-persistence"));
         }
+        if snapshot.dropped_events() > 0 {
+            pane = pane.child(Label::new(format!("{} incoming notifications could not be retained.", snapshot.dropped_events())).id("inbox-dropped"));
+        }
+        if snapshot.omitted() > 0 {
+            pane = pane.child(Label::new(format!("Inbox capacity omitted {} notifications.", snapshot.omitted())).id("inbox-omitted"));
+        }
+        if snapshot.calendar_warning() {
+            pane = pane.child(Label::new("Calendar reminders need attention.").id("inbox-reminder-warning"));
+        }
+        if let Some(start) = snapshot.windows_started_at() {
+            pane = pane.child(Label::new(format!("Windows collection began {}", date(start))).id("inbox-collection-start"));
+        }
+        if snapshot.windows_incomplete() {
+            pane = pane.child(Label::new("Windows returned a limited snapshot. Some current toasts may be missing.").id("inbox-incomplete"));
+        }
         pane = pane
             .child(
                 Label::new(format!(
@@ -637,20 +699,57 @@ impl Render for InboxView {
                     })),
             );
         }
+        pane = pane.child(filters);
+        let current = self.filters;
+        let option = |key: String, label: String, next: Filters| {
+            Button::new(key).small().custom(choice_style).label(label).selected(current == next)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.filters == current && view.current_action(mount, window, cx) {
+                        view.filters = next;
+                        view.page = 0;
+                        cx.notify();
+                    }
+                }))
+        };
+        let line = || div().flex().flex_wrap().flex_shrink_0().gap(px(4.)).items_center();
+        let mut dates = line();
+        for (days, label) in [(None, "Any date"), (Some(1), "Last day"), (Some(7), "Last 7 days"), (Some(30), "Last 30 days")] {
+            dates = dates.child(option(format!("inbox-date-{label}"), label.into(), Filters { days, ..current }));
+        }
+        let mut sources = line().child(Label::new("Source").id("inbox-source-heading"));
+        for source in std::iter::once(None).chain(InboxSource::ALL.map(Some)) {
+            let label = source.map_or_else(|| "All sources".into(), InboxSource::label);
+            sources = sources.child(option(format!("inbox-source-{label}"), label, Filters { source, ..current }));
+        }
+        let mut categories = line().child(Label::new("Category").id("inbox-category-heading"));
+        for category in std::iter::once(None).chain(InboxCategory::ALL.map(Some)) {
+            let label = category.map_or_else(|| "All categories".into(), InboxCategory::label);
+            categories = categories.child(option(format!("inbox-category-{label}"), label, Filters { category, ..current }));
+        }
+        let mut groups = line().child(Label::new("Group by").id("inbox-group-heading"));
+        for (group, label) in [(Group::Date, "Date"), (Group::Source, "Source"), (Group::Category, "Category"), (Group::App, "App")] {
+            groups = groups.child(option(format!("inbox-group-{label}"), label.into(), Filters { group, ..current }));
+        }
+        pane = pane.child(dates).child(sources).child(categories)
+            .child(Input::new(&self.app_filter).small().aria_label("Filter Windows app").w(px(280.)).flex_shrink_0())
+            .child(groups);
         let query = self.search.read(cx).value().to_lowercase();
+        let app_query = self.app_filter.read(cx).value().to_lowercase();
+        let now = chrono::Utc::now().timestamp();
         let mut rows: Vec<_> = snapshot
             .records()
             .filter(|row| {
-                self.filter
+                current.matches(now, row.occurred_at(), row.source(), row.category(), row.app(), &app_query)
+                    && self.filter
                     .matches(row.read(), &query, row.summary(), row.app(), row.body())
             })
             .map(|row| {
                 let timestamp = date(row.occurred_at());
-                let day: String = timestamp.chars().take(10).collect();
-                (day, timestamp, row)
+                let group = current.group.key(&timestamp, row.source(), row.category(), row.app());
+                (group, timestamp, row)
             })
             .collect();
-        // Stock groups UTC dates ascending, then orders newest first inside a day.
+        // Stock sorts groups ascending and shows the newest records first within each.
         rows.sort_by(|(a, _, left), (b, _, right)| {
             a.cmp(b)
                 .then_with(|| right.occurred_at().cmp(&left.occurred_at()))
@@ -673,7 +772,7 @@ impl Render for InboxView {
                     }
                 }))
         };
-        pane = pane.child(filters).child(
+        pane = pane.child(
             div()
                 .flex()
                 .flex_shrink_0()
@@ -723,12 +822,12 @@ impl Render for InboxView {
             );
         }
         let mut previous = None;
-        for (day, timestamp, row) in rows.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
-            if previous.as_ref() != Some(&day) {
+        for (index, (group, timestamp, row)) in rows.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).enumerate() {
+            if previous.as_ref() != Some(&group) {
                 pane = pane.child(
-                    Label::new(day.clone()).id(SharedString::from(format!("inbox-day-{day}"))),
+                    Label::new(group.clone()).id(("inbox-group-heading-row", index)),
                 );
-                previous = Some(day);
+                previous = Some(group);
             }
             let id = row.id();
             let mut hash = DefaultHasher::new();
@@ -773,6 +872,10 @@ impl Render for InboxView {
             let source_clear = row.clear_source();
             let app_clear = row.clear_app();
             let was_read = row.read();
+            let pinned = row.pinned();
+            let pin_id = id.clone();
+            let dismiss = row.dismiss();
+            let busy = self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some();
             pane = pane
                 .child(
                     div()
@@ -802,15 +905,23 @@ impl Render for InboxView {
                 pane = pane.child(Label::new(body.to_owned()).id("inbox-body"));
             }
             pane = pane.child(
-                div().flex().flex_shrink_0().child(
+                line().child(
                     Button::new("inbox-toggle-read")
                         .small()
                         .label(if was_read { "Mark unread" } else { "Mark read" })
                         .disabled(self.pending.is_some() || self.clear_pending.is_some() || self.clear.is_some())
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.toggle(mount, &id, was_read, window, cx);
+                            view.toggle(mount, &id, InboxFlag::Read(was_read), window, cx);
                         })),
-                ),
+                ).child(Button::new("inbox-toggle-pin").small().disabled(busy)
+                    .label(if pinned { "Unpin" } else { "Pin" })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.toggle(mount, &pin_id, InboxFlag::Pinned(pinned), window, cx);
+                    })))
+                .child(Button::new("inbox-dismiss").small().label("Dismiss locally…").disabled(busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.begin_clear(mount, dismiss.clone(), window, cx);
+                    }))),
             );
             pane = pane.child(Button::new("inbox-clear-source").small().label("Clear this source…")
                 .disabled(self.pending.is_some() || self.clear_pending.is_some())
@@ -1051,6 +1162,7 @@ pub(super) fn handle_escape(
     if window.has_active_prompt()
         || !view_state.owns_focus(window, cx)
         || view_state.search.read(cx).has_active_composition()
+        || view_state.app_filter.read(cx).has_active_composition()
         || context_stack_has_primary(&window.context_stack(), "PopupMenu")
     {
         return false;
@@ -1069,6 +1181,30 @@ pub(super) fn handle_escape(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn inbox_filters_combine_date_source_category_and_windows_app() {
+        use super::{Filters, Group, InboxCategory, InboxSource};
+        let source = InboxSource::ALL[7];
+        let category = InboxCategory::ALL[4];
+        let filters = Filters { days: Some(7), source: Some(source), category: Some(category), group: Group::Date };
+        let now = 10 * 86_400;
+        let app = Some("Example.App");
+        assert!(filters.matches(now, now - 7 * 86_400, source, category, app, "ample.a"));
+        for timestamp in [now + 1, now - 7 * 86_400 - 1, i64::MIN] {
+            assert!(!filters.matches(now, timestamp, source, category, app, ""));
+        }
+        assert!(!filters.matches(now, now, InboxSource::ALL[0], category, app, ""));
+        assert!(!filters.matches(now, now, source, InboxCategory::ALL[0], app, ""));
+        assert!(!filters.matches(now, now, source, category, None, "example"));
+        assert!(Filters::default().matches(now, i64::MIN, source, category, None, ""));
+        let key = |group: Group, app| group.key("2026-12-29 12:34 UTC", source, category, app);
+        assert_eq!(key(Group::Date, app), "2026-12-29");
+        assert_eq!(key(Group::Source, app), "Windows");
+        assert_eq!(key(Group::Category, app), "Information");
+        assert_eq!(key(Group::App, app), "Example.App");
+        assert_eq!(key(Group::App, None), "Application sources");
+    }
+
     #[::core::prelude::v1::test]
     fn retired_read_and_clear_block_until_exact_receipts_complete() {
         use super::{drain_retired, DrainSource, RetiredWrites};

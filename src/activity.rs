@@ -352,6 +352,28 @@ pub struct ActivityResourceFacts {
     pub process_private_bytes: Option<u64>,
 }
 
+/// Samples the launcher's working set and Windows private bytes. Callers own
+/// refresh timing and must keep these totals separate from owner accounting.
+pub fn sample_current_process_memory() -> (Option<u64>, Option<u64>) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    let Some(process) = system.process(pid) else {
+        return (None, None);
+    };
+    #[cfg(windows)]
+    let private = Some(process.virtual_memory());
+    #[cfg(not(windows))]
+    let private = None;
+    (Some(process.memory()), private)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ActivitySlotKey {
     owner: ActivityOwner,
@@ -935,6 +957,12 @@ fn lock_registry(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_process_memory_keeps_private_bytes_platform_specific() {
+        let (working_set, private) = sample_current_process_memory();
+        assert_eq!(private.is_some(), cfg!(windows) && working_set.is_some());
+    }
 
     fn start(center: &ActivityCenter, incarnation: u64) -> ActivityTask {
         center

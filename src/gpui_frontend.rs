@@ -2481,9 +2481,14 @@ fn provider_action_is_publishable(
 }
 
 fn saved_tool_provider(command: &Command) -> Option<&'static str> {
+    use multi_launcher::commands::{BatchRenameCommand, SearchReplaceCommand};
     match command {
         Command::Dialog(DialogCommand::RegexTester) => Some("regex_tester"),
         Command::ScreenDraw(ScreenDrawCommand::OpenToolbar) => Some("screen_draw"),
+        Command::BatchRename(BatchRenameCommand::Open) => Some("batch_rename"),
+        Command::SearchReplace(SearchReplaceCommand::Open) => Some("search_replace"),
+        #[cfg(windows)]
+        Command::Dialog(DialogCommand::FileOperationsCenter) => Some("file_operations"),
         _ => None,
     }
 }
@@ -2516,8 +2521,8 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
         .into_iter()
         .filter(|action| {
             verified_folders.contains(action) || parse_action(action).is_ok_and(|command| {
-                if action.args.is_some() && saved_tool_provider(&command).is_some() {
-                    return false;
+                if saved_tool_provider(&command).is_some() {
+                    return action.args.is_none();
                 }
                 #[cfg(windows)]
                 if external_launch::shortcut_external(action, &command).is_some() {
@@ -16410,12 +16415,28 @@ impl RootWindow {
             &result, origin, source, self.search_catalog.saved_actions(),
             self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
         );
+        if saved_tool.is_none() && result.origin == LauncherResultOrigin::Saved
+            && parse_action(&result.action).is_ok_and(|command| saved_tool_provider(&command).is_some())
+        {
+            self.launcher_search_error = Some("This saved tool is no longer available in Search.".into());
+            cx.notify();
+            return;
+        }
         if let Some(provider) = saved_tool
             && (self.plugin_membership_uncertain
                 || self.pending_search_save.pending_for(provider)
                 || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == provider))
         {
             return;
+        }
+        // Saved aliases can reveal the same views as Search without supplying
+        // a path, starting a scan or submitting a file operation.
+        match saved_tool {
+            Some("batch_rename") => return self.open_batch_rename_view(window, cx),
+            Some("search_replace") => return self.open_search_replace_view(window, cx),
+            #[cfg(windows)]
+            Some("file_operations") => return self.open_file_operations_center_view(None, window, cx),
+            _ => {}
         }
         if result.action.action == "regex:open" && saved_tool != Some("regex_tester") {
             if !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "regex_tester")
@@ -31781,7 +31802,14 @@ mod tests {
         use super::*;
         use LauncherResultActivationOrigin as Origin;
 
-        for (wire, provider) in [("regex:open", "regex_tester"), ("screen_draw:toolbar", "screen_draw")] {
+        for (wire, provider) in [
+            ("regex:open", "regex_tester"),
+            ("screen_draw:toolbar", "screen_draw"),
+            ("rename:open", "batch_rename"),
+            ("replace:open", "search_replace"),
+            #[cfg(windows)]
+            ("file_operations:open", "file_operations"),
+        ] {
             let action = saved_action("My tool", wire, None);
             let catalog = completion_catalog(vec![action.clone()], true, None);
             let query = "app My tool";
@@ -31818,6 +31846,36 @@ mod tests {
             assert!(results.resolve_result(generation, 0, "changed").is_none());
             results.replace(query.into(), Vec::new(), ResolvedQueryResultsLayout::default(), 2);
             assert!(results.resolve_result(generation, 0, query).is_none());
+        }
+    }
+
+    #[test]
+    fn saved_file_tool_aliases_never_route_payloads_or_generic_invocations() {
+        use super::*;
+        for wire in [
+            "rename:open",
+            "replace:open",
+            #[cfg(windows)]
+            "file_operations:open",
+        ] {
+            let action = saved_action("File tool", wire, None);
+            assert!(parse_installed_search_invocation(action.clone(), ActivationSource::Click).is_err());
+            let mut invalid = vec![saved_action("File tool", &format!("{wire}:extra"), None)];
+            for payload in ["", " ", r"C:\fixture\data.txt", r#"{"command":"start"}"#] {
+                let action = saved_action("File tool", wire, Some(payload));
+                let result = LauncherSearchResult {
+                    origin: LauncherResultOrigin::Saved,
+                    action: action.clone(),
+                    display_label: None,
+                    hide_description: false,
+                };
+                assert_eq!(current_saved_tool(
+                    &result, LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click,
+                    std::slice::from_ref(&action), None, None,
+                ), None);
+                invalid.push(action);
+            }
+            assert!(supported_saved_search_actions(invalid, &[]).is_empty());
         }
     }
 

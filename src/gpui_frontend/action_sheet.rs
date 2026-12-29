@@ -140,6 +140,7 @@ pub(super) struct Sheet {
     query: String,
     result: LauncherSearchResult,
     favorite_version: Option<u64>,
+    process_switch: Option<process_search::Authority>,
     saved_row: Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
     omni_child: Option<(multi_launcher::plugins::omni_search::OmniSource, Arc<omni_search::Projection>)>,
     revision: u64,
@@ -486,6 +487,50 @@ fn favorite_receipt_current(
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "favorites")
 }
 
+fn sheet_primary_origin(source: ActivationSource) -> Option<LauncherResultActivationOrigin> {
+    match source {
+        ActivationSource::Click => Some(LauncherResultActivationOrigin::ResultWidget),
+        ActivationSource::Enter => Some(LauncherResultActivationOrigin::DeferredSearchEnter),
+        _ => None,
+    }
+}
+
+fn saved_sheet_primary(
+    result: &LauncherSearchResult,
+    candidate: &Action,
+    source: ActivationSource,
+    saved: &[Action],
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> Option<bool> {
+    if result.origin != LauncherResultOrigin::Saved {
+        return None;
+    }
+    saved_tool_provider(&parse_action(&result.action).ok()?)?;
+    Some(candidate == &result.action && sheet_primary_origin(source).is_some_and(|origin| {
+        current_saved_tool(result, origin, source, saved, enabled, capabilities).is_some()
+    }))
+}
+
+fn process_primary(
+    result: &LauncherSearchResult,
+    candidate: &Action,
+    task_manager_current: impl FnOnce() -> bool,
+    switch_current: impl FnOnce(u32) -> bool,
+) -> Option<bool> {
+    use multi_launcher::commands::{ShellCommand, SystemCommand};
+    let LauncherResultOrigin::Provider(provider) = &result.origin else { return None };
+    if !matches!(provider.as_str(), "processes" | "task_manager") {
+        return None;
+    }
+    Some(candidate == &result.action && candidate.args.is_none()
+        && match (provider.as_str(), parse_action(candidate)) {
+            ("task_manager", Ok(Command::Shell(ShellCommand::TaskManager))) => task_manager_current(),
+            ("processes", Ok(Command::System(SystemCommand::ProcessSwitch(pid)))) => switch_current(pid),
+            _ => false,
+        })
+}
+
 fn primary_allowed(
     result: &LauncherSearchResult,
     candidate: &Action,
@@ -527,6 +572,21 @@ fn sheet_key_owned(key: &str, modified: bool, nested_popup: bool, navigation_foc
 }
 
 impl RootWindow {
+    fn sheet_process_primary(
+        &self, query: &str, result: &LauncherSearchResult, candidate: &Action,
+        issued: Option<&process_search::Authority>,
+    ) -> Option<bool> {
+        process_primary(result, candidate, || self.task_manager_direct_current(query, candidate), |pid| {
+            let Some(issued) = issued else { return false };
+            issued.live() && issued.identity().pid() == pid
+                && self.search_catalog.providers.processes.identity(
+                    query, candidate, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ).is_some_and(|current| current.live() && current.identity() == issued.identity())
+        }).map(|allowed| allowed && !self.plugin_membership_uncertain
+            && !matches!(&result.origin, LauncherResultOrigin::Provider(name)
+                if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)))
+    }
+
     fn sheet_favorite_current(&self, version: u64) -> bool {
         favorite_receipt_current(
             version,
@@ -704,6 +764,14 @@ impl RootWindow {
         .is_some();
         let result = action;
         let action = &result.action;
+        // Preserve the birth identity across the sheet, even if the same PID and label recur.
+        let process_switch = match &result.origin {
+            LauncherResultOrigin::Provider(name) if name == "processes" =>
+                self.search_catalog.providers.processes.identity(
+                    &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ),
+            _ => None,
+        };
         let window_target = self.window_search.sheet_window(generation, row, &result);
         let window_provider = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows");
         if window_provider && (window_target.is_none() || !self.window_search_membership_enabled()) {
@@ -772,7 +840,10 @@ impl RootWindow {
                 missing_choice_allowed(&result, saved_row.as_ref(), &query, pin.is_some(), operation)
                     .is_some_and(|choice| choice.needs_editor() || missing_saved),
             UniversalActionOperation::InvokePrimary(candidate) => {
-                primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders)
+                self.sheet_process_primary(&query, &result, candidate, process_switch.as_ref())
+                    .or_else(|| saved_sheet_primary(&result, candidate, ActivationSource::Enter,
+                        self.search_catalog.saved_actions(), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()))
+                    .unwrap_or_else(|| primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders))
             }
             UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite {
                 action: candidate,
@@ -831,6 +902,7 @@ impl RootWindow {
             query,
             result,
             favorite_version,
+            process_switch,
             saved_row,
             omni_child,
             revision: self
@@ -1190,11 +1262,21 @@ impl RootWindow {
                     UniversalActionOperation::InvokePrimary(action)
                         if action == sheet.result.action =>
                     {
+                        let Some(origin) = sheet_primary_origin(source) else { return };
+                        // ResultWidget normally accepts an unfocused click. Sheet dispatch
+                        // must still own the restored Search focus after closing the dialog.
+                        if !root.query.focus_handle(cx).is_focused(window)
+                            || root.sheet_process_primary(&sheet.query, &sheet.result, &action, sheet.process_switch.as_ref()) == Some(false)
+                            || saved_sheet_primary(&sheet.result, &action, source, root.search_catalog.saved_actions(),
+                                root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) == Some(false)
+                        {
+                            return;
+                        }
                         root.activate_launcher_result(
                             sheet.generation,
                             sheet.row,
                             source,
-                            LauncherResultActivationOrigin::DeferredSearchEnter,
+                            origin,
                             window,
                             cx,
                         )
@@ -1895,6 +1977,74 @@ mod tests {
         assert_eq!(app_delivery(true, || false), AppDelivery::RecheckMissing);
         assert_eq!(app_delivery(true, || true), AppDelivery::Current);
         assert_eq!(app_delivery(false, || panic!("retired owner checked scan")), AppDelivery::Retired);
+    }
+
+    #[test]
+    fn saved_sheet_primary_preserves_click_and_enter_and_rejects_stale_tools() {
+        use super::{ActivationSource, LauncherResultActivationOrigin as Origin, saved_sheet_primary, sheet_primary_origin};
+        use std::collections::HashSet;
+        assert_eq!(sheet_primary_origin(ActivationSource::Click), Some(Origin::ResultWidget));
+        assert_eq!(sheet_primary_origin(ActivationSource::Enter), Some(Origin::DeferredSearchEnter));
+        assert_eq!(sheet_primary_origin(ActivationSource::Gesture), None);
+        for wire in ["rename:open", "replace:open", "regex:open",
+            #[cfg(windows)] "file_operations:open",
+        ] {
+            let action = Action { label: "Fixture".into(), desc: String::new(), action: wire.into(), args: None };
+            let mut result = LauncherSearchResult {
+                action: action.clone(), origin: LauncherResultOrigin::Saved, display_label: None, hide_description: false,
+            };
+            let saved = std::slice::from_ref(&action);
+            for source in [ActivationSource::Click, ActivationSource::Enter] {
+                assert_eq!(saved_sheet_primary(&result, &action, source, saved, None, None), Some(true));
+                assert_eq!(saved_sheet_primary(&result, &action, source, &[], None, None), Some(false));
+                assert_eq!(saved_sheet_primary(&result, &action, source, saved, Some(&HashSet::new()), None), Some(false));
+            }
+            assert_eq!(saved_sheet_primary(&result, &action, ActivationSource::Macro, saved, None, None), Some(false));
+            result.origin = LauncherResultOrigin::CachedCommand;
+            assert_eq!(saved_sheet_primary(&result, &action, ActivationSource::Click, saved, None, None), None);
+        }
+    }
+
+    #[test]
+    fn process_sheet_execute_requires_current_typed_provider_and_exact_row() {
+        use multi_launcher::{plugin::Plugin, plugins::task_manager::TaskManagerPlugin};
+        let task = TaskManagerPlugin.search("tm").remove(0);
+        let mut result = LauncherSearchResult {
+            action: task.clone(), origin: LauncherResultOrigin::Provider("task_manager".into()),
+            display_label: None, hide_description: false,
+        };
+        let accepts = |row: &LauncherSearchResult, action: &Action, current: bool| {
+            super::process_primary(row, action,
+                || current && super::task_manager_search::provider_is_current("tm", action, None, None),
+                |pid| current && pid == 42)
+        };
+        assert_eq!(accepts(&result, &task, true), Some(true));
+        assert_eq!(accepts(&result, &task, false), Some(false));
+        result.origin = LauncherResultOrigin::Provider("processes".into());
+        assert_eq!(accepts(&result, &task, true), Some(false));
+        let switch = Action {
+            label: "Switch to fixture.exe".into(), desc: "PID 42".into(),
+            action: "process:switch:42".into(), args: None,
+        };
+        result.action = switch.clone();
+        assert_eq!(accepts(&result, &switch, true), Some(true));
+        assert_eq!(accepts(&result, &switch, false), Some(false));
+        let mut changed = switch.clone();
+        changed.label.push('!');
+        assert_eq!(accepts(&result, &changed, true), Some(false));
+        for target in ["process:kill:42", "process:switch:43", "shell:cmd", "system:shutdown"] {
+            result.action.action = target.into();
+            assert_eq!(accepts(&result, &result.action, true), Some(false));
+        }
+        result.action = switch.clone();
+        result.origin = LauncherResultOrigin::Provider("task_manager".into());
+        assert_eq!(accepts(&result, &switch, true), Some(false));
+        result.origin = LauncherResultOrigin::Saved;
+        for action in [switch, task] {
+            result.action = action.clone();
+            assert_eq!(accepts(&result, &action, true), None);
+            assert!(!primary_allowed(&result, &action, false, &[]));
+        }
     }
 
     #[test]

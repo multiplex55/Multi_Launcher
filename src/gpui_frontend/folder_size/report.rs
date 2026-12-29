@@ -68,6 +68,18 @@ impl Receipt {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_table_arrows_follow_display_order_and_clamp_at_edges() {
+        let rows = [19, 4, 12];
+        assert_eq!(super::table_step(&rows, Some(19), true), Some((1, 4)));
+        assert_eq!(super::table_step(&rows, Some(12), false), Some((1, 4)));
+        assert_eq!(super::table_step(&rows, Some(19), false), Some((0, 19)));
+        assert_eq!(super::table_step(&rows, Some(12), true), Some((2, 12)));
+        assert_eq!(super::table_step(&rows, None, true), Some((0, 19)));
+        assert_eq!(super::table_step(&rows, Some(45), false), Some((2, 12)));
+        assert_eq!(super::table_step(&[], None, true), None);
+    }
+
     use super::{issue_lines, report_receipt_current, retain_mounted_focus, Mode, ReportUi};
     use multi_launcher::batch_rename::ExplicitDirectoryRoot;
     use multi_launcher::folder_size::report::KindFilter;
@@ -126,9 +138,12 @@ mod tests {
             assert_eq!(session.view().generation(), key.generation());
             assert!(report_receipt_current(&ui.report, key, None, KindFilter::All, Some(row)));
         }
+        ui.activate_row(key.generation(), row, true);
+        assert_eq!(ui.report.directory(), None, "files cannot be drilled into");
         ui.report.set_filter(KindFilter::Folders);
         assert!(!report_receipt_current(&ui.report, key, None, KindFilter::All, Some(row)));
         assert!(!report_receipt_current(&ui.report, key, None, KindFilter::Folders, Some(row)));
+        std::fs::create_dir(fixture.path().join("child")).unwrap();
         session.refresh(root.clone(), true).unwrap();
         assert!(!publication.is_current(key));
         let next = loop {
@@ -138,8 +153,17 @@ mod tests {
             std::thread::yield_now();
         };
         ui.report.sync(&next, Some(&root), Some(&root));
+        ui.report.set_filter(KindFilter::Folders);
         ui.report.sync_visible_rows();
         assert!(!report_receipt_current(&ui.report, key, None, KindFilter::Folders, Some(row)));
+        let child = ui.report.visible_rows().unwrap()[0];
+        ui.activate_row(key.generation(), child, true);
+        assert_eq!(ui.report.directory(), None);
+        ui.activate_row(next.generation(), child, false);
+        assert_eq!(ui.report.selected(), Some((next.generation(), child)));
+        assert_eq!(ui.report.directory(), None);
+        ui.activate_row(next.generation(), child, true);
+        assert_eq!(ui.report.directory(), Some((next.generation(), child)));
         session.close();
     }
 }
@@ -356,6 +380,25 @@ fn render_row_menu(view: &mut FolderSizeView, window: &mut Window, cx: &mut Cont
     None
 }
 
+fn table_step(rows: &[usize], selected: Option<usize>, down: bool) -> Option<(usize, usize)> {
+    let last = rows.len().checked_sub(1)?;
+    let position = match selected.and_then(|index| rows.iter().position(|row| *row == index)) {
+        Some(position) if down => (position + 1).min(last),
+        Some(position) => position.saturating_sub(1),
+        None if down => 0,
+        None => last,
+    };
+    Some((position, rows[position]))
+}
+
+impl ReportUi {
+    fn activate_row(&mut self, generation: u64, index: usize, double: bool) {
+        if self.report.select(generation, index) && double && self.report.drill(generation, index).is_some() {
+            self.scroll.scroll_to(Default::default());
+        }
+    }
+}
+
 #[inline(never)]
 fn render_table(
     view: &FolderSizeView,
@@ -398,7 +441,31 @@ fn render_table(
             .and_then(|&index| render_table_row(&projection, &owner, &issued, selected, index))
             .unwrap_or_else(|| Empty.into_any_element())
     }).h(px(260.0)).w_full();
+    let keyboard = receipt.clone();
     div().id("folder-size-table-scroll").min_w(px(0.0)).max_w_full().overflow_x_scroll()
+        .track_focus(&view.table_focus).tab_stop(true)
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            let down = match event.keystroke.key.as_str() {
+                "up" => false,
+                "down" => true,
+                _ => return,
+            };
+            if event.keystroke.modifiers != Modifiers::default() || window.default_prevented()
+                || !view.table_focus.is_focused(window) || view.report_ui.menu.is_some()
+                || view.picker || !keyboard.current(view, window, cx) { return; }
+            let report = &mut view.report_ui.report;
+            let generation = keyboard.key.generation();
+            let selected = report.selected().filter(|(g, _)| *g == generation).map(|(_, i)| i);
+            if let Some((position, index)) = report.visible_rows()
+                .and_then(|rows| table_step(rows, selected, down))
+                && report.select(generation, index)
+            {
+                view.report_ui.scroll.scroll_to_reveal_item(position);
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
         .when(both, |table| table.flex_basis(px(380.0)).flex_grow(3.0))
         .when(!both, |table| table.w_full())
         .child(div().min_w(px(650.0)).w_full().flex().flex_col().child(headings).child(list))
@@ -421,8 +488,12 @@ fn render_table_row(
     let right_owner = owner.clone(); let right_receipt = issued.clone();
     let name = Button::new(SharedString::from(format!("folder-size-row-{index}"))).label(row.name().to_owned())
         .selected(selected == Some((issued.key.generation(), index)))
-        .on_click(move |_, window, app| { let _ = target.update(app, |view, cx| {
-            if issued.row_current(view, index, window, cx) { view.report_ui.report.select(issued.key.generation(), index); cx.notify(); }
+        .on_click(move |event, window, app| { let _ = target.update(app, |view, cx| {
+            if !view.picker && view.report_ui.menu.is_none() && issued.row_current(view, index, window, cx) {
+                view.report_ui.activate_row(issued.key.generation(), index, event.click_count() == 2);
+                view.table_focus.focus(window, cx);
+                cx.notify();
+            }
         }); });
     let menu = Button::new(SharedString::from(format!("folder-size-row-menu-{index}"))).label("…")
         .on_click(move |event, window, app| { let _ = menu_owner.update(app, |view, cx|
@@ -469,11 +540,16 @@ fn render_treemap(
             layout.tiles.len().saturating_sub(eligible.min(MAX_TILES)));
         for tile in layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0).take(MAX_TILES) {
             let index = tile.row;
-            let Some(row) = view.report_ui.report.projection().and_then(|p| p.row(index)) else { continue; };
+            let Some(projection) = view.report_ui.report.projection().cloned() else { continue; };
+            let Some(row) = projection.row(index) else { continue; };
             let issued = receipt.clone();
             let key_receipt = issued.clone();
             let menu_receipt = issued.clone();
             let label = row.name().to_owned();
+            let kind = if row.kind() == FolderSizeEntryKind::Directory { "Folder" } else { "File" };
+            let detail = format!("{kind} · {} · {}{}", row_status(row), format_bytes(tile.bytes),
+                if tile.provisional { " (provisional subtotal)" } else { "" });
+            let fallback = label.clone();
             let color = if selected == Some((issued.key.generation(), index)) { 0x3979a5 } else { 0x466273 };
             let label_visible = tile.rect.width >= 80.0 && tile.rect.height >= 32.0;
             let focus = view.report_ui.tile_focus.entry(index).or_insert_with(|| cx.focus_handle()).clone();
@@ -484,6 +560,11 @@ fn render_treemap(
                 .left(px(tile.rect.x as f32)).top(px(tile.rect.y as f32))
                 .w(px(tile.rect.width as f32)).h(px(tile.rect.height as f32))
                 .track_focus(&focus).tab_stop(true).role(Role::Button).aria_label(label.clone())
+                .tooltip(move |_, cx| {
+                    let path = projection.path_at(index).map(|p| p.display().to_string())
+                        .unwrap_or_else(|| fallback.clone());
+                    cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(format!("{path}\n{detail}"))).into()
+                })
                 .overflow_hidden().bg(rgb(color)).when(label_visible, |tile| tile.child(Label::new(label)))
                 .when(focused, |tile| tile.border_1().border_color(rgb(0xffffff)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -500,10 +581,12 @@ fn render_treemap(
                         cx.stop_propagation(); cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if (view.report_ui.width - width).abs() <= 0.5 && issued.row_current(view, index, window, cx) {
+                .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                    if !view.picker && view.report_ui.menu.is_none()
+                        && (view.report_ui.width - width).abs() <= 0.5 && issued.row_current(view, index, window, cx) {
                         click_focus.focus(window, cx);
-                        view.report_ui.report.select(issued.key.generation(), index); cx.notify();
+                        view.report_ui.activate_row(issued.key.generation(), index, event.click_count() == 2);
+                        cx.notify();
                     }
                 })));
         }

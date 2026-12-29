@@ -2682,6 +2682,18 @@ impl XmlWorkspace {
                 .child(editor)
                 .into_any_element();
         }
+        if let Some(output) = snapshot.and_then(multi_launcher::xml_source::current_output) {
+            let preview = multi_launcher::xml_source::output_preview(&output.text);
+            let guidance = output_guidance(output.text.len(), preview.len());
+            return div()
+                .flex().flex_col().flex_1().min_w_0().min_h(px(120.)).gap_1()
+                .child(Label::new(format!("{} UTF-8 bytes", output.text.len())))
+                .child(div().id("xml-output-preview").flex_1().min_h(px(64.)).min_w_0()
+                    .flex().items_start().overflow_scroll()
+                    .child(div().flex_shrink_0().font_family("Consolas").whitespace_nowrap().child(preview.to_owned())))
+                .child(div().text_sm().whitespace_normal().flex_shrink_0().child(guidance))
+                .into_any_element();
+        }
         let output_text = match snapshot.map(|snapshot| &snapshot.output) {
             Some(XmlOutputStatus::Pending(XmlFormatMode::Pretty)) => {
                 "Formatting the current XML…".to_owned()
@@ -2693,30 +2705,14 @@ impl XmlWorkspace {
                 "XML output failed: {}",
                 multi_launcher::xml_source::xml_error_message(error)
             ),
-            Some(XmlOutputStatus::Ready(output))
-                if snapshot.is_some_and(|snapshot| {
-                    multi_launcher::xml_source::current_output(snapshot).is_some()
-                }) =>
-            {
-                let preview = multi_launcher::xml_source::output_preview(&output.text);
-                format!(
-                    "{} UTF-8 bytes\n{}{}",
-                    output.text.len(),
-                    preview,
-                    if preview.len() < output.text.len() {
-                        "\nOutput preview is clipped. Copy the full output explicitly."
-                    } else {
-                        ""
-                    }
-                )
-            }
             _ => "Format or minify the current parsed source to create output.".to_owned(),
         };
         div()
             .id("xml-output-preview")
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .font_family("Consolas")
+            .whitespace_normal()
+            .when(matches!(snapshot.map(|s| &s.output), Some(XmlOutputStatus::Failed(_))), |row| {
+                row.role(Role::Alert).text_color(appearance::to_hsla(appearance::current(cx).palette.error))
+            })
             .child(output_text)
             .into_any_element()
     }
@@ -2748,6 +2744,20 @@ impl XmlWorkspace {
             )
             .into_any_element()
     }
+}
+
+fn output_guidance(bytes: usize, preview_bytes: usize) -> &'static str {
+    if preview_bytes < bytes {
+        "Preview clipped. Copy or save the full output. Formatting leaves Source unchanged."
+    } else {
+        "Format and Minify keep output separate until you apply it to Source."
+    }
+}
+
+fn output_limit_warning(bytes: usize) -> Option<String> {
+    (bytes > multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES).then(|| {
+        format!("Output is {bytes} bytes and exceeds the 4 MiB source limit. Apply is disabled. You can still copy or save the full output.")
+    })
 }
 
 fn parse_feedback(parse: &XmlParseStatus, primary: Hsla, error: Hsla) -> (SharedString, Role, Hsla) {
@@ -2854,7 +2864,7 @@ impl Render for XmlWorkspace {
                 }
             }))
             .w_full()
-            .when(self.popout && source_tab, |body| body.h_full())
+            .when(self.popout && (source_tab || self.output_tab), |body| body.h_full())
             .flex()
             .flex_col()
             .gap_2()
@@ -2863,6 +2873,10 @@ impl Render for XmlWorkspace {
             })
             .child(host_controls)
             .child(actions)
+            .children(snapshot.as_deref().and_then(multi_launcher::xml_source::current_output)
+                .and_then(|output| output_limit_warning(output.text.len()))
+                .map(|warning| div().id("xml-output-limit").role(Role::Status)
+                    .flex_shrink_0().whitespace_normal().text_sm().child(warning)))
             .child(
                 div().id("xml-status").role(role).aria_label(status.clone()).text_color(color)
                     .when(self.schema_tab, |row| row.flex_shrink_0().min_w(px(0.)).whitespace_normal())
@@ -3261,12 +3275,25 @@ mod tests {
         assert!(!output_receipt_current(13, 12));
     }
     #[test]
+    fn xml_output_limit_warning_matches_apply_boundary_and_full_output_options() {
+        use multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES;
+        assert!(super::output_limit_warning(MAX_XML_INPUT_BYTES).is_none());
+        let bytes = MAX_XML_INPUT_BYTES + 1;
+        let warning = super::output_limit_warning(bytes).unwrap();
+        assert!(warning.contains(&bytes.to_string()));
+        assert!(warning.contains("Apply is disabled"));
+        assert!(warning.contains("copy or save"));
+    }
+
+    #[test]
     fn output_preview_is_unicode_bounded_without_mutating_full_payload() {
         let full = "é🦀".repeat(4_001);
         let preview = multi_launcher::xml_source::output_preview(&full);
         assert_eq!(preview.chars().count(), 8_000);
         assert_eq!(full.chars().count(), 8_002);
         assert_eq!(preview, &full[..preview.len()]);
+        assert!(super::output_guidance(full.len(), preview.len()).contains("clipped"));
+        assert!(!super::output_guidance(preview.len(), preview.len()).contains("clipped"));
     }
     #[test]
     fn cancelled_startup_reaps_success_retries_failure_and_terminal_never_reopens() {

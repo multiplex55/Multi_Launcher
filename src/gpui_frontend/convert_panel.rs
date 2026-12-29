@@ -188,11 +188,12 @@ impl Session {
         self.results = self.draft.results(preferences);
     }
 
-    fn apply(&mut self, revision: u64, change: Change, preferences: &DisplayPreferences) {
+    fn apply(&mut self, revision: u64, change: Change, preferences: &DisplayPreferences) -> bool {
         if revision != self.revision {
-            return;
+            return false;
         }
         let draft = &mut self.draft;
+        let previous_count = draft.targets.len();
         match change {
             Change::Category(value) => draft.select_category(value),
             Change::From(unit) if unit.belongs_to(draft.category) => draft.from = Some(unit),
@@ -204,9 +205,12 @@ impl Session {
             Change::Swap(index) => draft.swap(index),
             Change::Remove(index) => draft.remove_target(index),
             Change::Add => draft.add_target(),
-            _ => return,
+            _ => return false,
         }
+        let targets_changed = matches!(change, Change::Add | Change::Remove(_))
+            && previous_count != draft.targets.len();
         self.refresh(preferences);
+        targets_changed
     }
 
     fn field(&mut self, field: Field) -> &mut String {
@@ -340,8 +344,8 @@ impl ConvertPanel {
             receipt,
             host,
             value: field(Field::Value, "Enter a value or supported expression"),
-            from: field(Field::From, "Search"),
-            to: field(Field::To, "Search"),
+            from: field(Field::From, "unit or alias"),
+            to: field(Field::To, "unit or alias"),
             _subscriptions: subscriptions,
         });
         cx.notify();
@@ -383,8 +387,11 @@ impl ConvertPanel {
                     return;
                 }
                 self.session.edit_preferences(&mut self.preferences, edit);
-            } else {
-                self.session.apply(revision, change, &self.preferences.current);
+            } else if self.session.apply(revision, change, &self.preferences.current) {
+                if matches!(change, Change::Remove(_)) {
+                    self.reveal.add.focus(window, cx);
+                }
+                self.reveal.reveal_add_after_layout();
             }
             cx.notify();
         }
@@ -533,13 +540,16 @@ impl Render for ConvertPanel {
                 .max_w_full()
                 .self_start()
         };
-        let action = |id: String, label: &'static str, change: Change| {
-            Button::new(SharedString::from(id))
+        let action = |id: String, label: &'static str, change: Change, focus: &FocusHandle| {
+            let button = Button::new(SharedString::from(id))
+                .track_focus(focus)
+                .disabled(change == Change::Add && draft.targets.len() >= MAX_TARGETS)
                 .small()
                 .label(label)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(mount, revision, change, window, cx)
-                }))
+                }));
+            self.reveal_wrapper(focus, false, mount, cx).child(button)
         };
         let category = self.choices(
             "convert-category".into(),
@@ -604,22 +614,21 @@ impl Render for ConvertPanel {
                         format!("convert-swap-{index}"),
                         "Swap",
                         Change::Swap(index),
+                        &self.reveal.swap[index],
                     ))
                     .when(draft.targets.len() > 1, |row| {
                         row.child(action(
                             format!("convert-remove-{index}"),
                             "Remove",
                             Change::Remove(index),
+                            &self.reveal.remove[index],
                         ))
                     }),
             );
         }
-        targets = targets.child(
-            div().child(
-                action("convert-add".into(), "Add target", Change::Add)
-                    .disabled(draft.targets.len() >= MAX_TARGETS),
-            ),
-        );
+        targets = targets.child(action(
+            "convert-add".into(), "Add target", Change::Add, &self.reveal.add,
+        ));
         let mut results = div()
             .id("convert-results")
             .max_h(px(220.))
@@ -1205,6 +1214,23 @@ mod tests {
             session.results[0].value.as_ref().unwrap().display(),
             "6.21 mi"
         );
+    }
+
+    #[test]
+    fn convert_panel_target_reveal_only_follows_committed_add_and_remove() {
+        let mut session = Session::default();
+        let prefs = DisplayPreferences::default();
+        assert!(!session.apply(session.revision, Change::Remove(0), &prefs));
+        let stale = session.revision;
+        assert!(session.apply(stale, Change::Add, &prefs));
+        assert!(!session.apply(stale, Change::Remove(0), &prefs));
+        assert!(!session.apply(session.revision, Change::Swap(0), &prefs));
+        assert!(session.apply(session.revision, Change::Remove(0), &prefs));
+        for _ in 1..super::MAX_TARGETS {
+            assert!(session.apply(session.revision, Change::Add, &prefs));
+        }
+        assert!(!session.apply(session.revision, Change::Add, &prefs));
+        assert!(!session.apply(session.revision, Change::Category(PanelCategory::Base), &prefs));
     }
 
     #[test]

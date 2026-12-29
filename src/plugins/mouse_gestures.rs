@@ -555,7 +555,7 @@ pub fn gesture_executable(binding: &crate::mouse_gestures::db::BindingEntry) -> 
     Some(GestureExecutable { target: &binding.action, args: binding.args.as_deref(), kind })
 }
 
-fn gpui_binding_supported(binding: &crate::mouse_gestures::db::BindingEntry) -> bool {
+pub fn gpui_binding_supported(binding: &crate::mouse_gestures::db::BindingEntry) -> bool {
     binding.kind == crate::mouse_gestures::db::BindingKind::ToggleLauncher
         || (matches!(binding.kind, crate::mouse_gestures::db::BindingKind::SetQuery
         | crate::mouse_gestures::db::BindingKind::SetQueryAndShow

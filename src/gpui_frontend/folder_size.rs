@@ -99,6 +99,7 @@ pub(super) struct FolderSizeView {
     copy_focus: FocusHandle,
     reveal_focus: FocusHandle,
     action_anchor: FocusHandle,
+    table_focus: FocusHandle,
     menu_focus: FocusHandle,
     menu_focus_guard: Option<Subscription>,
     menu_escape_waiting: bool,
@@ -141,6 +142,7 @@ impl FolderSizeView {
             session, wake, root_choice: None, report_root: None, report_ui: report::ReportUi::default(), report_recursive: true, recursive: true, picker: false, picker_attempt: 0,
             scan_permit: None, effect_lease: None, effect_pending: false, effect_focus_guard: None, effect_activation_guard: None,
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(), action_anchor: cx.focus_handle(),
+            table_focus: cx.focus_handle(),
             menu_focus: cx.focus_handle(), menu_focus_guard: None, menu_escape_waiting: false,
             menu_close_waiting: false, menu_activation_guard: Some(menu_activation_guard),
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), choose_focus: cx.focus_handle(), message: None }
@@ -201,6 +203,7 @@ impl FolderSizeView {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
         self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle(); self.report_ui.reset_host();
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle(); self.action_anchor = cx.focus_handle();
+        self.table_focus = cx.focus_handle();
         self.menu_focus = cx.focus_handle(); self.menu_focus_guard = None; self.menu_escape_waiting = false; self.menu_close_waiting = false;
         self.menu_activation_guard = Some(cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {

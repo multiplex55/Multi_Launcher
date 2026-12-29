@@ -408,6 +408,10 @@ enum Presentation {
 }
 
 impl Presentation {
+    fn restore_popout(self, has_source: bool, preference: Option<RememberedPresentation>) -> bool {
+        self == Self::Closed && !has_source && preference == Some(RememberedPresentation::Popout)
+    }
+
     fn rehost(self, active: bool) -> Self {
         match (self, active) {
             (Self::Attached, true) => Self::Opening,
@@ -1754,6 +1758,11 @@ impl RootWindow {
             if source.is_none() { self.reveal_operations_popup(window, cx); }
             return;
         }
+        let prior = self.file_operations_center_view.as_ref()
+            .map_or(Presentation::Closed, |view| view.read(cx).presentation);
+        let preference = UtilityToolKey::parse("file-operations-center").ok()
+            .and_then(|key| self.utility_presentations.preference(key));
+        let restore_popout = prior.restore_popout(source.is_some(), preference);
         let view = self.retained_operations(window.window_handle(), cx);
         if !view.read(cx).attached() { return; }
         let mount = view.read(cx).mount;
@@ -1767,6 +1776,32 @@ impl RootWindow {
             self.floating_workspace.mount(KEY, mount);
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
+        if restore_popout && view.read(cx).owns_focus(window, cx)
+            && let Some(origin) = self.raised_file_origin(window, cx)
+        {
+            let ticket = view.read(cx).draft.ticket(mount);
+            let id = view.entity_id();
+            let receipt = view.read(cx).receipt.clone();
+            cx.spawn(async move |root, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.cold_utility_origin_current::<FileOperationsCenterView>(&origin, cx)
+                        || !root.floating_workspace.is_mounted(KEY, mount)
+                        || root.file_operations_popup.is_some()
+                        || root.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return; }
+                    let Some(view) = root.file_operations_center_view.clone().filter(|view| view.entity_id() == id) else { return };
+                    if !view.update(cx, |view, cx| {
+                        if view.presentation != Presentation::Attached || !view.mounted(origin.host.window_id(), false)
+                            || view.native != Some(origin.native) || !receipt.matches(&view.receipt)
+                            || view.admission.is_fenced()
+                            || view.presentation.begin_manual(&view.draft, ticket, view.mount) != Some(true) { return false; }
+                        view.host_error = None;
+                        cx.notify();
+                        true
+                    }) { return; }
+                    root.start_hosted_rehost::<FileOperationsCenterView>(true, None, receipt, None, Some(origin), cx);
+                });
+            }).detach();
+        }
         cx.notify();
     }
 
@@ -2605,6 +2640,22 @@ mod tests {
             view.set_popout(true);
             assert!(!view.direct_candidate());
         }).unwrap();
+    }
+
+    #[test]
+    fn file_operations_remembered_popout_only_on_fresh_unseeded_open() {
+        use super::RememberedPresentation::{Docked, Popout};
+        assert!(Presentation::Closed.restore_popout(false, Some(Popout)));
+        assert!(!Presentation::Closed.restore_popout(true, Some(Popout)));
+        assert!(!Presentation::Closed.restore_popout(false, Some(Docked)));
+        assert!(!Presentation::Closed.restore_popout(false, None));
+        for host in [
+            Presentation::Attached, Presentation::Opening, Presentation::Detaching,
+            Presentation::Docking, Presentation::Activating, Presentation::ActivatingDirect,
+            Presentation::Native,
+        ] {
+            assert!(!host.restore_popout(false, Some(Popout)));
+        }
     }
 
     #[test]

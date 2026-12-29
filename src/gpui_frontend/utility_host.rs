@@ -123,6 +123,26 @@ fn inherited_popup_target_allowed(mount: bool, installed: bool, presented: bool,
     mount && installed && presented && modal_clear
 }
 
+fn strict_file_origin(kind: utility_mount::UtilityKind) -> bool {
+    match kind {
+        utility_mount::UtilityKind::SearchReplace => true,
+        #[cfg(windows)]
+        utility_mount::UtilityKind::FileOperationsCenter => true,
+        _ => false,
+    }
+}
+
+fn cold_destination_active(
+    kind: utility_mount::UtilityKind,
+    kit_active: bool,
+    activated: bool,
+    visible: impl FnOnce() -> bool,
+) -> bool {
+    // Windows queues GPUI's WM_ACTIVATE callback. During synchronous transfer the
+    // new shell's cached active flag can still be false after SetForegroundWindow.
+    if strict_file_origin(kind) { activated && visible() } else { kit_active }
+}
+
 fn reveal_source_window_current(strict_gesture: bool, prompt: bool, menu_or_dialog: bool, native: bool) -> bool {
     !strict_gesture || (!prompt && !menu_or_dialog && native)
 }
@@ -4792,11 +4812,23 @@ impl RootWindow {
             && window.focused(app).as_ref() == Some(focus)
             && self.external_owner_is_current(Some(focus), window, app)).unwrap_or(false)
     }
-    fn cold_utility_origin_current(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+    pub(super) fn raised_file_origin(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<ColdUtilityOrigin> {
+        let native = self.native_window?;
+        let focus = window.focused(cx)?;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        (window.is_window_active() && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && json_utility::native_host_current(&self.root_visibility, revision, Some(native), false)
+            && self.external_owner_is_current(Some(&focus), window, cx)
+            && checked_native_window(window).ok().flatten() == Some(native)
+            && current_foreground_identity() == Some(native.identity))
+            .then(|| ColdUtilityOrigin { host: window.window_handle(), native, focus, revision })
+    }
+
+    pub(super) fn cold_utility_origin_current<T: HostedUtility>(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
         self.native_window == Some(origin.native)
             && current_foreground_identity() == Some(origin.native.identity)
             && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.utility_reveal_origin_current(&origin.focus, origin.host, true, false, cx)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, true, strict_file_origin(T::KIND), cx)
     }
     fn cold_utility_origin_retained(&self, origin: &ColdUtilityOrigin, strict_gesture: bool, cx: &mut Context<Self>) -> bool {
         self.native_window == Some(origin.native)
@@ -5713,7 +5745,7 @@ impl RootWindow {
                 return;
             }
         };
-        if let Some(origin) = cold_origin.as_ref() && !self.cold_utility_origin_current(origin, cx) {
+        if let Some(origin) = cold_origin.as_ref() && !self.cold_utility_origin_current::<T>(origin, cx) {
             workspace.update(cx, |view, cx| {
                 T::cancel_editor_transfer(view, transfer_ticket, &source);
                 T::set_rehosting(view, false, cx);
@@ -5789,7 +5821,7 @@ impl RootWindow {
             let inherited = inherited;
             let cold_origin = cold_origin;
             if let Some(origin) = cold_origin.as_ref()
-                && !root.update(cx, |root, cx| root.cold_utility_origin_current(origin, cx)).unwrap_or(false) {
+                && !root.update(cx, |root, cx| root.cold_utility_origin_current::<T>(origin, cx)).unwrap_or(false) {
                 let _ = workspace.update(cx, |view, cx| {
                     if source.is_current() {
                         T::cancel_editor_transfer(view, transfer_ticket, &source);
@@ -6091,9 +6123,12 @@ impl RootWindow {
                 let inherited_ready = inherited.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
                     origin.source_current(root, cx)).unwrap_or(false));
                 let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
-                    root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
+                    root.cold_utility_origin_current::<T>(origin, cx)).unwrap_or(false));
+                if !cold_ready && strict_file_origin(T::KIND) {
+                    native_popup_error = Some(format!("The launcher no longer owns the {} Pop Out request.", T::TITLE));
+                }
                 let cold_target_clear = |cx: &mut AsyncApp| {
-                    if cold_origin.is_none() || !matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences) { return true; }
+                    if cold_origin.is_none() || !(strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) { return true; }
                     native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
                         !target.has_active_dialog(app) && !target.has_active_prompt()
@@ -6128,7 +6163,7 @@ impl RootWindow {
                             let authorized = if let Some((origin, _)) = inherited.as_ref() {
                                 root.update(cx, |root, cx| origin.source_current(root, cx)).unwrap_or(false)
                             } else if let Some(origin) = cold_origin.as_ref() {
-                                root.update(cx, |root, cx| root.cold_utility_origin_current(origin, cx)).unwrap_or(false)
+                                root.update(cx, |root, cx| root.cold_utility_origin_current::<T>(origin, cx)).unwrap_or(false)
                             } else { gesture.is_some_and(|gesture| {
                                 gesture.foreground_authorized
                                     && super::json_utility::native_host_current(
@@ -6191,18 +6226,26 @@ impl RootWindow {
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.cold_utility_origin_retained(origin, matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences), cx)
+                                && root.cold_utility_origin_retained(origin, strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences), cx)
                         }).unwrap_or(false));
+                    if !displayed && strict_file_origin(T::KIND) {
+                        native_popup_error = Some(format!("The launcher or {} window changed during Pop Out.", T::TITLE));
+                    }
                 }
-                if displayed && cold_origin.is_some() && matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences) {
+                if displayed && cold_origin.is_some() && (strict_file_origin(T::KIND) || matches!(T::KIND, utility_mount::UtilityKind::ClipboardHistory | utility_mount::UtilityKind::Json | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::QuickNotes | utility_mount::UtilityKind::PasteSequences)) {
                     displayed = native.is_some_and(|native| window.update(cx, |_, target, app| {
                         let contexts = target.context_stack();
-                        target.is_window_active() && !target.has_active_dialog(app) && !target.has_active_prompt()
+                        cold_destination_active(T::KIND, target.is_window_active(), destination_activated,
+                            || checked_hash_popup_visible(native))
+                            && !target.has_active_dialog(app) && !target.has_active_prompt()
                             && !context_stack_has_primary(&contexts, "PopupMenu")
                             && !context_stack_has_primary(&contexts, "Dialog") && !context_stack_has_primary(&contexts, "AlertDialog")
                             && checked_native_window(target).ok().flatten() == Some(native)
                             && current_foreground_identity() == Some(native.identity)
                     }).unwrap_or(false));
+                    if !displayed && strict_file_origin(T::KIND) {
+                        native_popup_error = Some(format!("Could not confirm the active {} window.", T::TITLE));
+                    }
                 }
                 if displayed
                     && T::KIND == utility_mount::UtilityKind::MkMacroRecordingReview
@@ -6279,6 +6322,10 @@ impl RootWindow {
                 }
                 if installed && displayed && mounted_receipt.is_current() {
                     let _ = root.update(cx, |root, cx| {
+                        // Clear the previous transfer failure before attaching observers can report new errors.
+                        if strict_file_origin(T::KIND) {
+                            workspace.update(cx, |view, _| view.set_error(None));
+                        }
                         #[cfg(windows)]
                         root.watch_utility_level(window, native, |root, id, native, app| {
                             T::popup(root).is_some_and(|popup| popup.window.window_id() == id && popup.native == Some(native))
@@ -6358,7 +6405,7 @@ impl RootWindow {
                         });
                 } else {
                     let cold_restore = cold_origin.as_ref().is_some_and(|origin| root.update(cx, |root, cx|
-                        root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
+                        root.cold_utility_origin_current::<T>(origin, cx)).unwrap_or(false));
                     let _ = root.update(cx, |root, _| {
                         if T::popup(root)
                             .is_some_and(|popup| popup.window.window_id() == window.window_id())
@@ -6856,7 +6903,28 @@ mod tests {
     }
 
     #[test]
+    fn file_popout_commit_requires_live_native_activation_before_kit_notification() {
+        use super::{cold_destination_active as active, utility_mount::UtilityKind};
+        for kind in [
+            UtilityKind::SearchReplace,
+            #[cfg(windows)]
+            UtilityKind::FileOperationsCenter,
+        ] {
+            assert!(active(kind, false, true, || true));
+            assert!(!active(kind, true, false, || true));
+            assert!(!active(kind, true, true, || false));
+        }
+        assert!(!active(UtilityKind::Json, false, true, || true));
+        assert!(active(UtilityKind::Json, true, false, || false));
+    }
+
+    #[test]
     fn gesture_reveal_rejects_prompt_menu_or_replaced_source_native() {
+        use super::utility_mount::UtilityKind;
+        assert!(super::strict_file_origin(UtilityKind::SearchReplace));
+        #[cfg(windows)]
+        assert!(super::strict_file_origin(UtilityKind::FileOperationsCenter));
+        assert!(!super::strict_file_origin(UtilityKind::FileLock));
         use super::reveal_source_window_current as current;
         assert!(current(true, false, false, true));
         assert!(!current(true, true, false, true));

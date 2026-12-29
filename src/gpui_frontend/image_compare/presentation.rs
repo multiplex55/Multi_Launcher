@@ -462,6 +462,8 @@ mod tests {
     fn wipe_split_preserves_stock_endpoints_and_midpoint() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(50.)));
         assert_eq!(super::wipe_split(bounds, 0.), px(110.));
+        assert_eq!(super::wipe_split(bounds, super::super::wipe_endpoint(super::ImageSide::A)), px(110.));
+        assert_eq!(super::wipe_split(bounds, super::super::wipe_endpoint(super::ImageSide::B)), px(10.));
         assert_eq!(super::wipe_split(bounds, 0.5), px(60.));
         assert_eq!(super::wipe_split(bounds, 1.), px(10.));
         assert_eq!(super::wipe_split(bounds, -1.), px(110.));

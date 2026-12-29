@@ -16,6 +16,33 @@ use multi_launcher::image_crop::crop_rgba;
 
 const KEY_PREFIX: &str = "screenshot-editor";
 const MAX_RETAINED_IMAGE_PIXELS: u64 = 16_777_216;
+const INK: [[u8; 3]; 5] = [
+    [231, 76, 60],
+    [241, 196, 15],
+    [46, 204, 113],
+    [52, 152, 219],
+    [155, 89, 182],
+];
+const FILLS: [[u8; 3]; 6] = [[0, 0, 0], INK[0], INK[1], INK[2], INK[3], INK[4]];
+const COLOR_NAMES: [&str; 6] = ["Black", "Red", "Yellow", "Green", "Blue", "Purple"];
+
+fn swatch([r, g, b]: [u8; 3], selected: bool) -> impl IntoElement {
+    // Kit's custom button fill is translucent. Keep the sample opaque and
+    // the accompanying label on the theme surface for readable contrast.
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .bg(gpui_color(Color32::from_rgb(r, g, b)))
+        .border_color(gpui_color(if selected { Color32::WHITE } else { Color32::BLACK }))
+        .when(selected, |sample| sample.border_2())
+        .when(!selected, |sample| sample.border_1())
+}
+
+fn slider_slot(width: f32, font_size: f32) -> f32 {
+    let available = (width - 24.).max(1.);
+    let half = (available - 8.) / 2.;
+    if half >= font_size * 9. + 56. { half.floor() } else { available }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ScreenshotPaletteShortcut {
@@ -491,14 +518,7 @@ impl ScreenshotEditor {
     }
 
     fn selected_color(&self) -> Color32 {
-        const PALETTE: [[u8; 3]; 5] = [
-            [231, 76, 60],
-            [241, 196, 15],
-            [46, 204, 113],
-            [52, 152, 219],
-            [155, 89, 182],
-        ];
-        let [red, green, blue] = PALETTE[self.color_index];
+        let [red, green, blue] = INK[self.color_index];
         if self.tool == ActiveTool::Highlight {
             Color32::from_rgba_unmultiplied(red, green, blue, 96)
         } else {
@@ -507,17 +527,9 @@ impl ScreenshotEditor {
     }
 
     fn selected_redaction_effect(&self) -> Option<RedactionEffect> {
-        const REDACTION_PALETTE: [[u8; 3]; 6] = [
-            [0, 0, 0],
-            [231, 76, 60],
-            [241, 196, 15],
-            [46, 204, 113],
-            [52, 152, 219],
-            [155, 89, 182],
-        ];
         match self.redaction_mode {
             RedactionMode::Solid => Some(RedactionEffect::solid(
-                REDACTION_PALETTE[self.redaction_color_index],
+                FILLS[self.redaction_color_index],
             )),
             RedactionMode::Blur => RedactionEffect::blur(self.blur_radius).ok(),
             RedactionMode::Pixelate => RedactionEffect::pixelate(self.pixel_block_size).ok(),
@@ -2429,24 +2441,28 @@ impl AttachedFrame {
 
     fn text_size_control(&self) -> AnyElement {
         div()
+            .w(px(slider_slot(self.fitted.fitted.width, self.metrics.body_text_size)))
+            .max_w_full()
             .flex()
             .items_center()
             .gap_2()
             .child(Label::new(format!("Text Size {}", self.text_size as u8)))
-            .child(Slider::new(&self.text_size_slider).w(px(160.0)))
+            .child(div().flex_1().min_w(px(40.)).child(Slider::new(&self.text_size_slider).w_full()))
             .into_any_element()
     }
 
     fn zoom_control(&self) -> AnyElement {
         div()
             .id(format!("{KEY_PREFIX}-{}-zoom-control", self.id))
+            .w(px(slider_slot(self.fitted.fitted.width, self.metrics.body_text_size)))
+            .max_w_full()
             .flex()
             .items_center()
             .gap_2()
             .role(Role::Group)
             .aria_label("Zoom from 0.1× to 4×; 1× displays one source pixel per GPUI pixel")
             .child(Label::new(format!("Zoom {:.3}×", self.zoom)))
-            .child(Slider::new(&self.zoom_slider).w(px(150.0)))
+            .child(div().flex_1().min_w(px(40.)).child(Slider::new(&self.zoom_slider).w_full()))
             .into_any_element()
     }
 
@@ -2491,16 +2507,21 @@ impl AttachedFrame {
         let editor = self.editor.clone();
         let undo_editor = editor.clone();
         let redo_editor = editor.clone();
-        let colors: Vec<_> = (0..5)
+        let row = || div().flex().flex_wrap().flex_shrink_0().items_center().gap(px(8.));
+        let colors: Vec<_> = (0..INK.len())
             .map(|index| {
                 let editor = editor.clone();
+                let name = COLOR_NAMES[index + 1];
+                let selected = index == self.color_index;
                 Button::new(format!("{KEY_PREFIX}-{id}-color-{index}"))
-                    .label(if index == self.color_index {
-                        format!("● {}", index + 1)
+                    .child(swatch(INK[index], selected))
+                    .label(if selected {
+                        format!("{} ✓", index + 1)
                     } else {
                         (index + 1).to_string()
                     })
-                    .accessibility_label(format!("Select color {}", index + 1))
+                    .tooltip(format!("{name} ({})", index + 1))
+                    .accessibility_label(format!("Select color {}: {name}{}", index + 1, if selected { ", selected" } else { "" }))
                     .tab_stop(true)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = editor.update(cx, |editor, cx| editor.set_color(index, cx));
@@ -2510,34 +2531,25 @@ impl AttachedFrame {
         let decrease_editor = editor.clone();
         let increase_editor = editor;
         let redaction_controls = if self.tool == ActiveTool::Redact {
-            let mut controls = div().flex().flex_wrap().items_center().gap_2();
-            controls = controls
+            let modes = row()
                 .child(Label::new("Redaction"))
                 .child(self.redaction_mode_button(RedactionMode::Solid, "Solid", cx))
                 .child(self.redaction_mode_button(RedactionMode::Blur, "Blur", cx))
                 .child(self.redaction_mode_button(RedactionMode::Pixelate, "Pixelate", cx));
+            let mut controls = row();
             match self.redaction_mode {
                 RedactionMode::Solid => {
-                    let names = [
-                        "Black fill",
-                        "Red fill",
-                        "Yellow fill",
-                        "Green fill",
-                        "Blue fill",
-                        "Purple fill",
-                    ];
-                    let colors: Vec<_> = names
+                    let colors: Vec<_> = COLOR_NAMES
                         .into_iter()
                         .enumerate()
                         .map(|(index, name)| {
                             let editor = self.editor.clone();
+                            let selected = index == self.redaction_color_index;
+                            let label = format!("{name} fill");
                             Button::new(format!("{KEY_PREFIX}-{id}-solid-{index}"))
-                                .label(if index == self.redaction_color_index {
-                                    format!("● {name} ✓")
-                                } else {
-                                    format!("● {name}")
-                                })
-                                .accessibility_label(name)
+                                .child(swatch(FILLS[index], selected))
+                                .label(if selected { format!("{label} ✓") } else { label.clone() })
+                                .accessibility_label(if selected { format!("{label}, selected") } else { label })
                                 .tab_stop(true)
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     let _ = editor.update(cx, |editor, cx| {
@@ -2546,7 +2558,7 @@ impl AttachedFrame {
                                 }))
                         })
                         .collect();
-                    controls = controls.children(colors);
+                    controls = controls.child(Label::new("Opaque fill")).children(colors);
                 }
                 RedactionMode::Blur => {
                     controls = controls
@@ -2554,7 +2566,7 @@ impl AttachedFrame {
                             "Blur radius (image px): {}",
                             self.blur_radius
                         )))
-                        .child(Slider::new(&self.blur_slider).w(px(160.0)));
+                        .child(div().flex_1().min_w(px(80.)).child(Slider::new(&self.blur_slider).w_full()));
                 }
                 RedactionMode::Pixelate => {
                     controls = controls
@@ -2562,20 +2574,14 @@ impl AttachedFrame {
                             "Pixel block size (image px): {}",
                             self.pixel_block_size
                         )))
-                        .child(Slider::new(&self.pixel_block_slider).w(px(160.0)));
+                        .child(div().flex_1().min_w(px(80.)).child(Slider::new(&self.pixel_block_slider).w_full()));
                 }
             }
-            controls.into_any_element()
+            div().flex().flex_col().flex_shrink_0().gap_1().child(modes).child(controls).into_any_element()
         } else {
             Empty.into_any_element()
         };
-        div()
-            .id(format!("{KEY_PREFIX}-{id}-toolbar"))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .p_2()
+        let exports = row()
             .child(
                 Button::new(format!("{KEY_PREFIX}-{id}-save"))
                     .label(if self.pending_output == Some(ScreenshotOutputKind::Save) {
@@ -2604,21 +2610,20 @@ impl AttachedFrame {
                         root.begin_screenshot_copy(id, mount, window, cx);
                     })),
             )
+            .child(Label::new(match self.crop_output_dimensions {
+                Some((width, height)) => format!("Crop output: {width} × {height} px"),
+                None => "Right-drag to select crop".to_owned(),
+            }));
+        let tools = row()
+            .child(Label::new("Tool"))
             .child(self.tool_button(ActiveTool::Pen, "Pen", cx))
             .child(self.tool_button(ActiveTool::Arrow, "Arrow", cx))
             .child(self.tool_button(ActiveTool::Rectangle, "Rect", cx))
             .child(self.tool_button(ActiveTool::Highlight, "Highlight", cx))
             .child(self.tool_button(ActiveTool::Marker, "Marker", cx))
             .child(self.tool_button(ActiveTool::Text, "Text", cx))
-            .child(self.tool_button(ActiveTool::Redact, "Redact", cx))
-            .child(self.zoom_control())
-            .child(self.text_size_control())
-            .child(Label::new(match self.crop_output_dimensions {
-                Some((width, height)) => format!("Crop output: {width} × {height} px"),
-                None => "Right-drag to select crop".to_owned(),
-            }))
-            .child(Label::new("Color"))
-            .children(colors)
+            .child(self.tool_button(ActiveTool::Redact, "Redact", cx));
+        let history = row()
             .child(Label::new(format!("Thickness {}", self.thickness as i32)))
             .child(
                 Button::new(format!("{KEY_PREFIX}-{id}-thickness-down"))
@@ -2659,8 +2664,23 @@ impl AttachedFrame {
                         let _ = redo_editor
                             .update(cx, |editor, cx| editor.apply_history(true, window, cx));
                     })),
-            )
-            .child(redaction_controls)
+            );
+        div()
+            .id(format!("{KEY_PREFIX}-{id}-toolbar"))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_h(px(0.))
+            .max_h(gpui::relative(0.55))
+            .overflow_y_scroll()
+            .gap_1()
+            .p(px(8.))
+            .child(exports)
+            .child(row().child(self.zoom_control()).child(self.text_size_control()))
+            .child(tools)
+            .when(self.tool == ActiveTool::Redact, |bar| bar.child(redaction_controls))
+            .child(row().child(Label::new("Color")).children(colors))
+            .child(history)
             .into_any_element()
     }
 
@@ -3061,6 +3081,29 @@ mod tests {
         workspace.retire(first);
         assert!(!workspace.capture_is_current(grip));
         assert_eq!(workspace.preferred_size(next, DEFAULT_SIZE), saved);
+    }
+
+    #[test]
+    fn screenshot_toolbar_pairs_sliders_only_when_both_tracks_fit() {
+        use super::slider_slot;
+        assert_eq!(slider_slot(960., 14.), 464.);
+        assert_eq!(slider_slot(480., 14.), 224.);
+        assert_eq!(slider_slot(480., 28.), 456.);
+        assert_eq!(slider_slot(396., 14.), 182.);
+        assert_eq!(slider_slot(395., 14.), 371.);
+        assert_eq!(slider_slot(12., 14.), 1.);
+    }
+
+    #[test]
+    fn screenshot_swatches_follow_stock_ink_and_opaque_fill_order() {
+        use super::{COLOR_NAMES, FILLS, INK};
+        assert_eq!(COLOR_NAMES, ["Black", "Red", "Yellow", "Green", "Blue", "Purple"]);
+        assert_eq!(FILLS[0], [0, 0, 0]);
+        assert_eq!(&FILLS[1..], &INK);
+        assert_eq!(INK, [
+            [231, 76, 60], [241, 196, 15], [46, 204, 113],
+            [52, 152, 219], [155, 89, 182],
+        ]);
     }
 
     #[test]
