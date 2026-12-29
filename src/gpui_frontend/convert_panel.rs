@@ -11,6 +11,10 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::convert_panel::ConvertPanelPlugin;
 use utility_mount::{MountOwner, MountReceipt};
 
+mod copy;
+mod prefs;
+mod reveal;
+
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ConvertPanel;
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 760.,
@@ -128,6 +132,7 @@ enum Change {
     Swap(usize),
     Remove(usize),
     Add,
+    Preference(prefs::Edit),
 }
 
 // GPUI retains PopupMenu items while rebuilding the popover's dismissal callback
@@ -232,6 +237,9 @@ pub(super) struct ConvertPanel {
     session: Session,
     preferences: PreferencesState,
     loading_preferences: bool,
+    saving_preferences: bool,
+    copy: copy::State,
+    reveal: reveal::State,
 }
 
 impl ConvertPanel {
@@ -248,6 +256,9 @@ impl ConvertPanel {
             session,
             preferences: PreferencesState::default(),
             loading_preferences: true,
+            saving_preferences: false,
+            copy: copy::State::default(),
+            reveal: reveal::State::new(cx),
         }
     }
 
@@ -313,6 +324,7 @@ impl ConvertPanel {
                         editor.update(cx, |state, cx| state.set_value(old, window, cx));
                         return;
                     }
+                    view.copy.invalidate();
                     *view.session.field(which) = text;
                     if matches!(which, Field::Value) {
                         view.session.refresh(&view.preferences.current);
@@ -348,7 +360,9 @@ impl ConvertPanel {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.copy.invalidate();
         self.owner.retire();
+        self.reveal = reveal::State::new(cx);
         self.editors = None;
         self.selection = MenuSelection::default();
         cx.notify();
@@ -363,8 +377,15 @@ impl ConvertPanel {
         cx: &mut Context<Self>,
     ) {
         if self.current(mount, window, cx) && revision == self.session.revision {
-            self.session
-                .apply(revision, change, &self.preferences.current);
+            self.copy.invalidate();
+            if let Change::Preference(edit) = change {
+                if self.loading_preferences || self.saving_preferences {
+                    return;
+                }
+                self.session.edit_preferences(&mut self.preferences, edit);
+            } else {
+                self.session.apply(revision, change, &self.preferences.current);
+            }
             cx.notify();
         }
     }
@@ -386,7 +407,9 @@ impl ConvertPanel {
         let pending = selection.clone();
         let id = SharedString::from(id);
         let menu_id = id.clone();
-        Button::new(id.clone())
+        let format = matches!(current, Some(Change::Preference(prefs::Edit::Format(_))));
+        let menu = Button::new(id.clone())
+            .when(format, |button| button.track_focus(&self.reveal.format))
             .small()
             .label(format!("{label}  ▾"))
             .disabled(options.is_empty())
@@ -419,7 +442,12 @@ impl ConvertPanel {
                     });
                 });
             })
-            .into_any_element()
+            .into_any_element();
+        if format {
+            self.reveal_wrapper(&self.reveal.format, false, mount, cx).child(menu).into_any_element()
+        } else {
+            menu
+        }
     }
 
     fn units(
@@ -474,16 +502,20 @@ impl ConvertPanel {
                 cx,
             ));
         }
+        if let Some(unit) = selected {
+            row = row.child(self.favorite_button(id, index, unit, mount, cx));
+        }
         row.into_any_element()
     }
 }
 
 impl Render for ConvertPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(editors) = &self.editors else {
             return Empty.into_any_element();
         };
         let mount = mount_identity(&editors.receipt);
+        self.reveal.begin_frame(window.focused(cx));
         let draft = &self.session.draft;
         let revision = self.session.revision;
         let border = cx.theme().border;
@@ -509,7 +541,6 @@ impl Render for ConvertPanel {
                     view.apply(mount, revision, change, window, cx)
                 }))
         };
-        let prefs = &self.preferences.current;
         let category = self.choices(
             "convert-category".into(),
             draft.category.label(),
@@ -523,15 +554,7 @@ impl Render for ConvertPanel {
         let heading = row()
             .child("Category")
             .child(category)
-            .child(if self.loading_preferences {
-                "Loading display preferences…".to_owned()
-            } else {
-                format!(
-                    "Number format  {}     digits {}",
-                    prefs.number_format.label(),
-                    prefs.decimal_places
-                )
-            });
+            .child(self.format_controls(mount, cx));
         let value = row()
             .border_t_1()
             .border_color(border)
@@ -600,14 +623,15 @@ impl Render for ConvertPanel {
         let mut results = div()
             .id("convert-results")
             .max_h(px(220.))
-            .overflow_y_scrollbar()
+            .overflow_y_scroll()
+            .track_scroll(&self.reveal.results)
             .flex()
             .flex_col()
             .gap_1();
         if self.session.results.is_empty() {
             results = results.child("Enter a value to see converted results.");
         }
-        for result in &self.session.results {
+        for (index, result) in self.session.results.iter().enumerate() {
             let line = row()
                 .flex_shrink_0()
                 .border_1()
@@ -622,7 +646,8 @@ impl Render for ConvertPanel {
                     .child(value.display().to_owned())
                     .when(value.is_approximate(), |line| {
                         line.child("approximate duration")
-                    }),
+                    })
+                    .child(self.copy_button(mount, revision, index, cx)),
                 Err(error) => line.child(div().text_color(danger).child(error.to_string())),
             });
         }
@@ -643,17 +668,22 @@ impl Render for ConvertPanel {
                     .pt_1()
                     .child("Results"),
             )
-            .when(!self.loading_preferences, |body| body.child(results))
+            .children(self.copy_feedback())
+            .when(!self.loading_preferences, |body| body.child(results.vertical_scrollbar(&self.reveal.results)))
+            .child(self.preference_footer(mount, cx))
             .when_some(self.preferences.load_error.clone(), |body, error| {
                 body.child(div().text_color(danger).child(error))
+                    .child("Fix the file and restart the app to load it; saving is blocked until then.")
             });
         div()
             .id("convert-body")
             .size_full()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scrollbar()
+            .overflow_y_scroll()
+            .track_scroll(&self.reveal.body)
             .child(body)
+            .vertical_scrollbar(&self.reveal.body)
             .into_any_element()
     }
 }
@@ -772,6 +802,7 @@ impl RootWindow {
                         return;
                     }
                     panel.update(cx, |view, cx| {
+                        view.copy.invalidate();
                         view.preferences = preferences;
                         view.loading_preferences = false;
                         view.session.reformat(&view.preferences.current);

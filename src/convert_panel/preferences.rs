@@ -10,8 +10,8 @@ use std::path::PathBuf;
 const PREFERENCES_FILE: &str = "converter_preferences.json";
 const PREFERENCES_FORMAT_VERSION: u32 = 1;
 const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_FAVORITES: usize = 32;
-pub(crate) const MAX_DECIMAL_PLACES: u8 = 12;
+pub const MAX_FAVORITES: usize = 32;
+pub const MAX_DECIMAL_PLACES: u8 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,7 +22,7 @@ pub enum NumberFormat {
 }
 
 impl NumberFormat {
-    pub(crate) const ALL: &'static [Self] = &[Self::Smart, Self::Fixed, Self::Scientific];
+    pub const ALL: &'static [Self] = &[Self::Smart, Self::Fixed, Self::Scientific];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -50,6 +50,20 @@ impl Default for DisplayPreferences {
     }
 }
 
+impl DisplayPreferences {
+    /// Returns false only when adding the unit would exceed the storage limit.
+    pub fn toggle_favorite(&mut self, unit: PanelUnit) -> bool {
+        if let Some(index) = self.favorites.iter().position(|favorite| *favorite == unit) {
+            self.favorites.remove(index);
+        } else if self.favorites.len() >= MAX_FAVORITES {
+            return false;
+        } else {
+            self.favorites.push(unit);
+        }
+        true
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPreferences {
@@ -66,6 +80,7 @@ enum StoredFavorite {
     Base { radix: u8 },
 }
 
+#[derive(Clone)]
 pub(crate) struct PreferencesStore {
     path: PathBuf,
 }
@@ -283,14 +298,14 @@ fn validate_preferences(preferences: &DisplayPreferences) -> Result<(), String> 
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PreferencesState {
     store: Option<PreferencesStore>,
     pub current: DisplayPreferences,
     saved: DisplayPreferences,
     baseline: Option<Vec<u8>>,
     pub load_error: Option<String>,
-    pub(crate) feedback: Option<String>,
+    pub feedback: Option<String>,
 }
 
 impl PreferencesState {
@@ -313,11 +328,11 @@ impl PreferencesState {
         }
     }
 
-    pub(crate) fn has_unsaved_changes(&self) -> bool {
+    pub fn has_unsaved_changes(&self) -> bool {
         self.current != self.saved
     }
 
-    pub(crate) fn save_explicitly(&mut self) {
+    pub fn save_explicitly(&mut self) {
         if let Some(error) = self.load_error.as_deref() {
             self.feedback = Some(format!(
                 "Cannot save Converter preferences because they could not be loaded: {error}"

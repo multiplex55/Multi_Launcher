@@ -75,8 +75,13 @@ impl Authority {
     }
 
     fn current(&self) -> bool {
+        !self.admission.is_fenced() && self.current_under_admission()
+    }
+
+    // claim_if_unfenced holds the restart mutex while checking and claiming
+    // the gate. Re-entering is_fenced here would deadlock every command.
+    fn current_under_admission(&self) -> bool {
         self.allowed.load(Ordering::Acquire)
-            && !self.admission.is_fenced()
             && self.visibility.is_current(self.revision, self.visible)
             && self.visibility.active.load(Ordering::Acquire)
             && !self.visibility.retired.load(Ordering::Acquire)
@@ -87,7 +92,7 @@ impl Authority {
     }
 
     fn claim(&self) -> bool {
-        self.admission.claim_if_unfenced(|| claim_current(&self.gate, || self.current()))
+        self.admission.claim_if_unfenced(|| claim_current(&self.gate, || self.current_under_admission()))
             .unwrap_or(false)
     }
 
@@ -638,6 +643,42 @@ mod tests {
         assert_eq!(finish(status.outcome.unwrap(), CoordinateSpace::Desktop, false, &mut clipboard,
             |_| panic!("cancelled result must not record")).unwrap(), None);
         assert!(clipboard.text.is_empty());
+    }
+
+    #[test]
+    fn coordinate_claim_checks_stale_authority_without_relocking_restart_admission() {
+        use super::{Authority, ForegroundIdentity, NativeWindow, RestartAdmission, RootVisibility};
+        let admission = Arc::new(RestartAdmission::default());
+        let authority = Authority {
+            native: NativeWindow { identity: ForegroundIdentity { hwnd: 0, process_id: 0, thread_id: 0 } },
+            visibility: RootVisibility::new(),
+            revision: 1,
+            visible: true,
+            foreground: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            generation_value: 0,
+            epoch: Arc::new(AtomicU64::new(0)),
+            epoch_value: 0,
+            admission: admission.clone(),
+            allowed: Arc::new(AtomicBool::new(true)),
+            gate: Arc::new(EffectGate::default()),
+        };
+        // A stale visibility revision rejects before touching the desktop.
+        authority.visibility.active.store(true, Ordering::Release);
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let accepted = authority.claim();
+            send.send((accepted, authority)).unwrap();
+        });
+        let (accepted, authority) = receive.recv_timeout(Duration::from_secs(2))
+            .expect("coordinate claim blocked on restart admission");
+        worker.join().unwrap();
+        assert!(!accepted);
+        assert!(!authority.gate.is_entered());
+        assert!(admission.is_ready());
+        admission.fence();
+        assert!(!authority.claim());
+        assert!(!authority.gate.is_entered());
     }
 
     #[test]

@@ -1245,19 +1245,7 @@ fn favorite_selector(
 }
 
 fn toggle_favorite(preferences: &mut DisplayPreferences, unit: PanelUnit) -> bool {
-    if let Some(index) = preferences
-        .favorites
-        .iter()
-        .position(|favorite| *favorite == unit)
-    {
-        preferences.favorites.remove(index);
-        true
-    } else if preferences.favorites.len() >= preferences::MAX_FAVORITES {
-        false
-    } else {
-        preferences.favorites.push(unit);
-        true
-    }
+    preferences.toggle_favorite(unit)
 }
 
 #[cfg(test)]
