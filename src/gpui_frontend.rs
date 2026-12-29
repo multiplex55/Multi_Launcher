@@ -3282,6 +3282,7 @@ struct RootWindow {
     settings_shell: Option<Entity<settings_shell::ShellSettings>>,
     settings_dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
     settings_theme: Option<Entity<theme_settings::ThemeSettingsEditor>>,
+    standalone_theme: Option<gpui::EntityId>,
     committed_theme: multi_launcher::settings::ThemeSettings,
     theme_preview_owner: Option<gpui::EntityId>,
     settings_browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
@@ -13125,6 +13126,16 @@ impl RootWindow {
             return false;
         }
         let Some(mount) = self.settings_editor.mount_identity() else { return false; };
+        if self.settings_editor.showing_theme()
+            && self.settings_editor.shell_receipt().is_some_and(|shell|
+                self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx))
+            && self.settings_theme.clone().is_some_and(|theme| {
+                theme.update(cx, |view, cx| view.dismiss_subcontrol(window, cx))
+            })
+        {
+            self.pane_escape_latched = true;
+            return true;
+        }
         if self.settings_editor.is_current(mount)
             && self.settings_color_picker.clone().is_some_and(|view| {
                 view.update(cx, |view, cx| view.dismiss_popup(window, cx))
@@ -13148,7 +13159,7 @@ impl RootWindow {
                 return false;
             }
             if self.pane_escape_latched { return true; }
-            let cleared = self.settings_navigation.clone().is_some_and(|view| {
+            let cleared = !self.settings_editor.showing_theme() && self.settings_navigation.clone().is_some_and(|view| {
                 view.update(cx, |view, cx| view.clear(window, cx))
             });
             if cleared {
@@ -13171,7 +13182,7 @@ impl RootWindow {
             return false;
         }
         if self.pane_escape_latched { return true; }
-        let cleared = self.settings_navigation.clone().is_some_and(|view| view.update(cx, |view, cx| view.clear(window, cx)));
+        let cleared = !self.settings_editor.showing_theme() && self.settings_navigation.clone().is_some_and(|view| view.update(cx, |view, cx| view.clear(window, cx)));
         if cleared { self.pane_escape_latched = true; }
         else { self.cancel_settings_editor(window, cx, true); }
         true
@@ -13282,6 +13293,16 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        // A Theme editor opened inside Settings must leave the parent drafts mounted.
+        if self.settings_editor.showing_theme() && self.standalone_theme.is_none() {
+            if let Some(theme) = self.settings_theme.clone() {
+                if theme.read(cx).busy() { return; }
+                theme.update(cx, |view, cx| view.cancel_draft(window, cx));
+            }
+            self.release_theme_preview(cx);
+            self.return_to_general_settings(window, cx);
+            return;
+        }
         let restore_origin = restore_origin
             && settings_return_focus_is_still_owned(
                 settings_editor::owns_focus(
@@ -13387,6 +13408,7 @@ impl RootWindow {
         self.pane_escape_latched = false;
         self.settings_dashboard_handoff = None;
         self.settings_editor.retire();
+        self.standalone_theme = None;
         self.settings_footer = Default::default();
         self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
         if let Some(view) = self.settings_navigation.take() { view.update(cx, |view, _| view.retire()); }
@@ -16285,6 +16307,9 @@ impl RootWindow {
             {
                 let was_open = self.settings_editor.open;
                 if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
+                    if !was_open {
+                        self.standalone_theme = self.settings_theme.as_ref().map(|view| view.entity_id());
+                    }
                     self.open_settings_theme_section(window, cx);
                     if !was_open {
                         self.schedule_theme_settings_popout(search_command_epoch, index, result.action.clone(), window, cx);
@@ -25066,6 +25091,7 @@ pub(crate) fn run_foundation_window(
                 settings_shell: None,
                 settings_dashboard: None,
                 settings_theme: None,
+                standalone_theme: None,
                 committed_theme: theme_settings_for_root.clone(),
                 theme_preview_owner: None,
                 settings_browser_tabs: None,

@@ -134,6 +134,7 @@ pub(super) struct DiffSettings {
     baseline: Option<DiffConfigV1>,
     draft: Option<DiffConfigV1>,
     checks: [FocusHandle; 4],
+    search_rows: settings_navigation::measured::SearchRows,
     slider: Option<SplitSlider>,
     focus: FocusHandle,
     save_focus: FocusHandle,
@@ -163,6 +164,7 @@ impl DiffSettings {
             focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             checks: std::array::from_fn(|_| cx.focus_handle()),
+            search_rows: Default::default(),
             reading: true,
             pending: None,
             status: None,
@@ -196,22 +198,29 @@ impl DiffSettings {
             || self.checks.iter().any(|focus| focus.is_focused(window))
     }
 
+    fn search_focus(&self, target: Target) -> Option<&FocusHandle> {
+        if !self.can_focus() {
+            return None;
+        }
+        if target == Target::DiffPaneSplit {
+            return Some(&self.focus);
+        }
+        let index = CHECKBOXES.iter().position(|(row, ..)| *row == target)?;
+        self.checks.get(index)
+    }
+
+    pub(super) fn focused_search_row(&self, target: Target, window: &Window, _: &App) -> Option<Bounds<Pixels>> {
+        self.search_rows.focused(self.search_focus(target)?, window)
+    }
+
     pub(super) fn focus_control(
         &self,
         target: Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_focus() {
-            return false;
-        }
-        if target == Target::DiffPaneSplit {
-            self.focus.focus(window, cx);
-        } else if let Some(index) = CHECKBOXES.iter().position(|(row, ..)| *row == target) {
-            self.checks[index].focus(window, cx);
-        } else {
-            return false;
-        }
+        let Some(focus) = self.search_focus(target) else { return false; };
+        focus.focus(window, cx);
         true
     }
 
@@ -547,6 +556,7 @@ impl DiffSettings {
 impl Render for DiffSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div().id("settings-diff").flex().flex_col().gap_2();
+        self.search_rows = Default::default();
         if let Some(draft) = &self.draft {
             panel = panel.child(
                 Label::new("Diff")
@@ -604,7 +614,7 @@ impl Render for DiffSettings {
                         settings_editor::checkbox_content(label, checked, cx)
                             .id(("diff-checkbox-content", index)),
                     );
-                panel = panel.child(settings_editor::jump::field(
+                let field = settings_editor::jump::field(
                     jump,
                     section,
                     index as u16 + 1,
@@ -612,7 +622,8 @@ impl Render for DiffSettings {
                     focus,
                     checkbox,
                     cx,
-                ));
+                );
+                panel = panel.child(self.search_rows.track(self.checks[index].clone(), field));
             }
             if let Some(slider) = &self.slider {
                 let state = &slider.state;
@@ -658,7 +669,7 @@ impl Render for DiffSettings {
                                     ),
                             ),
                     );
-                panel = panel.child(
+                panel = panel.child(self.search_rows.track(self.focus.clone(),
                     div()
                         .flex()
                         .items_center()
@@ -674,7 +685,7 @@ impl Render for DiffSettings {
                             cx,
                         ))
                         .child(Label::new(format!("{split:.2}"))),
-                );
+                ));
             }
             let save_enabled = enabled && self.dirty();
             panel = panel.child(settings_editor::jump::field(

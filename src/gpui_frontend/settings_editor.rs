@@ -1015,6 +1015,9 @@ impl RootWindow {
             }).flatten();
         Some(SettingsEditorPanel {
             theme_page: self.settings_editor.showing_theme(),
+            standalone_theme: self.settings_theme.as_ref().is_some_and(|view| {
+                self.standalone_theme == Some(view.entity_id())
+            }),
             footer_pending: self.settings_footer.busy(),
             footer_status: self.settings_footer.message(),
             jump,
@@ -1188,6 +1191,7 @@ impl RenderOnce for GestureSection {
 #[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
     theme_page: bool,
+    standalone_theme: bool,
     footer_pending: bool,
     footer_status: Option<String>,
     jump: Option<jump::PanelJump>,
@@ -1488,8 +1492,8 @@ impl RenderOnce for SettingsEditorPanel {
         if self.theme_page {
             let root = self.root.clone();
             return div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_2()
-                .child(div().flex().items_center().gap_2()
-                    .child(Button::new("theme-back-to-settings").small().label("Back to Settings")
+                .when(!self.standalone_theme || self.attached, |panel| panel.child(div().flex().items_center().gap_2()
+                    .when(!self.standalone_theme, |row| row.child(Button::new("theme-back-to-settings").small().label("Back to Settings")
                         .disabled(self.busy)
                         .on_click(move |_, window, app| {
                             let _ = root.update(app, |root, cx| {
@@ -1500,8 +1504,8 @@ impl RenderOnce for SettingsEditorPanel {
                                     root.return_to_general_settings(window, cx);
                                 }
                             });
-                        }))
-                    .when(self.attached, |row| row.child(popout_button)))
+                        })))
+                    .when(self.attached, |row| row.child(popout_button))))
                 .children(self.status.map(Label::new))
                 .children(self.theme);
         }
@@ -2066,6 +2070,7 @@ pub(super) fn render_attached_frame(
     let collapsed = root.settings_editor.attached_collapsed();
     let workspace_origin = root.root_scroll.bounds().origin;
     let workspace = &mut root.floating_workspace;
+    root.settings_host.sync_attached_size(root.settings_editor.showing_theme(), workspace);
     let preferred = workspace.preferred_size(FLOATING_KEY, default_size(available));
     let fitted = workspace.fit_client_window_with_compact_title(
         FLOATING_KEY,

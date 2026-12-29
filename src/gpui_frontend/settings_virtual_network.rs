@@ -238,6 +238,7 @@ pub(super) struct Section {
     target_focus: FocusHandle,
     unit_focus: FocusHandle,
     jump_controls: JumpControls,
+    search_rows: settings_navigation::measured::SearchRows,
     selected: Option<usize>,
     desktops: Option<Result<VirtualDesktopSnapshot, String>>,
     invalid: bool,
@@ -369,6 +370,7 @@ impl Section {
             target_focus: cx.focus_handle(),
             unit_focus: cx.focus_handle(),
             jump_controls: JumpControls::default(),
+            search_rows: Default::default(),
             selected: None,
             desktops: None,
             invalid: false,
@@ -386,13 +388,15 @@ impl Section {
     pub(super) fn dirty(&self) -> bool {
         self.invalid || self.baseline != self.draft
     }
-    pub(super) fn focus_control(
+    // The rule fields are mounted only after selection. Let navigation wait
+    // for that layout before transferring focus and measuring the target.
+    pub(super) fn prepare_search_row(
         &mut self,
         target: settings_navigation::Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_focus() {
+        if !self.can_focus() || self.busy() {
             return false;
         }
         use settings_navigation::Target;
@@ -408,42 +412,49 @@ impl Section {
         {
             if matches!(&self.draft, Some(Draft::Virtual(v)) if !v.auto_switch_rules.is_empty()) {
                 self.select_rule(0, window, cx);
+                return true;
             }
         }
-        let handle = match target {
-            Target::NetworkUnit => &self.unit_focus,
-            Target::VirtualEnabled if self.selected.is_some() => &self.enabled_focus,
-            Target::VirtualTarget
-                if self.selected.is_some() && matches!(self.desktops, Some(Ok(_))) =>
-            {
-                &self.target_focus
-            }
-            Target::VirtualExecutable
-            | Target::VirtualPath
-            | Target::VirtualTitle
-            | Target::VirtualClass
-                if self.selected.is_some() =>
-            {
-                let index = match target {
-                    Target::VirtualExecutable => 1,
-                    Target::VirtualPath => 2,
-                    Target::VirtualTitle => 3,
-                    _ => 4,
-                };
-                self.inputs[index].focus_handle(cx).focus(window, cx);
-                return true;
-            }
-            Target::VirtualEnabled
-            | Target::VirtualExecutable
-            | Target::VirtualPath
-            | Target::VirtualTitle
-            | Target::VirtualClass
-            | Target::VirtualTarget => &self.focus,
-            _ => {
-                self.inputs[0].focus_handle(cx).focus(window, cx);
-                return true;
-            }
-        };
+        false
+    }
+
+    fn search_focus(&self, target: settings_navigation::Target, cx: &App) -> Option<FocusHandle> {
+        use settings_navigation::Target::*;
+        if !self.can_focus() || self.busy() || self.draft.is_none() {
+            return None;
+        }
+        Some(match (self.kind, target) {
+            (Kind::Network, NetworkRefresh) | (Kind::Virtual, VirtualTimeout) => self.inputs[0].focus_handle(cx),
+            (Kind::Network, NetworkUnit) => self.unit_focus.clone(),
+            (Kind::Virtual, VirtualEnabled) if self.selected.is_some() => self.enabled_focus.clone(),
+            (Kind::Virtual, VirtualTarget) if self.selected.is_some()
+                && matches!(&self.desktops, Some(Ok(snapshot)) if !snapshot.desktops.is_empty()) => self.target_focus.clone(),
+            (Kind::Virtual, VirtualExecutable) if self.selected.is_some() => self.inputs[1].focus_handle(cx),
+            (Kind::Virtual, VirtualPath) if self.selected.is_some() => self.inputs[2].focus_handle(cx),
+            (Kind::Virtual, VirtualTitle) if self.selected.is_some() => self.inputs[3].focus_handle(cx),
+            (Kind::Virtual, VirtualClass) if self.selected.is_some() => self.inputs[4].focus_handle(cx),
+            (Kind::Virtual, VirtualEnabled | VirtualExecutable | VirtualPath | VirtualTitle | VirtualClass | VirtualTarget) =>
+                self.focus.clone(),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn focused_search_row(
+        &self,
+        target: settings_navigation::Target,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Bounds<Pixels>> {
+        self.search_rows.focused(&self.search_focus(target, cx)?, window)
+    }
+
+    pub(super) fn focus_control(
+        &mut self,
+        target: settings_navigation::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(handle) = self.search_focus(target, cx) else { return false; };
         handle.focus(window, cx);
         true
     }
@@ -766,11 +777,24 @@ impl Render for Section {
             focus
         };
         let mut bindings = Vec::new();
+        self.search_rows = Default::default();
+        let search_rows = &self.search_rows;
+        let inputs: Vec<_> = self.inputs.iter().map(|input| input.focus_handle(cx)).collect();
         let mut field = |gate: JumpGate, kind, focus: FocusHandle, element: AnyElement, app: &App| {
             bindings.push((gate, focus.clone()));
-            let Some(slot) = jump_slot(slot_base, bindings.len() - 1) else { return element };
-            let available = gate.available(enabled, self.refreshing, dirty, self.invalid);
-            settings_editor::jump::field(frame.as_ref().filter(|_| available), section, slot, kind, focus, element, app)
+            let element = if let Some(slot) = jump_slot(slot_base, bindings.len() - 1) {
+                let available = gate.available(enabled, self.refreshing, dirty, self.invalid);
+                settings_editor::jump::field(frame.as_ref().filter(|_| available), section, slot, kind, focus.clone(), element, app)
+            } else {
+                element
+            };
+            if inputs.contains(&focus) || focus == self.unit_focus || focus == self.enabled_focus
+                || focus == self.target_focus || focus == self.focus
+            {
+                search_rows.track(focus, element)
+            } else {
+                element
+            }
         };
         let mut panel = div()
             .id(("virtual-network-settings", self.kind as usize))

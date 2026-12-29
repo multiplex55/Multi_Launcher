@@ -4,6 +4,17 @@ use gpui_kit::base::input::{InputTransferReceipt, ValidatedInputTransfer};
 use multi_launcher::settings::{RememberedPresentation, UtilityToolKey};
 
 pub(super) const UTILITY_KEY: &str = "settings";
+const THEME_KEY: &str = "theme-settings";
+const THEME_CLIENT: (f32, f32) = (980.0, 700.0);
+const THEME_ATTACHED: PreferredWindowSize = PreferredWindowSize { width: 980.0, height: 720.0 };
+
+fn page_key(theme: bool) -> &'static str {
+    if theme { THEME_KEY } else { UTILITY_KEY }
+}
+
+fn page_factory(theme: bool, settings_height: f32) -> (f32, f32) {
+    if theme { THEME_CLIENT } else { (DEFAULT_WIDTH, settings_height) }
+}
 pub(super) const DEFAULT_WIDTH: f32 = 640.0;
 pub(super) const MIN_WIDTH: f32 = 460.0;
 pub(super) const MIN_HEIGHT: f32 = 360.0;
@@ -296,11 +307,13 @@ pub(super) struct NativeHost {
     pub liveness: Arc<AtomicBool>,
     pub geometry: Option<utility_host::ShellGeometry>,
     factory_height: f32,
+    theme_geometry: bool,
+    prior_settings_geometry: Option<NativeWindowGeometry>,
 }
 
 impl NativeHost {
     pub(super) fn factory_size(&self) -> (f32, f32) {
-        (DEFAULT_WIDTH, self.factory_height)
+        page_factory(self.theme_geometry, self.factory_height)
     }
 
     fn current(&self, receipt: &settings_editor::SettingsShellReceipt, window: WindowId) -> bool {
@@ -315,6 +328,8 @@ impl NativeHost {
 
 #[derive(Default)]
 pub(super) struct State {
+    attached_theme: bool,
+    other_attached_size: Option<PreferredWindowSize>,
     generation: u64,
     pending: Option<PendingTransition>,
     native: Option<NativeHost>,
@@ -341,6 +356,20 @@ pub(super) struct SettingsRestartRequest {
 }
 
 impl State {
+    // The two pages share one floating mount, but resizing either must leave
+    // the other page's preferred size (including automatic height) intact.
+    pub(super) fn sync_attached_size(&mut self, theme: bool, workspace: &mut floating_workspace::FloatingWorkspace) {
+        if self.attached_theme == theme { return; }
+        let key = settings_editor::FLOATING_KEY;
+        let old = workspace.has_explicit_size(key).then(|| workspace.preferred_size(key, THEME_ATTACHED));
+        workspace.reset_preferred_size(key);
+        if let Some(size) = self.other_attached_size.or(theme.then_some(THEME_ATTACHED)) {
+            workspace.set_preferred_size(key, size);
+        }
+        self.other_attached_size = old;
+        self.attached_theme = theme;
+    }
+
     pub(super) fn begin_restart_request(&mut self, shell: settings_editor::SettingsShellReceipt) -> SettingsRestartRequest {
         self.restart_request_serial = self.restart_request_serial.wrapping_add(1);
         let request = SettingsRestartRequest { serial: self.restart_request_serial, shell };
@@ -858,6 +887,9 @@ pub(super) enum InputSlot {
     Search(u8),
     ActionsDuration,
     ActionsTimerRate,
+    ClipboardTemplateFilter,
+    ClipboardPipelineFilter,
+    ClipboardManagementSort,
     LauncherHotkey,
     ScreenshotDirectory,
     ColorPickerChannel(u8),
@@ -909,12 +941,15 @@ pub(super) struct ValidatedInputPair {
 }
 
 const AFTER_SEARCH: usize = 1 + settings_search::SEARCH_INPUT_COUNT;
-const FILE_SEARCH_START: usize = AFTER_SEARCH + 19;
+const FILE_SEARCH_START: usize = AFTER_SEARCH + 22;
 
 fn fixed_slots() -> [InputSlot; FILE_SEARCH_START + settings_file_search::INPUTS.len()] {
     let remaining: [InputSlot; FILE_SEARCH_START - AFTER_SEARCH] = [
         InputSlot::ActionsDuration,
         InputSlot::ActionsTimerRate,
+        InputSlot::ClipboardTemplateFilter,
+        InputSlot::ClipboardPipelineFilter,
+        InputSlot::ClipboardManagementSort,
         InputSlot::LauncherHotkey,
         InputSlot::ScreenshotDirectory,
         InputSlot::ColorPickerChannel(0),
@@ -1513,6 +1548,11 @@ impl RootWindow {
         self.schedule_settings_cold_destination(search_epoch, expected_navigation_query, ColdDestination::General, window, cx);
     }
 
+    fn settings_presentation_key(&self) -> &'static str {
+        page_key(self.settings_editor.showing_theme() && self.settings_theme.as_ref()
+            .is_some_and(|theme| self.standalone_theme == Some(theme.entity_id())))
+    }
+
     pub(super) fn schedule_theme_settings_popout(
         &mut self,
         search_epoch: u64,
@@ -1533,7 +1573,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return false; };
+        let Ok(key) = UtilityToolKey::parse(self.settings_presentation_key()) else { return false; };
         if self.utility_presentations.preference(key) != Some(RememberedPresentation::Popout) {
             return false;
         }
@@ -1630,7 +1670,7 @@ impl RootWindow {
     ) -> bool {
         let Some(navigation) = self.settings_navigation.as_ref() else { return false; };
         let (current_navigation_epoch, current_navigation_query) = navigation.read(cx).query_snapshot(cx);
-        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return false; };
+        let Ok(key) = UtilityToolKey::parse(self.settings_presentation_key()) else { return false; };
         self.settings_editor.is_current(intent.mount)
             && intent.receipt.presentation == settings_editor::SettingsPresentation::Attached
             && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&intent.receipt))
@@ -1780,7 +1820,8 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         let restart_admission = self.restart_admission.clone();
         let visibility = self.root_visibility.clone();
-        let geometry_key = UtilityToolKey::parse(UTILITY_KEY).ok();
+        let theme_geometry = self.settings_editor.showing_theme() || cold_theme.is_some();
+        let geometry_key = UtilityToolKey::parse(page_key(theme_geometry)).ok();
         let geometry = geometry_key.and_then(|key| {
             let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             store.track_key(key);
@@ -1790,10 +1831,11 @@ impl RootWindow {
         let wake = self.hash_wake_signal.clone();
         let dimensions = window.viewport_size();
         let initial_height = settings_initial_height(dimensions.height.as_f32());
+        let initial_client = page_factory(theme_geometry, initial_height);
         let title = NATIVE_TITLE.to_owned();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
-                size(px(DEFAULT_WIDTH), px(initial_height)),
+                size(px(initial_client.0), px(initial_client.1)),
                 cx,
             )),
             window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
@@ -1933,6 +1975,8 @@ impl RootWindow {
                 liveness: Arc::new(AtomicBool::new(true)),
                 geometry: None,
                 factory_height: initial_height,
+                theme_geometry,
+                prior_settings_geometry: None,
             };
             let prepared = root.update(cx, |root, cx| {
                 if !root.settings_transition_source_current(&receipt, source_window, cx)
@@ -1967,7 +2011,7 @@ impl RootWindow {
                 // Showing the HWND directly bypasses GPUI's queued hidden-window bounds.
                 let geometry = geometry.or_else(|| {
                     native_window_metrics(target, 1.0).ok().flatten().and_then(|metrics| {
-                        utility_host::default_popup_geometry(metrics, (DEFAULT_WIDTH, initial_height))
+                        utility_host::default_popup_geometry(metrics, initial_client)
                     })
                 });
                 if let Err(error) = restore_native_window_geometry(
@@ -2023,8 +2067,7 @@ impl RootWindow {
                 }
                 return;
             }
-            let geometry = UtilityToolKey::parse(UTILITY_KEY)
-                .ok()
+            let geometry = geometry_key
                 .and_then(|key| {
                     utility_host::ShellGeometry::attach(
                         native,
@@ -2119,6 +2162,9 @@ impl RootWindow {
             );
             let _ = root.update(cx, |root, cx| {
                 if root.settings_native_host_is_current(mount, receipt.generation, candidate_window.window_id(), cx) {
+                    // A cold Theme request can expire during the transfer. In
+                    // that case the committed popup still shows general Settings.
+                    root.sync_settings_page_geometry(cx);
                     cx.notify();
                 }
             });
@@ -2311,7 +2357,7 @@ impl RootWindow {
         }
         receipt.live.store(false, Ordering::Release);
         self.remember_host_presentation(
-            UTILITY_KEY,
+            self.settings_presentation_key(),
             match receipt.target {
                 Target::Attached => RememberedPresentation::Docked,
                 Target::Popout => RememberedPresentation::Popout,
@@ -2724,12 +2770,66 @@ impl RootWindow {
         })
     }
 
+    /// An already-open popup keeps its HWND across page changes. Retire the old
+    /// observer before moving it so the programmatic resize cannot become a
+    /// user preference on either page.
+    pub(super) fn sync_settings_page_geometry(&mut self, cx: &mut Context<Self>) {
+        let theme = self.settings_editor.showing_theme();
+        let Some(host) = self.settings_host.native_reset_host() else { return; };
+        if host.theme_geometry == theme { return; }
+        let receipt = host.receipt.clone();
+        let native = host.native;
+        let Some(target) = checked_geometry_target(native) else { return; };
+        let Ok(key) = UtilityToolKey::parse(page_key(theme)) else { return; };
+        // SetWindowPos can dispatch WM_DPICHANGED. Do not hold an App or
+        // RootWindow borrow during the checked native move.
+        cx.spawn(async move |root, cx| {
+            let Some((client, saved)) = root.update(cx, |root, cx| {
+                let host = root.settings_host.native_reset_host()?;
+                if !host.current(&receipt, receipt.window) || host.theme_geometry == theme
+                    || root.settings_editor.showing_theme() != theme || root.restart_admission.is_fenced()
+                { return None; }
+                let client = page_factory(theme, host.factory_height);
+                let previous = host.prior_settings_geometry;
+                root.drain_settings_native_geometry(cx, true);
+                let mut store = root.utility_size_store.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.track_key(key);
+                let saved = if theme { store.effective_native_geometry(key) }
+                    else { previous.or_else(|| store.effective_native_geometry(key)) };
+                Some((client, saved))
+            }).ok().flatten() else { return; };
+            let metrics = native_window_metrics(target, 1.0).ok().flatten();
+            let prior = metrics.and_then(|metrics| utility_host::default_popup_geometry(metrics, (
+                metrics.client_width as f32 / metrics.scale_factor,
+                metrics.client_height as f32 / metrics.scale_factor,
+            )));
+            let geometry = saved.or_else(|| metrics.and_then(|metrics| utility_host::default_popup_geometry(metrics, client)));
+            if let Err(error) = restore_native_window_geometry(
+                target, geometry, (MIN_WIDTH as i32, MIN_HEIGHT as i32), 1.0,
+            ) {
+                tracing::warn!(%error, "could not resize Settings for the current page");
+            }
+            let _ = root.update(cx, |root, cx| {
+                let Some(host) = root.settings_host.native_host_mut() else { return; };
+                if !host.current(&receipt, receipt.window) { return; }
+                host.theme_geometry = theme;
+                host.prior_settings_geometry = if theme { prior } else { None };
+                host.geometry = utility_host::ShellGeometry::attach(
+                    native, key, receipt.mount().clone(), root.hash_geometry_sequence.clone(),
+                    root.hash_wake_signal.clone(),
+                ).map_err(|error| tracing::warn!(%error, "could not observe Settings page geometry")).ok();
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn drain_settings_native_geometry(
         &mut self,
         cx: &mut Context<Self>,
         detach: bool,
     ) {
-        let (receipt, native, client, sample, pending_reset) = {
+        let (receipt, native, client, theme, sample, pending_reset) = {
             let Some(host) = self.settings_host.native_host_mut() else { return; };
             let receipt = host.receipt.clone();
             let sample = host.geometry.as_ref().and_then(utility_host::ShellGeometry::take);
@@ -2739,9 +2839,9 @@ impl RootWindow {
             if detach {
                 drop(host.geometry.take());
             }
-            (receipt, host.native, host.factory_size(), sample, pending_reset)
+            (receipt, host.native, host.factory_size(), host.theme_geometry, sample, pending_reset)
         };
-        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return; };
+        let Ok(key) = UtilityToolKey::parse(page_key(theme)) else { return; };
         if let Some((sample, factory)) = sample {
             let mut store = self.utility_size_store.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2973,13 +3073,13 @@ impl RootWindow {
         }
         let navigation = controls[0].input.clone();
         let search = std::array::from_fn(|index| controls[index + 1].input.clone());
-        let remaining = &controls[AFTER_SEARCH..FILE_SEARCH_START];
-        let actions = [remaining[0].input.clone(), remaining[1].input.clone()];
-        let hotkey = remaining[2].input.clone();
-        let screenshot = remaining[3].input.clone();
-        let color_picker_controls = &remaining[4..8];
-        let dashboard = &remaining[16..18];
-        let stopwatch = remaining[18].input.clone();
+        let (actions, remaining) = controls[AFTER_SEARCH..FILE_SEARCH_START].split_at(5);
+        let actions = std::array::from_fn(|index| actions[index].input.clone());
+        let hotkey = remaining[0].input.clone();
+        let screenshot = remaining[1].input.clone();
+        let color_picker_controls = &remaining[2..6];
+        let dashboard = &remaining[14..16];
+        let stopwatch = remaining[16].input.clone();
         let stopwatch_owner = self.settings_stopwatch.clone().ok_or_else(|| "Stopwatch Settings closed before input commit.".to_owned())?;
         let file_search_owner = self.settings_file_search.clone().ok_or_else(|| "File Search Settings closed before input commit.".to_owned())?;
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
@@ -2991,14 +3091,14 @@ impl RootWindow {
         let color_picker_owner = self.settings_color_picker.clone().ok_or_else(|| "Color Picker Settings closed before input commit.".to_owned())?;
         navigation_owner.update(cx, |view, cx| view.install_native_transfer_control(navigation, cx));
         search_owner.update(cx, |view, cx| view.install_native_transfer_controls(search, cx));
-        actions_owner.update(cx, |view, cx| view.install_native_transfer_controls(actions, cx));
+        actions_owner.update(cx, |view, cx| view.install_native_transfer_controls(actions, window, cx));
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
         screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         color_picker_owner.update(cx, |view, _| view.install_native_transfer_controls(color_picker_controls))?;
-        self.settings_virtual_desktop.clone().ok_or_else(|| "Virtual Desktop Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&remaining[8..13], cx));
-        self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&remaining[13..14], cx));
+        self.settings_virtual_desktop.clone().ok_or_else(|| "Virtual Desktop Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&remaining[6..11], cx));
+        self.settings_network.clone().ok_or_else(|| "Network Settings closed before input commit.".to_owned())?.update(cx, |view, cx| view.install_controls(&remaining[11..12], cx));
         self.settings_theme.clone().ok_or_else(|| "Theme Settings closed before input commit.".to_owned())?
-            .update(cx, |view, cx| view.install_controls(&remaining[14..16], cx));
+            .update(cx, |view, cx| view.install_controls(&remaining[12..14], cx));
         dashboard_owner.update(cx, |view, cx| view.install_native_transfer_controls(dashboard, cx));
         stopwatch_owner.update(cx, |view, cx| view.install_native_transfer_control(stopwatch, window, cx));
         file_search_owner.update(cx, |view, cx| view.install_controls(&controls[FILE_SEARCH_START..], cx));
@@ -3039,6 +3139,43 @@ mod tests {
         }
         assert!(!park(None, filter, true, false));
         assert!(!park::<u8>(None, None, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_host_geometry_separates_native_sizes_and_preference_keys() {
+        use super::{page_factory, page_key, UtilityToolKey};
+        assert_eq!(page_factory(false, 460.0), (640.0, 460.0));
+        assert_eq!(page_factory(true, 460.0), (980.0, 700.0));
+        let general = UtilityToolKey::parse(page_key(false)).unwrap();
+        let theme = UtilityToolKey::parse(page_key(true)).unwrap();
+        assert_eq!(general.as_str(), "settings");
+        assert_eq!(theme.as_str(), "theme-settings");
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_host_geometry_keeps_both_attached_preferences_across_dock_and_return() {
+        use super::{floating_workspace, settings_editor, PreferredWindowSize, State, THEME_ATTACHED};
+        let mut host = State::default();
+        let mut workspace = floating_workspace::FloatingWorkspace::default();
+        let key = settings_editor::FLOATING_KEY;
+        let mount = floating_workspace::MountIdentity { generation: 1, session_epoch: 1 };
+        workspace.mount(key, mount);
+        let general = PreferredWindowSize { width: 680.0, height: 510.0 };
+        let manual = PreferredWindowSize { width: 901.0, height: 659.0 };
+        host.sync_attached_size(true, &mut workspace);
+        assert_eq!(workspace.preferred_size(key, general), THEME_ATTACHED);
+        workspace.set_preferred_size(key, manual);
+        workspace.unmount(key);
+        workspace.mount(key, mount);
+        host.sync_attached_size(true, &mut workspace);
+        assert_eq!(workspace.preferred_size(key, general), manual);
+        host.sync_attached_size(false, &mut workspace);
+        assert!(!workspace.has_explicit_size(key));
+        workspace.set_preferred_size(key, general);
+        host.sync_attached_size(true, &mut workspace);
+        assert_eq!(workspace.preferred_size(key, THEME_ATTACHED), manual);
+        host.sync_attached_size(false, &mut workspace);
+        assert_eq!(workspace.preferred_size(key, THEME_ATTACHED), general);
     }
 
     #[::core::prelude::v1::test]
@@ -3102,19 +3239,21 @@ mod tests {
     #[test]
     fn settings_transfer_inventory_includes_ordered_file_search_controls() {
         let slots = fixed_slots();
-        assert_eq!(slots.len(), 44);
+        assert_eq!(slots.len(), 47);
         for index in 0..16 {
             assert_eq!(slots[index + 1], InputSlot::Search(index as u8));
         }
-        assert_eq!(&slots[17..21], &[InputSlot::ActionsDuration, InputSlot::ActionsTimerRate, InputSlot::LauncherHotkey, InputSlot::ScreenshotDirectory]);
-        assert_eq!(&slots[21..25], &(0..4).map(InputSlot::ColorPickerChannel).collect::<Vec<_>>());
-        assert_eq!(&slots[25..31], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
-        assert_eq!(&slots[31..33], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
-        assert_eq!(&slots[33..35], &[InputSlot::DashboardPath, InputSlot::DashboardLocation]);
-        assert_eq!(slots[35], InputSlot::StopwatchRefresh);
-        assert_eq!(&slots[36..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
+        assert_eq!(&slots[17..24], &[InputSlot::ActionsDuration, InputSlot::ActionsTimerRate,
+            InputSlot::ClipboardTemplateFilter, InputSlot::ClipboardPipelineFilter, InputSlot::ClipboardManagementSort,
+            InputSlot::LauncherHotkey, InputSlot::ScreenshotDirectory]);
+        assert_eq!(&slots[24..28], &(0..4).map(InputSlot::ColorPickerChannel).collect::<Vec<_>>());
+        assert_eq!(&slots[28..34], &(0..6).map(InputSlot::VirtualNetwork).collect::<Vec<_>>());
+        assert_eq!(&slots[34..36], &[InputSlot::ThemeHex, InputSlot::ThemeName]);
+        assert_eq!(&slots[36..38], &[InputSlot::DashboardPath, InputSlot::DashboardLocation]);
+        assert_eq!(slots[38], InputSlot::StopwatchRefresh);
+        assert_eq!(&slots[39..], &settings_file_search::INPUTS.map(InputSlot::FileSearch));
         let mut missing_stopwatch = slots.to_vec();
-        missing_stopwatch.remove(35);
+        missing_stopwatch.remove(38);
         assert!(!input_slot_contract_matches(&missing_stopwatch, &missing_stopwatch));
         assert!(input_slot_contract_matches(&slots, &slots));
 
@@ -3122,6 +3261,23 @@ mod tests {
         wrong_order.swap(0, 1);
         assert!(!input_slot_contract_matches(&slots, &wrong_order));
         assert!(!input_slot_contract_matches(&slots[..10], &slots));
+    }
+
+    #[test]
+    fn clipboard_modify_management_transfer_rejects_swapped_or_missing_editors() {
+        let slots = fixed_slots();
+        for field in [InputSlot::ClipboardTemplateFilter, InputSlot::ClipboardPipelineFilter,
+            InputSlot::ClipboardManagementSort]
+        {
+            let index = slots.iter().position(|slot| *slot == field).unwrap();
+            let mut incomplete = slots.to_vec();
+            incomplete.remove(index);
+            assert!(!input_slot_contract_matches(&incomplete, &incomplete));
+            let mut reordered = slots;
+            reordered.swap(index, index + 1);
+            assert!(!input_slot_contract_matches(&slots, &reordered));
+            assert!(!input_slot_contract_matches(&reordered, &reordered));
+        }
     }
 
     #[test]

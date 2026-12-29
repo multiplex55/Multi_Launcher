@@ -220,6 +220,10 @@ pub enum ScopedSetting {
     ClipboardModifyHeight,
     ClipboardModifyNavigationWidth,
     ClipboardModifySplitRatio,
+    ClipboardModifyTemplateFilter,
+    ClipboardModifyPipelineFilter,
+    ClipboardModifyManagementSort,
+    ClipboardModifyManagementSortAscending,
 
     ColorPickerColor,
     CalculatorSaveOnEnter,
@@ -487,11 +491,6 @@ impl ScopedSetting {
             Self::DashboardDefaultLocation => ("dashboard", Some("default_location")),
             Self::ReduceDashboardWorkWhenUnfocused => ("reduce_dashboard_work_when_unfocused", None),
             Self::ShowDashboardDiagnostics => ("show_dashboard_diagnostics", None),
-            Self::ClipboardModifyWidth => ("plugin_settings", Some("dialog_width")),
-            Self::ClipboardModifyHeight => ("plugin_settings", Some("dialog_height")),
-            Self::ClipboardModifyNavigationWidth => ("plugin_settings", Some("navigation_width")),
-            Self::ClipboardModifySplitRatio => ("plugin_settings", Some("source_preview_split_ratio")),
-            Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
             Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
@@ -540,11 +539,14 @@ impl ScopedSetting {
             Self::RadialSafetyPolicy => ("radial", Some("safety_policy")),
             Self::RadialGlobalItemInputs => ("radial", Some("global_item_inputs")),
             Self::RadialDefaultItemInputScope => ("radial", Some("default_item_input_scope")),
-            mouse => ("plugin_settings", mouse.mouse_key()),
+            field => ("plugin_settings", field.clipboard_key().or_else(|| field.mouse_key())),
         }
     }
     pub fn value(self, settings: &Settings) -> ScopedSettingValue {
         use ScopedSettingValue::*;
+        let clipboard = || settings.plugin_settings.get("clipboard_modify")
+            .and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok())
+            .unwrap_or_default();
         match self {
             Self::PreserveCommand => Bool(settings.preserve_command),
             Self::RequireConfirmDestructive => Bool(settings.require_confirm_destructive),
@@ -588,11 +590,15 @@ impl ScopedSetting {
             Self::ShowDashboardDiagnostics => Bool(settings.show_dashboard_diagnostics),
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
-            Self::ClipboardModifyWidth => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().dialog_width),
-            Self::ClipboardModifyHeight => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().dialog_height),
-            Self::ClipboardModifyNavigationWidth => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().navigation_width),
-            Self::ClipboardModifySplitRatio => Float(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().source_preview_split_ratio),
-            Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
+            Self::ClipboardModifyWidth => Float(clipboard().dialog_width),
+            Self::ClipboardModifyHeight => Float(clipboard().dialog_height),
+            Self::ClipboardModifyNavigationWidth => Float(clipboard().navigation_width),
+            Self::ClipboardModifySplitRatio => Float(clipboard().source_preview_split_ratio),
+            Self::ClipboardModifyHideAfterApply => Bool(clipboard().hide_launcher_after_apply),
+            Self::ClipboardModifyTemplateFilter => OptionalText(Some(clipboard().template_filter)),
+            Self::ClipboardModifyPipelineFilter => OptionalText(Some(clipboard().pipeline_filter)),
+            Self::ClipboardModifyManagementSort => OptionalText(Some(clipboard().management_sort_field)),
+            Self::ClipboardModifyManagementSortAscending => Bool(clipboard().management_sort_ascending),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::ShellOpenInWezTerm => Bool(settings.plugin_settings.get("shell").and_then(|value| value.get("open_in_wezterm")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::MkMacroEnabled => Bool(settings.mkmacro_enabled_preference().unwrap_or(false)),
@@ -756,6 +762,9 @@ impl ScopedSetting {
             (Self::ClipboardModifyHeight, Float(value)) => (240.0..=1600.0).contains(value),
             (Self::ClipboardModifyNavigationWidth, Float(value)) => (80.0..=500.0).contains(value),
             (Self::ClipboardModifySplitRatio, Float(value)) => (0.1..=0.9).contains(value),
+            (Self::ClipboardModifyTemplateFilter | Self::ClipboardModifyPipelineFilter
+                | Self::ClipboardModifyManagementSort, OptionalText(Some(_))) => true,
+            (Self::ClipboardModifyManagementSortAscending, Bool(_)) => true,
             (Self::ColorPickerColor, Color(_)) => true,
             (Self::FileSearchConfiguration, FileSearch(FileSearchConfiguration(config))) => {
                 config.validate_max_values().is_empty()
@@ -1101,6 +1110,10 @@ impl ScopedSetting {
             Self::ClipboardModifyHeight => Some("dialog_height"),
             Self::ClipboardModifyNavigationWidth => Some("navigation_width"),
             Self::ClipboardModifySplitRatio => Some("source_preview_split_ratio"),
+            Self::ClipboardModifyTemplateFilter => Some("template_filter"),
+            Self::ClipboardModifyPipelineFilter => Some("pipeline_filter"),
+            Self::ClipboardModifyManagementSort => Some("management_sort_field"),
+            Self::ClipboardModifyManagementSortAscending => Some("management_sort_ascending"),
             _ => None,
         }
     }
@@ -4414,6 +4427,81 @@ mod tests {
         let change = Change { field, baseline: Value::Bool(false), desired: Value::Bool(true) };
         assert!(Settings::save_scoped_preferences_checked(&path, &[change]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn clipboard_modify_management_round_trips_exact_text_and_preserves_raw_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"preserve_command":false,"plugin_settings":{"clipboard_modify":{"pipeline_filter":"old","dialog_width":777,"extra":{"wide":123456789012345678901}},"other":{"v":1}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let text = |s: &str| Value::OptionalText(Some(s.to_owned()));
+        let defaults = Settings::default();
+        for (field, value) in [
+            (Field::ClipboardModifyTemplateFilter, text("")),
+            (Field::ClipboardModifyPipelineFilter, text("")),
+            (Field::ClipboardModifyManagementSort, text("name")),
+            (Field::ClipboardModifyManagementSortAscending, Value::Bool(true)),
+        ] {
+            assert_eq!(field.value(&defaults), value);
+            assert!(!field.valid(&Value::OptionalText(None)));
+        }
+        let changes = [
+            Change { field: Field::PreserveCommand, baseline: Value::Bool(false), desired: Value::Bool(true) },
+            Change { field: Field::ClipboardModifyTemplateFilter, baseline: text(""), desired: text("  東  ") },
+            Change { field: Field::ClipboardModifyPipelineFilter, baseline: text("old"), desired: text("") },
+            Change { field: Field::ClipboardModifyManagementSort, baseline: text("name"), desired: text("custom field") },
+            Change { field: Field::ClipboardModifyManagementSortAscending, baseline: Value::Bool(true), desired: Value::Bool(false) },
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, changes.iter().map(|c| (c.field, c.desired.clone())).collect::<Vec<_>>());
+        let bytes = std::fs::read(&path).unwrap();
+        let cold = parse_effective_settings(&path, &bytes).unwrap();
+        for change in changes {
+            assert_eq!(change.field.value(&cold), change.desired);
+        }
+        let before: RawSettingsObject = serde_json::from_slice(original).unwrap();
+        let after: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let (before_plugins, before_config) = clipboard_objects(&before).unwrap();
+        let (after_plugins, after_config) = clipboard_objects(&after).unwrap();
+        assert_eq!(before_plugins["other"].get(), after_plugins["other"].get());
+        for sibling in ["dialog_width", "extra"] {
+            assert_eq!(before_config[sibling].get(), after_config[sibling].get());
+        }
+        assert_eq!(after_config["pipeline_filter"].get(), r#""""#);
+        assert_eq!(after_config["management_sort_field"].get(), r#""custom field""#);
+        assert!(!after_config.contains_key("management_sort"));
+    }
+
+    #[test]
+    fn clipboard_modify_management_rejects_stale_or_malformed_mixed_saves_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let field = Field::ClipboardModifyTemplateFilter;
+        let changes = [
+            Change { field: Field::PreserveCommand, baseline: Value::Bool(false), desired: Value::Bool(true) },
+            Change { field, baseline: Value::OptionalText(Some(String::new())), desired: Value::OptionalText(Some("new".into())) },
+        ];
+        for (config, stale) in [
+            (r#"{"template_filter":"new"}"#, true),
+            (r#"{"template_filter":"external"}"#, true),
+            (r#"{"template_filter":null}"#, false),
+            (r#"{"pipeline_filter":42}"#, false),
+            (r#"{"management_sort_field":false}"#, false),
+            (r#"{"management_sort_ascending":"yes"}"#, false),
+            (r#"{"template_filter":"","template_filter":""}"#, false),
+        ] {
+            let source = format!(r#"{{"preserve_command":false,"plugin_settings":{{"clipboard_modify":{config}}}}}"#);
+            std::fs::write(&path, &source).unwrap();
+            let result = Settings::save_scoped_preferences_checked(&path, &changes);
+            if stale {
+                assert_eq!(result, Err(ScopedSettingsError::Conflict(field)));
+            } else {
+                assert!(result.is_err(), "{config}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]

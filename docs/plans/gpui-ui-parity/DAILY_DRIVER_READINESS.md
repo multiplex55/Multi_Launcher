@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+P0.10 [MultiManager Search](VALIDATION_LOG.md#b01-theme-and-multimanager-comparison) verified Reconnect by Enter and click against separate live test windows, including use after closing the workspace. P0.14 [Bookmarks Restore](VALIDATION_LOG.md#p014-bookmarks-restore-on-restart) passed disposable GPUI staging and restart. These scenarios leave broader workflow acceptance open.
+
 P0.14 [Hotkeys and History](VALIDATION_LOG.md#a011-hotkeys-and-history) covers four visible shortcut rows, Help draft transfer and live enable/disable, History retention and close guards. Physical shortcut delivery remains open.
 
 P0.14 JSON, XML, Regex, Table and CSV membership have paired Windows evidence for exact Settings changes and cold readback. Open-draft transitions remain untested. [Replay](VALIDATION_LOG.md#g06-p014-document-utility-membership-stock-baseline)

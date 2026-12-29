@@ -129,6 +129,31 @@ fn overlay_current(
         && match &overlay.source { OverlaySource::Startup(_, owner) => owner.is_current(), _ => true }
 }
 
+fn reopen_snapshot(
+    previous: Option<CheckedWorkspaceSnapshot>,
+    loaded: CheckedWorkspaceSnapshot,
+) -> CheckedWorkspaceSnapshot {
+    // Legacy stores synthesize IDs during decode. Reuse their session identity
+    // only after a fresh read establishes the exact same committed preimage.
+    previous.filter(|old| old.path() == loaded.path() && old.source() == loaded.source()).unwrap_or(loaded)
+}
+
+fn resume_binding(
+    mut overlay: PlacementOverlay,
+    snapshot: &CheckedWorkspaceSnapshot,
+    bindings: Option<&checked::CheckedBindingSource>,
+    revision: u64,
+) -> Option<PlacementOverlay> {
+    if snapshot.workspaces().get(overlay.index) != Some(&overlay.expected) { return None; }
+    match &overlay.source {
+        OverlaySource::Catalog(plan) if plan.matches_snapshot(snapshot) => {}
+        OverlaySource::Restore(plan) if plan.matches_snapshot(snapshot) && plan.matches_binding_source(bindings?) => {}
+        _ => return None,
+    }
+    overlay.revision = revision;
+    Some(overlay)
+}
+
 fn select_overlay<'a>(
     overlays: &'a [PlacementOverlay],
     index: usize,
@@ -309,6 +334,10 @@ pub(super) enum WorkspaceOperationKind {
 }
 
 impl WorkspaceOperationKind {
+    fn uses_launcher_focus(self) -> bool {
+        matches!(self, Self::RestoreBindings | Self::CatalogReconnect | Self::SaveBindings | Self::SendAllHome)
+    }
+
     fn requires_clean_workspace(self) -> bool {
         matches!(self, Self::RestoreBindings | Self::CatalogReconnect)
     }
@@ -330,6 +359,9 @@ pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationK
 
 enum RestoreOrigin {
     Search {
+        // Search reconnect and restore operate on the retained workspace
+        // without requiring an editor to be mounted or taking its focus.
+        launcher_focus: Option<FocusHandle>,
         query: String,
         action: Action,
         generation: u64,
@@ -347,6 +379,15 @@ struct RestoreIntent {
     lease: Arc<AtomicBool>,
     permit: Option<EffectPermit>,
     validated: bool,
+}
+
+impl RestoreOrigin {
+    fn launcher_focus(&self) -> Option<&FocusHandle> {
+        match self {
+            Self::Search { launcher_focus, .. } => launcher_focus.as_ref(),
+            Self::Toolbar => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -842,21 +883,26 @@ impl MultiManagerView {
         self.place_windows(PlacementRequest::Single { overlay, destination }, window, cx);
     }
 
-    fn move_all_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(window, cx) { return; }
+    fn move_all_home(&mut self, launcher_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        if launcher_focus.is_none() && !self.current(window, cx) { return; }
         let restore_basis = self.workspace_draft.rows().iter().enumerate().find_map(|(index, row)| {
             let overlay = select_overlay(&self.overlays, index, row, self.workspace_draft.revision())?;
             match &overlay.source { OverlaySource::Restore(plan) => Some(plan.binding_source()), _ => None }
         });
         let Some((rows, startup_owners)) = self.placement_receipts(restore_basis.as_ref()) else {
             self.message = Some("No current checked windows are available; reconnect or restore first.".into());
+            if launcher_focus.is_some() { self.search_feedback(true, cx); }
             cx.notify();
             return;
         };
-        self.place_windows(PlacementRequest::AllHome { rows, startup_owners, binding_source: restore_basis }, window, cx);
+        self.place_windows_from(PlacementRequest::AllHome { rows, startup_owners, binding_source: restore_basis }, launcher_focus, window, cx);
     }
 
     fn place_windows(&mut self, request: PlacementRequest, window: &mut Window, cx: &mut Context<Self>) {
+        self.place_windows_from(request, None, window, cx);
+    }
+
+    fn place_windows_from(&mut self, request: PlacementRequest, launcher_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(snapshot) = self.workspace_draft.snapshot() else {
             return;
         };
@@ -866,16 +912,18 @@ impl MultiManagerView {
         let Some(permit) = self.admission.admit() else {
             return;
         };
-        self.focus.focus(window, cx);
+        if launcher_focus.is_none() { self.focus.focus(window, cx); }
         self.pending = true;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
         let lease = Arc::new(AtomicBool::new(true));
         self.operation_lease = Some(lease.clone());
         let started = Arc::new(AtomicBool::new(false));
+        let from_search = launcher_focus.is_some();
+        if from_search { self.restore_lease = Some(lease.clone()); }
         let blur = lease.clone();
         let blur_started = started.clone();
-        self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+        self.focus_guard = Some(cx.on_focus_out(launcher_focus.as_ref().unwrap_or(&self.focus), window, move |_, _, _, _| {
             if focus_out_revokes(
                 blur_started.load(Ordering::Acquire),
                 current_foreground_identity() == Some(native.identity),
@@ -967,6 +1015,7 @@ impl MultiManagerView {
                         item.index != index || !matches!(&item.source, OverlaySource::Restore(_))
                     });
                 }
+                let failed = report.error.is_some();
                 view.message = Some(match report.error {
                     Some(error) => format!(
                         "Moved {} window(s), skipped {}: {error}",
@@ -977,6 +1026,10 @@ impl MultiManagerView {
                         report.moved, report.skipped
                     ),
                 });
+                if from_search {
+                    view.restore_lease = None;
+                    view.search_feedback(failed, cx);
+                }
                 view.settle_wait(cx);
                 cx.notify();
             });
@@ -1152,6 +1205,7 @@ impl MultiManagerView {
         settings_path: &std::path::Path,
         auto: Arc<super::multi_manager_auto::Owner>,
         workspace_draft: workspace_draft::WorkspaceDraftHandle,
+        open: bool,
     ) -> Self {
         let base = settings_path
             .parent()
@@ -1166,7 +1220,7 @@ impl MultiManagerView {
             }
         });
         let mut view = Self {
-            open: true,
+            open,
             root,
             host: window.window_handle(),
             native,
@@ -1235,7 +1289,7 @@ impl MultiManagerView {
         self.workspace_draft.dirty()
     }
     fn adopt_auto_reconnect(&mut self, cx: &mut Context<Self>) {
-        if !self.open || !self.mount.is_current() || self.admission.is_fenced()
+        if !self.mount.is_current() || self.admission.is_fenced()
             || self.pending || self.dirty() || self.editing() || self.review.is_some()
         {
             return;
@@ -1386,6 +1440,28 @@ impl MultiManagerView {
             }))
             .into_any_element()
     }
+    fn search_feedback(&self, failed: bool, cx: &mut Context<Self>) {
+        let Some(message) = self.message.clone() else { return; };
+        let root = self.root.clone();
+        let host = self.host;
+        let mount = self.mount.clone();
+        let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        cx.spawn(async move |_, cx| {
+            let _ = host.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    if !mount.is_current() || !window.is_window_active()
+                        || root.root_visibility.request_revision.load(Ordering::Acquire) != revision
+                        || !root.external_launch_preferences.enable_toasts
+                        || (failed && !root.external_launch_preferences.show_error_toasts)
+                    { return; }
+                    static NEXT: AtomicU64 = AtomicU64::new(1 << 60);
+                    root.external_notification(NEXT.fetch_add(1, Ordering::Relaxed), 0, message, failed,
+                        root.external_launch_preferences.toast_duration, window, cx);
+                });
+            });
+        }).detach();
+    }
+
     fn settle_wait(&self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let entity = cx.entity_id();
@@ -1410,8 +1486,11 @@ impl MultiManagerView {
         .detach();
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open
-            && self.mount.is_current()
+        self.open && self.host_current(window, cx)
+    }
+
+    fn host_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.mount.is_current()
             && !self.admission.is_fenced()
             && self.host.window_id() == window.window_handle().window_id()
             && window.is_window_active()
@@ -1452,14 +1531,20 @@ impl MultiManagerView {
             && intent.mount.is_current() && intent.mount.matches(&self.mount)
             && self.visibility.request_revision.load(Ordering::Acquire) == intent.visibility_revision
             && self.native == Some(intent.native)
-            && self.focus.contains_focused(window, cx)
-            && self.current(window, cx)
+            && self.host_current(window, cx) && !window.has_active_prompt()
+            && match intent.origin.launcher_focus() {
+                Some(focus) => focus.is_focused(window),
+                None => self.open && self.focus.contains_focused(window, cx),
+            }
             && match &intent.origin {
                 RestoreOrigin::Toolbar => true,
-                RestoreOrigin::Search { query, action, generation, index } => {
+                RestoreOrigin::Search { query, action, generation, index, .. } => {
                     self.root.upgrade().is_some_and(|root| {
                         let root = root.read(cx);
-                        root.query.read(cx).value().as_ref() == query
+                        root.multi_manager_view.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
+                            && !root.plugin_membership_uncertain && !root.multi_manager_paths_uncertain
+                            && root.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
+                            && root.query.read(cx).value().as_ref() == query
                             && root.launcher_results.resolve_result(*generation, *index, query).is_some_and(|result| {
                                 matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "MultiManager")
                                     && result.action == *action
@@ -1508,7 +1593,7 @@ impl MultiManagerView {
         }
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone();
-        self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+        self.focus_guard = Some(cx.on_focus_out(origin.launcher_focus().unwrap_or(&self.focus), window, move |_, _, _, _| {
             blur.store(false, Ordering::Release);
         }));
         let active = lease.clone();
@@ -1608,9 +1693,9 @@ impl MultiManagerView {
                         self.adopt_auto_reconnect(cx);
                     }
                     if intent.kind == WorkspaceOperationKind::SaveBindings {
-                        self.save_binding_snapshot(window, cx);
+                        self.save_binding_snapshot(Some(intent), window, cx);
                     } else {
-                        self.move_all_home(window, cx);
+                        self.move_all_home(intent.origin.launcher_focus().cloned(), window, cx);
                     }
                 }
                 _ => unreachable!("Only authoring operations settle here"),
@@ -1677,6 +1762,7 @@ impl MultiManagerView {
                     view.operation_lease = None;
                     view.restore_lease = None;
                     if current {
+                        let failed = result.is_err();
                         match result {
                             Ok(plan) => {
                                 view.message = Some(format!(
@@ -1684,12 +1770,16 @@ impl MultiManagerView {
                                     plan.bound, plan.skipped
                                 ));
                                 view.install_restore_overlay(Arc::new(plan));
+                                if let Some(root) = view.root.upgrade() {
+                                    root.read(cx).multi_manager_hotkeys.publish_reconnect(None);
+                                }
                             }
                             Err(error) => {
                                 view.message =
                                     Some(format!("Could not restore bindings: {error:#}"))
                             }
                         }
+                        if intent.origin.launcher_focus().is_some() { view.search_feedback(failed, cx); }
                     }
                     view.settle_wait(cx);
                     cx.notify();
@@ -1716,7 +1806,8 @@ impl MultiManagerView {
         cx.notify();
     }
     fn start_catalog(&mut self, mut intent: Option<RestoreIntent>, restored: Option<Arc<checked::RestorePlan>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || self.dirty() || self.editing() || self.review.is_some() || self.capture_slot.is_some() || !self.current(window, cx) { return; }
+        if self.pending || self.dirty() || self.editing() || self.review.is_some() || self.capture_slot.is_some()
+            || (intent.is_none() && !self.current(window, cx)) { return; }
         let Some(snapshot) = self.workspace_draft.snapshot() else { self.message = Some("Load workspaces before reconnecting.".into()); cx.notify(); return; };
         let Some(native) = self.native else { return; };
         let (permit, lease, receipt, visibility_revision) = if let Some(origin) = intent.as_mut() {
@@ -1732,6 +1823,19 @@ impl MultiManagerView {
             self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| { if !window.is_window_active() { active.store(false, Ordering::Release); } }));
             (permit, lease, self.mount.clone(), self.visibility.request_revision.load(Ordering::Acquire))
         };
+        let prior = self.overlays.iter().rev().find(|overlay| {
+            overlay.revision == self.workspace_draft.revision()
+                && matches!(&overlay.source, OverlaySource::Catalog(_) | OverlaySource::Restore(_))
+        });
+        let previous = match prior.map(|row| &row.source) {
+            Some(OverlaySource::Catalog(plan)) if plan.matches_snapshot(&snapshot) => Some(plan.clone()),
+            _ => None,
+        };
+        let restored = restored.or_else(|| match prior.map(|row| &row.source) {
+            Some(OverlaySource::Restore(plan)) if plan.matches_snapshot(&snapshot)
+                && self.binding_source.as_ref().is_some_and(|source| plan.matches_binding_source(source)) => Some(plan.clone()),
+            _ => None,
+        });
         self.retire_auto_reconnect();
         self.operation_lease = Some(lease.clone()); self.pending = true;
         self.attempt = self.attempt.wrapping_add(1); let attempt = self.attempt; let revision = self.workspace_draft.revision();
@@ -1741,13 +1845,15 @@ impl MultiManagerView {
         if !attempt_current(&receipt, &view.mount, attempt, view.attempt) { return; }
         let same_source = view.workspace_draft.snapshot().is_some_and(|current| current.path() == snapshot.path() && current.source() == snapshot.source() && current.workspaces() == snapshot.workspaces());
         let allowed = attempt_current(&receipt, &view.mount, attempt, view.attempt) && view.pending && !view.dirty() && view.workspace_draft.revision() == revision && same_source
-            && lease.load(Ordering::Acquire) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == visibility_revision
+            && lease.load(Ordering::Acquire) && view.host_current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == visibility_revision
             && (intent.is_some() || focus.is_focused(window)) && intent.as_ref().is_none_or(|origin| view.restore_origin_current(origin, window, cx));
         if !allowed { view.pending = false; view.operation_lease = None; view.restore_lease = None; view.focus_guard = None; view.activation_guard = None; view.message = Some("Reconnect was superseded; try again.".into()); view.settle_wait(cx); cx.notify(); return; }
         let task = cx.background_executor().spawn(async move {
             let current = || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&visibility, visibility_revision, Some(native), false);
             if let Some(restored) = restored {
                 checked::reconnect_catalog_after_restore_checked(&snapshot, &restored, current, &checked::NativeReconnect, &checked::NativeRestore)
+            } else if let Some(previous) = previous {
+                checked::reconnect_catalog_with_previous_checked(&snapshot, &previous, current, &checked::NativeReconnect, &checked::NativeRestore)
             } else {
                 checked::reconnect_catalog_checked(&snapshot, current, &checked::NativeReconnect)
             }
@@ -1757,12 +1863,17 @@ impl MultiManagerView {
             let delivered = host.update(cx, |_, window, cx| { let _ = weak.update(cx, |view, cx| {
                 if !attempt_current(&receipt, &view.mount, attempt, view.attempt) { return; }
                 view.pending = false; view.operation_lease = None; view.restore_lease = None; view.focus_guard = None; view.activation_guard = None;
-                let current = view.workspace_draft.revision() == revision && !view.dirty() && lease.load(Ordering::Acquire) && view.current(window, cx)
+                let current = view.workspace_draft.revision() == revision && !view.dirty() && lease.load(Ordering::Acquire) && view.host_current(window, cx)
                     && view.visibility.request_revision.load(Ordering::Acquire) == visibility_revision
                     && intent.as_ref().is_none_or(|origin| view.restore_origin_current(origin, window, cx));
-                if current { match result {
+                if current {
+                    let failed = result.is_err();
+                    match result {
                     Ok(plan) if view.workspace_draft.snapshot().is_some_and(|snapshot| plan.matches_snapshot(&snapshot)) => {
                         let plan = Arc::new(plan);
+                        if let Some(root) = view.root.upgrade() {
+                            root.read(cx).multi_manager_hotkeys.publish_reconnect(Some(plan.clone()));
+                        }
                         for row in plan.rows() {
                             view.reconnected_bindings.remove(&row.index);
                             if !row.identities.is_empty()
@@ -1783,7 +1894,9 @@ impl MultiManagerView {
                     }
                     Ok(_) => view.message = Some("Workspaces changed; reload before reconnecting.".into()),
                     Err(error) => view.message = Some(format!("Could not reconnect: {error:#}")),
-                } }
+                    }
+                    if intent.is_some() { view.search_feedback(failed, cx); }
+                }
                 view.settle_wait(cx); cx.notify();
             }); });
             if delivered.is_err() { let _ = weak.update(cx, |view, cx| { if attempt_current(&receipt, &view.mount, attempt, view.attempt) { view.pending = false; view.operation_lease = None; view.restore_lease = None; view.focus_guard = None; view.activation_guard = None; view.message = Some("Reconnect finished after the launcher became unavailable.".into()); view.settle_wait(cx); cx.notify(); } }); }
@@ -1824,12 +1937,17 @@ impl MultiManagerView {
     }
 
     fn load_workspaces(&mut self, reason: WorkspaceLoad, cx: &mut Context<Self>) {
-        if self.pending || !self.open {
+        if self.pending || !self.mount.is_current() {
             return;
         }
         let Some(load_epoch) = self.workspace_draft.begin_load() else { return; };
         let draft_for_completion = self.workspace_draft.clone();
-        self.overlays.clear();
+        let retained = if matches!(reason, WorkspaceLoad::Open) {
+            std::mem::take(&mut self.overlays)
+        } else {
+            self.overlays.clear();
+            Vec::new()
+        };
         self.geometry_binding = None;
         self.binding_source = None;
         self.workspace_ready = false;
@@ -1868,7 +1986,16 @@ impl MultiManagerView {
                     let mut loaded = workspace.is_ok();
                     match workspace {
                         Ok(snapshot) => {
-                            view.reconnected_bindings.clear();
+                            let snapshot = match reason {
+                                WorkspaceLoad::Open => reopen_snapshot(view.workspace_draft.snapshot(), snapshot),
+                                WorkspaceLoad::Reload => snapshot,
+                            };
+                            if matches!(reason, WorkspaceLoad::Reload) {
+                                view.reconnected_bindings.clear();
+                            } else {
+                                view.reconnected_bindings = std::mem::take(&mut view.reconnected_bindings)
+                                    .into_values().filter_map(|row| row.rebase_reconnect(&snapshot)).collect();
+                            }
                             // Opening an editor can attach to a dirty draft made
                             // while it was hidden. Keep that draft and its CAS
                             // basis; only accept a matching on-disk source.
@@ -1900,10 +2027,18 @@ impl MultiManagerView {
                                 Some(format!("Could not load window bindings: {error}"))
                         }
                     }
+                    if loaded && !view.dirty() && let Some(source) = view.workspace_draft.snapshot() {
+                        view.overlays = retained.into_iter().filter_map(|overlay| {
+                            resume_binding(overlay, &source, view.binding_source.as_ref(), view.workspace_draft.revision())
+                        }).collect();
+                    }
                     if loaded && view.restore_intent.is_none() {
                         match reason {
                             WorkspaceLoad::Open => view.adopt_auto_reconnect(cx),
                             WorkspaceLoad::Reload => {
+                                if let Some(root) = view.root.upgrade() {
+                                    root.read(cx).multi_manager_hotkeys.publish_reconnect(None);
+                                }
                                 let restore_requested = restored.is_some();
                                 let restored = match restored {
                                     Some(Ok(plan)) if view.binding_source.as_ref()
@@ -1940,6 +2075,9 @@ impl MultiManagerView {
                         }
                     }
                     if !loaded {
+                        if view.restore_intent.as_ref().is_some_and(|intent| intent.origin.launcher_focus().is_some()) {
+                            view.search_feedback(true, cx);
+                        }
                         view.revoke_restore();
                     }
                     if view
@@ -1999,6 +2137,8 @@ impl MultiManagerView {
         result: Result<checked::BindingSaveResult, String>,
         cx: &mut Context<Self>,
     ) {
+        let from_search = self.restore_lease.take().is_some_and(|lease| lease.load(Ordering::Acquire));
+        let failed = !matches!(result, Ok(checked::BindingSaveResult::Published(_)));
         self.pending = false;
         self.operation_lease = None;
         self.focus_guard = None;
@@ -2018,9 +2158,11 @@ impl MultiManagerView {
                 self.binding_source = None;
                 self.overlays.retain(|overlay| !matches!(&overlay.source, OverlaySource::Restore(_)));
                 self.binding_error = Some(format!("Bindings were written but could not be verified: {error}. Reload before saving again."));
+                self.message = self.binding_error.clone();
             }
             Err(error) => self.message = Some(format!("Could not save window bindings: {error}")),
         }
+        if from_search || (failed && !self.open) { self.search_feedback(failed, cx); }
         self.settle_wait(cx);
         cx.notify();
     }
@@ -2031,8 +2173,7 @@ impl MultiManagerView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.reconnected_bindings.is_empty() || self.pending
-            || (matches!(reason, MultiManagerSaveContinuation::Automatic)
-                && (!self.open || !self.mount.is_current()))
+            || (matches!(reason, MultiManagerSaveContinuation::Automatic) && !self.mount.is_current())
         {
             return false;
         }
@@ -2052,7 +2193,7 @@ impl MultiManagerView {
         let settings_paths = self.settings_paths.clone();
         let root = self.root.clone();
         let rows = self.reconnected_bindings.values().cloned().collect::<Vec<_>>();
-        let retired = !self.open;
+        let retired = !self.mount.is_current();
         let task = cx.background_executor().spawn(async move {
             let current = || (retired || worker_mount.is_current()) && !admission.is_fenced();
             let gate = super::external_launch::EffectGate::default();
@@ -2107,10 +2248,11 @@ impl MultiManagerView {
         true
     }
 
-    fn save_binding_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(window, cx) { return; }
+    fn save_binding_snapshot(&mut self, intent: Option<RestoreIntent>, window: &mut Window, cx: &mut Context<Self>) {
+        if intent.is_none() && !self.current(window, cx) { return; }
         let Some((rows, startup_owners)) = self.snapshot_receipts() else {
             self.message = Some("Window bindings changed; reconnect or restore again before saving.".into());
+            if intent.is_some() { self.search_feedback(true, cx); }
             cx.notify();
             return;
         };
@@ -2118,10 +2260,12 @@ impl MultiManagerView {
         let Some(binding_source) = self.binding_source.clone() else { return; };
         let Some(native) = self.native else { return; };
         let Some(permit) = self.admission.admit() else { return; };
-        self.focus.focus(window, cx);
+        if intent.is_none() { self.focus.focus(window, cx); }
+        let focus = intent.as_ref().and_then(|i| i.origin.launcher_focus()).unwrap_or(&self.focus).clone();
         let lease = Arc::new(AtomicBool::new(true));
+        if intent.is_some() { self.restore_lease = Some(lease.clone()); }
         let blur = lease.clone();
-        self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| blur.store(false, Ordering::Release)));
+        self.focus_guard = Some(cx.on_focus_out(&focus, window, move |_, _, _, _| blur.store(false, Ordering::Release)));
         let active = lease.clone();
         self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
             if !window.is_window_active() { active.store(false, Ordering::Release); }
@@ -2139,13 +2283,15 @@ impl MultiManagerView {
             let _ = weak.update(app, |view, cx| {
                 let valid = attempt_current(&mount, &view.mount, attempt, view.attempt)
                     && view.pending && view.workspace_draft.revision() == revision && !view.dirty()
-                    && lease.load(Ordering::Acquire) && view.focus.is_focused(window)
+                    && lease.load(Ordering::Acquire) && focus.is_focused(window)
                     && view.visibility.request_revision.load(Ordering::Acquire) == visibility_revision
-                    && view.current(window, cx) && startup_owners.iter().all(|owner| owner.is_current());
+                    && view.host_current(window, cx) && startup_owners.iter().all(|owner| owner.is_current())
+                    && intent.as_ref().is_none_or(|intent| view.restore_origin_current(intent, window, cx));
                 if !valid {
                     if attempt_current(&mount, &view.mount, attempt, view.attempt) {
                         view.pending = false; view.operation_lease = None; view.focus_guard = None; view.activation_guard = None;
                         view.message = Some("Save HWND Snapshot was superseded; try again.".into());
+                        view.restore_lease = None;
                         view.settle_wait(cx); cx.notify();
                     }
                     return;
@@ -2407,7 +2553,9 @@ impl MultiManagerView {
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.revoke_operation();
         self.open = false;
-        self.overlays.clear();
+        // Binding authority belongs to the workspace session, not its frame.
+        // Reopening rechecks committed source bytes and the exact member rows.
+        self.overlays.retain(|row| matches!(row.source, OverlaySource::Catalog(_) | OverlaySource::Restore(_)));
         self.owner.retire();
         self.attempt = self.attempt.wrapping_add(1);
         self.pending = false;
@@ -3256,7 +3404,7 @@ impl MultiManagerView {
                                 && view.workspace_draft.revision() == issued_revision && view.attempt == issued_attempt
                                 && view.overlay_revision == issued_overlay_revision
                             {
-                                view.save_binding_snapshot(window, cx);
+                                view.save_binding_snapshot(None, window, cx);
                             }
                         })
                     }),
@@ -3306,7 +3454,7 @@ impl MultiManagerView {
                             if mount.is_current() && mount.matches(&view.mount)
                                 && view.workspace_draft.revision() == issued_revision && view.attempt == issued_attempt
                                 && view.overlay_revision == issued_overlay_revision {
-                                view.move_all_home(window, cx);
+                                view.move_all_home(None, window, cx);
                             }
                         })
                     }),
@@ -4228,37 +4376,51 @@ impl RootWindow {
             }
             view.update(cx, |view, _| view.revoke_restore());
         }
-        self.open_multi_manager(window, cx);
-        let Some(view) = self.multi_manager_view.clone() else {
-            return;
+        let launcher_focus = if kind.uses_launcher_focus() {
+            let Some(focus) = window.focused(cx) else { return; };
+            Some(focus)
+        } else {
+            None
         };
-        view.update(cx, |view, cx| {
+        let Some(view) = self.prepare_multi_manager(launcher_focus.is_none(), window, cx) else { return; };
+        let queued = view.update(cx, |view, cx| {
             view.queue_restore(
                 kind,
-                RestoreOrigin::Search { query, action, generation, index },
+                RestoreOrigin::Search { launcher_focus, query, action, generation, index },
                 revision,
                 native,
                 window,
                 cx,
             )
         });
+        if !queued {
+            self.launcher_search_error = Some("Finish the current MultiManager edit or operation first.".into());
+            cx.notify();
+            return;
+        }
         window.defer(cx, move |window, cx| {
             view.update(cx, |view, cx| view.validate_restore(window, cx));
         });
     }
 
     pub(super) fn open_multi_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.prepare_multi_manager(true, window, cx);
+    }
+
+    fn prepare_multi_manager(
+        &mut self, present: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<Entity<MultiManagerView>> {
         if self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MultiManager)
             || self.plugin_membership_uncertain
             || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("MultiManager"))
         {
-            return;
+            return None;
         }
         if self.multi_manager_view.as_ref().is_some_and(|view| {
             let view = view.read(cx);
             !view.open && view.pending
         }) {
-            return;
+            return None;
         }
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -4268,13 +4430,13 @@ impl RootWindow {
                 .native_window
                 .is_some_and(|native| current_foreground_identity() == Some(native.identity))
         {
-            return;
+            return None;
         }
-        if !self.retire_clean_multi_manager_paths(cx) { return; }
+        if !self.retire_clean_multi_manager_paths(cx) { return None; }
         if self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).busy()) {
             self.launcher_search_error = Some("Wait for the MultiManager workspaces to finish loading or saving.".into());
             cx.notify();
-            return;
+            return None;
         }
         let auto_save = self.search_catalog.multi_manager_settings.auto_save;
         let view = if let Some(view) = &self.multi_manager_view {
@@ -4282,12 +4444,14 @@ impl RootWindow {
             view.update(cx, |view, cx| {
                 if !view.open {
                     view.auto_save = auto_save;
-                    view.open = true;
+                    view.open = present;
                     view.mount = view.owner.attach();
                     view.load_workspaces(WorkspaceLoad::Open, cx);
                 }
-                view.collapsed = false;
-                view.focus_content(window, cx);
+                if present {
+                    view.collapsed = false;
+                    view.focus_content(window, cx);
+                }
             });
             view
         } else {
@@ -4298,7 +4462,7 @@ impl RootWindow {
             let settings = self.search_catalog.multi_manager_settings.clone();
             let settings_path = self.search_catalog.multi_manager_settings_path.clone();
             let auto = self.multi_manager_auto.clone();
-            let Some(owner) = self.ensure_multi_manager_workspace_draft(cx) else { return; };
+            let owner = self.ensure_multi_manager_workspace_draft(cx)?;
             let workspace_draft = owner.read(cx).handle();
             let view = cx.new(|cx| {
                 MultiManagerView::new(
@@ -4312,18 +4476,23 @@ impl RootWindow {
                     &settings_path,
                     auto,
                     workspace_draft,
+                    present,
                 )
             });
-            view.update(cx, |view, cx| view.focus.focus(window, cx));
+            if present {
+                view.update(cx, |view, cx| view.focus.focus(window, cx));
+            }
             self.multi_manager_view = Some(view.clone());
             view
         };
+        if !present { return Some(view); }
         let mount = view.read(cx).floating_mount_identity();
         let key = floating_workspace::FloatingWindowKey::MultiManager;
         self.floating_workspace.mount(key, mount);
         self.seed_multi_manager_attached_size(key);
         self.floating_workspace.raise(key);
         cx.notify();
+        Some(view)
     }
 
     fn ensure_multi_manager_workspace_draft(&mut self, cx: &mut Context<Self>) -> Option<Entity<WorkspaceDraftOwner>> {
@@ -4785,6 +4954,58 @@ mod tests {
         assert!(current_provider("mm", &action, None, None));
         assert!(!current_provider("mm settings", &action, Some(&HashSet::new()), None));
     }
+    #[test]
+    fn multi_manager_search_binding_commands_preserve_launcher_focus() {
+        use super::WorkspaceOperationKind::*;
+        for (query, kind) in [
+            ("mm reconnect", CatalogReconnect),
+            ("mm restore bindings", RestoreBindings),
+            ("mm save bindings", SaveBindings),
+            ("mm send all home", SendAllHome),
+        ] {
+            let action = multi_launcher::multi_manager::commands::search_mm_commands(query).remove(0);
+            assert!(current_provider(query, &action, None, None));
+            assert_eq!(super::workspace_operation(&action), Some(kind));
+            assert!(kind.uses_launcher_focus());
+        }
+        assert!(!RecaptureAll.uses_launcher_focus());
+    }
+
+    #[test]
+    fn multi_manager_search_reconnect_resumes_only_exact_catalog_after_reopen() {
+        use multi_launcher::multi_manager::win::EnumeratedWindow;
+        use multi_launcher::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        struct Live;
+        impl checked::ReconnectBackend for Live {
+            fn enumerate(&self) -> anyhow::Result<Vec<(EnumeratedWindow, WindowSwitchIdentity)>> {
+                Ok(vec![(EnumeratedWindow {
+                    hwnd: 42, title: "Fixture".into(), executable: "fixture.exe".into(),
+                    class_name: "Fixture".into(), process_path: String::new(),
+                    rect: multi_launcher::multi_manager::model::MmRect { x: 0, y: 0, w: 320, h: 240 },
+                }, WindowSwitchIdentity {
+                    native: WindowNativeIdentity { hwnd: 42, pid: 73, tid: 81 },
+                    descriptor: WindowTargetIdentity { hwnd: 42, pid: 73, executable: Some("fixture.exe".into()),
+                        class_name: Some("Fixture".into()), process_path: None },
+                })])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let seed = r#"[{"name":"Saved","windows":[{"title":"Fixture","executable":"fixture.exe"}]}]"#;
+        std::fs::write(&path, seed).unwrap();
+        let source = store::load_checked_workspaces(&path, || true).unwrap();
+        let plan = Arc::new(checked::reconnect_catalog_checked(&source, || true, &Live).unwrap());
+        let overlay = PlacementOverlay { index: 0, revision: 1, expected: source.workspaces()[0].clone(), source: OverlaySource::Catalog(plan) };
+        let reopened = super::reopen_snapshot(Some(source.clone()), store::load_checked_workspaces(&path, || true).unwrap());
+        assert_eq!(source.workspaces(), reopened.workspaces());
+        let resumed = super::resume_binding(overlay.clone(), &reopened, None, 2).unwrap();
+        assert_eq!(resumed.bound_count(), 1);
+        assert!(binding_receipts(&reopened, None, reopened.workspaces(), &[resumed], 2).is_some());
+        std::fs::write(&path, format!("{seed} ")).unwrap();
+        let changed = super::reopen_snapshot(Some(source), store::load_checked_workspaces(&path, || true).unwrap());
+        assert!(super::resume_binding(overlay, &changed, None, 3).is_none());
+    }
+
     #[test]
     fn reconnect_provider_requires_exact_stock_action() {
         let action = multi_launcher::multi_manager::commands::search_mm_commands("mm reconnect").into_iter().find(|row| row.action == "mm:reconnect").unwrap();

@@ -57,6 +57,12 @@ fn actions_footer_status(section: SaveSection, status: Option<&str>) -> Option<&
 }
 
 const CLIPBOARD_LAYOUT_FIELDS: [Field; 4] = [Field::ClipboardModifyWidth, Field::ClipboardModifyHeight, Field::ClipboardModifyNavigationWidth, Field::ClipboardModifySplitRatio];
+const CLIPBOARD_MANAGEMENT_FIELDS: [Field; 3] = [
+    Field::ClipboardModifyTemplateFilter,
+    Field::ClipboardModifyPipelineFilter,
+    Field::ClipboardModifyManagementSort,
+];
+const CLIPBOARD_MANAGEMENT_LABELS: [&str; 3] = ["Template filter", "Pipeline filter", "Management sort"];
 
 // Label defaults to its caller's source location. A shared constructor must
 // give sibling headings distinct identities when Windows accessibility is active.
@@ -118,6 +124,8 @@ struct Values {
     remember_pad_source: bool,
     clipboard_hide: bool,
     clipboard_layout: [String; 4],
+    clipboard_management: [String; 3],
+    clipboard_ascending: bool,
     paste_keep_visible: bool,
     paste_escape: bool,
     paste_next_chord: Option<String>,
@@ -326,6 +334,11 @@ impl Values {
                 Value::Float(value) => value.to_string(),
                 _ => String::new(),
             }),
+            clipboard_management: CLIPBOARD_MANAGEMENT_FIELDS.map(|field| match field.value(settings) {
+                Value::OptionalText(Some(value)) => value,
+                _ => String::new(),
+            }),
+            clipboard_ascending: matches!(Field::ClipboardModifyManagementSortAscending.value(settings), Value::Bool(true)),
             paste_keep_visible: settings.paste_sequence.keep_dialog_visible_during_playback,
             paste_escape: settings.paste_sequence.escape_cancel_enabled,
             paste_next_chord: settings.paste_sequence.next_hotkey.clone(),
@@ -387,6 +400,11 @@ impl Values {
                 Value::Bool(self.clipboard_hide),
                 Value::Bool(desired.clipboard_hide),
             ),
+            (
+                Field::ClipboardModifyManagementSortAscending,
+                Value::Bool(self.clipboard_ascending),
+                Value::Bool(desired.clipboard_ascending),
+            ),
             (Field::DisableTimerUpdates, Value::Bool(self.disable_timer_updates), Value::Bool(desired.disable_timer_updates)),
             (Field::TimerRefresh, Value::Float(self.timer_refresh), Value::Float(desired.timer_refresh)),
             (
@@ -419,6 +437,17 @@ impl Values {
             desired,
         })
         .collect();
+        for (index, field) in CLIPBOARD_MANAGEMENT_FIELDS.into_iter().enumerate() {
+            let before = &self.clipboard_management[index];
+            let after = &desired.clipboard_management[index];
+            if before != after {
+                changes.push(Change {
+                    field,
+                    baseline: Value::OptionalText(Some(before.clone())),
+                    desired: Value::OptionalText(Some(after.clone())),
+                });
+            }
+        }
         for (index, field) in CLIPBOARD_LAYOUT_FIELDS.into_iter().enumerate() {
             if let (Ok(before), Ok(after)) = (self.clipboard_layout[index].trim().parse::<f32>(), desired.clipboard_layout[index].trim().parse::<f32>())
                 && before != after
@@ -663,6 +692,8 @@ pub(super) struct ActionsSettings {
     _duration_sub: Subscription,
     timer_rate: Entity<InputState>,
     _timer_sub: Subscription,
+    clipboard_management: [Entity<InputState>; 3],
+    _clipboard_management_subs: [Subscription; 3],
     reading: bool,
     pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
     playback_edit_pending: bool,
@@ -708,6 +739,8 @@ impl ActionsSettings {
                 cx.notify();
             }
         });
+        let clipboard_management = std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx)));
+        let clipboard_management_subs = Self::subscribe_clipboard_management(&clipboard_management, window.window_handle(), cx);
         let checkbox_focus = [
             Field::NoteShowDetails,
             Field::NoteSaveOnClose,
@@ -732,6 +765,7 @@ impl ActionsSettings {
             Field::RequireConfirmDestructive,
             Field::CalculationPadRememberSource,
             Field::ClipboardModifyHideAfterApply,
+            Field::ClipboardModifyManagementSortAscending,
             Field::EnableToasts,
             Field::PasteSequencesKeepDialogVisible,
             Field::PasteSequencesEscapeCancelEnabled,
@@ -769,6 +803,8 @@ impl ActionsSettings {
             _duration_sub: sub,
             timer_rate,
             _timer_sub: timer_sub,
+            clipboard_management,
+            _clipboard_management_subs: clipboard_management_subs,
             reading: false,
             pending: None,
             playback_edit_pending: false,
@@ -786,9 +822,40 @@ impl ActionsSettings {
         }
     }
 
-    pub(super) fn native_transfer_controls(&self, cx: &App) -> [settings_host::InputControl; 2] {
+    fn subscribe_clipboard_management(
+        inputs: &[Entity<InputState>; 3], window: AnyWindowHandle, cx: &mut Context<Self>,
+    ) -> [Subscription; 3] {
+        std::array::from_fn(|index| {
+            cx.subscribe(&inputs[index], move |view: &mut Self, source, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) || view.clipboard_management[index] != source
+                    || !view.mount.is_current() || view.busy()
+                    || !view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.settings_actions.as_ref().is_some_and(|owner| owner.entity_id() == cx.entity_id())
+                            && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                root.settings_shell_host_current(&shell, window.window_id(), cx)
+                            })
+                    })
+                {
+                    return;
+                }
+                let Some(draft) = &mut view.draft else { return; };
+                let value = source.read(cx).value();
+                if draft.clipboard_management[index] != value.as_str() {
+                    draft.clipboard_management[index] = value.to_string();
+                    view.status = None;
+                    cx.notify();
+                }
+            })
+        })
+    }
+
+    pub(super) fn native_transfer_controls(&self, cx: &App) -> [settings_host::InputControl; 5] {
         use settings_host::InputSlot;
-        [(InputSlot::ActionsDuration, &self.duration), (InputSlot::ActionsTimerRate, &self.timer_rate)]
+        [(InputSlot::ActionsDuration, &self.duration), (InputSlot::ActionsTimerRate, &self.timer_rate),
+            (InputSlot::ClipboardTemplateFilter, &self.clipboard_management[0]),
+            (InputSlot::ClipboardPipelineFilter, &self.clipboard_management[1]),
+            (InputSlot::ClipboardManagementSort, &self.clipboard_management[2])]
             .map(|(slot, input)| settings_host::InputControl {
                 slot, input: input.clone(), readonly: input.read(cx).presentation().is_readonly(),
             })
@@ -1073,14 +1140,16 @@ impl ActionsSettings {
 
     pub(super) fn stage_native_transfer_controls(
         &self, window: &mut Window, cx: &mut Context<Self>,
-    ) -> [settings_host::InputControl; 2] {
+    ) -> [settings_host::InputControl; 5] {
         self.native_transfer_controls(cx).map(|mut control| {
             let value = control.input.read(cx).value().to_string();
-            let placeholder = if control.slot == settings_host::InputSlot::ActionsDuration {
-                "0.1–5.0 seconds"
-            } else { "0.1–60 seconds" };
             control.input = cx.new(|cx| {
-                let mut input = InputState::new(window, cx).placeholder(placeholder);
+                let input = InputState::new(window, cx);
+                let mut input = match control.slot {
+                    settings_host::InputSlot::ActionsDuration => input.placeholder("0.1–5.0 seconds"),
+                    settings_host::InputSlot::ActionsTimerRate => input.placeholder("0.1–60 seconds"),
+                    _ => input,
+                };
                 input.set_value(value, window, cx);
                 input.set_readonly(true, cx);
                 input
@@ -1090,10 +1159,13 @@ impl ActionsSettings {
     }
 
     pub(super) fn install_native_transfer_controls(
-        &mut self, [duration, rate]: [Entity<InputState>; 2], cx: &mut Context<Self>,
+        &mut self, [duration, rate, template, pipeline, sort]: [Entity<InputState>; 5],
+        window: AnyWindowHandle, cx: &mut Context<Self>,
     ) {
         self.duration = duration;
         self.timer_rate = rate;
+        self.clipboard_management = [template, pipeline, sort];
+        self._clipboard_management_subs = Self::subscribe_clipboard_management(&self.clipboard_management, window, cx);
         self.duration_slider = None;
         [self._duration_sub, self._timer_sub] = [&self.duration, &self.timer_rate].map(|input| {
             cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
@@ -1121,6 +1193,7 @@ impl ActionsSettings {
             NoteDefaultViewMode | NoteOutlineSidebar | NoteOutlineDefaultOpen | NoteMaxOutlineDepth => true,
             NoteExternalOpen => draft.note_external_open.is_some(),
             ClipboardWidth | ClipboardHeight | ClipboardNavigationWidth | ClipboardSplitRatio => true,
+            ClipboardTemplateFilter | ClipboardPipelineFilter | ClipboardManagementSort | ClipboardManagementSortAscending => true,
             Duration | DurationValue => draft.toasts,
             DebugLogging => true,
             DisableTimerUpdates | TimerRefresh => true,
@@ -1149,6 +1222,7 @@ impl ActionsSettings {
                 && self.duration_slider_focus.is_focused(window))
             || self.duration.focus_handle(cx).is_focused(window)
             || self.timer_rate.focus_handle(cx).is_focused(window)
+            || self.clipboard_management.iter().any(|input| input.focus_handle(cx).is_focused(window))
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_cancel_focus.is_focused(window)
             || self.playback_save_focus.is_focused(window)
@@ -1217,6 +1291,10 @@ impl ActionsSettings {
             RequireConfirmDestructive => (3, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
             CalculationPadRememberSource => (4, self.checkbox_focus.get(&Field::CalculationPadRememberSource).cloned()),
             ClipboardHideAfterApply => (12 + after_diagnostics, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
+            ClipboardTemplateFilter => (21 + after_diagnostics, Some(self.clipboard_management[0].focus_handle(cx))),
+            ClipboardPipelineFilter => (22 + after_diagnostics, Some(self.clipboard_management[1].focus_handle(cx))),
+            ClipboardManagementSort => (23 + after_diagnostics, Some(self.clipboard_management[2].focus_handle(cx))),
+            ClipboardManagementSortAscending => (24 + after_diagnostics, self.checkbox_focus.get(&Field::ClipboardModifyManagementSortAscending).cloned()),
             Toasts => (6, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
             Inline => (
                 7 + duration_row,
@@ -1358,6 +1436,13 @@ impl ActionsSettings {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         if let Some(timer) = timer {
             self.timer_rate.update(cx, |input, cx| input.set_value(timer, window, cx));
+        }
+        if let Some(draft) = &self.draft {
+            for (input, text) in self.clipboard_management.iter().zip(&draft.clipboard_management) {
+                if input.read(cx).value().as_str() != text.as_str() {
+                    input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                }
+            }
         }
     }
     pub(super) fn retire(&mut self) {
@@ -1797,6 +1882,7 @@ impl ActionsSettings {
 
     fn set_pending_inputs(&self, pending: bool, cx: &mut App) {
         for input in [&self.duration, &self.timer_rate].into_iter()
+            .chain(&self.clipboard_management)
             .chain(self.note_number_controls.values().map(|control| &control.input))
             .chain(self.outline_depth_control.iter().map(|control| &control.input))
         {
@@ -2335,6 +2421,27 @@ impl ActionsSettings {
     }
 }
 
+fn apply_clipboard_preferences(
+    preferences: &mut multi_launcher::settings::ClipboardModifyPluginSettings,
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+) {
+    if !ack_matches(changes, ack) { return; }
+    for (field, value) in &ack.values {
+        match (field, value) {
+            (Field::ClipboardModifyWidth, Value::Float(value)) => preferences.dialog_width = *value,
+            (Field::ClipboardModifyHeight, Value::Float(value)) => preferences.dialog_height = *value,
+            (Field::ClipboardModifyNavigationWidth, Value::Float(value)) => preferences.navigation_width = *value,
+            (Field::ClipboardModifySplitRatio, Value::Float(value)) => preferences.source_preview_split_ratio = *value,
+            (Field::ClipboardModifyTemplateFilter, Value::OptionalText(Some(value))) => preferences.template_filter.clone_from(value),
+            (Field::ClipboardModifyPipelineFilter, Value::OptionalText(Some(value))) => preferences.pipeline_filter.clone_from(value),
+            (Field::ClipboardModifyManagementSort, Value::OptionalText(Some(value))) => preferences.management_sort_field.clone_from(value),
+            (Field::ClipboardModifyManagementSortAscending, Value::Bool(value)) => preferences.management_sort_ascending = *value,
+            _ => {}
+        }
+    }
+}
+
 fn apply_live_preferences(
     root: &mut RootWindow,
     changes: &[Change],
@@ -2347,17 +2454,7 @@ fn apply_live_preferences(
     if let Some((seconds, disabled)) = acknowledged_timer_preferences(changes, ack) {
         root.apply_timer_list_preferences(seconds, disabled, cx);
     }
-    for (field, value) in &ack.values {
-        if let Value::Float(value) = value {
-            match field {
-                Field::ClipboardModifyWidth => root.clipboard_modify_preferences.dialog_width = *value,
-                Field::ClipboardModifyHeight => root.clipboard_modify_preferences.dialog_height = *value,
-                Field::ClipboardModifyNavigationWidth => root.clipboard_modify_preferences.navigation_width = *value,
-                Field::ClipboardModifySplitRatio => root.clipboard_modify_preferences.source_preview_split_ratio = *value,
-                _ => {}
-            }
-        }
-    }
+    apply_clipboard_preferences(&mut root.clipboard_modify_preferences, changes, ack);
     if let Some(value) = acknowledged_confirmation_policy(changes, ack) {
         if root.require_confirm_destructive != value {
             root.radial_runtime.invalidate_query_configuration();
@@ -2632,12 +2729,12 @@ fn action_optional_rows(duration: bool, debug: bool) -> (usize, usize) {
 fn action_jump_kind(order: u16, busy: bool, timer_disabled: bool) -> Option<TargetKind> {
     if busy { return None; }
     match order {
-        1..=6 | 9 | 10 | 12 | 14 => Some(TargetKind::Checkbox),
+        1..=6 | 9 | 10 | 12 | 14 | 22 => Some(TargetKind::Checkbox),
         7 => Some(TargetKind::Slider),
-        8 | 15..=18 => Some(TargetKind::TextEntry),
+        8 | 15..=21 => Some(TargetKind::TextEntry),
         11 => Some(TargetKind::ComboBox),
         13 if !timer_disabled => Some(TargetKind::TextEntry),
-        19..=24 => Some(TargetKind::Button),
+        23..=28 => Some(TargetKind::Button),
         _ => None,
     }
 }
@@ -2701,6 +2798,7 @@ impl Render for ActionsSettings {
                                         Field::RequireConfirmDestructive => draft.require_confirm_destructive = value,
                                         Field::CalculationPadRememberSource => draft.remember_pad_source = value,
                                         Field::ClipboardModifyHideAfterApply => draft.clipboard_hide = value,
+                                        Field::ClipboardModifyManagementSortAscending => draft.clipboard_ascending = value,
                                         Field::EnableToasts => draft.toasts = value,
                                         Field::ShowInlineErrors => draft.inline = value,
                                         Field::ShowErrorToasts => draft.errors = value,
@@ -2781,6 +2879,8 @@ impl Render for ActionsSettings {
             }
             let clipboard_hide = checkbox(14, Field::ClipboardModifyHideAfterApply,
                 "Hide Launcher after applying template or pipeline", draft.clipboard_hide);
+            let clipboard_ascending = checkbox(22, Field::ClipboardModifyManagementSortAscending,
+                "Sort ascending", draft.clipboard_ascending);
             let timer_focus = self.checkbox_focus[&Field::DisableTimerUpdates].clone();
             let timer = section_checkbox(self, Field::DisableTimerUpdates, "settings-disable-timer-updates",
                 "Disable timer auto refresh", draft.disable_timer_updates, cx).into_any_element();
@@ -2805,6 +2905,17 @@ impl Render for ActionsSettings {
                         .child(bind(15 + index as u16, input.focus_handle(cx),
                             Input::new(&input).id(input_id).aria_label(label).into_any_element(), cx)));
             }
+            for (index, label) in CLIPBOARD_MANAGEMENT_LABELS.into_iter().enumerate() {
+                let input = &self.clipboard_management[index];
+                let focus = input.focus_handle(cx);
+                panel = panel.child(Self::measure_row(self.action_rows.clone(), focus.clone(), div())
+                    .flex().items_center().gap_2().flex_shrink_0()
+                    .child(Label::new(label).id(("clipboard-management-label", index)))
+                    .child(div().flex_1().min_w_0().child(bind(19 + index as u16, focus,
+                        Input::new(input).id(("clipboard-management", index)).aria_label(label)
+                            .readonly(busy).into_any_element(), cx))));
+            }
+            panel = panel.child(clipboard_ascending);
             if let Some(root) = self.root.upgrade() {
                 let root = root.read(cx);
                 let startup = &root.clipboard_modify_startup;
@@ -2831,7 +2942,7 @@ impl Render for ActionsSettings {
                 let button = |slot: usize, disabled: bool, button: Button, app: &App| {
                     let focus = self.clipboard_button_focus[slot].clone();
                     let element = button.disabled(disabled).track_focus(&focus).into_any_element();
-                    if disabled { element } else { bind(19 + slot as u16, focus, element, app) }
+                    if disabled { element } else { bind(23 + slot as u16, focus, element, app) }
                 };
                 let open_disabled = busy || reviewing || open.is_none() || startup.refresh_pending
                     || root.external_launch.clipboard_effect_pending();
@@ -3395,7 +3506,14 @@ mod tests {
         assert_eq!(action_jump_kind(11, false, false), Some(TargetKind::ComboBox));
         assert_eq!(action_jump_kind(13, false, true), None);
         assert_eq!(action_jump_kind(13, false, false), Some(TargetKind::TextEntry));
-        for slot in 1..=24 {
+        for slot in 19..=21 {
+            assert_eq!(action_jump_kind(slot, false, false), Some(TargetKind::TextEntry));
+        }
+        assert_eq!(action_jump_kind(22, false, false), Some(TargetKind::Checkbox));
+        for slot in 23..=28 {
+            assert_eq!(action_jump_kind(slot, false, false), Some(TargetKind::Button));
+        }
+        for slot in 1..=28 {
             assert!(action_jump_kind(slot, false, false).is_some());
             assert!(action_jump_kind(slot, true, false).is_none());
         }
@@ -3425,6 +3543,47 @@ mod tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement, Settings,
     };
+
+    #[test]
+    fn clipboard_modify_management_drafts_preserve_text_and_require_a_complete_footer_ack() {
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let baseline = Values::from_settings(&settings);
+        assert_eq!(baseline.clipboard_management, ["", "", "name"]);
+        assert!(baseline.clipboard_ascending);
+        let mut draft = baseline.clone();
+        draft.clipboard_management = ["  東  ".into(), "β".into(), String::new()];
+        draft.clipboard_ascending = false;
+        draft.clear = !baseline.clear;
+        let changes = draft.footer_changes(
+            &baseline, &baseline.duration.to_string(), &baseline.timer_refresh.to_string(),
+        ).unwrap();
+        assert_eq!(changes.len(), 5);
+        assert!(changes.iter().any(|change| change.field == Field::ClearQueryAfterRun));
+        for (index, field) in super::CLIPBOARD_MANAGEMENT_FIELDS.into_iter().enumerate() {
+            let change = changes.iter().find(|change| change.field == field).unwrap();
+            assert_eq!(change.baseline, Value::OptionalText(Some(baseline.clipboard_management[index].clone())));
+            assert_eq!(change.desired, Value::OptionalText(Some(draft.clipboard_management[index].clone())));
+        }
+        let mut preferences = multi_launcher::settings::ClipboardModifyPluginSettings::default();
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+            persisted: true,
+        };
+        let omitted = ack.values.pop().unwrap();
+        super::apply_clipboard_preferences(&mut preferences, &changes, &ack);
+        assert!(preferences.management_sort_ascending);
+        assert_eq!(preferences.template_filter, "");
+        assert_eq!(preferences.management_sort_field, "name");
+        ack.values.push(omitted);
+        super::apply_clipboard_preferences(&mut preferences, &changes, &ack);
+        assert_eq!(preferences.template_filter, "  東  ");
+        assert_eq!(preferences.pipeline_filter, "β");
+        assert_eq!(preferences.management_sort_field, "");
+        assert!(!preferences.management_sort_ascending);
+        assert!(baseline.changes(&baseline).is_empty());
+    }
 
     #[test]
     fn settings_footer_batches_actions_playback_and_notes_with_one_exact_ack() {

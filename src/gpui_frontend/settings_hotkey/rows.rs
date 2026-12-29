@@ -113,7 +113,7 @@ impl SettingsHotkey {
             let observed = saved[row_index(Some(shortcut))].clone();
             let toggle = ToggleIntent { observed, enabled };
             if self.select_row(Some(shortcut), true, Some(toggle), cx) {
-                self.queue_focus(window, cx);
+                self.queue_focus(HotkeyFocus::Chord, window, cx);
             }
             return;
         }
@@ -122,7 +122,7 @@ impl SettingsHotkey {
         self.input
             .update(cx, |input, cx| input.set_readonly(!enabled, cx));
         self.focus_requested = true;
-        self.queue_focus(window, cx);
+        self.queue_focus(HotkeyFocus::Chord, window, cx);
         self.status = None;
         cx.notify();
     }

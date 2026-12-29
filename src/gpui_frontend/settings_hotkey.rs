@@ -88,7 +88,20 @@ struct ToggleIntent {
     enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum HotkeyFocus {
+    Enable,
+    Chord,
+}
+
+impl HotkeyFocus {
+    fn enable_target(self, shortcut: Option<StockShortcut>, enabled: bool) -> Option<StockShortcut> {
+        shortcut.filter(|_| self == Self::Enable || !enabled)
+    }
+}
+
 struct FocusRequest {
+    target: HotkeyFocus,
     host: WindowId,
     origin: Option<FocusHandle>,
     disclosure: u64,
@@ -286,7 +299,7 @@ impl SettingsHotkey {
         self.input.focus_handle(cx).is_focused(window)
             || self.button_focus.iter().any(|focus| focus.is_focused(window))
     }
-    fn queue_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn queue_focus(&mut self, target: HotkeyFocus, window: &Window, cx: &mut Context<Self>) {
         let origin = window.focused(cx);
         let host = window.window_handle().window_id();
         let shortcut = self.shortcut;
@@ -301,7 +314,7 @@ impl SettingsHotkey {
                 let Some(root) = view.root.upgrade() else { return };
                 let editor = &root.read(cx).settings_editor;
                 if editor.section_expanded(settings_editor::MainSection::Hotkeys) && !editor.attached_collapsed() {
-                    view.focus_request = Some(FocusRequest { host, origin, disclosure: editor.disclosure_revision() });
+                    view.focus_request = Some(FocusRequest { target, host, origin, disclosure: editor.disclosure_revision() });
                     cx.notify();
                 }
             });
@@ -309,13 +322,16 @@ impl SettingsHotkey {
     }
 
     pub fn focus_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus_target(HotkeyFocus::Chord, window, cx)
+    }
+    pub(super) fn focus_target(&mut self, target: HotkeyFocus, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_focus() {
-            if self.focus_requested { self.queue_focus(window, cx); }
+            if self.focus_requested { self.queue_focus(target, window, cx); }
             return false;
         }
         self.focus_requested = false;
         self.focus_request = None;
-        if let Some(shortcut) = self.shortcut.filter(|_| !self.enabled) {
+        if let Some(shortcut) = target.enable_target(self.shortcut, self.enabled) {
             self.button_focus[HotkeyButton::Enable(shortcut).slot()].focus(window, cx);
         } else {
             self.input.focus_handle(cx).focus(window, cx);
@@ -1040,7 +1056,7 @@ impl Render for SettingsHotkey {
                         && editor.section_expanded(settings_editor::MainSection::Hotkeys)
                 })
             {
-                self.focus_control(window, cx);
+                self.focus_target(request.target, window, cx);
             }
         }
         let focus = window.focused(cx);
@@ -1181,6 +1197,19 @@ mod tests {
         let saved = Settings::shortcut_edit_snapshots(&path).unwrap();
         assert_eq!(launcher, saved[0]);
         assert_eq!(disabled, saved[2]);
+    }
+
+    #[test]
+    fn hotkey_search_enable_is_distinct_from_the_enabled_chord() {
+        use super::{HotkeyFocus::*, StockShortcut::*};
+        for shortcut in [Quit, QuickHelp, RecordingStop] {
+            let row = Some(shortcut);
+            assert_eq!(Enable.enable_target(row, true), row);
+            assert_eq!(Enable.enable_target(row, false), row);
+            assert_eq!(Chord.enable_target(row, false), row);
+            assert_eq!(Chord.enable_target(row, true), None);
+        }
+        assert_eq!(Chord.enable_target(None, false), None);
     }
 
     #[test]

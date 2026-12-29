@@ -125,6 +125,9 @@ pub(super) struct Editor {
     pub lease: Arc<AtomicBool>,
     pub error: Option<String>,
     pub confirming_discard: bool,
+    keep_focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+    form_scroll: ScrollHandle,
     inputs: [Entity<InputState>; 10],
     notes: Entity<TextareaState>,
     count: Entity<InputState>,
@@ -149,6 +152,17 @@ struct Draft {
     end_mode: EndMode,
     unit: Unit,
     weekdays: Vec<Weekday>,
+}
+
+fn enter_discard_review(
+    mut fields: impl Iterator<Item = FocusHandle>,
+    keep: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<FocusHandle> {
+    let previous = fields.find(|field| field.is_focused(window));
+    keep.focus(window, cx);
+    previous
 }
 
 impl Editor {
@@ -311,6 +325,9 @@ impl Editor {
             lease: Arc::new(AtomicBool::new(true)),
             error: None,
             confirming_discard: false,
+            keep_focus: cx.focus_handle(),
+            return_focus: None,
+            form_scroll: ScrollHandle::new(),
             inputs: fields.map(|v| cx.new(|cx| InputState::new(window, cx).default_value(v))),
             notes: cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -346,10 +363,23 @@ impl Editor {
         self.draft(cx) != self.baseline
     }
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.inputs[0].focus_handle(cx).focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
     }
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.inputs[0].focus_handle(cx)
+        if self.confirming_discard { self.keep_focus.clone() } else { self.inputs[0].focus_handle(cx) }
+    }
+
+    pub(super) fn confirm_discard(&mut self, window: &mut Window, cx: &mut App) {
+        let fields = self.inputs.iter().chain([&self.count])
+            .map(|field| field.focus_handle(cx))
+            .chain([self.notes.focus_handle(cx)]).collect::<Vec<_>>();
+        self.return_focus = enter_discard_review(fields.into_iter(), &self.keep_focus, window, cx);
+        self.confirming_discard = true;
+    }
+
+    pub(super) fn keep_editing(&mut self, window: &mut Window, cx: &mut App) {
+        self.confirming_discard = false;
+        self.return_focus.take().unwrap_or_else(|| self.focus_handle(cx)).focus(window, cx);
     }
 
     pub(super) fn mutation(&self, cx: &App) -> Result<CalendarMutation, String> {
@@ -374,6 +404,20 @@ impl Editor {
     }
 
     pub(super) fn render(&self, busy: bool, cx: &mut Context<CalendarView>) -> impl IntoElement {
+        if self.confirming_discard {
+            let keep = self.lease.clone();
+            let discard = self.lease.clone();
+            return div().id("calendar-discard-review").flex().flex_col().gap_2()
+                .child(Label::new("Discard this event draft?"))
+                .child(Button::new("calendar-keep").label("Keep editing").track_focus(&self.keep_focus)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.editor_action(&keep, EditorAction::Keep, window, cx)
+                    })))
+                .child(Button::new("calendar-discard").label("Discard")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.editor_action(&discard, EditorAction::Discard, window, cx)
+                    })));
+        }
         let mut form = div()
             .id("calendar-event-editor")
             .flex()
@@ -494,24 +538,7 @@ impl Editor {
         if let Some(error) = &self.error {
             form = form.child(Label::new(error.clone()));
         }
-        if self.confirming_discard {
-            let lease = self.lease.clone();
-            let keep = self.lease.clone();
-            form =
-                form.child(Label::new("Discard this event draft?"))
-                    .child(
-                        Button::new("calendar-discard")
-                            .label("Discard")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.editor_action(&lease, EditorAction::Discard, window, cx)
-                            })),
-                    )
-                    .child(Button::new("calendar-keep").label("Keep editing").on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            view.editor_action(&keep, EditorAction::Keep, window, cx)
-                        }),
-                    ));
-        } else {
+        {
             let save = self.lease.clone();
             let cancel = self.lease.clone();
             form = form.child(
@@ -536,7 +563,7 @@ impl Editor {
                     ),
             );
         }
-        form.max_h(px(420.)).overflow_y_scroll()
+        form.max_h(px(420.)).overflow_y_scroll().track_scroll(&self.form_scroll)
     }
 
     pub(super) fn action(&mut self, action: EditorAction) {
@@ -552,7 +579,6 @@ impl Editor {
                     self.weekdays.push(day);
                 }
             }
-            EditorAction::Keep => self.confirming_discard = false,
             _ => {}
         }
     }
@@ -701,6 +727,38 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::{Draft, EndMode, Frequency, RecurrenceEnd, Unit, Weekday};
+
+    #[::core::prelude::v1::test]
+    fn calendar_discard_review_focuses_keep_and_remembers_only_the_edited_field() {
+        use super::*;
+        struct Form;
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, _) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Form)).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            let title = cx.focus_handle();
+            let duration = cx.focus_handle();
+            let keep = cx.focus_handle();
+            let outside = cx.focus_handle();
+            let fields = || [title.clone(), duration.clone()].into_iter();
+            duration.focus(window, cx);
+            let previous = enter_discard_review(fields(), &keep, window, cx).unwrap();
+            assert!(keep.is_focused(window));
+            previous.focus(window, cx);
+            assert!(duration.is_focused(window));
+            outside.focus(window, cx);
+            assert!(enter_discard_review(fields(), &keep, window, cx).is_none());
+            assert!(keep.is_focused(window));
+        });
+    }
 
     fn draft() -> Draft {
         Draft {

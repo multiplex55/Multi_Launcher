@@ -1,7 +1,10 @@
 //! Scoped transient Settings search and navigation to mounted controls.
+#[path = "settings_navigation/measured.rs"]
+pub(super) mod measured;
 use super::*;
 use gpui_kit::base::Selectable;
 use settings_editor::MainSection;
+use settings_hotkey::HotkeyFocus;
 use gesture_settings::GestureTarget;
 use multi_launcher::settings_editor::catalog::{
     BuiltinPluginEditorControl, SettingsAvailability, SettingsCatalog, SettingsCatalogEntry,
@@ -26,9 +29,9 @@ pub(super) enum Target {
     DashboardReduceWork,
     DashboardDiagnostics,
     LauncherHotkey,
-    QuitHotkey,
-    HelpHotkey,
-    RecordingStopHotkey,
+    QuitHotkey(HotkeyFocus),
+    HelpHotkey(HotkeyFocus),
+    RecordingStopHotkey(HotkeyFocus),
     PasteSequences,
     PasteNextEnabled,
     PasteNextHotkey,
@@ -59,6 +62,10 @@ pub(super) enum Target {
     ClipboardHeight,
     ClipboardNavigationWidth,
     ClipboardSplitRatio,
+    ClipboardTemplateFilter,
+    ClipboardPipelineFilter,
+    ClipboardManagementSort,
+    ClipboardManagementSortAscending,
     Toasts,
     Duration,
     DurationValue,
@@ -182,9 +189,12 @@ impl Target {
             ids::DASHBOARD_DIAGNOSTICS => Self::DashboardDiagnostics,
             ids::LAUNCHER_THEME_SETTINGS => Self::Theme,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
-            ids::HOTKEY_QUIT_ENABLED | ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey,
-            ids::HOTKEY_HELP_ENABLED | ids::HOTKEY_HELP_VALUE => Self::HelpHotkey,
-            ids::HOTKEY_RECORDING_STOP_ENABLED | ids::HOTKEY_RECORDING_STOP_VALUE => Self::RecordingStopHotkey,
+            ids::HOTKEY_QUIT_ENABLED => Self::QuitHotkey(HotkeyFocus::Enable),
+            ids::HOTKEY_QUIT_VALUE => Self::QuitHotkey(HotkeyFocus::Chord),
+            ids::HOTKEY_HELP_ENABLED => Self::HelpHotkey(HotkeyFocus::Enable),
+            ids::HOTKEY_HELP_VALUE => Self::HelpHotkey(HotkeyFocus::Chord),
+            ids::HOTKEY_RECORDING_STOP_ENABLED => Self::RecordingStopHotkey(HotkeyFocus::Enable),
+            ids::HOTKEY_RECORDING_STOP_VALUE => Self::RecordingStopHotkey(HotkeyFocus::Chord),
             ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
             ids::PASTE_NEXT_ENABLED => Self::PasteNextEnabled,
             ids::PASTE_NEXT_HOTKEY => Self::PasteNextHotkey,
@@ -215,6 +225,10 @@ impl Target {
             "plugin.clipboard_modify.dialog_height" => Self::ClipboardHeight,
             "plugin.clipboard_modify.navigation_width" => Self::ClipboardNavigationWidth,
             "plugin.clipboard_modify.source_preview_split" => Self::ClipboardSplitRatio,
+            "plugin.clipboard_modify.template_filter" => Self::ClipboardTemplateFilter,
+            "plugin.clipboard_modify.pipeline_filter" => Self::ClipboardPipelineFilter,
+            "plugin.clipboard_modify.management_sort" => Self::ClipboardManagementSort,
+            "plugin.clipboard_modify.management_sort_ascending" => Self::ClipboardManagementSortAscending,
             ids::FEEDBACK_TOASTS => Self::Toasts,
             ids::FEEDBACK_TOAST_DURATION => Self::Duration,
             ids::FEEDBACK_TOAST_DURATION_VALUE => Self::DurationValue,
@@ -355,7 +369,7 @@ impl Target {
             | Self::NoteRememberCollapsedSections | Self::NoteCallouts
             | Self::NoteBacklinks | Self::NoteAliases | Self::NoteTemplates | Self::NoteDefaultViewMode
             | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
-            Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
+            Self::LauncherHotkey | Self::QuitHotkey(_) | Self::HelpHotkey(_) | Self::RecordingStopHotkey(_) => Some(MainSection::Hotkeys),
             Self::PasteSequences | Self::PasteNextEnabled | Self::PasteNextHotkey
             | Self::PasteCancelEnabled | Self::PasteCancelHotkey | Self::PasteEscapeCancel
             | Self::PasteKeepVisible => Some(MainSection::PasteSequences),
@@ -1428,15 +1442,25 @@ impl NavigationDelivery {
                 window.refresh();
                 return true;
             };
+            if section == MainSection::VirtualDesktop
+                && root.settings_virtual_desktop.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.prepare_search_row(self.target, window, cx))
+                })
+            {
+                window.refresh();
+                return true;
+            }
             let focused = match section {
                 MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
-                    let shortcut = match self.target {
-                        Target::QuitHotkey => Some(multi_launcher::settings::StockShortcut::Quit),
-                        Target::HelpHotkey => Some(multi_launcher::settings::StockShortcut::QuickHelp),
-                        Target::RecordingStopHotkey => Some(multi_launcher::settings::StockShortcut::RecordingStop),
-                        _ => None,
+                    use multi_launcher::settings::StockShortcut;
+                    let (shortcut, target) = match self.target {
+                        Target::QuitHotkey(target) => (Some(StockShortcut::Quit), target),
+                        Target::HelpHotkey(target) => (Some(StockShortcut::QuickHelp), target),
+                        Target::RecordingStopHotkey(target) => (Some(StockShortcut::RecordingStop), target),
+                        Target::LauncherHotkey => (None, HotkeyFocus::Chord),
+                        _ => return false,
                     };
-                    view.update(cx, |view, cx| view.select_stock(shortcut, true, cx) && view.focus_control(window, cx))
+                    view.update(cx, |view, cx| view.select_stock(shortcut, true, cx) && view.focus_target(target, window, cx))
                 }),
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
@@ -1492,6 +1516,14 @@ impl NavigationDelivery {
                 let scroll = &root.settings_panel_scroll;
                 // On short hosts even an entire inner scroll viewport may not fit.
                 let measured = match section {
+                    MainSection::Diff => root.settings_diff.as_ref()
+                        .and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
+                    MainSection::VirtualDesktop => root.settings_virtual_desktop.as_ref()
+                        .and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
+                    MainSection::Network => root.settings_network.as_ref()
+                        .and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
+                    MainSection::Screenshot => root.settings_screenshot.as_ref()
+                        .and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
                     MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search
                         .as_ref().and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
                     MainSection::Notes => root.settings_actions.as_ref()
@@ -1534,6 +1566,9 @@ impl RootWindow {
         let was_open = self.settings_editor.open;
         self.root_menu_action_routed_focus = true;
         if self.open_settings_editor(window, cx, SettingsOpenOrigin::Menu, None) {
+            if !was_open {
+                self.standalone_theme = self.settings_theme.as_ref().map(|view| view.entity_id());
+            }
             self.open_settings_theme_section(window, cx);
             if !was_open {
                 self.schedule_remembered_settings_popout(None, None, window, cx);
@@ -1551,14 +1586,47 @@ impl RootWindow {
         { return; }
         let Some(theme) = self.settings_theme.clone() else { return; };
         self.settings_editor.set_attached_collapsed(false);
-        self.settings_editor.show_theme(true);
+        if self.settings_editor.show_theme(true) {
+            self.sync_settings_page_geometry(cx);
+        }
         theme.read(cx).editor_focus().focus(window, cx);
         window.refresh();
         cx.notify();
     }
 
+    pub(super) fn close_theme_editor(&mut self, id: gpui::EntityId, cx: &mut Context<Self>) {
+        let Some(shell) = self.settings_editor.shell_receipt() else { return; };
+        let popup = shell.presentation == settings_editor::SettingsPresentation::Popout;
+        let Some(host) = (if popup { self.native_settings_source_window(&shell) } else { self.root_window }) else { return; };
+        let root = cx.weak_entity();
+        cx.defer(move |app| {
+            let _ = host.update(app, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    let window_id = window.window_handle().window_id();
+                    if !root.settings_shell_host_current(&shell, window_id, cx)
+                        || !root.settings_editor.showing_theme()
+                        || root.settings_theme.as_ref().is_none_or(|view| view.entity_id() != id
+                            || view.read(cx).busy() || view.read(cx).dirty())
+                        || root.restart_admission.is_fenced()
+                        || window.has_active_dialog(cx) || window.has_active_prompt()
+                    { return; }
+                    if root.standalone_theme == Some(id) {
+                        root.cancel_settings_editor(window, cx, true);
+                        if popup && root.settings_should_remove_native_now(window_id) {
+                            window.remove_window();
+                        }
+                    } else {
+                        root.return_to_general_settings(window, cx);
+                    }
+                });
+            });
+        });
+    }
+
     pub(super) fn return_to_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_editor.show_theme(false) {
+            self.standalone_theme = None;
+            self.sync_settings_page_geometry(cx);
             if let Some(navigation) = self.settings_navigation.clone() {
                 navigation.update(cx, |view, cx| view.focus_filter(window, cx));
             }
@@ -2151,6 +2219,22 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_search_catalog_preserves_exact_enable_and_chord_targets() {
+        use super::{HotkeyFocus, ids};
+        for (id, target) in [
+            (ids::HOTKEY_QUIT_ENABLED, Target::QuitHotkey(HotkeyFocus::Enable)),
+            (ids::HOTKEY_QUIT_VALUE, Target::QuitHotkey(HotkeyFocus::Chord)),
+            (ids::HOTKEY_HELP_ENABLED, Target::HelpHotkey(HotkeyFocus::Enable)),
+            (ids::HOTKEY_HELP_VALUE, Target::HelpHotkey(HotkeyFocus::Chord)),
+            (ids::HOTKEY_RECORDING_STOP_ENABLED, Target::RecordingStopHotkey(HotkeyFocus::Enable)),
+            (ids::HOTKEY_RECORDING_STOP_VALUE, Target::RecordingStopHotkey(HotkeyFocus::Chord)),
+        ] {
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Hotkeys));
+        }
+    }
+
+    #[test]
     fn clipboard_modify_catalog_maps_to_visibility_control() {
         assert_eq!(Target::from_id("plugin.clipboard_modify.hide_after_apply"), Some(Target::ClipboardHideAfterApply));
         assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("clipboard modify").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::ClipboardHideAfterApply)));
@@ -2159,6 +2243,10 @@ mod tests {
             ("plugin.clipboard_modify.dialog_height", Target::ClipboardHeight),
             ("plugin.clipboard_modify.navigation_width", Target::ClipboardNavigationWidth),
             ("plugin.clipboard_modify.source_preview_split", Target::ClipboardSplitRatio),
+            ("plugin.clipboard_modify.template_filter", Target::ClipboardTemplateFilter),
+            ("plugin.clipboard_modify.pipeline_filter", Target::ClipboardPipelineFilter),
+            ("plugin.clipboard_modify.management_sort", Target::ClipboardManagementSort),
+            ("plugin.clipboard_modify.management_sort_ascending", Target::ClipboardManagementSortAscending),
         ] {
             assert_eq!(Target::from_id(id), Some(target));
             assert_eq!(target.main_section(), Some(MainSection::ActionsFeedback));

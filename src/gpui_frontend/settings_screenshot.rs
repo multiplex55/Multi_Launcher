@@ -69,6 +69,7 @@ pub(super) struct ScreenshotSettings {
     directory: Entity<InputState>,
     _directory_subscription: Subscription,
     focus: [FocusHandle; 3],
+    search_rows: settings_navigation::measured::SearchRows,
     browse_focus: FocusHandle,
     save_focus: FocusHandle,
     discard_focus: FocusHandle,
@@ -115,6 +116,7 @@ impl ScreenshotSettings {
             directory,
             _directory_subscription: directory_subscription,
             focus: std::array::from_fn(|_| cx.focus_handle()),
+            search_rows: Default::default(),
             browse_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             discard_focus: cx.focus_handle(),
@@ -220,24 +222,37 @@ impl ScreenshotSettings {
             )
     }
 
+    fn search_focus(&self, target: settings_navigation::Target, cx: &App) -> Option<FocusHandle> {
+        use settings_navigation::Target;
+        if !self.can_focus(target) {
+            return None;
+        }
+        Some(match target {
+            Target::ScreenshotDirectory => self.directory.focus_handle(cx),
+            Target::ScreenshotSaveFile => self.focus[0].clone(),
+            Target::ScreenshotUseEditor => self.focus[1].clone(),
+            Target::ScreenshotAutoSave => self.focus[2].clone(),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn focused_search_row(
+        &self,
+        target: settings_navigation::Target,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Bounds<Pixels>> {
+        self.search_rows.focused(&self.search_focus(target, cx)?, window)
+    }
+
     pub(super) fn focus_control(
         &self,
         target: settings_navigation::Target,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_focus(target) {
-            return false;
-        }
-        match target {
-            settings_navigation::Target::ScreenshotDirectory => {
-                self.directory.focus_handle(cx).focus(window, cx)
-            }
-            settings_navigation::Target::ScreenshotSaveFile => self.focus[0].focus(window, cx),
-            settings_navigation::Target::ScreenshotUseEditor => self.focus[1].focus(window, cx),
-            settings_navigation::Target::ScreenshotAutoSave => self.focus[2].focus(window, cx),
-            _ => return false,
-        }
+        let Some(focus) = self.search_focus(target, cx) else { return false; };
+        focus.focus(window, cx);
         true
     }
 
@@ -771,11 +786,13 @@ impl Render for ScreenshotSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::current(cx).palette;
         let mut panel = div().id("settings-screenshot").flex().flex_col().gap_2();
+        self.search_rows = Default::default();
         let enabled = self.input_enabled();
         let frame = self.root.upgrade().and_then(|root| root.read(cx).settings_editor.panel_jump());
         let jump = frame.as_ref().filter(|_| enabled);
         let section = settings_editor::MainSection::Screenshot;
-        panel = panel.child(Label::new("Screenshot save directory")).child(
+        panel = panel.child(Label::new("Screenshot save directory")).child(self.search_rows.track(
+            self.directory.focus_handle(cx),
             div()
                 .flex()
                 .items_center()
@@ -797,7 +814,7 @@ impl Render for ScreenshotSettings {
                         .on_click(cx.listener(|view, _, window, cx| view.browse(window, cx))),
                     cx,
                 )),
-        );
+        ));
         if let Some(draft) = self.draft.as_ref() {
             let fields = [
                 draft.screenshot_save_file,
@@ -815,7 +832,7 @@ impl Render for ScreenshotSettings {
                 let mount = self.mount.clone();
                 let weak = cx.entity().downgrade();
                 let focused = self.focus[index].is_focused(window);
-                panel = panel.child(settings_editor::jump::field(
+                let field = settings_editor::jump::field(
                     jump, section, index as u16 + 3, TargetKind::Checkbox, self.focus[index].clone(),
                     Checkbox::new(SharedString::from(format!("screenshot-setting-{index}")))
                         .checked(fields[index])
@@ -871,7 +888,8 @@ impl Render for ScreenshotSettings {
                                 .child(Label::new(label).id(("screenshot-setting-label", index))),
                         ),
                     cx,
-                ));
+                );
+                panel = panel.child(self.search_rows.track(self.focus[index].clone(), field));
             }
         }
         let can_commit = enabled && self.dirty();

@@ -22,6 +22,8 @@ struct Configuration {
 #[derive(Default)]
 pub(super) struct Owner {
     configuration: Mutex<Option<Configuration>>,
+    reconnect: Mutex<Option<Arc<checked::ReconnectCatalogPlan>>>,
+    reconnect_revision: AtomicU64,
     generation: AtomicU64,
     shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -58,6 +60,12 @@ impl RootWindow {
 }
 
 impl Owner {
+    pub(super) fn publish_reconnect(&self, plan: Option<Arc<checked::ReconnectCatalogPlan>>) {
+        let mut previous = self.reconnect.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *previous = plan;
+        self.reconnect_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn configure(&self, desired: Option<Configuration>) {
         let mut config = self
             .configuration
@@ -66,6 +74,7 @@ impl Owner {
         if *config != desired {
             *config = desired;
             self.generation.fetch_add(1, Ordering::AcqRel);
+            self.publish_reconnect(None);
             if let Some(worker) = &*self
                 .worker
                 .lock()
@@ -186,11 +195,17 @@ impl Owner {
                     let Some(_permit) = admission.admit() else {
                         break;
                     };
-                    let result = checked::reconnect_catalog_checked(
-                        source,
-                        current,
-                        &checked::NativeReconnect,
-                    )
+                    let (previous, revision) = {
+                        let plan = self.reconnect.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (plan.clone(), self.reconnect_revision.load(Ordering::Acquire))
+                    };
+                    let current = || current() && self.reconnect_revision.load(Ordering::Acquire) == revision;
+                    let result = match previous.filter(|plan| plan.matches_raw_source(source)) {
+                        Some(previous) => checked::reconnect_catalog_with_previous_checked(
+                            source, &previous, current, &checked::NativeReconnect, &checked::NativeRestore,
+                        ),
+                        None => checked::reconnect_catalog_checked(source, current, &checked::NativeReconnect),
+                    }
                     .and_then(|plan| {
                         checked::toggle_catalog_workspace_checked(
                             &plan,

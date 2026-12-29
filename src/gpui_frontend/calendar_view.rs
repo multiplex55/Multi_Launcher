@@ -464,7 +464,7 @@ impl CalendarView {
         if self.editor.as_ref().is_some_and(|e| e.composing(cx) || e.confirming_discard)
             || self.details.as_ref().is_some_and(|d| d.confirming_delete) { return; }
         if let Some(editor) = &mut self.editor && editor.dirty(cx) {
-            editor.confirming_discard = true; cx.notify(); return;
+            editor.confirm_discard(window, cx); cx.notify(); return;
         }
         self.finish_child(window, cx);
     }
@@ -1211,7 +1211,8 @@ impl CalendarView {
         let Some(editor) = &mut self.editor else { return; };
         if !editor_action_allowed(editor.composing(cx), editor.confirming_discard, action) { return; }
         match action {
-            EditorAction::Cancel if editor.dirty(cx) => editor.confirming_discard = true,
+            EditorAction::Cancel if editor.dirty(cx) => editor.confirm_discard(window, cx),
+            EditorAction::Keep => editor.keep_editing(window, cx),
             EditorAction::Cancel | EditorAction::Discard => { self.finish_child(window, cx); }
             other => editor.action(other),
         }

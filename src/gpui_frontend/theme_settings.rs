@@ -1,5 +1,90 @@
 //! Retained Theme Settings editor and checked preview lifecycle.
 use super::*;
+mod controls;
+use controls::{EditorSlider, preview_panel, swatch};
+
+fn field_color(draft: &ThemeSettings, scheme: &mut ColorScheme, field: ColorField) -> ThemeColor {
+    if field == ColorField::Accent {
+        draft
+            .preferences
+            .accent
+            .unwrap_or(scheme.widget_active_fill)
+    } else {
+        *field.color(scheme)
+    }
+}
+fn set_color(
+    draft: &mut ThemeSettings,
+    mut scheme: ColorScheme,
+    field: ColorField,
+    color: ThemeColor,
+) {
+    if field == ColorField::Accent {
+        draft.preferences.accent = Some(color);
+        return;
+    }
+    *field.color(&mut scheme) = color;
+    draft.mode = ThemeMode::Custom;
+    draft.preferences.active_preset = None;
+    draft.custom_scheme = scheme;
+}
+fn set_scale(
+    draft: &mut ThemeSettings,
+    value: f32,
+    system: multi_launcher::gui::theme::SystemAppearance,
+) {
+    let scale = ThemePreferences::normalize_typography_scale(value);
+    if draft.preferences.typography_scale == scale {
+        return;
+    }
+    if draft.mode == ThemeMode::Custom && draft.preferences.active_preset.is_some() {
+        draft.custom_scheme = effective_color_scheme(draft, system);
+        draft.preferences.active_preset = None;
+    }
+    draft.preferences.typography_scale = scale;
+}
+fn reset_all(draft: &mut ThemeSettings) {
+    *draft = ThemeSettings {
+        named_presets: std::mem::take(&mut draft.named_presets),
+        named_preset_typography_scales: std::mem::take(&mut draft.named_preset_typography_scales),
+        ..ThemeSettings::default()
+    };
+}
+fn reset_group(
+    draft: &mut ThemeSettings,
+    fields: &[ColorField],
+    system: multi_launcher::gui::theme::SystemAppearance,
+) {
+    let mut defaults = if draft.mode == ThemeMode::Light {
+        ColorScheme::light()
+    } else {
+        ColorScheme::dark()
+    };
+    let mut scheme = effective_color_scheme(draft, system);
+    for field in fields {
+        *field.color(&mut scheme) = *field.color(&mut defaults);
+    }
+    if fields.contains(&ColorField::Text) {
+        draft.preferences.typography_scale = 1.0;
+    }
+    draft.mode = ThemeMode::Custom;
+    draft.preferences.active_preset = None;
+    draft.custom_scheme = scheme;
+}
+
+fn commit_allowed(dirty: bool, busy: bool, conflict: bool) -> bool {
+    dirty && !busy && !conflict
+}
+
+fn heading(text: &'static str) -> AnyElement {
+    div()
+        .mt_1()
+        .pt_1()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(text)
+        .into_any_element()
+}
+
 use multi_launcher::gui::theme::{
     effective_color_scheme,
     presets::{PaletteFamily, curated_presets, find_curated_preset},
@@ -36,6 +121,7 @@ pub(super) enum SearchTarget {
     Mode,
     SavedPalette,
     TextSize,
+    AccentOverride,
     Color(ColorField),
 }
 
@@ -61,10 +147,18 @@ impl SearchTarget {
             "theme.status.warning" => Self::Color(Warning),
             "theme.status.error" => Self::Color(Error),
             "theme.status.success" => Self::Color(Success),
-            // The GPUI Accent button edits the override itself.
-            "theme.accent" | "theme.accent.color" => Self::Color(Accent),
+            "theme.accent" => Self::AccentOverride,
+            "theme.accent.color" => Self::Color(Accent),
             _ => return None,
         })
+    }
+
+    fn destination(self, draft: &ThemeSettings) -> Self {
+        if self == Self::Color(ColorField::Accent) && draft.preferences.accent.is_none() {
+            Self::AccentOverride
+        } else {
+            self
+        }
     }
 
     fn available(self, current: bool, busy: bool, draft: Option<&ThemeSettings>) -> bool {
@@ -81,10 +175,26 @@ struct SearchFocus {
     handle: FocusHandle,
     target: Option<SearchTarget>,
     reveal: Option<WindowId>,
+    serial: u64,
     scroll: ScrollHandle,
 }
 
 impl SearchFocus {
+    fn reveal_bounds(&self, row: gpui::Bounds<Pixels>) -> bool {
+        let offset = self.scroll.offset();
+        let y = settings_navigation::reveal_control_offset(
+            self.scroll.bounds(),
+            row,
+            offset.y,
+            self.scroll.max_offset().y,
+        );
+        if y == offset.y {
+            return false;
+        }
+        self.scroll.set_offset(point(offset.x, y));
+        true
+    }
+
     fn button(&self, target: SearchTarget, button: Button) -> Button {
         if self.target == Some(target) {
             button.track_focus(&self.handle)
@@ -108,26 +218,26 @@ impl ColorField {
         Self::ActiveBorder,
         Self::Selection,
         Self::SelectionBorder,
+        Self::Success,
         Self::Warning,
         Self::Error,
-        Self::Success,
         Self::Accent,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Window => "Window",
-            Self::Panel => "Panel",
+            Self::Window => "Window background",
+            Self::Panel => "Panel background",
             Self::Text => "Text",
-            Self::Link => "Link",
-            Self::Control => "Control fill",
-            Self::Border => "Control border",
-            Self::Hover => "Hover fill",
-            Self::HoverBorder => "Hover border",
+            Self::Link => "Hyperlink",
+            Self::Control => "Inactive fill",
+            Self::Border => "Inactive stroke",
+            Self::Hover => "Hovered fill",
+            Self::HoverBorder => "Hovered stroke",
             Self::Active => "Active fill",
-            Self::ActiveBorder => "Active border",
-            Self::Selection => "Selection fill",
-            Self::SelectionBorder => "Selection border",
+            Self::ActiveBorder => "Active stroke",
+            Self::Selection => "Selection background",
+            Self::SelectionBorder => "Selection stroke",
             Self::Warning => "Warning",
             Self::Error => "Error",
             Self::Success => "Success",
@@ -213,10 +323,21 @@ fn select_curated(draft: &mut ThemeSettings, id: &str) -> bool {
         1.0
     };
     draft.named_presets.entry(name.clone()).or_insert(scheme);
-    draft
-        .named_preset_typography_scales
-        .entry(name.clone())
-        .or_insert(scale);
+    if existed {
+        draft
+            .named_preset_typography_scales
+            .entry(name.clone())
+            .or_insert(scale);
+        if draft.mode == ThemeMode::Custom
+            && draft.preferences.active_preset.as_ref() == Some(&name)
+        {
+            return false;
+        }
+    } else {
+        draft
+            .named_preset_typography_scales
+            .insert(name.clone(), scale);
+    }
     draft.mode = ThemeMode::Custom;
     draft.preferences.active_preset = Some(name);
     draft.preferences.typography_scale = scale;
@@ -232,6 +353,10 @@ pub(super) struct ThemeSettingsEditor {
     busy: bool,
     conflict: bool,
     status: Option<String>,
+    sliders: Vec<EditorSlider>,
+    editing_color: bool,
+    show_saved: bool,
+    show_families: bool,
     family: PaletteFamily,
     field: ColorField,
     update_target: Option<String>,
@@ -264,6 +389,10 @@ impl ThemeSettingsEditor {
             busy: true,
             conflict: false,
             status: None,
+            sliders: Vec::new(),
+            editing_color: false,
+            show_saved: false,
+            show_families: false,
             family: PaletteFamily::Oled,
             field: ColorField::Window,
             update_target: None,
@@ -274,6 +403,7 @@ impl ThemeSettingsEditor {
                 handle: cx.focus_handle(),
                 target: None,
                 reveal: None,
+                serial: 0,
                 scroll: ScrollHandle::new(),
             },
             revision: 0,
@@ -341,7 +471,8 @@ impl ThemeSettingsEditor {
         {
             return false;
         }
-        self.search.target = Some(target);
+        self.search.target = self.draft.as_ref().map(|draft| target.destination(draft));
+        self.search.serial = self.search.serial.wrapping_add(1);
         self.search.reveal = Some(window.window_handle().window_id());
         self.search.handle.focus(window, cx);
         cx.notify();
@@ -356,9 +487,36 @@ impl ThemeSettingsEditor {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
+            || self.focus.contains_focused(window, cx)
             || self.search.handle.is_focused(window)
             || self.hex.focus_handle(cx).is_focused(window)
             || self.name.focus_handle(cx).is_focused(window)
+    }
+
+    // Called while the root is borrowed by the Settings Escape handler.
+    pub(super) fn dismiss_subcontrol(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mount.is_current() || !window.is_window_active() || !self.owns_focus(window, cx) {
+            return false;
+        }
+        if [&self.hex, &self.name].into_iter().any(|input| {
+            input.focus_handle(cx).is_focused(window) && input.read(cx).has_active_composition()
+        }) {
+            return true;
+        }
+        if !(self.show_saved || self.show_families || self.editing_color) {
+            return false;
+        }
+        self.show_saved = false;
+        self.show_families = false;
+        self.editing_color = false;
+        self.revision = self.revision.wrapping_add(1);
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
     }
 
     pub(super) fn transfer_controls(&self, cx: &App) -> Vec<settings_host::InputControl> {
@@ -402,6 +560,7 @@ impl ThemeSettingsEditor {
         self.name = controls[1].input.clone();
         self._subscriptions = Self::subscribe_inputs(&self.hex, &self.name, cx);
         self.search.reveal = None;
+        self.search.serial = self.search.serial.wrapping_add(1);
         self.search.scroll = ScrollHandle::new();
         self.revision = self.revision.wrapping_add(1);
     }
@@ -473,7 +632,12 @@ impl ThemeSettingsEditor {
                 view.revision = view.revision.wrapping_add(1);
                 match result {
                     Ok(theme) => {
-                        view.update_target = theme.preferences.active_preset.clone();
+                        view.update_target =
+                            theme.preferences.active_preset.clone().filter(|name| {
+                                theme.mode == ThemeMode::Custom
+                                    && theme.named_presets.contains_key(name)
+                            });
+                        view.editing_color = false;
                         let id = cx.entity_id();
                         if let Some(root) = view.root.upgrade() {
                             let _ = root
@@ -495,8 +659,34 @@ impl ThemeSettingsEditor {
         cx.notify();
     }
 
+    pub(super) fn cancel_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft = self.baseline.clone();
+        self.update_target = self
+            .draft
+            .as_ref()
+            .filter(|d| d.mode == ThemeMode::Custom)
+            .and_then(|d| d.preferences.active_preset.clone());
+        self.editing_color = false;
+        self.show_saved = false;
+        self.show_families = false;
+        self.status = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.name.update(cx, |s, cx| s.set_value("", window, cx));
+        self.hex.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+    fn close(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let id = cx.entity_id();
+        cx.defer(move |app| {
+            if let Some(root) = root.upgrade() {
+                root.update(app, |root, cx| root.close_theme_editor(id, cx));
+            }
+        });
+    }
+
     fn save(&mut self, close_preview: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.conflict || !self.current(window, cx) || !self.dirty() {
+        if !commit_allowed(self.dirty(), self.busy, self.conflict) || !self.current(window, cx) {
             return;
         }
         let (Some(baseline), Some(draft)) = (self.baseline.clone(), self.draft.clone()) else {
@@ -546,6 +736,9 @@ impl ThemeSettingsEditor {
                         if let Some(root) = root.upgrade() {
                             let _ = root.update(cx, |root, cx| root.commit_theme(id, theme, cx));
                         }
+                        if close_preview {
+                            view.close(cx);
+                        }
                     }
                     Err(ThemeSaveError::Conflict) => {
                         view.conflict = true;
@@ -579,6 +772,9 @@ impl ThemeSettingsEditor {
 
     fn choose_field(&mut self, field: ColorField, window: &mut Window, cx: &mut Context<Self>) {
         self.field = field;
+        self.editing_color = true;
+        self.show_saved = false;
+        self.show_families = false;
         if let Some(draft) = &self.draft {
             let mut scheme = effective_color_scheme(draft, appearance::current_system(cx));
             let color = if matches!(field, ColorField::Accent) {
@@ -631,6 +827,7 @@ impl ThemeSettingsEditor {
         let selected = name.clone();
         self.edit(window, cx, |draft| {
             let scheme = effective_color_scheme(draft, system);
+            draft.custom_scheme = scheme.clone();
             draft.named_presets.insert(name.clone(), scheme);
             draft.named_preset_typography_scales.insert(
                 name.clone(),
@@ -645,6 +842,7 @@ impl ThemeSettingsEditor {
 
 impl Render for ThemeSettingsEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sliders(window, cx);
         let inputs = (
             self.hex.read(cx).value().to_string(),
             self.name.read(cx).value().to_string(),
@@ -655,16 +853,24 @@ impl Render for ThemeSettingsEditor {
         }
         let revision = self.revision;
         let enabled = self.mount.is_current() && !self.busy && self.draft.is_some();
-        let reveal = self.search.reveal.take() == Some(window.window_handle().window_id())
+        let host = window.window_handle().window_id();
+        let reveal = self.search.reveal.take() == Some(host)
             && self.search.handle.is_focused(window)
             && enabled;
-        // Record the actual row while composing it. Saved and curated palette
-        // counts vary, and GPUI resolves the scroll request at prepaint.
+        // The first prepaint consumes scroll_to_item before initializing the
+        // viewport. Wait for the actual row and viewport to be measured.
+        let measured = settings_navigation::measured::SearchRows::default();
         let mut rows = Vec::new();
+        let mut split = None;
         let mut push = |target: Option<SearchTarget>, row: AnyElement| {
-            if reveal && target.is_some() && target == self.search.target {
-                self.search.scroll.scroll_to_item(rows.len());
+            if target == Some(SearchTarget::Color(ColorField::Control)) {
+                split = Some(rows.len().saturating_sub(1));
             }
+            let row = if target.is_some() && target == self.search.target {
+                measured.track(self.search.handle.clone(), row)
+            } else {
+                row
+            };
             rows.push(row);
         };
         let mut panel = div()
@@ -683,19 +889,31 @@ impl Render for ThemeSettingsEditor {
             .items_center()
             .gap_2()
             .flex_shrink_0();
-        push(
-            None,
-            Button::new("theme-settings-reload")
-                .label("Reload saved theme")
-                .disabled(self.busy)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !view.accept(revision, window, cx) {
-                        return;
-                    }
-                    view.reload(window, cx);
-                }))
-                .into_any_element(),
-        );
+        let cancel = Button::new("theme-cancel")
+            .label("Cancel")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.accept(revision, window, cx) {
+                    view.cancel_draft(window, cx);
+                    view.preview(window, cx);
+                    view.close(cx);
+                }
+            }));
+        if self.conflict || self.draft.is_none() {
+            push(
+                None,
+                Button::new("theme-settings-reload")
+                    .label("Reload saved theme")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.accept(revision, window, cx) {
+                            return;
+                        }
+                        view.reload(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if let Some(draft) = &self.draft {
             let mode = draft.mode;
             let density = draft.preferences.density;
@@ -706,12 +924,7 @@ impl Render for ThemeSettingsEditor {
                 names.sort();
                 names
             };
-            let mut modes = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new("Appearance"));
+            let mut modes = div().flex().flex_wrap().items_center().gap_2();
             for (index, (option, label)) in [
                 (ThemeMode::System, "System"),
                 (ThemeMode::Dark, "Dark"),
@@ -736,24 +949,32 @@ impl Render for ThemeSettingsEditor {
                             if !view.accept(revision, window, cx) {
                                 return;
                             }
-                            if option != ThemeMode::Custom {
-                                view.update_target = None;
+                            if mode == option {
+                                return;
                             }
+                            let active = view.draft.as_ref().and_then(|d| {
+                                d.preferences
+                                    .active_preset
+                                    .clone()
+                                    .filter(|n| d.named_presets.contains_key(n))
+                            });
+                            view.update_target =
+                                active.clone().filter(|_| option == ThemeMode::Custom);
+                            view.editing_color = false;
                             view.edit(window, cx, |draft| {
                                 draft.mode = option;
                                 if option == ThemeMode::Custom {
-                                    draft.preferences.active_preset = None;
+                                    if let Some(name) = &active {
+                                        draft.preferences.typography_scale =
+                                            draft.named_preset_typography_scale(name);
+                                    }
+                                    draft.preferences.active_preset = active;
                                 }
                             });
                         })),
                 );
             }
-            let mut densities = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new("Density"));
+            let mut densities = div().flex().flex_wrap().items_center().gap_2();
             for (index, (option, label)) in [
                 (ThemeDensity::Compact, "Compact"),
                 (ThemeDensity::Comfortable, "Comfortable"),
@@ -777,242 +998,534 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
             }
-            let mut sizes = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new(format!("Text size: {:.0}%", scale * 100.0)));
-            for (index, (delta, label)) in
-                [(-0.05, "Decrease text size"), (0.05, "Increase text size")]
-                    .into_iter()
-                    .enumerate()
-            {
-                sizes = sizes.child(
-                    Button::new(("theme-scale", index))
-                        .when(index == 0, |button| {
-                            self.search.button(SearchTarget::TextSize, button)
-                        })
-                        .label(label)
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            let system = appearance::current_system(cx);
-                            view.edit(window, cx, |draft| {
-                                let scale = draft.preferences.normalized().typography_scale;
-                                draft.preferences.typography_scale =
-                                    ThemePreferences::normalize_typography_scale(scale + delta);
-                                if draft.mode == ThemeMode::Custom
-                                    && draft.preferences.active_preset.is_some()
-                                {
-                                    let scheme = effective_color_scheme(draft, system);
-                                    draft.custom_scheme = scheme;
-                                    draft.preferences.active_preset = None;
-                                }
-                            });
-                        })),
-                );
-            }
+            push(None, heading("Base mode"));
+            push(
+                None,
+                Label::new("Follow the system setting or choose a fixed appearance.")
+                    .into_any_element(),
+            );
             push(Some(SearchTarget::Mode), modes.into_any_element());
+            push(None, heading("Interface density"));
+            push(
+                None,
+                Label::new("Compact fits more controls. Comfortable adds spacing.")
+                    .into_any_element(),
+            );
             push(None, densities.into_any_element());
-            push(Some(SearchTarget::TextSize), sizes.into_any_element());
-            push(None, Label::new("Saved palettes").into_any_element());
-            let saved_index = names
-                .iter()
-                .position(|name| mode == ThemeMode::Custom && active.as_ref() == Some(name))
-                .unwrap_or(0);
-            for (index, name) in names.into_iter().enumerate() {
-                let label = format!(
-                    "{}{}",
-                    if mode == ThemeMode::Custom && active.as_ref() == Some(&name) {
-                        "✓ "
-                    } else {
-                        ""
-                    },
-                    name
-                );
-                push(
-                    (index == saved_index).then_some(SearchTarget::SavedPalette),
-                    Button::new(("theme-saved-palette", index))
-                        .when(index == saved_index, |button| {
-                            self.search.button(SearchTarget::SavedPalette, button)
-                        })
-                        .label(label)
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            view.update_target = Some(name.clone());
-                            view.edit(window, cx, |draft| {
-                                if draft.named_presets.contains_key(&name) {
-                                    draft.mode = ThemeMode::Custom;
-                                    draft.preferences.active_preset = Some(name.clone());
-                                    draft.preferences.typography_scale =
-                                        draft.named_preset_typography_scale(&name);
+            push(None, heading("Palettes"));
+            push(
+                None,
+                Label::new("Choose a saved palette or start from a curated preset.")
+                    .into_any_element(),
+            );
+            let current = match mode {
+                ThemeMode::Dark => "Dark palette",
+                ThemeMode::Light => "Light palette",
+                ThemeMode::System => "System palette",
+                ThemeMode::Custom => active.as_deref().unwrap_or("Custom colors"),
+            };
+            push(
+                Some(SearchTarget::SavedPalette),
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        self.search
+                            .button(SearchTarget::SavedPalette, Button::new("theme-saved"))
+                            .label(format!("{current} ▾"))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.accept(revision, window, cx) {
+                                    view.editing_color = false;
+                                    view.show_saved = !view.show_saved;
+                                    view.show_families = false;
                                 }
-                            });
-                        }))
-                        .into_any_element(),
-                );
-            }
-            push(None, Label::new("Curated palettes").into_any_element());
-            for (index, family) in PaletteFamily::ALL.into_iter().enumerate() {
-                let selected = self.family == family;
+                            })),
+                    )
+                    .child(Label::new("Saved palette"))
+                    .into_any_element(),
+            );
+            if self.show_saved {
                 push(
                     None,
-                    Button::new(("theme-family", index))
-                        .label(format!(
-                            "{}{}",
-                            if selected { "✓ " } else { "" },
-                            family.label()
-                        ))
+                    Button::new("theme-custom")
+                        .label("Custom colors")
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
+                            if view.accept(revision, window, cx) {
+                                view.show_saved = false;
+                                view.editing_color = false;
+                                view.update_target = None;
+                                view.edit(window, cx, |d| {
+                                    d.mode = ThemeMode::Custom;
+                                    d.preferences.active_preset = None;
+                                });
                             }
-                            view.family = family;
-                            cx.notify();
                         }))
                         .into_any_element(),
                 );
+                for (index, name) in names.into_iter().enumerate() {
+                    let label = format!(
+                        "{}{}",
+                        if mode == ThemeMode::Custom && active.as_ref() == Some(&name) {
+                            "✓ "
+                        } else {
+                            ""
+                        },
+                        name
+                    );
+                    push(
+                        None,
+                        Button::new(("theme-saved-palette", index))
+                            .label(label)
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.accept(revision, window, cx) {
+                                    return;
+                                }
+                                view.show_saved = false;
+                                view.editing_color = false;
+                                view.update_target = Some(name.clone());
+                                view.edit(window, cx, |draft| {
+                                    if draft.named_presets.contains_key(&name) {
+                                        draft.mode = ThemeMode::Custom;
+                                        draft.preferences.active_preset = Some(name.clone());
+                                        draft.preferences.typography_scale =
+                                            draft.named_preset_typography_scale(&name);
+                                    }
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
             }
-            for (index, preset) in curated_presets()
+            if let Some(name) = &self.update_target {
+                push(
+                    None,
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(Label::new(format!("Update target: {name}")))
+                        .child(
+                            Button::new("theme-palette-update")
+                                .label("Update Palette")
+                                .disabled(!enabled || self.update_target.is_none())
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if !view.accept(revision, window, cx) {
+                                        return;
+                                    }
+                                    let Some(name) = view.update_target.clone() else {
+                                        return;
+                                    };
+                                    let system = appearance::current_system(cx);
+                                    view.edit(window, cx, |draft| {
+                                        let scheme = effective_color_scheme(draft, system);
+                                        if draft.named_presets.contains_key(&name) {
+                                            draft
+                                                .named_presets
+                                                .insert(name.clone(), scheme.clone());
+                                            draft.named_preset_typography_scales.insert(
+                                                name.clone(),
+                                                draft.preferences.normalized().typography_scale,
+                                            );
+                                            draft.mode = ThemeMode::Custom;
+                                            draft.custom_scheme = scheme;
+                                            draft.preferences.active_preset = Some(name);
+                                        }
+                                    });
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            push(
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(Label::new("Save As Palette"))
+                    .child(
+                        div().flex_1().min_w(px(100.)).child(
+                            Input::new(&self.name)
+                                .aria_label("New palette name")
+                                .disabled(!enabled),
+                        ),
+                    )
+                    .child(
+                        Button::new("theme-palette-create")
+                            .label("Save As")
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.accept(revision, window, cx) {
+                                    view.save_palette(window, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            push(
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("theme-family-menu")
+                            .label(format!("{} ▾", self.family.label()))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.accept(revision, window, cx) {
+                                    view.editing_color = false;
+                                    view.show_families = !view.show_families;
+                                    view.show_saved = false;
+                                }
+                            })),
+                    )
+                    .child(Label::new("Curated group"))
+                    .into_any_element(),
+            );
+            if self.show_families {
+                for (index, family) in PaletteFamily::ALL.into_iter().enumerate() {
+                    let selected = self.family == family;
+                    push(
+                        None,
+                        Button::new(("theme-family", index))
+                            .label(format!(
+                                "{}{}",
+                                if selected { "✓ " } else { "" },
+                                family.label()
+                            ))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.accept(revision, window, cx) {
+                                    return;
+                                }
+                                view.show_families = false;
+                                view.family = family;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+            let presets: Vec<_> = curated_presets()
                 .iter()
                 .filter(|p| p.family == self.family)
-                .enumerate()
-            {
-                let id = preset.id;
-                push(
-                    None,
-                    Button::new(("theme-curated", index))
-                        .label(preset.label)
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            view.edit(window, cx, |draft| {
-                                select_curated(draft, id);
-                            });
-                            view.update_target = view
-                                .draft
-                                .as_ref()
-                                .and_then(|d| d.preferences.active_preset.clone());
-                        }))
-                        .into_any_element(),
-                );
-            }
-            push(None, Label::new("Edit palette colors").into_any_element());
-            for (index, field) in ColorField::ALL.into_iter().enumerate() {
-                let target = SearchTarget::Color(field);
-                push(
-                    Some(target),
-                    self.search
-                        .button(target, Button::new(("theme-color-field", index)))
-                        .label(field.label())
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            view.choose_field(field, window, cx)
-                        }))
-                        .into_any_element(),
-                );
-            }
-            panel = panel
-                .children(rows)
-                .child(Label::new(format!(
-                    "{} (hexadecimal RGBA)",
-                    self.field.label()
-                )))
-                .child(
-                    Input::new(&self.hex)
-                        .aria_label("Color in hexadecimal RGBA")
-                        .disabled(!enabled),
-                )
-                .child(
-                    Button::new("theme-color-apply")
-                        .label("Set color")
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            view.apply_color(window, cx);
-                        })),
-                )
-                .child(
-                    Input::new(&self.name)
-                        .aria_label("New palette name")
-                        .disabled(!enabled),
-                )
-                .child(
-                    Button::new("theme-palette-create")
-                        .label("Save as palette")
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            view.save_palette(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("theme-palette-update")
-                        .label("Update selected palette")
-                        .disabled(!enabled || self.update_target.is_none())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !view.accept(revision, window, cx) {
-                                return;
-                            }
-                            let Some(name) = view.update_target.clone() else {
-                                return;
-                            };
-                            let system = appearance::current_system(cx);
-                            view.edit(window, cx, |draft| {
-                                let scheme = effective_color_scheme(draft, system);
-                                if draft.named_presets.contains_key(&name) {
-                                    draft.named_presets.insert(name.clone(), scheme.clone());
-                                    draft.named_preset_typography_scales.insert(
-                                        name.clone(),
-                                        draft.preferences.normalized().typography_scale,
-                                    );
-                                    draft.mode = ThemeMode::Custom;
-                                    draft.custom_scheme = scheme;
-                                    draft.preferences.active_preset = Some(name);
+                .collect();
+            push(
+                None,
+                Label::new(format!("{} palettes", presets.len())).into_any_element(),
+            );
+            for (pair, choices) in presets.chunks(2).enumerate() {
+                let mut row = div().flex().gap_2();
+                for (i, preset) in choices.iter().enumerate() {
+                    let id = preset.id;
+                    let scheme = preset.scheme();
+                    let selected = mode == ThemeMode::Custom
+                        && active.as_ref().and_then(|a| draft.named_presets.get(a))
+                            == Some(&scheme);
+                    row = row.child(
+                        Button::new(("theme-curated", pair * 2 + i))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(58.))
+                            .accessibility_label(preset.label)
+                            .disabled(!enabled)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().min_w_0().text_ellipsis().child(format!(
+                                        "{}{}",
+                                        if selected { "✓ " } else { "" },
+                                        preset.label
+                                    )))
+                                    .child(
+                                        div().flex().justify_center().gap_1().children(
+                                            [
+                                                scheme.window_fill,
+                                                scheme.panel_fill,
+                                                scheme.hyperlink,
+                                            ]
+                                            .map(|c| swatch(c, scheme.text)),
+                                        ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.accept(revision, window, cx) {
+                                    return;
                                 }
-                            });
-                        })),
-                );
+                                view.editing_color = false;
+                                view.show_families = false;
+                                view.show_saved = false;
+                                view.edit(window, cx, |draft| {
+                                    select_curated(draft, id);
+                                });
+                                view.update_target = view
+                                    .draft
+                                    .as_ref()
+                                    .and_then(|d| d.preferences.active_preset.clone());
+                            })),
+                    );
+                }
+                if choices.len() == 1 {
+                    row = row.child(div().flex_1());
+                }
+                push(None, row.into_any_element());
+            }
+            let mut scheme = effective_color_scheme(draft, appearance::current_system(cx));
+            for (section, start, end) in [
+                ("Core surfaces", 0, 2),
+                ("Text and links", 2, 4),
+                ("Interactive widgets", 4, 10),
+                ("Selection and highlight", 10, 12),
+                ("Semantic accents", 12, 15),
+                ("Accent", 15, 16),
+            ] {
+                push(None, heading(section));
+                if start == 2 {
+                    push(
+                        Some(SearchTarget::TextSize),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .flex_wrap()
+                            .child(self.slider(0, "Overall Text Size", enabled, window, cx))
+                            .child(Label::new("Overall Text Size"))
+                            .into_any_element(),
+                    );
+                    push(
+                        None,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new(format!("{:.0}%", scale * 100.)))
+                            .child(
+                                Button::new("theme-reset-scale")
+                                    .label("Reset to 100%")
+                                    .disabled(!enabled)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if view.accept(revision, window, cx) {
+                                            let system = appearance::current_system(cx);
+                                            view.edit(window, cx, |draft| {
+                                                set_scale(draft, 1., system)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                if start == 15 {
+                    let checked = draft.preferences.accent.is_some();
+                    let default = scheme.widget_active_fill;
+                    push(
+                        Some(SearchTarget::AccentOverride),
+                        Checkbox::new("theme-accent-toggle")
+                            .accessibility_label("Override accent")
+                            .checked(checked)
+                            .when(
+                                self.search.target == Some(SearchTarget::AccentOverride),
+                                |c| c.track_focus(&self.search.handle),
+                            )
+                            .disabled(!enabled)
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible({
+                                let stroke = appearance::to_hsla(scheme.text);
+                                move |style| style.border_color(stroke)
+                            })
+                            .on_change({
+                                let weak = cx.weak_entity();
+                                move |state, _, window, app| {
+                                    let _ = weak.update(app, |view, cx| {
+                                        if view.accept(revision, window, cx) {
+                                            view.editing_color = false;
+                                            view.edit(window, cx, |draft| {
+                                                draft.preferences.accent = (state
+                                                    == CheckboxState::Checked)
+                                                    .then_some(default)
+                                            });
+                                        }
+                                    });
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        CheckboxIndicator::new()
+                                            .checked(checked)
+                                            .size(px(18.))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_color(appearance::to_hsla(scheme.text))
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if checked { "✓" } else { "" }),
+                                    )
+                                    .child(Label::new("Override accent")),
+                            )
+                            .into_any_element(),
+                    );
+                    if !checked {
+                        continue;
+                    }
+                }
+                for index in start..end {
+                    let field = ColorField::ALL[index];
+                    let color = field_color(draft, &mut scheme, field);
+                    let target = SearchTarget::Color(field);
+                    let button = Button::new(("theme-color-field", index))
+                        .label(field.label())
+                        .h(px(34.))
+                        .child(swatch(color, scheme.text).h(px(26.)))
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.accept(revision, window, cx) {
+                                return;
+                            }
+                            if view.editing_color && view.field == field {
+                                view.editing_color = false;
+                            } else {
+                                view.choose_field(field, window, cx);
+                            }
+                        }));
+                    push(
+                        Some(target),
+                        self.search.button(target, button).into_any_element(),
+                    );
+                    if self.editing_color && self.field == field {
+                        for (i, (name, value)) in [
+                            ("Red", color.r),
+                            ("Green", color.g),
+                            ("Blue", color.b),
+                            ("Alpha", color.a),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            push(
+                                None,
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .child(div().w(px(52.)).child(name))
+                                    .child(self.slider(i + 1, name, enabled, window, cx))
+                                    // Label otherwise derives the same accessibility ID from
+                                    // this call site for all four simultaneous channels.
+                                    .child(Label::new(value.to_string()).id(("theme-channel-value", i)))
+                                    .into_any_element(),
+                            );
+                        }
+                        push(
+                            None,
+                            div()
+                                .flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.hex)
+                                            .aria_label("Color in hexadecimal RGBA")
+                                            .disabled(!enabled),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("theme-color-apply")
+                                        .label("Set color")
+                                        .disabled(!enabled)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            if view.accept(revision, window, cx) {
+                                                view.apply_color(window, cx);
+                                            }
+                                        })),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+                if start != 15 {
+                    push(
+                        None,
+                        Button::new(("theme-reset", start))
+                            .label(format!("Reset {}", section.to_lowercase()))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.accept(revision, window, cx) {
+                                    let system = appearance::current_system(cx);
+                                    view.editing_color = false;
+                                    view.edit(window, cx, |draft| {
+                                        reset_group(draft, &ColorField::ALL[start..end], system)
+                                    });
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+            push(None, heading("Live preview"));
+            push(None, preview_panel(draft, cx));
+            let secondary = rows.split_off(split.unwrap_or(rows.len()));
+            let column = |items: Vec<AnyElement>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_grow(1.)
+                    .flex_basis(px(376.))
+                    .min_w_0()
+                    .children(items)
+            };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_start()
+                    .child(column(rows))
+                    .child(column(secondary)),
+            );
+            let can_commit = enabled && commit_allowed(self.dirty(), self.busy, self.conflict);
             footer = footer
                 .child(
-                    Button::new("theme-cancel")
-                        .label("Cancel changes")
-                        .disabled(!enabled || !self.dirty())
+                    Button::new("theme-reset-all")
+                        .label("Reset all to default")
+                        .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.accept(revision, window, cx) {
                                 return;
                             }
-                            if !view.current(window, cx) {
-                                return;
-                            }
-                            view.draft = view.baseline.clone();
-                            view.update_target = view
-                                .draft
-                                .as_ref()
-                                .and_then(|d| d.preferences.active_preset.clone());
-                            view.preview(window, cx);
+                            view.update_target = None;
+                            view.editing_color = false;
+                            view.name
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            view.edit(window, cx, reset_all);
                         })),
                 )
+                .child(cancel)
                 .child(
                     Button::new("theme-apply")
                         .label("Apply")
-                        .disabled(!enabled || !self.dirty() || self.conflict)
+                        .disabled(!can_commit)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.accept(revision, window, cx) {
                                 return;
@@ -1023,7 +1536,7 @@ impl Render for ThemeSettingsEditor {
                 .child(
                     Button::new("theme-save")
                         .label("Save")
-                        .disabled(!enabled || !self.dirty() || self.conflict)
+                        .disabled(!can_commit)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.accept(revision, window, cx) {
                                 return;
@@ -1033,6 +1546,29 @@ impl Render for ThemeSettingsEditor {
                 );
         } else {
             panel = panel.children(rows);
+            footer = footer.child(cancel);
+        }
+        if reveal {
+            let editor = cx.weak_entity();
+            let serial = self.search.serial;
+            let target = self.search.target;
+            window.on_next_frame(move |window, app| {
+                let _ = editor.update(app, |view, cx| {
+                    if host == window.window_handle().window_id()
+                        && serial == view.search.serial
+                        && target == view.search.target
+                        && accepts_revision(view.busy, view.revision, revision)
+                        && view.search.handle.is_focused(window)
+                        && !window.has_active_prompt()
+                        && view.current(window, cx)
+                        && measured
+                            .focused(&view.search.handle, window)
+                            .is_some_and(|row| view.search.reveal_bounds(row))
+                    {
+                        window.refresh();
+                    }
+                });
+            });
         }
         div()
             .flex()
@@ -1070,6 +1606,75 @@ mod tests {
     use multi_launcher::settings::Settings;
 
     #[::core::prelude::v1::test]
+    fn theme_search_first_paint_reveals_a_measured_offscreen_color_once() {
+        struct Panel(SearchFocus, settings_navigation::measured::SearchRows);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("theme-search-test")
+                        .w(px(220.))
+                        .h(px(80.))
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.0.scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .child(div().h(px(240.)))
+                                .child(self.1.track(
+                                    self.0.handle.clone(),
+                                    div().h(px(40.)).track_focus(&self.0.handle),
+                                ))
+                                .child(div().h(px(40.))),
+                        ),
+                )
+            }
+        }
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, panel) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    Panel(
+                        SearchFocus {
+                            handle: cx.focus_handle(),
+                            target: Some(SearchTarget::Color(ColorField::Text)),
+                            reveal: None,
+                            serial: 1,
+                            scroll: ScrollHandle::new(),
+                        },
+                        Default::default(),
+                    )
+                })
+            })
+            .unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let focus = panel.read(cx).0.handle.clone();
+            focus.focus(window, cx);
+            let search = &panel.read(cx).0;
+            let viewport = search.scroll.bounds();
+            let row = panel.read(cx).1.focused(&focus, window).unwrap();
+            assert!(row.top() > viewport.bottom());
+            assert!(search.reveal_bounds(row));
+            let offset = search.scroll.offset().y;
+            assert!(row.top() + offset >= viewport.top());
+            assert!(row.bottom() + offset <= viewport.bottom());
+            window.draw(cx).clear(cx);
+            let search = &panel.read(cx).0;
+            let row = panel.read(cx).1.focused(&focus, window).unwrap();
+            assert!(!search.reveal_bounds(row));
+            assert_eq!(search.scroll.offset().y, offset);
+        });
+    }
+
+    #[::core::prelude::v1::test]
     fn theme_search_destinations_cover_the_stock_palette_without_crossing_sections() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         let colors = [
@@ -1085,9 +1690,9 @@ mod tests {
             "theme.widget.active_stroke",
             "theme.selection_background",
             "theme.selection_stroke",
+            "theme.status.success",
             "theme.status.warning",
             "theme.status.error",
-            "theme.status.success",
             "theme.accent.color",
         ];
         assert_eq!(colors.len(), ColorField::ALL.len());
@@ -1099,13 +1704,27 @@ mod tests {
             ("theme.mode", SearchTarget::Mode),
             ("theme.typography_scale", SearchTarget::TextSize),
             ("theme.saved_palette", SearchTarget::SavedPalette),
-            ("theme.accent", SearchTarget::Color(ColorField::Accent)),
+            ("theme.accent", SearchTarget::AccentOverride),
         ] {
             assert!(catalog.entry(id).is_some());
             assert_eq!(SearchTarget::from_id(id), Some(target));
         }
         assert_eq!(SearchTarget::from_id("theme.widget.other"), None);
         assert_eq!(SearchTarget::from_id("mouse.coordinate_space"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_search_accent_color_only_uses_override_when_the_picker_is_unavailable() {
+        let mut draft = ThemeSettings::default();
+        draft.preferences.accent = None;
+        let color = SearchTarget::Color(ColorField::Accent);
+        assert_eq!(color.destination(&draft), SearchTarget::AccentOverride);
+        draft.preferences.accent = Some(ColorScheme::dark().widget_active_fill);
+        assert_eq!(color.destination(&draft), color);
+        assert_eq!(
+            SearchTarget::AccentOverride.destination(&draft),
+            SearchTarget::AccentOverride
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -1130,6 +1749,49 @@ mod tests {
             assert!(target.available(true, false, Some(&draft)));
         }
         assert_eq!(draft, original);
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_editor_group_and_full_reset_preserve_saved_colors_and_sizes() {
+        let mut draft = ThemeSettings::default();
+        draft.mode = ThemeMode::Custom;
+        draft.custom_scheme = ColorScheme::light();
+        draft
+            .named_presets
+            .insert("keep".into(), ColorScheme::light());
+        draft
+            .named_preset_typography_scales
+            .insert("keep".into(), 1.25);
+        draft.preferences.active_preset = Some("keep".into());
+        let system = multi_launcher::gui::theme::SystemAppearance::Light;
+        set_scale(&mut draft, 1.5, system);
+        assert_eq!(draft.preferences.active_preset, None);
+        assert_eq!(draft.custom_scheme, ColorScheme::light());
+        reset_group(
+            &mut draft,
+            &[ColorField::Control, ColorField::Border],
+            system,
+        );
+        assert_eq!(draft.preferences.typography_scale, 1.5);
+        reset_group(&mut draft, &[ColorField::Text, ColorField::Link], system);
+        assert_eq!(draft.preferences.typography_scale, 1.0);
+        assert_eq!(draft.custom_scheme.text, ColorScheme::dark().text);
+        assert_eq!(
+            draft.custom_scheme.window_fill,
+            ColorScheme::light().window_fill
+        );
+        reset_all(&mut draft);
+        assert_eq!(draft.preferences, ThemeSettings::default().preferences);
+        assert_eq!(draft.named_presets["keep"], ColorScheme::light());
+        assert_eq!(draft.named_preset_typography_scale("keep"), 1.25);
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_editor_apply_and_save_require_dirty_ready_unconflicted_draft() {
+        assert!(commit_allowed(true, false, false));
+        assert!(!commit_allowed(false, false, false));
+        assert!(!commit_allowed(true, true, false));
+        assert!(!commit_allowed(true, false, true));
     }
 
     #[::core::prelude::v1::test]
@@ -1171,6 +1833,10 @@ mod tests {
         theme
             .named_preset_typography_scales
             .insert(selected.clone(), 1.5);
+        let before = theme.clone();
+        assert!(!select_curated(&mut theme, preset.id));
+        assert_eq!(theme, before);
+        theme.mode = ThemeMode::Dark;
         assert!(select_curated(&mut theme, preset.id));
         assert_eq!(theme.preferences.active_preset.as_ref(), Some(&selected));
         assert_eq!(theme.preferences.typography_scale, 1.5);
