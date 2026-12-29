@@ -2001,7 +2001,11 @@ impl TextViewModel {
             left,
             right,
             comparison: None,
-            rules: TextComparisonRules::default(),
+            rules: TextComparisonRules {
+                ignore_all_whitespace: settings.ignore_whitespace,
+                case_sensitive: settings.case_sensitive,
+                ..Default::default()
+            },
             active_side: DiffSide::Left,
             current_row: None,
             current_row_identity: None,
@@ -3490,6 +3494,37 @@ mod tests {
                 && (model.comparison_is_fresh() || model.comparison_error.is_some()),
             "text comparison reached a terminal state"
         );
+    }
+
+    #[test]
+    fn diff_preferences_seed_the_first_comparison_without_changing_sources() {
+        for (ignore_whitespace, case_sensitive, equal) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let settings = DiffConfigV1 {
+                ignore_whitespace,
+                case_sensitive,
+                wrap_text: true,
+                syntax_highlighting: false,
+                pane_split: 0.65,
+                ..Default::default()
+            };
+            let mut model =
+                TextViewModel::new_memory("Alpha Beta".into(), "alphabeta".into(), &settings)
+                    .unwrap();
+            wait_for_text_comparison(&mut model);
+            let result = model.comparison.as_ref().unwrap();
+            assert_eq!(result.equal_under_rules, equal);
+            assert!(!result.raw_equal);
+            assert_eq!(model.left.source(), "Alpha Beta");
+            assert_eq!(model.right.source(), "alphabeta");
+            assert!(model.wrap);
+            assert!(!model.syntax);
+            assert_eq!(model.splitter, 0.65);
+        }
     }
 
     #[test]

@@ -222,6 +222,11 @@ pub enum ScopedSetting {
 
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    DiffWrapText,
+    DiffSyntaxHighlighting,
+    DiffIgnoreWhitespace,
+    DiffCaseSensitive,
+    DiffPaneSplit,
     ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     VirtualDesktopTimeout,
@@ -449,6 +454,8 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
+            | Self::DiffCaseSensitive | Self::DiffPaneSplit => ("plugin_settings", Some("diff")),
             Self::ShellOpenInWezTerm => ("plugin_settings", Some("shell")),
             Self::BrowserTabsRecalculate => ("plugin_settings", Some("browser_tabs")),
             Self::VirtualDesktopTimeout | Self::VirtualDesktopRules => ("plugin_settings", Some("virtual_desktop")),
@@ -555,6 +562,11 @@ impl ScopedSetting {
                 .and_then(|v| serde_json::from_value::<crate::plugins::virtual_desktop::VirtualDesktopPluginSettings>(v.clone()).ok())
                 .unwrap_or_default().auto_switch_rules),
             Self::StopwatchPrecision => Count(settings.stopwatch_preferences().precision as usize),
+            Self::DiffWrapText => Bool(diff_preferences(settings).wrap_text),
+            Self::DiffSyntaxHighlighting => Bool(diff_preferences(settings).syntax_highlighting),
+            Self::DiffIgnoreWhitespace => Bool(diff_preferences(settings).ignore_whitespace),
+            Self::DiffCaseSensitive => Bool(diff_preferences(settings).case_sensitive),
+            Self::DiffPaneSplit => Float(diff_preferences(settings).pane_split),
             Self::StopwatchRefreshRate => Float(settings.stopwatch_preferences().refresh_rate),
             Self::NetworkRefresh => Float(settings.plugin_settings.get("network")
                 .and_then(|v| serde_json::from_value::<crate::plugins::network::NetworkPluginSettings>(v.clone()).ok())
@@ -621,6 +633,7 @@ impl ScopedSetting {
             (Self::NetworkRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
             (Self::NetworkUnit, NetworkUnit(_)) => true,
             (Self::StopwatchPrecision, Count(value)) => *value <= 9,
+            (Self::DiffPaneSplit, Float(value)) => value.is_finite() && (0.1..=0.9).contains(value),
             (Self::StopwatchRefreshRate, Float(value)) => value.is_finite() && (0.0..=5.0).contains(value),
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
             (Self::TimerRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
@@ -659,6 +672,8 @@ impl ScopedSetting {
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
+                | Self::DiffWrapText | Self::DiffSyntaxHighlighting
+                | Self::DiffIgnoreWhitespace | Self::DiffCaseSensitive
                 | Self::ShellOpenInWezTerm
                 | Self::BrowserTabsRecalculate
                 | Self::NoteSaveOnClose
@@ -895,6 +910,34 @@ fn shell_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSett
     Ok((plugins, shell))
 }
 
+fn diff_preferences(settings: &Settings) -> crate::diff::settings::DiffConfigV1 {
+    settings.plugin_settings.get("diff")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn diff_objects(
+    root: &RawSettingsObject,
+) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = root.get("plugin_settings").map(|raw| super::omni_preferences::unique_object(raw.get()))
+        .transpose().map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?
+        .unwrap_or_default();
+    let Some(raw) = plugins.get("diff") else {
+        return Ok((plugins, RawSettingsObject::new()));
+    };
+    let diff = super::omni_preferences::unique_object(raw.get())
+        .map_err(|error| ScopedSettingsError::Store(format!("Invalid Diff settings: {error}")))?;
+    let config: crate::diff::settings::DiffConfigV1 = serde_json::from_str(raw.get())
+        .map_err(|error| ScopedSettingsError::Store(format!("Invalid Diff settings: {error}")))?;
+    if config.version != crate::diff::settings::DIFF_CONFIG_VERSION {
+        return Err(ScopedSettingsError::Store(format!("Unsupported Diff settings version {}", config.version)));
+    }
+    if !ScopedSetting::DiffPaneSplit.valid(&ScopedSettingValue::Float(config.pane_split)) {
+        return Err(ScopedSettingsError::Invalid(ScopedSetting::DiffPaneSplit));
+    }
+    Ok((plugins, diff))
+}
+
 fn calculator_objects(
     root: &RawSettingsObject,
 ) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
@@ -957,6 +1000,17 @@ pub(super) fn note_external_open_from_raw(settings: &Settings, bytes: &[u8]) -> 
 }
 
 impl ScopedSetting {
+    fn diff_key(self) -> Option<&'static str> {
+        match self {
+            Self::DiffWrapText => Some("wrap_text"),
+            Self::DiffSyntaxHighlighting => Some("syntax_highlighting"),
+            Self::DiffIgnoreWhitespace => Some("ignore_whitespace"),
+            Self::DiffCaseSensitive => Some("case_sensitive"),
+            Self::DiffPaneSplit => Some("pane_split"),
+            _ => None,
+        }
+    }
+
     fn clipboard_key(self) -> Option<&'static str> {
         match self {
             Self::ClipboardModifyHideAfterApply => Some("hide_launcher_after_apply"),
@@ -1601,7 +1655,8 @@ impl Settings {
         let browser_group = seen.contains(&ScopedSetting::BrowserTabsRecalculate);
         let specialized_field = [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules,
             ScopedSetting::NetworkRefresh, ScopedSetting::NetworkUnit,
-            ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate].into_iter().find(|field| seen.contains(field));
+            ScopedSetting::StopwatchPrecision, ScopedSetting::StopwatchRefreshRate].into_iter().find(|field| seen.contains(field))
+            .or_else(|| changes.iter().map(|change| change.field).find(|field| field.diff_key().is_some()));
         let file_search_group = seen.contains(&ScopedSetting::FileSearchConfiguration);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
@@ -1749,6 +1804,9 @@ impl Settings {
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             if specialized_field.is_some() {
+                if seen.iter().any(|field| field.diff_key().is_some()) {
+                    diff_objects(&root)?;
+                }
                 let plugins = root.get("plugin_settings").map(|v| super::omni_preferences::unique_object(v.get()))
                     .transpose().map_err(|e| ScopedSettingsError::Store(e.to_string()))?.unwrap_or_default();
                 for (key, fields) in [("virtual_desktop", [ScopedSetting::VirtualDesktopTimeout, ScopedSetting::VirtualDesktopRules]),
@@ -1986,6 +2044,13 @@ impl Settings {
                 let (mut plugins, mut shell) = shell_objects(&root)?;
                 shell.insert("open_in_wezterm".into(), change.desired.raw()?);
                 plugins.insert("shell".into(), raw_value(&shell).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if let Some(key) = change.field.diff_key() {
+                let (mut plugins, mut diff) = diff_objects(&root)?;
+                diff.insert(key.into(), change.desired.raw()?);
+                plugins.insert("diff".into(), raw_value(&diff).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -2982,6 +3047,75 @@ mod tests {
             let raw = format!(r#"{{"plugin_settings":{{"stopwatch":{plugin}}}}}"#);
             std::fs::write(&path, &raw).unwrap();
             let edit = change(Field::StopwatchPrecision, Value::Count(2), Value::Count(3));
+            assert!(Settings::save_scoped_preferences_checked(&path, &[edit]).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn diff_preferences_missing_file_uses_stock_defaults_and_sparse_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let defaults = Settings::default();
+        let edits = [
+            change(Field::DiffWrapText, Value::Bool(false), Value::Bool(true)),
+            change(Field::DiffSyntaxHighlighting, Value::Bool(true), Value::Bool(false)),
+            change(Field::DiffIgnoreWhitespace, Value::Bool(false), Value::Bool(true)),
+            change(Field::DiffCaseSensitive, Value::Bool(true), Value::Bool(false)),
+            change(Field::DiffPaneSplit, Value::Float(0.5), Value::Float(0.1)),
+        ];
+        for edit in &edits {
+            assert_eq!(edit.field.value(&defaults), edit.baseline);
+        }
+        Settings::save_scoped_preferences_checked(&path, &edits[..1]).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw, serde_json::json!({"plugin_settings":{"diff":{"wrap_text":true}}}));
+        Settings::save_scoped_preferences_checked(&path, &edits[1..]).unwrap();
+        let saved = Settings::read_current(&path).unwrap();
+        for edit in edits {
+            assert_eq!(edit.field.value(&saved), edit.desired);
+        }
+    }
+
+    #[test]
+    fn diff_preferences_preserve_disjoint_nested_data_and_reject_stale_split() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let raw = br#"{"plugin_settings":{"other":{"keep":7},"diff":{"version":1,"future":123456789012345678901,"folder_sort":{"column":"size","extra":3},"wrap_text":true}}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let split = change(Field::DiffPaneSplit, Value::Float(0.5), Value::Float(0.9));
+        Settings::save_scoped_preferences_checked(&path, &[split]).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(settings.plugin_settings["other"]["keep"], 7);
+        let diff = &settings.plugin_settings["diff"];
+        assert_eq!(diff["folder_sort"], serde_json::json!({"column":"size","extra":3}));
+        assert_eq!(diff["wrap_text"], true);
+        let stale = [
+            change(Field::DiffWrapText, Value::Bool(true), Value::Bool(false)),
+            change(Field::DiffPaneSplit, Value::Float(0.5), Value::Float(0.3)),
+        ];
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &stale),
+            Err(ScopedSettingsError::Conflict(Field::DiffPaneSplit)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn diff_preferences_reject_invalid_split_malformed_and_unsupported_settings() {
+        for split in [0.09, 0.91, f32::NAN, f32::INFINITY] {
+            assert!(!Field::DiffPaneSplit.valid(&Value::Float(split)));
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for diff in [
+            "null", r#"{"version":2}"#, r#"{"pane_split":0.01}"#,
+            r#"{"wrap_text":false,"wrap_text":true}"#, r#"{"case_sensitive":0}"#,
+            r#"{"folder_sort":{"column":"invalid"}}"#,
+        ] {
+            let raw = format!(r#"{{"plugin_settings":{{"diff":{diff}}}}}"#);
+            std::fs::write(&path, &raw).unwrap();
+            let edit = change(Field::DiffWrapText, Value::Bool(false), Value::Bool(true));
             assert!(Settings::save_scoped_preferences_checked(&path, &[edit]).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         }

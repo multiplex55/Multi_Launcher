@@ -537,6 +537,21 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn diff_jump_fields_have_distinct_section_scoped_identities() {
+        let mut ids = std::collections::HashSet::new();
+        for section in [MainSection::Stopwatch, MainSection::Diff, MainSection::Shell] {
+            let header = Role::Section(section).spec();
+            assert!(ids.insert(header.0));
+            for slot in 1..=5 {
+                let kind = if slot == 5 { TargetKind::Slider } else { TargetKind::Checkbox };
+                let (id, _, order) = Role::Field(section, slot, kind).spec();
+                assert!(ids.insert(id));
+                assert!(order > header.2);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn field_hints_remain_between_their_section_and_the_next_header() {
         use MainSection::{ActionsFeedback, LauncherWindow, SearchResults};
         let roles = [

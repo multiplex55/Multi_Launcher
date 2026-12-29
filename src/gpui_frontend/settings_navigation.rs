@@ -86,6 +86,11 @@ pub(super) enum Target {
     CalculatorSaveOnEnter,
     StopwatchPrecision,
     StopwatchRefreshRate,
+    DiffWrapText,
+    DiffSyntaxHighlighting,
+    DiffIgnoreWhitespace,
+    DiffCaseSensitive,
+    DiffPaneSplit,
     ShellOpenInWezTerm,
     BrowserTabsRecalculate,
     NetworkRefresh,
@@ -224,6 +229,11 @@ impl Target {
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
             "plugin.stopwatch.precision" => Self::StopwatchPrecision,
             "plugin.stopwatch.refresh_rate" => Self::StopwatchRefreshRate,
+            "plugin.diff.wrap_text" => Self::DiffWrapText,
+            "plugin.diff.syntax_highlighting" => Self::DiffSyntaxHighlighting,
+            "plugin.diff.ignore_whitespace" => Self::DiffIgnoreWhitespace,
+            "plugin.diff.case_sensitive" => Self::DiffCaseSensitive,
+            "plugin.diff.pane_split" => Self::DiffPaneSplit,
             "plugin.shell.open_in_wezterm" => Self::ShellOpenInWezTerm,
             "plugin.browser_tabs.recalculate_each_query" => Self::BrowserTabsRecalculate,
             "plugin.network.refresh_rate" => Self::NetworkRefresh,
@@ -303,6 +313,8 @@ impl Target {
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::StopwatchPrecision | Self::StopwatchRefreshRate => Some(MainSection::Stopwatch),
+            Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
+            | Self::DiffCaseSensitive | Self::DiffPaneSplit => Some(MainSection::Diff),
             Self::ShellOpenInWezTerm => Some(MainSection::Shell),
             Self::BrowserTabsRecalculate => Some(MainSection::BrowserTabs),
             Self::NetworkRefresh | Self::NetworkUnit => Some(MainSection::Network),
@@ -518,6 +530,7 @@ impl SettingsNavigation {
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
         stopwatch: Option<Entity<settings_stopwatch::StopwatchSettings>>,
+        diff: Option<Entity<settings_diff::DiffSettings>>,
         shell: Option<Entity<settings_shell::ShellSettings>>,
         dashboard: Option<Entity<settings_dashboard::DashboardSettingsView>>,
         browser_tabs: Option<Entity<settings_browser_tabs::BrowserTabsSettings>>,
@@ -550,6 +563,7 @@ impl SettingsNavigation {
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(stopwatch) = stopwatch { watchers.push(cx.observe(&stopwatch, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(diff) = diff { watchers.push(cx.observe(&diff, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(shell) = shell { watchers.push(cx.observe(&shell, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(dashboard) = dashboard { watchers.push(cx.observe(&dashboard, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(browser_tabs) = browser_tabs { watchers.push(cx.observe(&browser_tabs, |_: &mut Self, _, cx| cx.notify())); }
@@ -1295,6 +1309,9 @@ impl NavigationDelivery {
                 MainSection::Stopwatch => root.settings_stopwatch.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                MainSection::Diff => root.settings_diff.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
                 MainSection::Radial => root.settings_radial.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
@@ -1420,6 +1437,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::BrowserTabs) => root.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Stopwatch) => root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Diff) => root.settings_diff.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Shell) => root.settings_shell.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Radial) => root.settings_radial.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::FileSearch) => root.settings_file_search.as_ref().is_some_and(|view| view.read(cx).enabled()),
@@ -2151,6 +2169,23 @@ mod tests {
     }
 
     #[test]
+    fn diff_settings_search_routes_five_stock_fields_to_distinct_controls() {
+        let catalog = SettingsCatalog::default();
+        for (query, id, target) in [
+            ("Wrap diff text", "plugin.diff.wrap_text", Target::DiffWrapText),
+            ("Diff syntax highlighting", "plugin.diff.syntax_highlighting", Target::DiffSyntaxHighlighting),
+            ("Ignore whitespace in diffs", "plugin.diff.ignore_whitespace", Target::DiffIgnoreWhitespace),
+            ("Case-sensitive diff matching", "plugin.diff.case_sensitive", Target::DiffCaseSensitive),
+            ("Diff pane split", "plugin.diff.pane_split", Target::DiffPaneSplit),
+        ] {
+            let entry = catalog.search(query).into_iter().find(|entry| entry.id.as_str() == id)
+                .expect("the stock Diff setting is searchable");
+            assert_eq!(Target::from_id(entry.id.as_str()), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Diff));
+        }
+    }
+
+    #[test]
     fn stopwatch_settings_search_routes_precision_and_refresh_to_distinct_controls() {
         let catalog = SettingsCatalog::default();
         for (query, id, target) in [
@@ -2249,6 +2284,7 @@ mod tests {
         assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(9));
         assert_eq!(target_scroll_item(Target::StopwatchPrecision), Some(9));
         assert_eq!(target_scroll_item(Target::StopwatchRefreshRate), Some(9));
+        assert_eq!(target_scroll_item(Target::DiffPaneSplit), Some(9));
         assert_eq!(target_scroll_item(Target::DashboardEditor), Some(7));
         assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
     }

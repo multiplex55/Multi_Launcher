@@ -36,6 +36,8 @@ impl Host {
     }
 }
 
+#[path = "diff_text_rows.rs"]
+mod text_rows;
 #[path = "diff_folder.rs"]
 mod folder;
 #[path = "diff_folder_rules.rs"]
@@ -167,6 +169,7 @@ struct LoadedPaths {
 enum LoadedComparison {
     Text {
         model: Box<TextViewModel>,
+        settings: DiffConfigV1,
         lines: [Vec<Range<usize>>; 2],
     },
     Binary(Box<LoadedBinary>),
@@ -216,6 +219,7 @@ fn load_with_progress(
             let lines = Comparison::index_sources(&model);
             LoadedComparison::Text {
                 model: Box::new(model),
+                settings,
                 lines,
             }
         }
@@ -323,13 +327,14 @@ fn diff_side_index(side: DiffSide) -> usize {
 struct Comparison {
     model: TextViewModel,
     lines: [Vec<Range<usize>>; 2],
-    scroll: gpui_kit::UniformListScrollHandle,
+    settings: DiffConfigV1,
+    viewport: text_rows::Viewport,
 }
 
 impl Comparison {
-    fn new(model: TextViewModel) -> Self {
+    fn new(model: TextViewModel, settings: DiffConfigV1) -> Self {
         let lines = Self::index_sources(&model);
-        Self::with_lines(model, lines)
+        Self::with_lines(model, lines, settings)
     }
 
     fn index_sources(model: &TextViewModel) -> [Vec<Range<usize>>; 2] {
@@ -339,11 +344,12 @@ impl Comparison {
         ]
     }
 
-    fn with_lines(model: TextViewModel, lines: [Vec<Range<usize>>; 2]) -> Self {
+    fn with_lines(model: TextViewModel, lines: [Vec<Range<usize>>; 2], settings: DiffConfigV1) -> Self {
         Self {
             lines,
             model,
-            scroll: gpui_kit::UniformListScrollHandle::default(),
+            settings,
+            viewport: text_rows::Viewport::default(),
         }
     }
 }
@@ -885,6 +891,33 @@ mod tests {
     }
 
     #[test]
+    fn diff_text_load_captures_original_plugin_split_and_model_display_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut settings = DiffConfigV1 {
+            wrap_text: true,
+            syntax_highlighting: false,
+            pane_split: 0.1,
+            ..Default::default()
+        };
+        for (extension, expected_wrap) in [("txt", true), ("rs", false)] {
+            let paths = ["left", "right"].map(|name| {
+                let path = fixture.path().join(format!("{name}.{extension}"));
+                std::fs::write(&path, "fn main() {}").unwrap();
+                path.to_string_lossy().into_owned()
+            });
+            let split = settings.pane_split;
+            let loaded = load_paths(paths, settings.clone(), &CancellationToken::default()).unwrap();
+            settings.pane_split = 0.9;
+            let super::LoadedComparison::Text { model, settings: snapshot, .. } = loaded.comparison else {
+                panic!("expected a text comparison");
+            };
+            assert_eq!(snapshot.pane_split, split);
+            assert_eq!(model.wrap, expected_wrap);
+            assert!(!model.syntax);
+        }
+    }
+
+    #[test]
     fn checked_folder_child_retains_parent_and_refuses_stale_rows() {
         use std::path::Path;
         let fixture = tempfile::tempdir().unwrap();
@@ -1079,6 +1112,10 @@ fn diff_gesture_popup_current(view: &DiffView, mount: &MountReceipt, native: Nat
 }
 
 impl DiffView {
+    pub(super) fn apply_preferences(&mut self, config: DiffConfigV1) {
+        self.workspace.settings = config;
+    }
+
     pub(super) fn receipt(&self) -> MountReceipt { self.receipt.clone() }
     pub(super) fn is_mounted_in(&self, host: WindowId, popout: bool) -> bool {
         self.open && self.receipt.is_current() && self.host == host && self.popout == popout
@@ -1206,6 +1243,7 @@ impl DiffView {
         receipt: MountReceipt,
         root: WeakEntity<RootWindow>,
         running: Rc<std::cell::Cell<bool>>,
+        settings: DiffConfigV1,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1236,7 +1274,7 @@ impl DiffView {
             path_picker_attempt: 0,
             path_draft_revision: 0,
             _path_subscriptions: subscriptions,
-            workspace: DiffWorkspace::default(),
+            workspace: DiffWorkspace::new(settings),
             pending: None,
             comparisons: HashMap::new(),
             binary: HashMap::new(),
@@ -1333,6 +1371,7 @@ impl DiffView {
             .inputs
             .each_ref()
             .map(|input| input.read(cx).value().to_string());
+        let settings = self.workspace.settings.clone();
         let (id, model) = match self.workspace.open_memory_text(left, right) {
             Ok(comparison) => comparison,
             Err(error) => {
@@ -1359,7 +1398,7 @@ impl DiffView {
             let _ = owner.update(cx, |view, cx| {
                 if view.pending == Some(id) && view.workspace.current_view.id == id {
                     view.pending = None;
-                    view.comparisons.insert(id, Comparison::new(model));
+                    view.comparisons.insert(id, Comparison::new(model, settings));
                     cx.notify();
                 }
             });
@@ -1457,7 +1496,12 @@ impl DiffView {
         });
         self.error = None;
         self.running.set(true);
-        let settings = self.workspace.settings.clone();
+        // A watcher refresh belongs to the original comparison, even after
+        // the user has changed the defaults for future comparisons.
+        let settings = match &target {
+            PathTarget::FileRefresh { id, .. } => self.comparisons.get(id).map(|c| &c.settings),
+            _ => None,
+        }.unwrap_or(&self.workspace.settings).clone();
         let worker_cancellation = cancellation.clone();
         let worker_progress = progress.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1814,10 +1858,12 @@ impl DiffView {
         let (id, sources) = match target {
             PathTarget::FileRefresh { id, .. } => {
                 match comparison {
-                    LoadedComparison::Text { model, lines } => {
+                    LoadedComparison::Text { model, lines, settings } => {
                         if let Some(current) = self.comparisons.get_mut(&id) {
                             current.model = *model;
                             current.lines = lines;
+                            current.settings = settings;
+                            current.viewport.invalidate();
                         }
                     }
                     LoadedComparison::Binary(loaded) => {
@@ -1878,9 +1924,9 @@ impl DiffView {
             None => {}
         }
         match comparison {
-            LoadedComparison::Text { model, lines } => {
+            LoadedComparison::Text { model, lines, settings } => {
                 self.comparisons
-                    .insert(id, Comparison::with_lines(*model, lines));
+                    .insert(id, Comparison::with_lines(*model, lines, settings));
             }
             LoadedComparison::Binary(loaded) => {
                 self.binary
@@ -1955,67 +2001,13 @@ impl DiffView {
         let summary = if result.raw_equal {
             "Submitted text is identical.".to_owned()
         } else if result.equal_under_rules {
-            "Submitted text matches under the comparison rules.".to_owned()
+            "The original text differs but matches under the comparison rules.".to_owned()
         } else {
-            format!(
-                "{} changed rows in submitted text",
-                result.navigation.all_difference_rows.len()
-            )
+            let count = result.navigation.all_difference_rows.len();
+            let unit = if count == 1 { "row" } else { "rows" };
+            format!("{count} changed {unit} in submitted text")
         };
-        let owner = cx.weak_entity();
-        let rows =
-            gpui_kit::uniform_list("diff-text-rows", result.rows.len(), move |range, _, app| {
-                let Some(owner) = owner.upgrade() else {
-                    return Vec::new();
-                };
-                let Some(comparison) = owner.read(app).comparisons.get(&id) else {
-                    return Vec::new();
-                };
-                let Some(result) = &comparison.model.comparison else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|index| {
-                        let row = result.rows.get(index)?;
-                        let left = cell(
-                            "diff-result-left",
-                            comparison.model.left.source(),
-                            &comparison.lines[0],
-                            row.left,
-                        );
-                        let right = cell(
-                            "diff-result-right",
-                            comparison.model.right.source(),
-                            &comparison.lines[1],
-                            row.right,
-                        );
-                        let status = match row.kind {
-                            DiffRowKind::Equal => "",
-                            DiffRowKind::Modified => "Changed",
-                            DiffRowKind::Deleted => "Left only",
-                            DiffRowKind::Inserted => "Right only",
-                            DiffRowKind::Ignored => "Ignored",
-                        };
-                        Some(
-                            div()
-                                .id(("diff-text-row", index))
-                                .flex()
-                                .w_full()
-                                .items_center()
-                                .h(px(25.0))
-                                .gap_2()
-                                .child(div().w(px(80.0)).flex_shrink_0().child(Label::new(status)))
-                                .child(left)
-                                .child(right)
-                                .into_any_element(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .track_scroll(&comparison.scroll)
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full();
+        let rows = comparison.viewport.rows(id, result.rows.len(), model.wrap, cx);
         let sources = match &self.workspace.current_view.view {
             DomainView::TextCompare(state) if state.origin == TextCompareOrigin::FileBacked => {
                 Some(
@@ -2048,36 +2040,6 @@ impl DiffView {
                 .into_any_element(),
         )
     }
-}
-
-fn cell(
-    side: &'static str,
-    source: &str,
-    lines: &[Range<usize>],
-    index: Option<usize>,
-) -> impl IntoElement {
-    let number = index.map_or_else(String::new, |i| (i + 1).to_string());
-    let text = index
-        .and_then(|i| lines.get(i))
-        .and_then(|range| source.get(range.clone()))
-        .unwrap_or("");
-    let end = text
-        .char_indices()
-        .nth(512)
-        .map_or(text.len(), |(index, _)| index);
-    let preview = if end == text.len() {
-        text.to_owned()
-    } else {
-        format!("{}…", &text[..end])
-    };
-    div()
-        .id(side)
-        .flex()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap_2()
-        .child(div().w(px(42.0)).flex_shrink_0().child(Label::new(number)))
-        .child(Label::new(preview).truncate())
 }
 
 impl Render for DiffView {
@@ -2485,7 +2447,7 @@ impl RootWindow {
                 let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
                 let root = cx.weak_entity();
                 let running = self.diff_running.clone();
-                self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, window, cx)));
+                self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, self.diff_preferences.clone(), window, cx)));
                 self.floating_workspace.mount(KEY, mount);
                 Some(mount)
             };
@@ -2505,7 +2467,7 @@ impl RootWindow {
             let mount = MountIdentity { generation: mount_receipt.generation(), session_epoch: mount_receipt.owner_identity() };
             let root = cx.weak_entity();
             let running = self.diff_running.clone();
-            cx.new(|cx| DiffView::new(mount, owner, mount_receipt, root, running, window, cx))
+            cx.new(|cx| DiffView::new(mount, owner, mount_receipt, root, running, self.diff_preferences.clone(), window, cx))
         };
         let mount = view.update(cx, |view, cx| {
             if retained { view.replace_host(source.host, Some(native), window, cx); }
@@ -2662,7 +2624,7 @@ impl RootWindow {
             let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
             let root = cx.weak_entity();
             let running = self.diff_running.clone();
-            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, window, cx)));
+            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, self.diff_preferences.clone(), window, cx)));
             self.floating_workspace.mount(KEY, mount);
             mount
         };

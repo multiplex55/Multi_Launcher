@@ -873,6 +873,7 @@ mod tests {
                 receipt,
                 WeakEntity::new_invalid(),
                 std::rc::Rc::new(std::cell::Cell::new(false)),
+                DiffConfigV1::default(),
                 window,
                 cx,
             )
