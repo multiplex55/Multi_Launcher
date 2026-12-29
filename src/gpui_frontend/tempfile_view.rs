@@ -288,7 +288,7 @@ impl Render for TempfileView {
             .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_x(px(6.)).gap_y(px(7.))
                 .child(div().flex().items_center().h(px(27.))
                     .child(Label::new("Alias").id("tempfile-alias-label").text_sm()))
-                .child(div().w(px(320.)).max_w_full().flex_shrink_0()
+                .child(div().flex_1().min_w(px(72.)).max_w(px(320.))
                     .child(Input::new(&self.alias).small().bg(surface)
                         .readonly(self.pending).aria_label("Alias"))))
             .child(div().pb(px(3.)).flex_shrink_0()
@@ -296,7 +296,7 @@ impl Render for TempfileView {
                     .id("tempfile-create-help").text_size(px(11.)).line_height(px(14.))
                     .text_color(appearance::to_hsla(palette.primary_text)).opacity(0.72)))
             .child(Label::new("Text").id("tempfile-text-label").text_sm().line_height(px(17.)))
-            .child(div().id("tempfile-text-viewport").h(px(self.body_viewport_height)).flex_shrink_0().overflow_hidden()
+            .child(div().id("tempfile-text-viewport").min_h(px(self.body_viewport_height)).flex_1().overflow_hidden()
                 .child(Textarea::new(&self.text).h_full().bg(surface).readonly(self.pending).aria_label("Text")));
         if let Some(message) = &self.feedback {
             body = body.child(Label::new(message.clone()).id("tempfile-create-feedback"));

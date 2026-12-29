@@ -2,6 +2,7 @@
 use super::diff_binary::{BinaryPresentation, LoadedBinary};
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::{
     diff::{
@@ -331,6 +332,10 @@ struct TextNavigationTarget {
     sources: [u64; 2],
 }
 
+fn back_key(key: &str, modifiers: Modifiers, held: bool) -> bool {
+    !held && key == "left" && modifiers == (Modifiers { alt: true, ..Default::default() })
+}
+
 fn text_navigation_key(key: &str, modifiers: Modifiers) -> Option<NavigationDirection> {
     if modifiers != Modifiers::default() {
         return None;
@@ -342,6 +347,12 @@ fn text_navigation_key(key: &str, modifiers: Modifiers) -> Option<NavigationDire
     }
 }
 
+#[derive(Clone, Copy)]
+enum TextOption {
+    Wrap,
+    Syntax,
+}
+
 struct Comparison {
     model: TextViewModel,
     lines: [Vec<Range<usize>>; 2],
@@ -350,6 +361,33 @@ struct Comparison {
 }
 
 impl Comparison {
+    fn retain_view_options(&self, refreshed: &mut TextViewModel) {
+        refreshed.wrap = self.model.wrap;
+        refreshed.scroll.wrapped = refreshed.wrap;
+        // On return from a restricted tier use the freshly loaded syntax preference.
+        if !refreshed.large_file_tier.syntax_enabled() {
+            refreshed.syntax = false;
+        } else if self.model.large_file_tier.syntax_enabled() {
+            refreshed.syntax = self.model.syntax;
+        }
+    }
+
+    fn toggle_option(&mut self, option: TextOption) {
+        match option {
+            TextOption::Wrap => {
+                self.model.wrap = !self.model.wrap;
+                self.model.scroll.wrapped = self.model.wrap;
+                if let (Some(index), Some(result)) = (self.model.current_row, &self.model.comparison) {
+                    self.viewport.reveal(index, result.rows.len(), self.model.wrap);
+                }
+            }
+            TextOption::Syntax if self.model.large_file_tier.syntax_enabled() => {
+                self.model.syntax = !self.model.syntax;
+            }
+            TextOption::Syntax => {}
+        }
+    }
+
     fn navigation_target(&self, id: u64) -> Option<TextNavigationTarget> {
         let result = self.model.comparison.as_ref()?;
         if self.model.recalculating || self.model.comparison_error.is_some()
@@ -929,6 +967,16 @@ mod tests {
     }
 
     #[test]
+    fn diff_back_accepts_only_a_fresh_alt_left() {
+        let alt = super::Modifiers { alt: true, ..Default::default() };
+        assert!(super::back_key("left", alt, false));
+        assert!(!super::back_key("left", alt, true));
+        assert!(!super::back_key("right", alt, false));
+        assert!(!super::back_key("left", Default::default(), false));
+        assert!(!super::back_key("left", super::Modifiers { shift: true, ..alt }, false));
+    }
+
+    #[test]
     fn diff_text_navigation_uses_only_plain_function_keys() {
         use super::{Modifiers, NavigationDirection, text_navigation_key};
         let plain = Modifiers::default();
@@ -941,6 +989,35 @@ mod tests {
         for key in ["tab", "enter", "escape", "up", "down", "f6", "f9"] {
             assert!(text_navigation_key(key, plain).is_none());
         }
+    }
+
+    #[test]
+    fn diff_text_refresh_retains_view_options_and_enforces_syntax_tier() {
+        use multi_launcher::diff::worker::LargeFileTier;
+        let settings = DiffConfigV1::default();
+        let load = || super::TextViewModel::new_memory("a".into(), "b".into(), &settings).unwrap();
+        let mut current = super::Comparison::new(load(), settings.clone());
+        current.model.wrap = true;
+        current.model.syntax = false;
+        let mut refreshed = load();
+        refreshed.wrap = false;
+        refreshed.scroll.wrapped = false;
+        refreshed.syntax = true;
+        current.retain_view_options(&mut refreshed);
+        assert!(refreshed.wrap && refreshed.scroll.wrapped);
+        assert!(!refreshed.syntax);
+        current.model.syntax = true;
+        for tier in [LargeFileTier::Large, LargeFileTier::Extreme] {
+            refreshed.large_file_tier = tier;
+            refreshed.syntax = true;
+            current.retain_view_options(&mut refreshed);
+            assert!(!refreshed.syntax);
+        }
+        current.model = refreshed;
+        let mut small = load();
+        small.syntax = true;
+        current.retain_view_options(&mut small);
+        assert!(small.syntax);
     }
 
     #[test]
@@ -969,6 +1046,18 @@ mod tests {
         };
         let mut comparison = load();
         let original = comparison.navigation_target(7).unwrap();
+        let wrap = comparison.model.wrap;
+        let syntax = comparison.model.syntax;
+        comparison.toggle_option(super::TextOption::Wrap);
+        assert_eq!(comparison.model.wrap, !wrap);
+        assert_eq!(comparison.model.scroll.wrapped, !wrap);
+        comparison.toggle_option(super::TextOption::Wrap);
+        comparison.toggle_option(super::TextOption::Syntax);
+        assert_eq!(comparison.model.syntax, !syntax);
+        comparison.model.large_file_tier = multi_launcher::diff::worker::LargeFileTier::Extreme;
+        comparison.toggle_option(super::TextOption::Syntax);
+        assert_eq!(comparison.model.syntax, !syntax);
+        assert_eq!(comparison.navigation_target(7), Some(original));
         assert_ne!(comparison.navigation_target(8), Some(original));
         for (direction, expected) in [(Next, 1), (Next, 3), (Next, 1), (Previous, 3), (Previous, 1)] {
             comparison.navigate(direction);
@@ -1962,8 +2051,9 @@ impl DiffView {
         let (id, sources) = match target {
             PathTarget::FileRefresh { id, .. } => {
                 match comparison {
-                    LoadedComparison::Text { model, lines, settings } => {
+                    LoadedComparison::Text { mut model, lines, settings } => {
                         if let Some(current) = self.comparisons.get_mut(&id) {
+                            current.retain_view_options(&mut model);
                             current.model = *model;
                             current.lines = lines;
                             current.settings = settings;
@@ -2200,6 +2290,15 @@ impl Render for DiffView {
             .track_focus(&self.focus)
             .key_context("DiffPane")
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if back_key(&event.keystroke.key, event.keystroke.modifiers, event.is_held)
+                    && !view.workspace.navigation_stack.is_empty()
+                    && view.folder_rules.is_none() && !view.close_blocked(cx)
+                    && view.callback_current(mount, window, cx)
+                {
+                    view.back(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(target) = target
                     && let Some(direction) = text_navigation_key(
                         event.keystroke.key.as_str(), event.keystroke.modifiers,
@@ -2225,6 +2324,30 @@ impl DiffView {
         let mount = self.mount;
         let target = self.text_navigation_target();
         let paths = self.render_path_draft(cx);
+        let id = self.current_view_id();
+        let options = self.comparisons.get(&id).into_iter().flat_map(|comparison| {
+            let model = &comparison.model;
+            let sources = model.comparison.as_ref().map(|result| (result.left_source_id, result.right_source_id));
+            [
+                ("Wrap", TextOption::Wrap, model.wrap, true, sources),
+                ("Syntax", TextOption::Syntax, model.syntax, model.large_file_tier.syntax_enabled(), sources),
+            ]
+        }).map(|(label, option, selected, available, sources)| {
+            Button::new(label).label(label).small()
+                .selected(selected && available)
+                .disabled(!available || sources.is_none() || self.running.get() || self.rehosting)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.current_view_id() == id && !view.running.get() && !view.rehosting
+                        && view.folder_rules.is_none() && view.callback_current(mount, window, cx)
+                        && let Some(comparison) = view.comparisons.get_mut(&id)
+                        && let Some(result) = &comparison.model.comparison
+                        && sources == Some((result.left_source_id, result.right_source_id))
+                    {
+                        comparison.toggle_option(option);
+                        cx.notify();
+                    }
+                }))
+        }).collect::<Vec<_>>();
         let navigation = [
             ("Previous (F7)", NavigationDirection::Previous),
             ("Next (F8)", NavigationDirection::Next),
@@ -2279,6 +2402,7 @@ impl DiffView {
                     .child(
                         Button::new("diff-back")
                             .label("Back")
+                            .tooltip("Back (Alt+Left)")
                             .tab_stop(true)
                             .disabled(self.workspace.navigation_stack.is_empty())
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -2286,7 +2410,7 @@ impl DiffView {
                             })),
                     )
                     .when(self.comparisons.contains_key(&self.current_view_id()), |bar| {
-                        bar.items_center().flex_wrap().children(navigation)
+                        bar.items_center().flex_wrap().children(navigation).children(options)
                     }),
             )
             .children(

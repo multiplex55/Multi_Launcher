@@ -456,6 +456,9 @@ impl TimerView {
         if self.duration.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) { return; }
         let text = self.duration.read(cx).value().to_string();
         if self.observed_duration.as_ref() == Some(&text) { return; }
+        if self.feedback.as_deref() == Some(picker::DURATION_WARNING) {
+            self.feedback = None;
+        }
         self.observed_duration = Some(text.clone());
         if self.alarm { self.picker_parts.observe_alarm(&text); }
         else { self.picker_parts.observe_timer(&text); }
@@ -1313,6 +1316,11 @@ impl TimerView {
         self.sync_picker(window, cx);
         if self.picker_changed(cx) && !self.apply_picker(window, cx, true) { return; }
         let duration = self.duration.read(cx).value().to_string();
+        if picker::duration_warning(&duration, self.alarm, true) {
+            self.feedback = Some(picker::DURATION_WARNING.into());
+            cx.notify();
+            return;
+        }
         let label = self.label.read(cx).value().to_string();
         let sound = multi_launcher::sound::SOUND_NAMES[self.sound].to_owned();
         self.run_operation(
@@ -1609,6 +1617,11 @@ enum TimerOperation {
     },
 }
 
+fn timer_close_chord(key: &str, modifiers: Modifiers, chooser_open: bool, jumping: bool) -> bool {
+    let ctrl = Modifiers { control: true, ..Modifiers::default() };
+    key == "w" && modifiers == ctrl && !chooser_open && !jumping
+}
+
 fn default_sound() -> usize {
     multi_launcher::sound::SOUND_NAMES
         .iter()
@@ -1680,6 +1693,17 @@ impl Render for TimerView {
                     || context_stack_has_primary(&window.context_stack(), "PopupMenu")
                     || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx))
                 {
+                    return;
+                }
+                if view.host_popout && !window.has_active_prompt() && !window.default_prevented()
+                    && timer_close_chord(&event.keystroke.key, event.keystroke.modifiers,
+                        view.jump.chooser.is_some(), view.jump.core.controller.is_active())
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        view.close(window, cx);
+                    }
                     return;
                 }
                 if event.keystroke.key == "escape"
@@ -2125,6 +2149,18 @@ impl RenderOnce for AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn timer_close_chord_respects_exact_modifiers_and_child_ownership() {
+        use super::{Modifiers, timer_close_chord};
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        assert!(timer_close_chord("w", ctrl, false, false));
+        assert!(!timer_close_chord("w", Modifiers::default(), false, false));
+        assert!(!timer_close_chord("w", Modifiers { shift: true, ..ctrl }, false, false));
+        assert!(!timer_close_chord("w", ctrl, true, false));
+        assert!(!timer_close_chord("w", ctrl, false, true));
+        assert!(!timer_close_chord("x", ctrl, false, false));
+    }
+
     use super::{current_provider, default_sound, displayed_rows, pause_button_id, timer_open_admitted, TypedTimerLane};
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::timer::TimerPlugin;

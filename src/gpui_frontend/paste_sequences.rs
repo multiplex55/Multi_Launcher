@@ -1583,6 +1583,24 @@ enum EditorIntent {
     CancelReadyRun,
 }
 
+impl EditorIntent {
+    fn selected(self, mode: PlaybackMode, step: Option<u64>) -> bool {
+        match self {
+            Self::Mode(candidate) => mode == candidate,
+            Self::ChooseStep(key) => step == Some(key),
+            _ => false,
+        }
+    }
+}
+
+fn mode_help(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::Automatic => "Each step pastes into the current eligible application after the delay.",
+        PlaybackMode::ManualAdvance => "Next pastes into the current eligible application. The delay sets the minimum time between steps.",
+        PlaybackMode::PasteToAdvance => "Press Ctrl+V once per step. Wait for the paste to finish and release V before pressing again. The last item stays on the clipboard. The next Ctrl+V pastes normally. This mode ignores the stored delay.",
+    }
+}
+
 impl PasteSequencesView {
     fn rehost_blocked(&self) -> bool {
         self.prompt.is_some() || self.preview.preparing()
@@ -1777,6 +1795,7 @@ impl PasteSequencesView {
         let focus = target.map(|(name, _)| self.jump_button_focus(name, cx));
         let button = Button::new(id)
             .label(label.clone())
+            .selected(intent.selected(self.draft.source.mode, self.draft.selected))
             .tab_stop(true)
             .when_some(focus.clone(), |button, focus| button.track_focus(&focus))
             .disabled(disabled)
@@ -1929,22 +1948,7 @@ impl PasteSequencesView {
                 PlaybackMode::PasteToAdvance,
             ),
         ] {
-            let active = self.draft.source.mode == mode;
-            let receipt = self.receipt();
-            let draft = self.draft.name.entity_id();
-            modes = modes.child(
-                Button::new(id)
-                    .label(label)
-                    .tab_stop(true)
-                    .selected(active)
-                    .disabled(locked)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.live(&receipt, window) && view.draft.name.entity_id() == draft {
-                            view.apply_intent(EditorIntent::Mode(mode), window, cx);
-                        }
-                    }))
-                    .into_any_element(),
-            );
+            modes = modes.child(self.button(id, label, locked, EditorIntent::Mode(mode), cx));
         }
         let name = Input::new(&self.draft.name)
             .aria_label("Name")
@@ -1997,6 +2001,7 @@ impl PasteSequencesView {
                     .child(Label::new("ms"))
                     .into_any_element(),
             )
+            .child(Label::new(mode_help(self.draft.source.mode)).text_sm())
             .into_any_element()
     }
 
@@ -2102,6 +2107,7 @@ impl PasteSequencesView {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(choice)
                     .child(Label::new(kind))
@@ -2356,6 +2362,27 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paste_authoring_mode_jump_and_step_selection_follow_the_draft() {
+        use super::{EditorIntent, PlaybackMode, jump::button_target};
+        let modes = [
+            (PlaybackMode::Automatic, "mode-automatic"),
+            (PlaybackMode::ManualAdvance, "mode-manual"),
+            (PlaybackMode::PasteToAdvance, "mode-paste-to-advance"),
+        ];
+        for (mode, name) in modes {
+            let intent = EditorIntent::Mode(mode);
+            assert_eq!(button_target(intent).map(|target| target.0), Some(name));
+            for (current, _) in modes {
+                assert_eq!(intent.selected(current, Some(7)), current == mode);
+            }
+            assert!(EditorIntent::ChooseStep(7).selected(mode, Some(7)));
+            assert!(!EditorIntent::ChooseStep(1).selected(mode, Some(7)));
+            assert!(!EditorIntent::ChooseStep(7).selected(mode, None));
+            assert!(!EditorIntent::RemoveStep(7).selected(mode, Some(7)));
+        }
+    }
+
     #[test]
     fn directory_sequence_rejects_stale_missing_and_dirty_drafts() {
         use super::{check_directory_sequence, SequenceDraft};

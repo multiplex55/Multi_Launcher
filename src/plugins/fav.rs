@@ -160,6 +160,17 @@ pub struct FavoriteRowTarget {
     index: usize,
     original: FavEntry,
     matching_positions: Vec<usize>,
+    require_unique_label: bool,
+}
+
+impl FavoriteRowTarget {
+    pub fn entry(&self) -> &FavEntry {
+        &self.original
+    }
+
+    pub fn matches_rows(&self, entries: &[FavEntry]) -> bool {
+        checked_row(entries, self)
+    }
 }
 
 pub fn favorite_row_target(entries: &[FavEntry], index: usize) -> Option<FavoriteRowTarget> {
@@ -173,6 +184,7 @@ pub fn favorite_row_target(entries: &[FavEntry], index: usize) -> Option<Favorit
         index,
         original,
         matching_positions,
+        require_unique_label: false,
     })
 }
 
@@ -195,6 +207,11 @@ pub fn named_favorite_origin(entries: &[FavEntry], label: &str) -> ManualFavorit
 fn checked_row(entries: &[FavEntry], target: &FavoriteRowTarget) -> bool {
     if entries.get(target.index) != Some(&target.original) {
         return false;
+    }
+    if target.require_unique_label {
+        return !entries.iter().enumerate().any(|(index, entry)| {
+            index != target.index && entry.label.eq_ignore_ascii_case(&target.original.label)
+        });
     }
     entries
         .iter()
@@ -733,6 +750,32 @@ impl FavPlugin {
         }
     }
 
+    /// Label-based removal cannot distinguish aliases that differ only by case.
+    /// Capture the watched row now and enforce uniqueness again inside the write.
+    pub fn search_removal_targets(&self, query: &str) -> std::collections::HashMap<String, FavoriteRowTarget> {
+        let Some(filter) = crate::common::strip_prefix_ci(query.trim(), "fav rm") else {
+            return Default::default();
+        };
+        let Ok(entries) = self.data.lock() else { return Default::default() };
+        let mut counts = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            *counts.entry(entry.label.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+        entries.iter().enumerate().filter_map(|(index, entry)| {
+            if entry.label.trim().is_empty() || counts.get(&entry.label.to_ascii_lowercase()) != Some(&1)
+                || self.matcher.fuzzy_match(&entry.label, filter.trim()).is_none()
+            {
+                return None;
+            }
+            Some((entry.label.clone(), FavoriteRowTarget {
+                index,
+                original: entry.clone(),
+                matching_positions: vec![index],
+                require_unique_label: true,
+            }))
+        }).collect()
+    }
+
     fn list(&self, filter: &str) -> Vec<Action> {
         let guard = match self.data.lock() {
             Ok(g) => g,
@@ -903,23 +946,28 @@ impl Plugin for FavPlugin {
     }
 
     fn commands(&self) -> Vec<Action> {
-        let mut commands = favorite_browse_commands();
-        commands.extend([
-            Action {
-                label: "fav rm".into(),
-                desc: "Fav".into(),
-                action: "query:fav rm ".into(),
-                args: None,
-            },
-            Action {
-                label: "fav list".into(),
-                desc: "Fav".into(),
-                action: "query:fav list".into(),
-                args: None,
-            },
-        ]);
-        commands
+        favorite_commands()
     }
+}
+
+/// Command metadata is available without starting a filesystem watcher.
+pub fn favorite_commands() -> Vec<Action> {
+    let mut commands = favorite_browse_commands();
+    commands.extend([
+        Action {
+            label: "fav rm".into(),
+            desc: "Fav".into(),
+            action: "query:fav rm ".into(),
+            args: None,
+        },
+        Action {
+            label: "fav list".into(),
+            desc: "Fav".into(),
+            action: "query:fav list".into(),
+            args: None,
+        },
+    ]);
+    commands
 }
 
 #[cfg(test)]
@@ -1357,6 +1405,34 @@ mod persistence_tests {
             save_prefilled_favorite(path, append).unwrap(),
             vec![fav("new", "new-cmd", Some("arg"))]
         );
+    }
+
+    #[test]
+    fn favorite_search_removal_rejects_changed_or_ambiguous_labels_atomically() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fav.json");
+        let path = path.to_str().unwrap();
+        let amber = fav("Amber", "query:amber", Some("one"));
+        let other = fav("Cobalt", "query:cobalt", None);
+        let rows = vec![amber.clone(), other.clone()];
+        save_favs(path, &rows).unwrap();
+        let provider = FavPlugin::new_for_path(path);
+        let target = provider.search_removal_targets("FAV RM Amb").remove("Amber").unwrap();
+        assert!(target.matches_rows(&rows));
+        for changed in [
+            vec![fav("Amber", "query:changed", Some("one")), other.clone()],
+            vec![amber.clone(), other.clone(), fav("AMBER", "query:other", None)],
+            vec![amber.clone(), other.clone(), amber.clone()],
+        ] {
+            save_favs(path, &changed).unwrap();
+            assert!(!target.matches_rows(&changed));
+            assert!(matches!(remove_favorite_row(path, target.clone()), Err(PrefilledFavoriteSaveError::StaleTarget)));
+            assert_eq!(load_favs(path).unwrap(), changed);
+        }
+        assert!(provider.search_removal_targets("fav rm").get("Amber").is_none());
+        save_favs(path, &rows).unwrap();
+        assert_eq!(remove_favorite_row(path, target).unwrap(), vec![other]);
     }
 
     #[test]

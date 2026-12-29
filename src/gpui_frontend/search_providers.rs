@@ -1750,6 +1750,13 @@ impl InstalledLauncherProviders {
         Some(self.quick_notes.fork_pinned())
     }
 
+    pub(super) fn favorite_removal_targets(
+        &self,
+        query: &str,
+    ) -> std::collections::HashMap<String, multi_launcher::plugins::fav::FavoriteRowTarget> {
+        self.favorites.removal_targets(query)
+    }
+
     pub(super) fn replace_favorites_watcher(
         &self,
         watcher: Option<multi_launcher::plugins::fav::FavPlugin>,

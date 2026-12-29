@@ -140,6 +140,10 @@ struct Row {
 }
 
 impl Row {
+    fn hover_text(&self) -> &str {
+        if self.preview.is_empty() { &self.note.content } else { &self.preview }
+    }
+
     // A snapshot can outlive a Settings change, including while a draft
     // defers reloading. Only the counts belong to the snapshot.
     fn metadata(&self, show_backlinks: bool) -> String {
@@ -173,17 +177,40 @@ fn floating_mount_identity(
     }
 }
 
-fn stage_list_scroll(
-    source: &gpui_kit::UniformListScrollHandle,
-) -> gpui_kit::UniformListScrollHandle {
-    let staged = gpui_kit::UniformListScrollHandle::default();
-    {
-        let source_state = source.0.borrow();
-        let mut staged_state = staged.0.borrow_mut();
-        staged_state.base_handle.set_offset(source_state.base_handle.offset());
-        staged_state.deferred_scroll_to_item = source_state.deferred_scroll_to_item;
-    }
+fn close_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    key == "w" && modifiers == (Modifiers { control: true, ..Modifiers::default() })
+}
+
+fn browse_list(count: usize) -> ListState {
+    ListState::new(count, ListAlignment::Top, px(120.))
+}
+
+fn browse_row(index: usize, header: impl IntoElement, preview: Option<AnyElement>) -> AnyElement {
+    div()
+        .id(("quick-notes-row", index))
+        .pb_2()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .children(preview)
+        .into_any_element()
+}
+
+fn stage_list_scroll(source: &ListState) -> ListState {
+    let staged = browse_list(source.item_count());
+    staged.scroll_to(source.logical_scroll_top());
     staged
+}
+
+fn reset_browse_list(scroll: &ListState, count: usize) {
+    let mut top = scroll.logical_scroll_top();
+    if top.item_ix >= count {
+        top.item_ix = count.saturating_sub(1);
+        top.offset_in_item = px(0.);
+    }
+    scroll.reset(count);
+    scroll.scroll_to(top);
 }
 
 #[derive(Clone)]
@@ -457,7 +484,8 @@ pub(super) struct QuickNotesView {
     projection_generation: Arc<AtomicU64>,
     draft: Option<Draft>,
     context_menu: Option<QuickNotesMenu>,
-    scroll: gpui_kit::UniformListScrollHandle,
+    scroll: ListState,
+    row_metrics: Option<(f32, f32, bool)>,
     message: Option<String>,
 }
 
@@ -526,7 +554,8 @@ impl QuickNotesView {
             projection_generation: Arc::new(AtomicU64::new(1)),
             draft: None,
             context_menu: None,
-            scroll: gpui_kit::UniformListScrollHandle::default(),
+            scroll: browse_list(0),
+            row_metrics: None,
             message: None,
         };
         view.refresh(cx);
@@ -1762,7 +1791,7 @@ impl QuickNotesView {
         Button::new("quick-notes-window-close")
             .label("×")
             .accessibility_label("Close Quick Notes")
-            .tooltip("Close")
+            .tooltip("Close (Ctrl+W)")
             .small()
             .ghost()
             .w(px(28.0))
@@ -1822,6 +1851,7 @@ impl QuickNotesView {
                 })
                 .collect(),
         );
+        reset_browse_list(&self.scroll, self.filtered.len());
         self.advance_open_projection_generation();
     }
 
@@ -2034,6 +2064,18 @@ impl QuickNotesView {
                     }))
             && (!require_foreground
                 || current_foreground_identity() == Some(receipt.native.identity))
+    }
+
+    fn handle_close_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+            && self.owns_floating_focus(window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !event.is_held && self.context_menu.is_none() {
+                self.close(window, cx);
+            }
+        }
     }
 
     pub(super) fn handle_escape(
@@ -3075,6 +3117,7 @@ fn floating_frame(
     let resize_mouse_down = resize_payload.clone();
     let resize_drag = resize_payload;
     let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let close_owner = view.downgrade();
     let focused = view.read(cx).owns_floating_focus(window, cx);
     let title_bar = div()
         .id("quick-notes-floating-titlebar")
@@ -3183,6 +3226,15 @@ fn floating_frame(
             .child(resize_handle),
     )
     .key_context("QuickNotesWindow")
+    .capture_key_down(move |event: &KeyDownEvent, window, app| {
+        if close_shortcut(&event.keystroke.key, event.keystroke.modifiers) {
+            let _ = close_owner.update(app, |view, cx| {
+                if view.floating_mount_is_current(mount) {
+                    view.handle_close_shortcut(event, window, cx);
+                }
+            });
+        }
+    })
     .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
         root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
     }))
@@ -3234,6 +3286,7 @@ impl Render for QuickNotesView {
             .id("quick-notes-pane")
             .key_context("QuickNotesPane")
             .track_focus(&self.focus)
+            .when(self.popout, |panel| panel.capture_key_down(cx.listener(Self::handle_close_shortcut)))
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
                     if view.context_menu.is_none() && view.owns_floating_focus(window, cx) {
@@ -3326,8 +3379,18 @@ impl Render for QuickNotesView {
             let rows = self.rows.clone();
             let filtered = self.filtered.clone();
             let count = filtered.len();
-            let first_visible_header = Rc::new(RefCell::new(None::<FocusHandle>));
-            let filter_tab_target = first_visible_header.clone();
+            let metrics = (browse_metrics.body_text_size, browse_metrics.small_text_size, self.note_settings.backlinks_enabled);
+            if list_scroll.item_count() != count {
+                reset_browse_list(&list_scroll, count);
+            } else if self.row_metrics != Some(metrics) {
+                list_scroll.remeasure();
+            }
+            self.row_metrics = Some(metrics);
+            // Variable-height lists also render overscan rows. Resolve Tab against
+            // the visible viewport when pressed, after scrolling has settled.
+            let headers = Rc::new(RefCell::new(std::collections::BTreeMap::<usize, (FocusHandle, Pixels)>::new()));
+            let filter_tab_target = headers.clone();
+            let filter_scroll = list_scroll.clone();
             let filter_focus = filter.focus_handle(cx);
             let weak = cx.entity().downgrade();
             let issuing_filter = filter.read(cx).value().to_string();
@@ -3374,7 +3437,14 @@ impl Render for QuickNotesView {
                             if !event.is_held && event.keystroke.key == "tab"
                                 && event.keystroke.modifiers == Modifiers::default()
                                 && filter_focus.is_focused(window)
-                                && let Some(header) = filter_tab_target.borrow().as_ref()
+                                && let Some(header) = filter_tab_target.borrow()
+                                    .range(filter_scroll.logical_scroll_top().item_ix..)
+                                    .find_map(|(&index, (focus, height))| {
+                                        let row = filter_scroll.bounds_for_item(index)?;
+                                        let viewport = filter_scroll.viewport_bounds();
+                                        (row.top() < viewport.bottom() && row.top() + *height > viewport.top())
+                                            .then(|| focus.clone())
+                                    })
                             {
                                 header.focus(window, app);
                                 window.prevent_default();
@@ -3386,119 +3456,109 @@ impl Render for QuickNotesView {
             let focus_ring = cx.theme().ring;
             let muted = cx.theme().muted_foreground;
             let show_backlinks = self.note_settings.backlinks_enabled;
-            let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, window, app| {
-                let first = range.start;
-                range
-                    .filter_map(|index| {
-                        let row_index = *filtered.get(index)?;
-                        let row = rows.get(row_index)?.clone();
-                        let receipt = BrowseNoteReceipt {
-                            mount: mount.clone(),
-                            version,
-                            filter: issuing_filter.clone(),
-                            note: row.note.clone(),
-                        };
-                        let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
-                        let state = window.use_keyed_state(
-                            SharedString::from(format!("quick-note-focus:{}", row.note.slug)),
-                            app,
-                            |_, cx| cx.focus_handle().tab_stop(true),
-                        );
-                        let focus = state.read(app).clone();
-                        if index == first && controls_enabled {
-                            *first_visible_header.borrow_mut() = Some(focus.clone());
-                        }
-                        let pointer_focus = focus.clone();
-                        let key_focus = focus.clone();
-                        let pointer_owner = weak.clone();
-                        let keyboard_owner = weak.clone();
-                        let keyboard_receipt = receipt.clone();
-                        let origin = Rc::new(std::cell::Cell::new(None));
-                        let anchor = origin.clone();
-                        let header = div()
-                            .id(("quick-note-header", row_index))
-                            .role(Role::Button)
-                            .track_focus(&focus)
-                            .tab_index(0)
-                            .flex()
-                            .flex_col()
-                            .min_w(px(0.0))
-                            .relative()
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .focus_visible(move |style| style.border_color(focus_ring))
-                            .child(canvas(move |bounds, _, _| anchor.set(Some(bounds.origin)), |_, _, _, _| {})
-                                .absolute().top_0().left_0().w_full().h_full())
-                            .capture_key_down(move |event: &KeyDownEvent, window, app| {
-                                if event.is_held || !controls_enabled || !key_focus.is_focused(window) {
-                                    return;
-                                }
-                                let modifiers = event.keystroke.modifiers;
-                                let key = event.keystroke.key.as_str();
-                                if modifiers == Modifiers::default() && matches!(key, "enter" | "space") {
-                                    let _ = keyboard_owner.update(app, |view, cx| {
-                                        view.activate_browse_note(keyboard_receipt.clone(), BrowseNoteAction::Open, window, cx);
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    });
-                                } else if key == "f10" && modifiers.shift && !modifiers.control
-                                    && !modifiers.alt && !modifiers.platform
-                                    && let Some(position) = origin.get()
-                                {
-                                    let _ = keyboard_owner.update(app, |view, cx| {
-                                        if view.open_browse_menu(keyboard_receipt.clone(), position, window, cx) {
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                        }
-                                    });
-                                }
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, app| {
-                                if controls_enabled {
-                                    pointer_focus.focus(window, app);
-                                }
-                            })
-                            .on_mouse_down(MouseButton::Right, move |event, window, app| {
-                                let _ = pointer_owner.update(app, |view, cx| {
-                                    if view.open_browse_menu(receipt.clone(), event.position, window, cx) {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    }
-                                });
-                            })
-                            .child(
-                                Label::new(title).text_size(title_size).line_height(title_line),
-                            )
-                            .child(
-                                Label::new(row.metadata(show_backlinks)).text_size(detail_size).line_height(detail_line)
-                                    .text_color(muted),
-                            );
-                        Some(
-                            div()
-                                .id(("quick-notes-row", row_index))
-                                .h(px(92.0))
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .child(header)
-                                .when(!row.preview.is_empty(), |body| {
-                                    body.child(
-                                        div().max_h(px(36.0)).overflow_hidden().child(
-                                            Label::new(row.preview).text_size(detail_size).line_height(detail_line)
-                                                .text_color(muted).id(("quick-note-preview", row_index)),
-                                        ),
-                                    )
-                                })
-                                .into_any_element(),
-                        )
+            let list = gpui_kit::list(list_scroll, move |index, window, app| {
+                let Some(&row_index) = filtered.get(index) else { return Empty.into_any_element(); };
+                let Some(row) = rows.get(row_index) else { return Empty.into_any_element(); };
+                let receipt = BrowseNoteReceipt {
+                    mount: mount.clone(),
+                    version,
+                    filter: issuing_filter.clone(),
+                    note: row.note.clone(),
+                };
+                let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
+                let state = window.use_keyed_state(
+                    SharedString::from(format!("quick-note-focus:{}", row.note.slug)),
+                    app,
+                    |_, cx| cx.focus_handle().tab_stop(true),
+                );
+                let focus = state.read(app).clone();
+                let visible_headers = headers.clone();
+                let tab_focus = focus.clone();
+                let pointer_focus = focus.clone();
+                let key_focus = focus.clone();
+                let pointer_owner = weak.clone();
+                let keyboard_owner = weak.clone();
+                let keyboard_receipt = receipt.clone();
+                let origin = Rc::new(std::cell::Cell::new(None));
+                let anchor = origin.clone();
+                let hover_rows = rows.clone();
+                let header = div()
+                    .id(("quick-note-header", row_index))
+                    .tooltip(move |_, cx| {
+                        let text = hover_rows[row_index].hover_text().to_owned();
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text)).into()
                     })
-                    .collect::<Vec<_>>()
+                    .role(Role::Button)
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.0))
+                    .relative()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(move |style| style.border_color(focus_ring))
+                    .child(canvas(move |bounds, _, _| {
+                        anchor.set(Some(bounds.origin));
+                        if controls_enabled {
+                            visible_headers.borrow_mut().insert(index, (tab_focus.clone(), bounds.size.height));
+                        }
+                    }, |_, _, _, _| {})
+                        .absolute().top_0().left_0().w_full().h_full())
+                    .capture_key_down(move |event: &KeyDownEvent, window, app| {
+                        if event.is_held || !controls_enabled || !key_focus.is_focused(window) {
+                            return;
+                        }
+                        let modifiers = event.keystroke.modifiers;
+                        let key = event.keystroke.key.as_str();
+                        if modifiers == Modifiers::default() && matches!(key, "enter" | "space") {
+                            let _ = keyboard_owner.update(app, |view, cx| {
+                                view.activate_browse_note(keyboard_receipt.clone(), BrowseNoteAction::Open, window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            });
+                        } else if key == "f10" && modifiers.shift && !modifiers.control
+                            && !modifiers.alt && !modifiers.platform
+                            && let Some(position) = origin.get()
+                        {
+                            let _ = keyboard_owner.update(app, |view, cx| {
+                                if view.open_browse_menu(keyboard_receipt.clone(), position, window, cx) {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            });
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                        if controls_enabled {
+                            pointer_focus.focus(window, app);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, app| {
+                        let _ = pointer_owner.update(app, |view, cx| {
+                            if view.open_browse_menu(receipt.clone(), event.position, window, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        });
+                    })
+                    .child(
+                        Label::new(title).text_size(title_size).line_height(title_line).whitespace_normal(),
+                    )
+                    .child(
+                        Label::new(row.metadata(show_backlinks)).text_size(detail_size).line_height(detail_line)
+                            .text_color(muted).whitespace_normal(),
+                    );
+                browse_row(row_index, header, (!row.preview.is_empty()).then(|| {
+                    Label::new(row.preview.clone()).text_size(detail_size).line_height(detail_line)
+                        .whitespace_normal().text_color(muted).id(("quick-note-preview", row_index))
+                        .into_any_element()
+                }))
             })
-            .track_scroll(&list_scroll)
             .flex_1()
             .min_h(px(0.0))
             .w_full();
-            panel = panel.child(list);
+            panel = panel.child(div().id("quick-notes-list").flex().flex_col().flex_1().min_h_0().child(list));
         }
         panel.children(self.render_context_menu())
     }
@@ -4216,17 +4276,57 @@ mod tests {
     }
 
     #[test]
+    fn quick_notes_virtual_rows_measure_wrapped_previews_and_short_neighbors() {
+        struct BrowseHost(gpui_kit::ListState);
+        impl Render for BrowseHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::list(self.0.clone(), |index, _, _| {
+                    super::browse_row(index, div().h(px(35.)), (index == 0).then(|| {
+                        super::Label::new("long preview ".repeat(9))
+                            .text_size(px(16.)).line_height(px(20.)).whitespace_normal()
+                            .into_any_element()
+                    }))
+                }).size_full()
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let list = super::browse_list(2);
+        let hosted = list.clone();
+        let handle = app.open_window(size(px(160.), px(640.)), move |_, _| BrowseHost(hosted));
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let tall = list.bounds_for_item(0).unwrap();
+        let short = list.bounds_for_item(1).unwrap();
+        assert!(tall.size.height > px(92.));
+        assert!(short.size.height < px(92.));
+        assert!(short.top() >= tall.bottom());
+    }
+
+    #[test]
     fn staged_list_scroll_does_not_share_prepaint_clamping_with_source() {
-        let source = gpui_kit::UniformListScrollHandle::default();
-        source.scroll_to_item(7, gpui_kit::ScrollStrategy::Top);
+        let source = super::browse_list(12);
+        let anchor = gpui_kit::ListOffset { item_ix: 7, offset_in_item: px(23.) };
+        source.scroll_to(anchor);
         let staged = stage_list_scroll(&source);
-        assert!(!std::rc::Rc::ptr_eq(&source.0, &staged.0));
-        assert_eq!(
-            source.0.borrow().deferred_scroll_to_item.unwrap().item_index,
-            staged.0.borrow().deferred_scroll_to_item.unwrap().item_index,
-        );
-        staged.scroll_to_item(2, gpui_kit::ScrollStrategy::Top);
-        assert_eq!(source.0.borrow().deferred_scroll_to_item.unwrap().item_index, 7);
+        assert_eq!(staged.logical_scroll_top(), anchor);
+        super::reset_browse_list(&staged, 3);
+        assert_eq!(staged.logical_scroll_top(), gpui_kit::ListOffset { item_ix: 2, offset_in_item: px(0.) });
+        assert_eq!(source.item_count(), 12);
+        assert_eq!(source.logical_scroll_top(), anchor);
+        super::reset_browse_list(&staged, 0);
+        assert_eq!(staged.logical_scroll_top(), gpui_kit::ListOffset::default());
+    }
+
+    #[test]
+    fn quick_notes_close_requires_exact_control_w() {
+        let control = Modifiers { control: true, ..Modifiers::default() };
+        assert!(super::close_shortcut("w", control));
+        assert!(!super::close_shortcut("w", Modifiers::default()));
+        assert!(!super::close_shortcut("w", Modifiers { shift: true, ..control }));
+        assert!(!super::close_shortcut("w", Modifiers { alt: true, ..control }));
+        assert!(!super::close_shortcut("w", Modifiers { platform: true, ..control }));
+        assert!(!super::close_shortcut("s", control));
     }
 
     #[test]
@@ -4479,6 +4579,7 @@ mod tests {
             checkboxes: 2,
         };
         assert!(row.metadata(true).contains("3 backlinks"));
+        assert_eq!(row.hover_text(), "# alpha");
         assert!(!row.metadata(false).contains("backlinks"));
         assert!(row.metadata(false).contains("2 checkboxes"));
         assert!(row.metadata(true).contains("3 backlinks"));
@@ -4496,6 +4597,7 @@ mod tests {
             backlinks: 0,
             checkboxes: 0,
         }];
+        assert_eq!(rows[0].hover_text(), "meeting notes");
         assert!(super::open_row_receipt_current(
             &mount,
             &mount,

@@ -392,6 +392,7 @@ enum LauncherResultOrigin {
     LinkNote(Arc<link_search::NoteReceipt>),
     Note { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
+    FavoriteRemove(Arc<multi_launcher::plugins::fav::FavoriteRowTarget>),
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
     TodoLink(Arc<todo_links::Receipt>),
@@ -956,9 +957,14 @@ impl LauncherSearchCatalog {
             .unwrap_or(&self.bookmark_aliases_lc);
         let omni_projection = self.providers.omni.projection(raw_query);
         let note_effective = multi_launcher::common::query::split_action_filters(raw_query).0;
+        let mut favorite_removals = self.providers.favorite_removal_targets(&note_effective);
         let mut scored_provider_actions = provider_actions
             .into_iter()
             .filter_map(|(provider, action)| {
+                if provider == "favorites" && let Some(label) = favorite_search::removal_label(&action) {
+                    let target = favorite_removals.remove(&label)?;
+                    return Some((action, 0.0, LauncherResultOrigin::FavoriteRemove(Arc::new(target))));
+                }
                 let omni_source = (provider == "omni_search")
                     .then(|| omni_projection.as_ref().and_then(|projection| projection.source_for(&action))).flatten();
                 let omni_note = (omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
@@ -13945,11 +13951,12 @@ impl RootWindow {
                                 self.search_catalog.providers.snippets_owner().as_deref(), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         })
                 } else if provider == "favorites" {
-                    favorite_search::is_launchable(action) || is_supported_launcher_search_action(action)
+                    favorite_search::is_launchable(action) || favorite_search::removal_label(action).is_some()
+                        || is_supported_launcher_search_action(action)
                 } else if provider == "bookmarks" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::BookmarkDialog | StorageCommand::BookmarkAdd(_) | StorageCommand::BookmarkRemove(_)))) {
                     self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "omni_search" {
-                    self.omni_search_enabled() && omni_projection.as_ref().and_then(|projection| projection.source_for(action)).is_some_and(|source| omni_search::supported_child(&source, action))
+                    self.omni_search_enabled() && omni_projection.as_ref().and_then(|projection| projection.source_for(action)).is_some_and(|source| self.supported_omni_search_child(&source, action))
                 } else if provider == "folders" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_)))) {
                     self.search_catalog.providers.folder_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if external_launch::AssociationKind::from_provider_name(provider).is_some() {
@@ -16252,7 +16259,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Omni(_)) {
-            self.activate_omni(&result, query, source, window, cx);
+            self.activate_omni(&result, query, source, origin, search_command_epoch, window, cx);
             return;
         }
         if let LauncherResultOrigin::OmniNote { version, note } = &result.origin {
@@ -16375,6 +16382,18 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folders")
             && matches!(parse_action(&result.action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_)))) {
             self.start_folder_command(generation, index, &query, result.action, source, window, cx);
+            return;
+        }
+        if let LauncherResultOrigin::FavoriteRemove(target) = &result.origin {
+            if ordinary_result_activation_is_supported(origin, source)
+                && self.favorite_removal_available()
+                && let Some(label) = favorite_search::removal_label(&result.action)
+                && self.search_catalog.providers.favorite_removal_targets(
+                    &multi_launcher::common::query::split_action_filters(&query).0,
+                ).get(&label) == Some(target.as_ref())
+            {
+                self.open_favorite_removal(target.as_ref().clone(), window, cx);
+            }
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "favorites")
@@ -33061,7 +33080,7 @@ mod tests {
         ).is_empty());
         let commands = providers.cached_commands(Some(&enabled));
         assert_eq!(commands.iter().map(|command| command.action.as_str()).collect::<Vec<_>>(),
-            vec!["query:fav ", "query:fav add ", "query:fav list"]);
+            vec!["query:fav ", "query:fav add ", "query:fav list", "query:fav rm "]);
         assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
         for (command, admitted) in [("fav:dialog:", true), ("fav:dialog:name", true)] {
             let action = saved_action("saved favorite", command, None);

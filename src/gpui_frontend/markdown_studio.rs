@@ -5,13 +5,26 @@ use super::note_editor::note_print::{
 };
 use super::*;
 use gpui_kit::base::{
-    Selectable,
+    Selectable, StyledExt as _,
     text::{MarkdownExtensions, TextView, TextViewState},
 };
 use multi_launcher::markdown_studio::{
     MarkdownDocument, MarkdownDocumentError, MarkdownSaveOutcome, MarkdownTransitionDecision,
     MarkdownTransitionOutcome,
 };
+
+const SOURCE_HINT: &str = "# Notes\n\nWrite Markdown here…";
+
+fn studio_title(path: Option<&std::path::Path>) -> String {
+    path.and_then(std::path::Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled".into())
+}
+
+fn stack_studio_panes(host_width: f32, rem: f32) -> bool {
+    // The host includes the editor's half-rem padding on both sides.
+    host_width - rem < 880.
+}
 
 mod authoring;
 mod export;
@@ -194,7 +207,7 @@ impl Studio {
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
-        let source = cx.new(|cx| TextareaState::new(window, cx));
+        let source = cx.new(|cx| TextareaState::new(window, cx).placeholder(SOURCE_HINT));
         let source_subscription = Self::observe_source(&source, cx);
         let source_observer = Self::observe_source_state(&source, cx);
         Self {
@@ -982,7 +995,7 @@ impl Studio {
             .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.mount));
         self.sync_source(cx);
         let source = MarkdownSourceState::capture(self.source.read(cx));
-        self.source = cx.new(|cx| TextareaState::new(window, cx));
+        self.source = cx.new(|cx| TextareaState::new(window, cx).placeholder(SOURCE_HINT));
         self.source.update(cx, |input, cx| {
             source.restore(input, window, cx);
         });
@@ -1592,11 +1605,9 @@ impl Render for Studio {
         let busy = self.busy();
         let locked = prompt.is_some() || busy;
         let file_locked = locked || self.export.is_some();
-        let path = self
-            .document
-            .as_ref()
-            .and_then(MarkdownDocument::path)
-            .map(|path| path.display().to_string());
+        let path = self.document.as_ref().and_then(MarkdownDocument::path);
+        let title = studio_title(path);
+        let full_path = path.map(|path| path.display().to_string());
         let dirty = self
             .document
             .as_ref()
@@ -1643,6 +1654,20 @@ impl Render for Studio {
                 }),
             )
             .child(self.render_export_menu(locked, cx))
+            .child(
+                div()
+                    .id("studio-document-title")
+                    .max_w(px(260.))
+                    .overflow_hidden()
+                    .when_some(full_path, |title, path| {
+                        title.tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(path.clone()))
+                                .into()
+                        })
+                    })
+                    .child(Label::new(title).font_semibold().truncate()),
+            )
+            .when(dirty, |bar| bar.child(Label::new("Unsaved changes").font_semibold()))
             .child(
                 Button::new("studio-close")
                     .label("Close")
@@ -1847,7 +1872,7 @@ impl Render for Studio {
             .min_w_0()
             .gap_2()
             .overflow_hidden()
-            .when(available < 760., |panes| panes.flex_col())
+            .when(stack_studio_panes(available, f32::from(window.rem_size())), |panes| panes.flex_col())
             .when(self.mode != ViewMode::Preview, |panes| {
                 let mut source = div()
                     .flex()
@@ -1855,7 +1880,7 @@ impl Render for Studio {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(Label::new("Source"))
+                    .child(Label::new("Markdown source").font_semibold())
                     .child(
                         Textarea::new(&self.source)
                             .flex_1()
@@ -1972,8 +1997,6 @@ impl Render for Studio {
                 }),
             )
             .child(toolbar)
-            .child(Label::new(path.unwrap_or_else(|| "Untitled.md".into())))
-            .when(dirty, |body| body.child(Label::new("Unsaved changes")))
             .child(modes)
             .children(
                 self.message
@@ -2032,6 +2055,16 @@ impl Render for Studio {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn studio_header_and_split_use_document_name_and_available_content_width() {
+        assert_eq!(super::studio_title(None), "Untitled");
+        assert_eq!(super::studio_title(Some(std::path::Path::new("drafts/計画.md"))), "計画.md");
+        assert!(super::stack_studio_panes(895., 16.));
+        assert!(!super::stack_studio_panes(896., 16.));
+        assert!(super::stack_studio_panes(896., 20.));
+        assert!(!super::stack_studio_panes(1180., 20.));
+    }
+
     use super::{
         FileAction, FileOutcome, InstalledSearchRoute, apply_chosen_path,
         classify_installed_search_command, transition_outcome,

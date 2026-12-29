@@ -1,5 +1,6 @@
 //! Retained Calendar event draft. Parsing is independent of the view.
 use super::*;
+use gpui_kit::base::Selectable;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
 use multi_launcher::plugins::calendar::{
     CalendarEvent, CalendarMutation, CheckedCalendarSnapshot, CustomRecurrenceUnit, EventInstance,
@@ -48,15 +49,11 @@ impl Frequency {
             Self::Custom => "Custom",
         }
     }
-    fn next(self) -> Self {
-        match self {
-            Self::None => Self::Daily,
-            Self::Daily => Self::Weekly,
-            Self::Weekly => Self::Monthly,
-            Self::Monthly => Self::Yearly,
-            Self::Yearly => Self::Custom,
-            Self::Custom => Self::None,
-        }
+    fn enabled(self, remembered: Self, enabled: bool) -> Self {
+        if !enabled { Self::None }
+        else if self != Self::None { self }
+        else if remembered != Self::None { remembered }
+        else { Self::Daily }
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,13 +68,6 @@ impl EndMode {
             Self::Never => "Never",
             Self::Date => "On date",
             Self::Count => "After count",
-        }
-    }
-    fn next(self) -> Self {
-        match self {
-            Self::Never => Self::Date,
-            Self::Date => Self::Count,
-            Self::Count => Self::Never,
         }
     }
 }
@@ -95,14 +85,6 @@ impl Unit {
             Self::Weeks => "Weeks",
             Self::Months => "Months",
             Self::Years => "Years",
-        }
-    }
-    fn next(self) -> Self {
-        match self {
-            Self::Days => Self::Weeks,
-            Self::Weeks => Self::Months,
-            Self::Months => Self::Years,
-            Self::Years => Self::Days,
         }
     }
     fn rule(self) -> CustomRecurrenceUnit {
@@ -133,6 +115,7 @@ pub(super) struct Editor {
     count: Entity<InputState>,
     all_day: bool,
     frequency: Frequency,
+    remembered_frequency: Frequency,
     end_mode: EndMode,
     unit: Unit,
     weekdays: Vec<Weekday>,
@@ -337,6 +320,7 @@ impl Editor {
             count: cx.new(|cx| InputState::new(window, cx).default_value(count_value)),
             all_day,
             frequency,
+            remembered_frequency: frequency,
             end_mode,
             unit,
             weekdays,
@@ -428,63 +412,52 @@ impl Editor {
             } else {
                 "New event"
             }));
-        for (i, label) in LABELS.iter().enumerate().take(8) {
-            form = form.child(
-                div()
-                    .id(("calendar-field", i))
-                    .flex()
-                    .flex_col()
-                .child(Label::new(*label).id(("calendar-field-label", i)))
-                    .child(
-                        Input::new(&self.inputs[i])
-                            .aria_label(*label)
-                            .disabled(busy),
-                    ),
-            );
-        }
-        let lease = self.lease.clone();
-        form = form.child(
-            Button::new("calendar-all-day")
-                .label(if self.all_day {
-                    "All day: On"
-                } else {
-                    "All day: Off"
-                })
-                .disabled(busy)
+        let field = |i: usize| {
+            div().id(("calendar-field", i)).flex().flex_col().min_w(px(0.))
+                .child(Label::new(LABELS[i]).id(("calendar-field-label", i)))
+                .child(Input::new(&self.inputs[i]).aria_label(LABELS[i]).disabled(busy))
+        };
+        let pair = |i| div().flex().flex_wrap().gap_2()
+            .child(field(i).flex_basis(px(146.)).flex_grow(1.))
+            .child(field(i + 1).flex_basis(px(126.)).flex_grow(1.));
+        let toggle = |id: &'static str, label: &'static str, checked: bool, action: fn(bool) -> EditorAction| {
+            let lease = self.lease.clone();
+            let owner = cx.entity().downgrade();
+            Checkbox::new(id).checked(checked).disabled(busy).accessibility_label(label)
+                    .child(settings_editor::checkbox_content(label, checked, cx))
+                    .on_change(move |state, _, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            view.editor_action(&lease, action(state == CheckboxState::Checked), window, cx);
+                        });
+                    })
+        };
+        form = form.child(field(0)).child(pair(1))
+            .child(toggle("calendar-all-day", "All day", self.all_day, EditorAction::AllDay))
+            .child(pair(3)).child(field(5))
+            .child(Label::new("Notes").id("calendar-notes-label"))
+            .child(Textarea::new(&self.notes).aria_label("Notes").readonly(busy))
+            .child(toggle("calendar-repeat", "Enable recurrence", self.frequency != Frequency::None, EditorAction::Repeat));
+        let choice = |id: &'static str, label: &'static str, selected, action| {
+            let lease = self.lease.clone();
+            Button::new(format!("calendar-{id}-{label}")).small().label(label)
+                .selected(selected).disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.editor_action(&lease, EditorAction::AllDay, window, cx)
-                })),
-        );
-        form = form.child(Label::new("Notes")).child(
-            Textarea::new(&self.notes)
-                .aria_label("Notes")
-                .readonly(busy),
-        );
-        let lease = self.lease.clone();
-        form = form.child(
-            Button::new("calendar-repeat")
-                .label(format!("Repeat: {}", self.frequency.label()))
-                .disabled(busy)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.editor_action(&lease, EditorAction::Frequency, window, cx)
-                })),
-        );
+                    view.editor_action(&lease, action, window, cx);
+                }))
+        };
         if self.frequency != Frequency::None {
-            form = form.child(Label::new(LABELS[8])).child(
-                Input::new(&self.inputs[8])
-                    .aria_label(LABELS[8])
-                    .disabled(busy),
-            );
+            let mut row = div().flex().flex_wrap().gap_1();
+            for frequency in [Frequency::Daily, Frequency::Weekly, Frequency::Monthly, Frequency::Yearly, Frequency::Custom] {
+                row = row.child(choice("frequency", frequency.label(), frequency == self.frequency, EditorAction::Frequency(frequency)));
+            }
+            form = form.child(row);
+            form = form.child(field(8));
             if self.frequency == Frequency::Custom {
-                let lease = self.lease.clone();
-                form = form.child(
-                    Button::new("calendar-repeat-unit")
-                        .label(format!("Unit: {}", self.unit.label()))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.editor_action(&lease, EditorAction::Unit, window, cx)
-                        })),
-                );
+                let mut row = div().flex().flex_wrap().gap_1();
+                for unit in [Unit::Days, Unit::Weeks, Unit::Months, Unit::Years] {
+                    row = row.child(choice("unit", unit.label(), unit == self.unit, EditorAction::Unit(unit)));
+                }
+                form = form.child(Label::new("Repeat unit").id("calendar-unit-label")).child(row);
             }
             if self.frequency == Frequency::Weekly
                 || (self.frequency == Frequency::Custom && self.unit == Unit::Weeks)
@@ -512,29 +485,24 @@ impl Editor {
                 }
                 form = form.child(row);
             }
-            let lease = self.lease.clone();
-            form = form.child(
-                Button::new("calendar-repeat-end")
-                    .label(format!("End: {}", self.end_mode.label()))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.editor_action(&lease, EditorAction::EndMode, window, cx)
-                    })),
-            );
+            let mut ends = div().flex().flex_wrap().gap_1();
+            for end in [EndMode::Never, EndMode::Date, EndMode::Count] {
+                ends = ends.child(choice("end", end.label(), end == self.end_mode, EditorAction::EndMode(end)));
+            }
+            form = form.child(Label::new("Ends").id("calendar-ends-label")).child(ends);
             if self.end_mode == EndMode::Date {
-                form = form.child(
-                    Input::new(&self.inputs[9])
-                        .aria_label(LABELS[9])
-                        .disabled(busy),
-                );
+                form = form.child(field(9));
             } else if self.end_mode == EndMode::Count {
-                form = form.child(
+                form = form.child(Label::new("Repeat count").id("calendar-count-label")).child(
                     Input::new(&self.count)
                         .aria_label("Repeat count")
                         .disabled(busy),
                 );
             }
         }
+        form = form.child(field(7)).child(field(6));
+        let mut form = div().id("calendar-event-form").flex().flex_col().min_h(px(0.)).gap_2()
+            .child(form.min_h(px(0.)).max_h(px(420.)).overflow_y_scroll().track_scroll(&self.form_scroll));
         if let Some(error) = &self.error {
             form = form.child(Label::new(error.clone()));
         }
@@ -544,6 +512,7 @@ impl Editor {
             form = form.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .child(
                         Button::new("calendar-save-event")
@@ -563,15 +532,19 @@ impl Editor {
                     ),
             );
         }
-        form.max_h(px(420.)).overflow_y_scroll().track_scroll(&self.form_scroll)
+        form
     }
 
     pub(super) fn action(&mut self, action: EditorAction) {
         match action {
-            EditorAction::AllDay => self.all_day = !self.all_day,
-            EditorAction::Frequency => self.frequency = self.frequency.next(),
-            EditorAction::Unit => self.unit = self.unit.next(),
-            EditorAction::EndMode => self.end_mode = self.end_mode.next(),
+            EditorAction::AllDay(value) => self.all_day = value,
+            EditorAction::Repeat(enabled) => {
+                if self.frequency != Frequency::None { self.remembered_frequency = self.frequency; }
+                self.frequency = self.frequency.enabled(self.remembered_frequency, enabled);
+            }
+            EditorAction::Frequency(value) if self.frequency != Frequency::None => self.frequency = value,
+            EditorAction::Unit(value) if self.frequency == Frequency::Custom => self.unit = value,
+            EditorAction::EndMode(value) if self.frequency != Frequency::None => self.end_mode = value,
             EditorAction::Weekday(day) => {
                 if self.weekdays.contains(&day) {
                     self.weekdays.retain(|d| *d != day);
@@ -586,10 +559,11 @@ impl Editor {
 
 #[derive(Clone, Copy)]
 pub(super) enum EditorAction {
-    AllDay,
-    Frequency,
-    Unit,
-    EndMode,
+    AllDay(bool),
+    Repeat(bool),
+    Frequency(Frequency),
+    Unit(Unit),
+    EndMode(EndMode),
     Weekday(Weekday),
     Cancel,
     Discard,
@@ -758,6 +732,18 @@ mod tests {
             assert!(enter_discard_review(fields(), &keep, window, cx).is_none());
             assert!(keep.is_focused(window));
         });
+    }
+
+    #[test]
+    fn calendar_recurrence_toggle_restores_previous_frequency_and_draft() {
+        let mut draft = draft();
+        let previous = draft.frequency;
+        let original = draft.event(None).unwrap().recurrence;
+        draft.frequency = previous.enabled(previous, false);
+        assert!(draft.event(None).unwrap().recurrence.is_none());
+        draft.frequency = draft.frequency.enabled(previous, true);
+        assert_eq!(draft.event(None).unwrap().recurrence, original);
+        assert!(Frequency::None.enabled(Frequency::None, true) == Frequency::Daily);
     }
 
     fn draft() -> Draft {

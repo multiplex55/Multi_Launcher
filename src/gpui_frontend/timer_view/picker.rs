@@ -1,6 +1,12 @@
 //! Integer picker rules for the stock Timer and Alarm text fields.
 use multi_launcher::plugins::timer::{self, AlarmDateSpec, AlarmSpec};
 
+pub(super) const DURATION_WARNING: &str = "Enter a positive, valid duration.";
+
+pub(super) fn duration_warning(text: &str, alarm: bool, submitted: bool) -> bool {
+    !alarm && (submitted || !text.trim().is_empty()) && timer::parse_duration(text).is_none()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Parts { pub hours: u64, pub minutes: u32, pub seconds: u32 }
 
@@ -66,6 +72,21 @@ where Tz: chrono::TimeZone, Tz::Offset: std::fmt::Display,
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn duration_help_uses_the_start_parser_and_waits_for_blank_submission() {
+        for text in ["", "  "] {
+            assert!(!duration_warning(text, false, false));
+            assert!(duration_warning(text, false, true));
+        }
+        for text in ["0s", "1:", "1:60", "18446744073709551615h"] {
+            assert!(duration_warning(text, false, false));
+            assert!(!duration_warning(text, true, true));
+        }
+        for text in ["1s", " 12m ", "2:30", "1:00:00"] {
+            assert!(!duration_warning(text, false, true));
+        }
+    }
 
     #[test]
     fn typed_timer_and_alarm_preserve_last_valid_picker_parts() {

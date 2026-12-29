@@ -22,6 +22,14 @@ fn blocks_alias_close(open: bool, pending: bool, committed: bool, seed: &str, dr
     open && (pending || (!committed && seed != draft))
 }
 
+fn alias_seed(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .trim_start_matches("temp_")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Settlement {
     Saved,
@@ -82,12 +90,7 @@ impl AliasView {
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let seed = std::path::Path::new(&action.action)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-            .trim_start_matches("temp_")
-            .to_owned();
+        let seed = alias_seed(&action.action).to_owned();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Alias"));
         input.update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
         let visible_revision = visibility.request_revision.load(Ordering::Acquire);
@@ -506,19 +509,23 @@ impl Render for AliasView {
             .child(Label::new("File path"))
             .child(
                 div().id("tempfile-alias-path").w_full().min_w(px(0.)).flex_shrink_0()
-                    .overflow_hidden()
+                    .max_w(px(360.)).max_h(px(72.))
+                    .overflow_x_scroll().overflow_y_scroll()
                     .tooltip(move |_, cx| {
                         cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(path.clone())).into()
                     })
-                    .child(Label::new(self.action.action.clone()).truncate()),
+                    .child(Label::new(self.action.action.clone()).whitespace_nowrap()),
             )
-            .child(Label::new("Alias"))
-            .child(div().w_full().max_w(px(320.)).child(
-                Input::new(&self.input)
-                    .aria_label("Alias")
-                    .readonly(self.pending || self.committed),
-            ))
-            .children((self.error.is_none() && !stale).then(|| div().text_sm().child(
+            .child(
+                div().flex().flex_wrap().items_center().gap_1()
+                    .child(Label::new("Alias"))
+                    .child(div().flex_1().min_w(px(72.)).max_w(px(320.)).child(
+                        Input::new(&self.input)
+                            .aria_label("Alias")
+                            .readonly(self.pending || self.committed),
+                    )),
+            )
+            .children((!self.committed && !stale).then(|| div().text_sm().child(
                 "Save renames this file to temp_<alias> and keeps its extension. The alias must pass tempfile name rules and the destination must be unused.",
             )))
             .children(self.error.clone().map(Label::new))
@@ -540,7 +547,7 @@ impl Render for AliasView {
                                 }
                             })),
                     )
-                        .child(
+                    .child(
                         Button::new("tempfile-alias-cancel")
                             .label(if self.committed { "Close" } else { "Cancel" })
                             .disabled(self.pending)
@@ -674,6 +681,14 @@ mod tests {
         blocks_alias_close, classify_settlement,
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn alias_seed_uses_the_full_target_even_when_the_path_overflows() {
+        let path = format!("{}/temp_temp_Café.作業.txt", "long-directory/".repeat(20));
+        assert_eq!(super::alias_seed(&path), "Café.作業");
+        assert_eq!(super::alias_seed("temp_notes"), "notes");
+        assert_eq!(super::alias_seed("notes.temp_txt"), "notes");
+    }
 
     #[test]
     fn alias_settlement_keeps_failed_drafts_and_committed_is_not_dirty() {

@@ -259,6 +259,17 @@ pub(super) struct Provider {
 }
 
 impl Provider {
+    fn saved_app_current(&self, query: &str, action: &Action, source: &OmniSource) -> bool {
+        // A saved app does not depend on unrelated Notes or Calendar snapshots.
+        matches!(source, OmniSource::App { .. })
+            && self.settings().include_apps
+            && self.catalog_ready()
+            && self.projection(query).is_some_and(|projection| {
+                projection.source_for(action).as_ref() == Some(source)
+                    && self.catalog_stamp() == (projection.catalog_revision, projection.settings_revision.1)
+            })
+    }
+
     pub(super) fn launch_projection_current(&self, query: &str, action: &Action, source: &OmniSource, issued: &Arc<Projection>) -> bool {
         if !self.terminal_projection(query).is_some_and(|current| Arc::ptr_eq(&current, issued))
             || issued.source_for(action).as_ref() != Some(source) { return false; }
@@ -482,7 +493,55 @@ impl Owner {
     }
 }
 
+fn saved_opener(
+    child: &OmniSource,
+    action: &Action,
+    saved: &[Action],
+    owner: &Owner,
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+    source: ActivationSource,
+) -> Option<(&'static str, InstalledSearchInvocation)> {
+    let OmniSource::App { generation, ordinal } = child else { return None };
+    if action.args.is_some() || saved.get(*ordinal) != Some(action) {
+        return None;
+    }
+    owner.authority(*generation)?;
+    let invocation = parse_installed_search_invocation(action.clone(), source).ok()?;
+    // Only passive, payload-free tools are available through an Omni saved label.
+    let provider = match (action.action.as_str(), &invocation.route) {
+        ("hash:open", InstalledSearchRoute::HashOpen) => "hash_generator",
+        ("activity:open", InstalledSearchRoute::Activity) => "activity",
+        ("regex:open", InstalledSearchRoute::RegexTester) => "regex_tester",
+        ("xml:open", InstalledSearchRoute::XmlUtility) => "xml_toolkit",
+        ("json_utility:open", InstalledSearchRoute::JsonUtility(multi_launcher::commands::JsonUtilityIntent::General)) => "json_utility",
+        ("markdown:studio", InstalledSearchRoute::MarkdownStudio) => "markdown_studio",
+        ("diagram:studio", InstalledSearchRoute::DiagramStudio) => "diagram_studio",
+        _ => return None,
+    };
+    (enabled.is_none_or(|plugins| plugins.contains(provider))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, provider))
+        .then_some((provider, invocation))
+}
+
 impl RootWindow {
+    fn omni_saved_opener(&self, child: &OmniSource, action: &Action, source: ActivationSource) -> Option<InstalledSearchInvocation> {
+        let (provider, invocation) = saved_opener(
+            child, action, self.search_catalog.saved_actions(), &self.omni_search,
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(), source,
+        )?;
+        (!self.plugin_membership_uncertain
+            && !self.pending_search_save.pending_for(provider)
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == provider)
+            && self.search_catalog.providers.omni.settings().include_apps)
+            .then_some(invocation)
+    }
+
+    pub(super) fn supported_omni_search_child(&self, child: &OmniSource, action: &Action) -> bool {
+        supported_child(child, action)
+            || self.omni_saved_opener(child, action, ActivationSource::Click).is_some()
+    }
+
     pub(super) fn resolve_omni_launch(&self, child: &OmniSource, action: &Action) -> Option<(Arc<AtomicBool>, external_launch::OmniTarget, multi_launcher::commands::ExternalCommand)> {
         let settings = self.search_catalog.providers.omni.settings();
         let resolved = match child {
@@ -671,6 +730,8 @@ impl RootWindow {
         result: &LauncherSearchResult,
         query: String,
         source: ActivationSource,
+        origin: LauncherResultActivationOrigin,
+        search_command_epoch: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -685,7 +746,6 @@ impl RootWindow {
                 .source_for(&query, &result.action)
                 .as_ref()
                 != Some(child)
-            || !supported_child(child, &result.action)
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
         {
@@ -698,6 +758,15 @@ impl RootWindow {
         else {
             return;
         };
+        if !supported_child(child, &result.action) {
+            if !ordinary_result_activation_is_supported(origin, source) { return; }
+            let provider = &self.search_catalog.providers.omni;
+            if !provider.saved_app_current(&query, &result.action, child) { return; }
+            let Some(invocation) = self.omni_saved_opener(child, &result.action, source) else { return };
+            let Some(operation) = self.restart_admission.admit() else { return };
+            self.dispatch_installed_route(invocation, query, search_command_epoch, operation, window, cx);
+            return;
+        }
         if *child == OmniSource::Calendar {
             if !settings.include_calendar { return; }
             let Some((owner, snapshot, scope, revision)) = self.search_catalog.providers.omni.projection(&query).and_then(|projection| projection.calendar_for(&result.action)) else { return; };
@@ -963,6 +1032,64 @@ mod tests {
         collections::{HashMap, HashSet},
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn omni_saved_opener_requires_exact_live_saved_ordinal_and_passive_command() {
+        use super::{ActivationSource, saved_opener};
+        let mut owner = Owner::default();
+        let (generation, _) = owner.begin();
+        let child = OmniSource::App { generation, ordinal: 0 };
+        let action = |wire: &str| Action {
+            label: "Same label".into(), desc: "Tool".into(), action: wire.into(), args: None,
+        };
+        for (wire, id) in [
+            ("hash:open", "hash_generator"), ("activity:open", "activity"),
+            ("regex:open", "regex_tester"), ("xml:open", "xml_toolkit"),
+            ("json_utility:open", "json_utility"), ("markdown:studio", "markdown_studio"),
+            ("diagram:studio", "diagram_studio"),
+        ] {
+            let row = action(wire);
+            let saved = std::slice::from_ref(&row);
+            let denied = HashMap::from([(id.to_owned(), Vec::new())]);
+            for source in [ActivationSource::Click, ActivationSource::Enter] {
+                assert_eq!(saved_opener(&child, &row, saved, &owner, None, None, source).map(|v| v.0), Some(id));
+                assert!(saved_opener(&child, &row, saved, &owner, Some(&HashSet::new()), None, source).is_none());
+                assert!(saved_opener(&child, &row, saved, &owner, None, Some(&denied), source).is_none());
+            }
+        }
+        let row = action("regex:open");
+        let click = ActivationSource::Click;
+        let saved = [action("hash:open"), row.clone()];
+        assert!(saved_opener(&child, &row, &saved, &owner, None, None, click).is_none());
+        assert!(saved_opener(&child, &row, &[], &owner, None, None, click).is_none());
+        for bad in [
+            Action { args: Some("{}".into()), ..row.clone() }, action("json_utility:minify"),
+            action("screen_draw:toolbar"), action("queryexec:hash"),
+        ] {
+            assert!(saved_opener(&child, &bad, std::slice::from_ref(&bad), &owner, None, None, click).is_none());
+        }
+        owner.retire();
+        assert!(saved_opener(&child, &row, std::slice::from_ref(&row), &owner, None, None, click).is_none());
+    }
+
+    #[test]
+    fn omni_saved_opener_rejects_replaced_catalog_and_disabled_apps() {
+        let provider = Provider::new(None, None, Arc::new(Default::default()), Arc::new(Default::default()));
+        let row = Action { label: "My regex".into(), desc: "Tool".into(), action: "regex:open".into(), args: None };
+        let catalog = Arc::new(OmniAppCatalog::build(Arc::new(vec![row.clone()]), 7, || true).unwrap());
+        let child = OmniSource::App { generation: 7, ordinal: 0 };
+        provider.install(Some(catalog.clone()));
+        provider.search("o");
+        assert!(provider.saved_app_current("o", &row, &child));
+        assert!(!provider.saved_app_current("o", &row, &OmniSource::Bookmark));
+        provider.install(Some(catalog));
+        assert!(!provider.saved_app_current("o", &row, &child));
+        provider.search("o");
+        let mut settings = provider.settings();
+        settings.include_apps = false;
+        provider.apply_categories(settings);
+        assert!(!provider.saved_app_current("o", &row, &child));
+    }
 
     #[test]
     fn membership_retirement_revokes_projections_and_builds_until_fresh_reenable() {

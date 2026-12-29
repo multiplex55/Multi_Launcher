@@ -918,6 +918,10 @@ fn close_settlement_is_terminal(
     close_command && succeeded && session.is_some_and(|session| session.source().is_none())
 }
 
+fn pad_close_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    key == "w" && modifiers == (Modifiers { control: true, ..Modifiers::default() })
+}
+
 fn close_command_may_retire(command: &DocumentCommand) -> bool {
     matches!(
         command,
@@ -6414,6 +6418,7 @@ impl Render for CalculationPadView {
         } else {
             14.0
         };
+        let close_mount = self.mount.clone();
         let mut panel = div()
             .id("calculation-pad")
             .key_context("CalculationPad")
@@ -6449,7 +6454,28 @@ impl Render for CalculationPadView {
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
                 if view.handle_escape(window, cx, false) { cx.stop_propagation(); }
             }))
-            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if pad_close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+                    && close_mount.is_current() && close_mount.matches(&view.mount)
+                    && view.owns_floating_focus(window, cx) && view.current(window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if event.is_held || view.close_button_disabled() || view.document_lease.is_some()
+                        || view.split.drag.is_some() || view.config_menu.is_some() || view.result_menu.is_some()
+                        || view.completion_receipt.is_some() || view.text_composition_active(window, cx)
+                        || view.reference.as_ref().is_some_and(|child| child.read(cx).blocks_pad_shortcut(false, cx))
+                    {
+                        return;
+                    }
+                    if let Some(session) = &view.session
+                        && session.source() == Some(view.editor.read(cx).value().as_str())
+                    {
+                        view.document_command(DocumentCommand::Close, session.evaluation_basis(),
+                            None, view.document_revision, window, cx);
+                    }
+                    return;
+                }
                 if view.handle_precision_menu_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -7698,6 +7724,16 @@ mod tests {
         assert!(!attached_pad_reveal_receipt_current(true, mount, reopened, true));
         assert!(!attached_pad_reveal_receipt_current(false, mount, mount, true));
         assert!(!attached_pad_reveal_receipt_current(true, mount, mount, false));
+    }
+
+    #[test]
+    fn pad_close_shortcut_requires_exact_control_w() {
+        let ctrl = super::Modifiers { control: true, ..Default::default() };
+        assert!(super::pad_close_shortcut("w", ctrl));
+        assert!(!super::pad_close_shortcut("s", ctrl));
+        assert!(!super::pad_close_shortcut("w", Default::default()));
+        assert!(!super::pad_close_shortcut("w", super::Modifiers { shift: true, ..ctrl }));
+        assert!(!super::pad_close_shortcut("w", super::Modifiers { alt: true, ..ctrl }));
     }
 
     #[test]

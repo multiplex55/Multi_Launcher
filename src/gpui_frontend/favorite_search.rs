@@ -7,6 +7,14 @@ pub(super) struct Provider {
     watched: std::sync::Mutex<Option<FavPlugin>>,
 }
 impl Provider {
+    pub(super) fn removal_targets(&self, query: &str) -> HashMap<String, multi_launcher::plugins::fav::FavoriteRowTarget> {
+        if multi_launcher::common::strip_prefix_ci(query.trim(), "fav rm").is_none() {
+            return HashMap::new();
+        }
+        self.watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().map(|plugin| plugin.search_removal_targets(query)).unwrap_or_default()
+    }
+
     pub fn new(watch: bool) -> Self {
         Self {
             watched: std::sync::Mutex::new(watch.then(FavPlugin::new)),
@@ -33,14 +41,7 @@ impl Plugin for Provider {
         &["search"]
     }
     fn commands(&self) -> Vec<Action> {
-        let mut commands = FavBrowsePlugin.commands();
-        commands.push(Action {
-            label: "fav list".into(),
-            desc: "Fav".into(),
-            action: "query:fav list".into(),
-            args: None,
-        });
-        commands
+        multi_launcher::plugins::fav::favorite_commands()
     }
     fn search(&self, query: &str) -> Vec<Action> {
         let watched = self.watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -53,19 +54,28 @@ fn project(query: &str, watched: Option<&dyn Plugin>) -> Vec<Action> {
         return browse;
     }
     let query = query.trim();
-    if multi_launcher::common::strip_prefix_ci(query, "fav add").is_some()
-        || multi_launcher::common::strip_prefix_ci(query, "fav rm").is_some()
-    {
+    if multi_launcher::common::strip_prefix_ci(query, "fav add").is_some() {
         return Vec::new();
     }
+    let removing = multi_launcher::common::strip_prefix_ci(query, "fav rm").is_some();
     watched
         .map(|fav| {
             fav.search(query)
                 .into_iter()
-                .filter(is_launchable)
+                .filter(|action| if removing { removal_label(action).is_some() } else { is_launchable(action) })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(super) fn removal_label(action: &Action) -> Option<String> {
+    if action.args.is_some() || action.desc != "Fav" || !action.action.starts_with("fav:remove:") {
+        return None;
+    }
+    let Command::Storage(StorageCommand::FavoriteRemove(label)) = parse_action(action).ok()? else {
+        return None;
+    };
+    (!label.trim().is_empty() && action.label == format!("Remove fav {label}")).then_some(label)
 }
 
 pub(super) fn is_launchable(action: &Action) -> bool {
@@ -339,7 +349,46 @@ mod tests {
     }
 
     #[test]
-    fn favorite_projection_keeps_browse_and_rejects_mutations_and_unsupported_rows() {
+    fn favorite_removal_projection_filters_watched_rows_and_rejects_ambiguous_or_stale_targets() {
+        use super::super::{LauncherResultOrigin, search_providers};
+        use multi_launcher::plugins::fav::{FavPlugin, save_favs};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fav.json");
+        let path = path.to_str().unwrap();
+        let row = |label: &str, action: &str| FavEntry {
+            label: label.into(), action: action.into(), args: None,
+        };
+        let mut entries = vec![row("Amber", "query:one"), row("Cobalt", "query:two")];
+        save_favs(path, &entries).unwrap();
+        let enabled = std::collections::HashSet::from(["favorites".to_owned()]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        drop(catalog.providers.replace_favorites_watcher(Some(FavPlugin::new_for_path(path))));
+        let project = |query: &str| {
+            let actions = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+            catalog.compose(query, actions, false).into_iter().filter_map(|row| match row.origin {
+                LauncherResultOrigin::FavoriteRemove(target) => Some((row.action, target)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(project("fav rm").len(), 2);
+        let rows = project("FAV RM Amb");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.action, "fav:remove:Amber");
+        assert_eq!(rows[0].1.entry(), &entries[0]);
+        assert!(project("fav list").is_empty());
+        let mut forged = rows[0].0.clone();
+        forged.args = Some("extra".into());
+        assert!(super::removal_label(&forged).is_none());
+        entries[0].action = "query:updated".into();
+        save_favs(path, &entries).unwrap();
+        assert_ne!(project("fav rm Amb")[0].1, rows[0].1);
+        entries.push(row("AMBER", "query:duplicate"));
+        save_favs(path, &entries).unwrap();
+        assert!(project("fav rm Amb").is_empty());
+    }
+
+    #[test]
+    fn favorite_projection_keeps_browse_and_rejects_unrelated_and_unsupported_rows() {
         let executable = Action {
             label: "Editor".into(),
             desc: "Fav".into(),
@@ -373,7 +422,7 @@ mod tests {
                 .iter()
                 .any(|action| action.label == "fav list" && action.action == "query:fav list")
         );
-        assert!(!commands.iter().any(|action| action.label == "fav rm"));
+        assert!(commands.iter().any(|action| action.label == "fav rm" && action.action == "query:fav rm "));
     }
 
     fn favorite(label: &str, path: &str) -> Action {

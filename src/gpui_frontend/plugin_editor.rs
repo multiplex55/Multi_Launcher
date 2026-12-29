@@ -203,6 +203,7 @@ impl PendingSearchSave {
             CalendarJump { .. } => "calendar",
             LinkNote(_) => "link",
             Note { .. } | NoteRemove { .. } | NoteNew { .. } => "notes",
+            FavoriteRemove(_) => "favorites",
             TodoEdit(_) | TodoLink(_) => "todo",
             TimerMutation(_) => "timer",
             StopwatchSearch(_) => "stopwatch",

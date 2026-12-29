@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui_kit::base::Disableable;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     button::Button,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -38,6 +39,11 @@ const FAVORITES_RESTART_WRITE_PENDING: &str =
     "Wait for the Favorites write to finish before switching to egui.";
 const PINNED_FAVORITES_RELOAD: &str = "Run fav in Search or restart Multi Launcher to reload.";
 
+fn refresh_after_removal(query: &str) -> bool {
+    let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+    multi_launcher::common::strip_prefix_ci(effective.trim(), "fav ").is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     Load(u64),
@@ -53,6 +59,7 @@ pub(super) struct ResultFavorites {
     mount_serial: u64,
     chrome: Option<floating::FrameFocus>,
     draft: Option<FavoriteFields>,
+    removal: Option<FavoriteRowTarget>,
     status: Option<String>,
     pending: Option<Request>,
     pending_draft: Option<OpenDraft>,
@@ -127,6 +134,8 @@ impl ResultFavorites {
     pub(super) fn restart_blocker(&self) -> Option<&'static str> {
         if self.write_pending() {
             Some(FAVORITES_RESTART_WRITE_PENDING)
+        } else if self.removal.is_some() {
+            Some("Confirm or cancel the Favorites removal before switching to egui.")
         } else if self.draft.is_some() || self.pending_draft.is_some() {
             Some("Save or cancel the current Favorites draft before switching to egui.")
         } else {
@@ -202,6 +211,7 @@ impl ResultFavorites {
             || !self.loaded
             || self.pending.is_some()
             || self.draft.is_some()
+            || self.removal.is_some()
             || self.sequence != sequence
             || self.rows.get(index) != Some(displayed)
         {
@@ -278,6 +288,7 @@ impl ResultFavorites {
         self.owner = None;
         self.chrome = None;
         self.draft = None;
+        self.removal = None;
         self.pending_draft = None;
         self.status = None;
         self.return_focus.take()
@@ -290,12 +301,32 @@ impl ResultFavorites {
     }
 
     fn cancel_draft(&mut self) -> bool {
-        let had_draft = self.draft.take().is_some();
+        let had_editor = self.draft.take().is_some();
+        let had_draft = self.removal.take().is_some() || had_editor;
         let was_prefilling = self.pending_draft.take().is_some();
         if had_draft && self.loaded {
             self.status = None;
         }
         had_draft || was_prefilling
+    }
+
+    fn review_removal(&mut self, target: FavoriteRowTarget, rows: Vec<FavEntry>) {
+        self.loaded = true;
+        self.rows = rows.into();
+        self.removal = None;
+        if target.matches_rows(&self.rows) {
+            self.removal = Some(target);
+            self.status = None;
+        } else {
+            self.status = Some("Favorites changed. Search again before removing this favorite.".into());
+        }
+    }
+
+    fn take_removal(&mut self, sequence: u64) -> Option<FavoriteRowTarget> {
+        if self.sequence != sequence || self.pending.is_some() || self.unpin_pending() || !self.loaded {
+            return None;
+        }
+        self.removal.take().filter(|target| target.matches_rows(&self.rows))
     }
 }
 
@@ -331,6 +362,7 @@ enum FavoriteWrite {
 enum OpenDraft {
     Prefilled(Action),
     Named(String),
+    Remove(FavoriteRowTarget),
 }
 
 #[derive(Clone)]
@@ -576,6 +608,26 @@ impl RootWindow {
         );
     }
 
+    pub(super) fn favorite_removal_available(&self) -> bool {
+        !self.plugin_membership_uncertain
+            && self.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::Favorites)
+            && !self.pending_search_save.pending_for("favorites")
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("favorites"))
+            && multi_launcher::settings::provider_search_capability_enabled(
+                self.enabled_capabilities.as_ref(), "favorites",
+            )
+    }
+
+    pub(super) fn open_favorite_removal(
+        &mut self,
+        target: FavoriteRowTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.query.focus_handle(cx);
+        self.open_favorites(Some(OpenDraft::Remove(target)), Some(focus), false, window, cx);
+    }
+
     pub(super) fn open_favorites_browse(
         &mut self,
         previous_focus: Option<FocusHandle>,
@@ -693,6 +745,11 @@ impl RootWindow {
                             let mut categories = categories;
                             categories.dedup();
                             let (origin, original) = match draft {
+                                OpenDraft::Remove(target) => {
+                                    state.review_removal(target, rows);
+                                    cx.notify();
+                                    return;
+                                }
                                 OpenDraft::Prefilled(action) => {
                                     let draft = prefilled_favorite_draft(&rows, &action);
                                     let original = FavEntry {
@@ -750,6 +807,7 @@ impl RootWindow {
             || state.pending.is_some()
             || state.unpin_pending()
             || state.draft.is_some()
+            || state.removal.is_some()
         {
             return;
         }
@@ -894,6 +952,15 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn confirm_favorite_removal(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.favorite_removal_available() || self.restart_admission.is_fenced() {
+            return;
+        }
+        if let Some(target) = self.result_favorites.take_removal(sequence) {
+            self.write_result_favorite(FavoriteWrite::Remove(target), window, cx);
+        }
+    }
+
     fn remove_result_favorite(
         &mut self,
         index: usize,
@@ -972,8 +1039,15 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             let result = task.await;
             let _ = root.update(cx, |root, cx| {
+                let removed = matches!(kind, WriteKind::Remove) && result.is_ok();
                 if !root.result_favorites.finish_write(request, kind, result) {
                     return;
+                }
+                if removed {
+                    let query = root.query.read(cx).value().to_string();
+                    if refresh_after_removal(&query) {
+                        root.refresh_launcher_results_with_viewport(query, false, cx);
+                    }
                 }
                 if matches!(
                     root.restart_status.as_deref(),
@@ -1166,6 +1240,8 @@ impl RootWindow {
             root: cx.entity().downgrade(),
             mount,
             draft,
+            removal: state.removal.as_ref().map(|target| target.entry().clone()),
+            removal_available: self.favorite_removal_available(),
             rows: state.rows.clone(),
             browse_scroll: state.browse_scroll.clone(),
             status: state.status.as_ref().map(|status| {
@@ -1204,6 +1280,8 @@ struct FavoritesPanel {
     root: WeakEntity<RootWindow>,
     mount: MountIdentity,
     draft: Option<FavoritesPanelDraft>,
+    removal: Option<FavEntry>,
+    removal_available: bool,
     rows: Arc<[FavEntry]>,
     browse_scroll: ScrollHandle,
     status: Option<String>,
@@ -1220,7 +1298,18 @@ impl RenderOnce for FavoritesPanel {
         let metrics = self.metrics;
         let heading = self.heading();
         let controls = self.controls();
-        let (first, second) = if let Some(draft) = &self.draft {
+        let (first, second) = if let Some(entry) = &self.removal {
+            let prompt = div()
+                .id("result-favorites-removal")
+                .w_full().flex_1().min_h(px(0.0)).overflow_y_scroll()
+                .child(Label::new(format!("Remove favorite “{}”?\n{}", entry.label, entry.action))
+                    .id("result-favorites-removal-prompt"))
+                .when(!self.removal_available, |panel| {
+                    panel.child(Label::new("Favorites Search is unavailable. Cancel and try again.")
+                        .id("result-favorites-removal-unavailable"))
+                });
+            (prompt.into_any_element(), controls)
+        } else if let Some(draft) = &self.draft {
             (self.edit_body(draft), controls)
         } else {
             (controls, self.browse_body())
@@ -1257,7 +1346,18 @@ impl FavoritesPanel {
 
     #[inline(never)]
     fn controls(&self) -> AnyElement {
-        let (primary, dismiss) = if let Some(draft) = &self.draft {
+        let (primary, dismiss) = if self.removal.is_some() {
+            let sequence = self.sequence;
+            let button = Button::new("result-favorites-confirm-removal")
+                .label("Remove")
+                .tab_stop(true)
+                .disabled(self.pending || !self.removal_available)
+                .on_click(self.checked_action(move |root, window, cx| {
+                    root.confirm_favorite_removal(sequence, window, cx);
+                }))
+                .into_any_element();
+            (button, "Cancel")
+        } else if let Some(draft) = &self.draft {
             let button = Button::new("result-favorites-save")
                 .label("Save")
                 .tab_stop(true)
@@ -1539,6 +1639,37 @@ fn favorite_category(metrics: ThemeMetrics, control: AnyElement) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{DismissSource, Request, ResultFavorites};
+
+    #[test]
+    fn favorite_removal_refresh_recognizes_filter_prefixed_queries() {
+        assert!(super::refresh_after_removal("!id:fav:remove:Beta FAV RM Amber"));
+        assert!(super::refresh_after_removal("fav list"));
+        assert!(!super::refresh_after_removal("kind:note note fav rm"));
+    }
+
+    #[test]
+    fn favorite_removal_review_cancel_stale_and_single_confirmation() {
+        use super::{Dismiss, FavEntry, favorite_row_target};
+        let row = FavEntry { label: "Amber".into(), action: "query:amber".into(), args: None };
+        let rows = vec![row.clone()];
+        let target = favorite_row_target(&rows, 0).unwrap();
+        let mut state = ResultFavorites::default();
+        state.review_removal(target.clone(), rows.clone());
+        assert!(state.restart_blocker().is_some());
+        let sequence = state.sequence;
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Canceled);
+        assert!(state.take_removal(sequence).is_none());
+        assert_eq!(state.rows.as_ref(), rows.as_slice());
+        assert!(state.restart_blocker().is_none());
+        state.review_removal(target.clone(), vec![FavEntry { action: "query:changed".into(), ..row }]);
+        assert!(state.take_removal(sequence).is_none());
+        assert!(state.status.as_deref().unwrap().contains("changed"));
+        let current = state.next();
+        state.review_removal(target.clone(), rows);
+        assert!(state.take_removal(sequence).is_none());
+        assert_eq!(state.take_removal(current), Some(target));
+        assert!(state.take_removal(current).is_none());
+    }
 
     #[test]
     fn canonical_write_blocks_unpin_and_allows_toolbar_reveal() {

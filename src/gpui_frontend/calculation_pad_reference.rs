@@ -278,7 +278,21 @@ pub(in crate::gpui_frontend) struct Companion {
     activation: Option<Subscription>,
 }
 
+fn reference_close_allowed(held: bool, reviewing: bool, pending: bool, composing: bool) -> bool {
+    !held && !reviewing && !pending && !composing
+}
+
+fn reference_target_matches(native: bool, collapsed: bool, title_only: bool) -> bool {
+    (!native && collapsed) == title_only
+}
+
 impl Companion {
+    pub(super) fn blocks_pad_shortcut(&self, held: bool, cx: &App) -> bool {
+        self.open && !reference_close_allowed(held, self.review.is_some(),
+            self.pending.is_some() || self.copy.is_some(),
+            self.api.read(cx).has_active_composition() || self.examples.read(cx).has_active_composition())
+    }
+
     fn input(
         api: bool,
         value: SharedString,
@@ -508,6 +522,9 @@ impl Companion {
             }
     }
     fn accepts(&self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.accepts_target(ticket, false, window, cx)
+    }
+    fn accepts_target(&self, ticket: &Ticket, title_only: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(native) = self.identity else {
             return false;
         };
@@ -517,7 +534,7 @@ impl Companion {
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == cx.entity_id())
         }) || !self.open
-            || (!self.native && self.attached_collapsed)
+            || !reference_target_matches(self.native, self.attached_collapsed, title_only)
             || self.pending.is_some()
             || ticket.epoch != self.epoch
             || ticket.revision != self.revision
@@ -1131,6 +1148,16 @@ impl Render for Companion {
         };
         let keyboard = ticket.clone();
         body = body.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if pad_close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+                && view.focus.contains_focused(window, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                if !view.blocks_pad_shortcut(event.is_held, cx) {
+                    view.act(Command::Close, &keyboard, window, cx);
+                }
+                return;
+            }
             if event.keystroke.key == "escape"
                 && event.keystroke.modifiers == Modifiers::default()
                 && !view.api.read(cx).has_active_composition()
@@ -1898,6 +1925,30 @@ impl RootWindow {
             .track_focus(&focus)
             .when(collapsed, |frame| {
                 frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                    if pad_close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+                        && root.reference_mount(cx) == Some(mount)
+                        && root.reference_owns_focus(window, cx)
+                        && let Some(view) = root.reference_view(cx)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let state = view.read(cx);
+                        if state.blocks_pad_shortcut(event.is_held, cx) { return; }
+                        let Some(ticket) = state.ticket(cx) else { return; };
+                        // Parent authority reads the root after this root listener releases it.
+                        window.defer(cx, move |window, cx| {
+                            view.update(cx, |state, cx| {
+                                if state.attached() == Some(mount)
+                                    && state.focus.contains_focused(window, cx)
+                                    && !state.blocks_pad_shortcut(false, cx)
+                                    && state.accepts_target(&ticket, true, window, cx)
+                                {
+                                    state.close(cx);
+                                }
+                            });
+                        });
+                        return;
+                    }
                     if event.keystroke.key == "escape"
                         && event.keystroke.modifiers == Modifiers::default()
                         && !event.is_held
@@ -1942,6 +1993,26 @@ mod tests {
         Filter, ReferenceId, Review, SourceCaretState, catalog, example_label_ids,
     };
     use multi_launcher::platform::app_data::AppDataRoot;
+
+    #[test]
+    fn pad_reference_close_title_only_accepts_collapsed_attached_host() {
+        use super::reference_target_matches;
+        assert!(reference_target_matches(false, true, true));
+        assert!(!reference_target_matches(false, true, false));
+        assert!(!reference_target_matches(false, false, true));
+        assert!(!reference_target_matches(true, true, true));
+        assert!(reference_target_matches(true, false, false));
+    }
+
+    #[test]
+    fn pad_reference_close_preserves_insertion_review_and_busy_inputs() {
+        use super::reference_close_allowed;
+        assert!(reference_close_allowed(false, false, false, false));
+        assert!(!reference_close_allowed(true, false, false, false));
+        assert!(!reference_close_allowed(false, true, false, false));
+        assert!(!reference_close_allowed(false, false, true, false));
+        assert!(!reference_close_allowed(false, false, false, true));
+    }
 
     #[test]
     fn pad_reference_hosted_mode_selector_retains_both_panes() {

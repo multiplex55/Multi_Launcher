@@ -278,6 +278,16 @@ fn agenda_receipt_is_current(
         && painted_receipt_is_current(snapshot, receipt)
 }
 
+fn retire_stale_details(
+    mutation_pending: bool,
+    snapshot: Option<&Arc<CheckedCalendarSnapshot>>,
+    day: NaiveDate,
+    mode: AgendaMode,
+    receipt: &AgendaReceipt,
+) -> bool {
+    !mutation_pending && snapshot.is_none_or(|live| !details_receipt_is_current(live, day, mode, receipt))
+}
+
 fn details_receipt_is_current(
     snapshot: &Arc<CheckedCalendarSnapshot>,
     selected_day: NaiveDate,
@@ -313,6 +323,15 @@ fn same_agenda_receipt(a: &AgendaReceipt, b: &AgendaReceipt) -> bool {
         && a.range_start == b.range_start
         && a.range_end == b.range_end
         && same_occurrence(&a.instance, &b.instance)
+}
+
+fn details_close_blocked(lease: &AtomicBool, confirming_delete: bool, composing: bool) -> bool {
+    lease.load(Ordering::Acquire) && (confirming_delete || composing)
+}
+
+fn rebind_details_lease(lease: &mut Arc<AtomicBool>) {
+    let live = lease.swap(false, Ordering::AcqRel);
+    *lease = Arc::new(AtomicBool::new(live));
 }
 
 struct Details {
@@ -454,7 +473,9 @@ impl CalendarView {
     }
     fn child_transfer_ready(&self, cx: &App, kind: child::Kind) -> bool {
         let actual = if self.editor.is_some() { Some(child::Kind::Editor) }
-            else if self.details.is_some() { Some(child::Kind::Details) } else { None };
+            else if self.details.as_ref().is_some_and(|d| d.lease.load(Ordering::Acquire)) {
+                Some(child::Kind::Details)
+            } else { None };
         child::transfer_allowed(kind, actual, self.busy, self.pending_open.is_some(), self.mutation_lease.is_some(),
             self.editor.as_ref().is_some_and(|e| e.composing(cx))
                 || self.details.as_ref().is_some_and(|d| d.snooze_minutes.read(cx).has_active_composition()),
@@ -475,8 +496,7 @@ impl CalendarView {
         if let Some(details) = &mut self.details {
             let minutes = details.snooze_minutes.read(cx).value().to_string();
             details.snooze_minutes = cx.new(|cx| InputState::new(window, cx).default_value(minutes));
-            details.lease.store(false, Ordering::Release);
-            details.lease = Arc::new(AtomicBool::new(true));
+            rebind_details_lease(&mut details.lease);
         }
         self.details_focus = cx.focus_handle();
         self.child_panel_focus = cx.focus_handle();
@@ -509,8 +529,8 @@ impl CalendarView {
         let kind = if self.editor.is_some() { child::Kind::Editor } else { child::Kind::Details };
         if !self.child_current(kind, window, cx) || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
         if self.editor.as_ref().is_some_and(|e| e.composing(cx) || e.confirming_discard)
-            || self.details.as_ref().is_some_and(|d| d.confirming_delete
-                || d.snooze_minutes.read(cx).has_active_composition()) { return; }
+            || self.details.as_ref().is_some_and(|d| details_close_blocked(&d.lease, d.confirming_delete,
+                d.snooze_minutes.read(cx).has_active_composition())) { return; }
         if let Some(editor) = &mut self.editor && editor.dirty(cx) {
             editor.confirm_discard(window, cx); cx.notify(); return;
         }
@@ -859,12 +879,20 @@ impl CalendarView {
         self.details_focus_guard = None;
         self.details_activation_guard = None;
     }
-    fn reveal(&self, cx: &mut Context<Self>) {
-        let popout = self.popout;
-        let _ = self.root.update(cx, |root, cx| {
-            if !popout { root.sync_calendar_mount(cx); root.floating_workspace.raise(KEY); }
-            cx.notify();
+    fn refresh_details(&mut self) {
+        let Some(details) = &self.details else { return };
+        let current = self.owner.lock().ok().and_then(|slot| {
+            slot.as_ref()?.as_ref().ok().map(|owner| owner.snapshot())
         });
+        // A checked write can wake the watcher before its completion callback.
+        // Only that callback owns child teardown and parent focus during a write.
+        if retire_stale_details(self.mutation_lease.is_some(), current.as_ref(), self.day, self.mode, &details.receipt) {
+            // Keep the child mounted as stale until its own Close runs. The
+            // parent must remain blocked while the Details host still exists.
+            details.lease.store(false, Ordering::Release);
+            self.revoke_details();
+            self.month.selected_event = None;
+        }
     }
     pub(super) fn search_refreshed(
         &mut self,
@@ -1399,6 +1427,7 @@ impl CalendarView {
                             view.finish_child(window, cx);
                         }
                         Err(error) => {
+                            view.refresh_details();
                             if let Some(editor) = &mut view.editor { editor.error = Some(error); }
                             else if let Some(details) = &mut view.details { details.error = Some(error); }
                             else { view.feedback = Some(error); }
@@ -1842,7 +1871,8 @@ impl Render for CalendarView {
         }
         if self.rendering_child && let (Some(details), Some(Ok(owner))) = (&self.details, &state) {
             let snapshot = owner.snapshot();
-            if details_receipt_is_current(&snapshot, self.day, self.mode, &details.receipt)
+            if details.lease.load(Ordering::Acquire)
+                && details_receipt_is_current(&snapshot, self.day, self.mode, &details.receipt)
                 && let Some(event) = unique_event(&snapshot, &details.receipt.instance)
             {
                 let close = self.mount.clone();
@@ -2239,33 +2269,7 @@ impl RootWindow {
                     .flatten();
                 if let Some((view, host)) = view {
                     let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                        if let Some(details) = &view.details {
-                            let current = view.owner.lock().ok().and_then(|slot| {
-                                slot.as_ref()
-                                    .and_then(|result| result.as_ref().ok())
-                                    .map(|owner| owner.snapshot())
-                            });
-                            if current.as_ref().is_none_or(|snapshot| {
-                                !details_receipt_is_current(
-                                    snapshot,
-                                    view.day,
-                                    view.mode,
-                                    &details.receipt,
-                                )
-                            }) {
-                                let focused = view.details_focus.is_focused(window)
-                                    || view.details_focus.contains_focused(window, cx);
-                                view.revoke_details();
-                                view.details = None;
-                                if focused
-                                    && view.current(window, cx)
-                                    && !window.has_active_dialog(cx)
-                                {
-                                    view.reveal(cx);
-                                    view.focus.focus(window, cx);
-                                }
-                            }
-                        }
+                        view.refresh_details();
                         view.try_open(window, cx);
                         cx.notify();
                     });
@@ -2558,6 +2562,24 @@ mod tests {
     }
 
     #[test]
+    fn calendar_stale_details_rehost_never_restores_actions_or_blocks_close() {
+        use super::{AtomicBool, Ordering, details_close_blocked, rebind_details_lease};
+        let mut lease = Arc::new(AtomicBool::new(true));
+        let original = lease.clone();
+        rebind_details_lease(&mut lease);
+        assert!(!original.load(Ordering::Acquire));
+        assert!(lease.load(Ordering::Acquire));
+        assert!(details_close_blocked(&lease, true, false));
+        assert!(details_close_blocked(&lease, false, true));
+        lease.store(false, Ordering::Release);
+        rebind_details_lease(&mut lease);
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(!details_close_blocked(&lease, true, true));
+        assert!(!calendar_transfer_allowed(true, true, false, false, false, true, false, false));
+        assert!(preserve_calendar_presentation(true, true, false));
+    }
+
+    #[test]
     fn calendar_editor_save_retains_enter_selection_only_for_checked_write() {
         let temp = tempfile::tempdir().unwrap();
         let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
@@ -2657,7 +2679,7 @@ mod tests {
         use super::{editor_action_allowed, EditorAction};
         assert!(editor_action_allowed(false, false, EditorAction::Cancel));
         assert!(!editor_action_allowed(false, false, EditorAction::Discard));
-        assert!(!editor_action_allowed(false, true, EditorAction::Frequency));
+        assert!(!editor_action_allowed(false, true, EditorAction::Repeat(true)));
         assert!(editor_action_allowed(false, true, EditorAction::Keep));
         assert!(editor_action_allowed(false, true, EditorAction::Discard));
         assert!(!editor_action_allowed(true, false, EditorAction::Cancel));
@@ -2993,6 +3015,15 @@ mod tests {
         std::fs::write(&path, b"[]").unwrap();
         owner.refresh().unwrap();
         let changed_snapshot = owner.snapshot();
+        for (pending, live, retire) in [
+            (true, Some(&changed_snapshot), false),
+            (true, None, false),
+            (false, Some(&changed_snapshot), true),
+            (false, None, true),
+            (false, Some(&snapshot), false),
+        ] {
+            assert_eq!(super::retire_stale_details(pending, live, occurrence_day, AgendaMode::Week, &receipt), retire);
+        }
         assert!(source(&changed_snapshot, occurrence_day, AgendaMode::Week, Some(&receipt)).is_err());
         assert!(!owner.snapshot_is_current(&snapshot));
         assert!(!agenda_receipt_is_current(

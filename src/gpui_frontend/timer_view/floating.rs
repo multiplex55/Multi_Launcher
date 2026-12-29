@@ -306,6 +306,26 @@ fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
         cx.stop_propagation();
     }))
     .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+        if event.keystroke.key == "w"
+            && !window.default_prevented()
+            && !window.has_active_prompt()
+            && window.is_window_active()
+            && root.timer_floating_form_owns_focus(key, mount, window, cx)
+            && quick_help_escape_capture_should_close(&window.context_stack(), true)
+            && !window.has_active_dialog(cx)
+            && root.timer_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                timer_close_chord(&event.keystroke.key, event.keystroke.modifiers,
+                    view.jump.chooser.is_some(), view.jump.core.controller.is_active())
+            })
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !event.is_held {
+                root.close_timer_floating_form(key, mount, window, cx);
+            }
+            return;
+        }
         if event.keystroke.key != "escape"
             || event.keystroke.modifiers != Modifiers::default()
             || !root.timer_floating_form_owns_focus(key, mount, window, cx)

@@ -101,7 +101,7 @@ pub(super) struct PreparedEditors {
     pub filter_receipt: Option<InputTransferReceipt>,
     pub body: Entity<TextareaState>,
     pub body_receipt: Option<TextareaTransferReceipt>,
-    pub scroll: gpui_kit::UniformListScrollHandle,
+    pub scroll: gpui_kit::ListState,
     pub transfer_state: bool,
     pub subscriptions: Vec<Subscription>,
 }

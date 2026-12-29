@@ -1119,6 +1119,10 @@ enum MarkdownMenuOrigin {
     Toolbar,
 }
 
+fn note_close_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    key == "w" && modifiers == (Modifiers { control: true, ..Modifiers::default() })
+}
+
 fn markdown_source_menu_shortcut(key: &str, modifiers: Modifiers, held: bool) -> bool {
     if held {
         return false;
@@ -4987,6 +4991,7 @@ impl Render for NoteEditor {
             #[cfg(windows)]
             zip_extractor::FLOATING_KEY | file_operations_center::KEY => 0,
         };
+        let close_mount = self.mount.clone();
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
             .key_context("NoteEditorPane")
@@ -5005,8 +5010,24 @@ impl Render for NoteEditor {
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Search, window, cx| {
                 if view.open_find(window, cx) { cx.stop_propagation(); }
             }))
-            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 let gesture = &event.keystroke;
+                if note_close_shortcut(&gesture.key, gesture.modifiers)
+                    && close_mount.is_current() && close_mount.matches(&view.mount)
+                    && view.owns_focus(window, cx) && view.current(window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held && !view.pending && view.decision.is_none()
+                        && view.markdown_menu.is_none() && !view.image_upload_in_progress && !view.export_in_progress
+                        && !view.find_composing(window, cx) && !view.aliases.composing(window, cx)
+                        && !view.outline.composing(window, cx)
+                        && !view.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
+                    {
+                        view.request_close(window, cx);
+                    }
+                    return;
+                }
                 if view.decision.is_some() && event.is_held && matches!(gesture.key.as_str(), "enter" | "space") {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -7887,6 +7908,23 @@ mod tests {
         fresh_note_child_uses_popout,
         rekey_window_identity,
     };
+
+    #[test]
+    fn note_close_shortcut_requires_exact_control_w() {
+        use super::{Modifiers, note_close_shortcut};
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        assert!(note_close_shortcut("w", ctrl));
+        assert!(!note_close_shortcut("f", ctrl));
+        for modifiers in [
+            Modifiers::default(),
+            Modifiers { shift: true, ..ctrl },
+            Modifiers { alt: true, ..ctrl },
+            Modifiers { platform: true, ..ctrl },
+            Modifiers { function: true, ..ctrl },
+        ] {
+            assert!(!note_close_shortcut("w", modifiers));
+        }
+    }
 
     #[test]
     fn source_menu_shortcut_matches_stock_control_period() {

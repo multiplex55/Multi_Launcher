@@ -248,6 +248,9 @@ impl TimerView {
                         .line_height(px(15.0))
                         .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)),
                     )
+                    .when(self.feedback.is_none() && picker::duration_warning(&current_text, self.alarm, false), |help| {
+                        help.child(body_label("timer-duration-warning", picker::DURATION_WARNING))
+                    })
                     .when(self.alarm, |help| {
                         use chrono::TimeZone;
                         help.child(

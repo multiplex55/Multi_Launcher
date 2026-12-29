@@ -139,6 +139,7 @@ pub(super) struct Sheet {
     row: usize,
     query: String,
     result: LauncherSearchResult,
+    favorite_version: Option<u64>,
     saved_row: Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
     omni_child: Option<(multi_launcher::plugins::omni_search::OmniSource, Arc<omni_search::Projection>)>,
     revision: u64,
@@ -467,6 +468,24 @@ fn snapshot_matches(
         && results.resolve_result(generation, row, query).as_ref() == Some(result)
 }
 
+fn favorite_launch(result: &LauncherSearchResult) -> bool {
+    matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "favorites")
+        && favorite_search::is_launchable(&result.action)
+}
+
+fn favorite_receipt_current(
+    version: u64,
+    current_version: u64,
+    membership_stable: bool,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    version == current_version
+        && membership_stable
+        && enabled.is_none_or(|enabled| enabled.contains("favorites"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "favorites")
+}
+
 fn primary_allowed(
     result: &LauncherSearchResult,
     candidate: &Action,
@@ -483,6 +502,7 @@ fn primary_allowed(
         && !matches!(parse_action(candidate), Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }) | Command::Calendar(_)))
         && candidate == &result.action
         && (parse_installed_search_invocation(candidate.clone(), ActivationSource::Enter).is_ok()
+            || favorite_launch(result)
             || matches!(&result.origin, LauncherResultOrigin::Omni(source) if super::omni_search::supported_child(source, candidate))
             || (matches!(&result.origin, LauncherResultOrigin::OmniNote { .. })
                 && super::omni_search::supported_child(&multi_launcher::plugins::omni_search::OmniSource::Note, candidate))
@@ -507,6 +527,17 @@ fn sheet_key_owned(key: &str, modified: bool, nested_popup: bool, navigation_foc
 }
 
 impl RootWindow {
+    fn sheet_favorite_current(&self, version: u64) -> bool {
+        favorite_receipt_current(
+            version,
+            multi_launcher::plugins::fav::fav_version(),
+            !self.plugin_membership_uncertain
+                && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "favorites"),
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        )
+    }
+
     fn sheet_receipt_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
         if self.dashboard_body_owned(cx) || self.pending_search_save.blocks_result(&sheet.result) {
             return false;
@@ -519,6 +550,7 @@ impl RootWindow {
             return false;
         }
         self.action_sheet_serial == sheet.serial
+            && sheet.favorite_version.is_none_or(|version| self.sheet_favorite_current(version))
             && self.root_visibility.visible.load(Ordering::Acquire)
             && self.root_visibility.active.load(Ordering::Acquire)
             && window.is_window_active()
@@ -641,6 +673,12 @@ impl RootWindow {
             return;
         };
         if self.pending_search_save.blocks_result(&action) {
+            return;
+        }
+        // A favorite can change while the sheet owns focus, before the deferred
+        // activation captures its own live store and effect checks.
+        let favorite_version = favorite_launch(&action).then(multi_launcher::plugins::fav::fav_version);
+        if favorite_version.is_some_and(|version| !self.sheet_favorite_current(version)) {
             return;
         }
         if let LauncherResultOrigin::Missing { index, epoch } = &action.origin {
@@ -792,6 +830,7 @@ impl RootWindow {
             row,
             query,
             result,
+            favorite_version,
             saved_row,
             omni_child,
             revision: self
@@ -2034,6 +2073,60 @@ mod tests {
         result.action = installed.clone();
         result.origin = LauncherResultOrigin::CachedCommand;
         assert!(primary_allowed(&result, &installed, false, &[]));
+    }
+
+    #[test]
+    fn favorite_sheet_rechecks_membership_and_store_before_deferred_execution() {
+        use std::collections::{HashMap, HashSet};
+        let enabled = HashSet::from(["favorites".to_owned()]);
+        let search = HashMap::from([("favorites".to_owned(), vec!["search".to_owned()])]);
+        let current = super::favorite_receipt_current;
+        assert!(current(3, 3, true, None, None));
+        assert!(current(3, 3, true, Some(&enabled), Some(&search)));
+        assert!(!current(3, 4, true, Some(&enabled), Some(&search)));
+        assert!(!current(3, 3, false, Some(&enabled), Some(&search)));
+        assert!(!current(3, 3, true, Some(&HashSet::new()), Some(&search)));
+        let disabled = HashMap::from([("favorites".to_owned(), vec![])]);
+        assert!(!current(3, 3, true, Some(&enabled), Some(&disabled)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn favorite_sheet_executes_only_exact_launchable_provider_rows() {
+        use multi_launcher::universal_actions::{
+            ActionResolutionContext, ActionSurface, ActionTargetResolver,
+            ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry,
+        };
+        use std::collections::HashMap;
+
+        let aliases = HashMap::new();
+        let resolver = ActionTargetResolverContext::new(&aliases, &aliases, &[]);
+        let context = ActionResolutionContext::new(ActionSurface::ActionSheet, "fav list");
+        for target in [r"C:\Apps\Editor.exe", r"C:\Docs\Report.txt", r"C:\Docs", "https://example.test"] {
+            let action = Action {
+                label: "Fixture".into(), desc: "Fav".into(), action: target.into(), args: None,
+            };
+            let mut result = LauncherSearchResult {
+                action: action.clone(), origin: LauncherResultOrigin::Provider("favorites".into()),
+                display_label: None, hide_description: false,
+            };
+            let resolved = ActionTargetResolver.resolve(&action, &resolver);
+            let choices = UniversalActionRegistry.resolve(&resolved, &context);
+            assert!(choices.iter().any(|choice| {
+                choice.is_available()
+                    && choice.effective_presentation(ActionSurface::ActionSheet).visible
+                    && matches!(&choice.operation, UniversalActionOperation::InvokePrimary(candidate)
+                        if primary_allowed(&result, candidate, false, &[]))
+            }), "{target}");
+            let mut changed = action.clone();
+            changed.label.push('!');
+            assert!(!primary_allowed(&result, &changed, false, &[]));
+            result.origin = LauncherResultOrigin::Provider("other".into());
+            assert!(!primary_allowed(&result, &action, false, &[]));
+            result.origin = LauncherResultOrigin::Provider("favorites".into());
+            result.action.desc.clear();
+            assert!(!primary_allowed(&result, &result.action, false, &[]));
+        }
     }
 
     #[test]
