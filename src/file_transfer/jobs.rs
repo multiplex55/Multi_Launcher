@@ -427,6 +427,12 @@ struct QueueState {
     history_response: Option<TransferHistoryResponse>,
 }
 
+impl QueueState {
+    fn matches_displayed(&self, displayed: &[(TransferJobId, bool)]) -> bool {
+        self.queued.iter().map(|job| (job.info.id, job.info.armed)).eq(displayed.iter().copied())
+    }
+}
+
 #[cfg(test)]
 type TransferProgressHook = Arc<dyn Fn(TransferJobId, ExecutionProgress) + Send + Sync>;
 
@@ -698,6 +704,25 @@ impl TransferQueueClient {
         id: TransferJobId,
         before: Option<TransferJobId>,
     ) -> Result<bool, TransferJobError> {
+        self.reorder_impl(id, before, None)
+    }
+
+    /// Reject a deferred UI move if the displayed queue or Start boundary changed.
+    pub fn try_reorder_if_current(
+        &self,
+        id: TransferJobId,
+        before: Option<TransferJobId>,
+        displayed: &[(TransferJobId, bool)],
+    ) -> Result<bool, TransferJobError> {
+        self.reorder_impl(id, before, Some(displayed))
+    }
+
+    fn reorder_impl(
+        &self,
+        id: TransferJobId,
+        before: Option<TransferJobId>,
+        displayed: Option<&[(TransferJobId, bool)]>,
+    ) -> Result<bool, TransferJobError> {
         let _mutation = self
             .shared
             .queue_mutation
@@ -705,6 +730,9 @@ impl TransferQueueClient {
             .unwrap_or_else(|e| e.into_inner());
         self.shared.load_persisted()?;
         let state = self.shared.lock();
+        if displayed.is_some_and(|order| !state.matches_displayed(order)) {
+            return Ok(false);
+        }
         let Some(from) = state.queued.iter().position(|job| job.info.id == id) else {
             return Ok(false);
         };
@@ -844,7 +872,32 @@ impl TransferJobs {
     /// Start the approvals currently in the queue. Later enqueue calls need
     /// their own explicit Start, even while an earlier batch is still running.
     pub fn start(&mut self) -> Result<usize, TransferJobError> {
-        let mut state = self.shared.lock();
+        let shared = self.shared.clone();
+        let mut state = shared.lock();
+        self.arm_queued(&mut state)
+    }
+
+    /// Return None when the displayed order is stale or a mutation is in flight.
+    /// Reordering releases the state lock while persisting. Never wait on that
+    /// I/O or arm the previous order from a UI callback.
+    pub fn try_start_if_current(
+        &mut self,
+        displayed: &[(TransferJobId, bool)],
+    ) -> Result<Option<usize>, TransferJobError> {
+        let shared = self.shared.clone();
+        let Ok(_mutation) = shared.queue_mutation.try_lock() else {
+            return Ok(None);
+        };
+        let Ok(mut state) = shared.state.try_lock() else {
+            return Ok(None);
+        };
+        if !state.matches_displayed(displayed) {
+            return Ok(None);
+        }
+        self.arm_queued(&mut state).map(Some)
+    }
+
+    fn arm_queued(&mut self, state: &mut QueueState) -> Result<usize, TransferJobError> {
         if state.closing {
             return Err(TransferJobError::Closed);
         }
@@ -1515,6 +1568,32 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn transfer_jobs_checked_start_refuses_busy_stale_and_changed_arm_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination");
+        fs::write(&source, b"fixture").unwrap();
+        fs::create_dir(&destination).unwrap();
+        let mut jobs = TransferJobs::new(ActivityCenter::new());
+        let id = jobs.enqueue(approve(&review(&source, &destination))).unwrap();
+        let displayed = [(id, false)];
+        let shared = jobs.shared.clone();
+        {
+            let _mutation = shared.queue_mutation.lock().unwrap();
+            assert_eq!(jobs.try_start_if_current(&displayed).unwrap(), None);
+        }
+        {
+            let _state = shared.lock();
+            assert_eq!(jobs.try_start_if_current(&displayed).unwrap(), None);
+        }
+        assert_eq!(jobs.try_start_if_current(&[]).unwrap(), None);
+        assert_eq!(jobs.try_start_if_current(&[(id, true)]).unwrap(), None);
+        assert!(!jobs.snapshot().queued[0].armed);
+        assert!(jobs.worker.is_none());
+        assert!(fs::read_dir(&destination).unwrap().next().is_none());
     }
 
     #[test]

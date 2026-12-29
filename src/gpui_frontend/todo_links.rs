@@ -4,8 +4,9 @@ use super::*;
 use multi_launcher::{
     commands::QueryCommand,
     common::query::{split_action_filters, tokenize_query_with_raw},
-    linking::{LinkTarget, parse_link_id},
-    plugins::{note::{self, Note}, todo::{self, CheckedTodoOwner, CheckedTodoSnapshot}},
+    linking::{EntityKey, LinkResolverCatalog, LinkTarget, parse_link_id},
+    plugins::{link::{LinkPlugin, LinkSearchRequest, classify_link_search_query, project_link_search_actions},
+        note::{self, Note}, todo::{self, CheckedTodoOwner, CheckedTodoSnapshot}},
 };
 
 // Preserve legacy IDs with spaces. Keep recognized filters around the command
@@ -33,6 +34,32 @@ fn selector(query: &str) -> Option<(&str, &str, &str)> {
 
 pub(super) fn is_query(query: &str) -> bool { selector(query).is_some() }
 
+// Keep direct Link Search out of the Todo Links selector used by radial playback.
+pub(super) fn direct_query(query: &str) -> bool {
+    if !query.contains("link://") { return false; }
+    let effective = split_action_filters(query).0;
+    matches!(classify_link_search_query(&effective), LinkSearchRequest::Resolve(id)
+        if parse_link_id(id).is_ok_and(|link| link.target_type == LinkTarget::Todo))
+}
+
+fn direct_rows(query: &str, todos: &[todo::TodoEntry]) -> Option<Vec<(String, Action)>> {
+    multi_launcher::plugin::project_filtered_plugins_with_origin(
+        [&LinkPlugin as &dyn multi_launcher::plugin::Plugin], query, None, None, |_, effective| {
+            let request = classify_link_search_query(effective);
+            let LinkSearchRequest::Resolve(id) = request else { return Err(()) };
+            let link = parse_link_id(id).map_err(|_| ())?;
+            if link.target_type != LinkTarget::Todo { return Err(()); }
+            let mut catalog = LinkResolverCatalog::default();
+            // A duplicate ID cannot select a unique Todo. Offer the stock broken-link
+            // retry in that case, just as for a missing or unsupported target.
+            if todos.iter().filter(|todo| todo.id == link.target_id).take(2).count() == 1 {
+                catalog.add_target(EntityKey::new(LinkTarget::Todo, link.target_id));
+            }
+            Ok(project_link_search_actions(request, &catalog))
+        },
+    ).ok()
+}
+
 pub(super) fn exact_destination_id(action: &str) -> Option<&str> {
     let query = action.strip_prefix("query:")?;
     let id = query.strip_prefix("todo links id:")?;
@@ -58,6 +85,7 @@ pub(super) struct Request {
 struct Source {
     request: Request,
     version: u64,
+    direct: bool,
 }
 
 pub(super) struct Projection {
@@ -127,6 +155,24 @@ impl Request {
         self
     }
 
+    pub(super) fn project_for_launcher(self) -> Option<Projection> {
+        if !direct_query(&self.query) { return self.project(); }
+        if !self.snapshot.actionable || !Arc::ptr_eq(&self.owner.snapshot(), &self.snapshot) {
+            return None;
+        }
+        let routed = direct_rows(&self.query, &self.snapshot.entries)?;
+        let source = Arc::new(Source { request: self, version: note::note_version(), direct: true });
+        let rows = routed.into_iter().filter_map(|(_, action)| {
+            let destination = if action.action == "query:link " && action.args.is_none() {
+                Destination::Set("link ".to_owned())
+            } else {
+                destination(&action, &source.request.snapshot.entries, &[])?
+            };
+            Some(Arc::new(Receipt { source: source.clone(), action, destination }))
+        }).collect();
+        source.current().then_some(Projection { source, rows, complete: false })
+    }
+
     pub(super) fn project(self) -> Option<Projection> {
         if !self.snapshot.actionable || !Arc::ptr_eq(&self.owner.snapshot(), &self.snapshot) {
             return None;
@@ -138,7 +184,7 @@ impl Request {
             [&search_providers::TodoEditRows(&actions) as &dyn multi_launcher::plugin::Plugin],
             &format!("{leading} todo links {trailing}"), None, None,
         );
-        let source = Arc::new(Source { request: self, version });
+        let source = Arc::new(Source { request: self, version, direct: false });
         let routed_count = routed.len();
         let rows: Vec<_> = routed.into_iter().filter_map(|(_, action)| {
             let destination = destination(&action, &source.request.snapshot.entries, &notes)?;
@@ -152,12 +198,13 @@ impl Request {
 impl Source {
     fn current(&self) -> bool {
         self.request.membership.as_ref().is_none_or(|(epoch, revision)| epoch.load(Ordering::Acquire) == *revision)
-            && self.version == note::note_version() && self.request.snapshot.actionable
+            && (self.direct || self.version == note::note_version()) && self.request.snapshot.actionable
             && Arc::ptr_eq(&self.request.snapshot, &self.request.owner.snapshot())
     }
 
     fn admitted(&self, root: &RootWindow, query: &str) -> bool {
         self.request.query == query && root.todo_edit_search_enabled() && self.current()
+            && (!self.direct || root.direct_todo_link_enabled())
             && root.todo_owner.lock().ok().is_some_and(|slot| matches!(slot.as_ref(),
                 Some(Ok(owner)) if Arc::ptr_eq(owner, &self.request.owner)))
     }
@@ -184,6 +231,8 @@ impl Receipt {
 
     fn current(self: &Arc<Self>, root: &RootWindow, generation: u64, index: usize) -> bool {
         self.source.admitted(root, self.query())
+            && (!self.source.direct || (!root.pending_search_save.pending_for("link")
+                && !root.pending_search_save.pending_for("todo")))
             && self.published(&root.launcher_results, generation, index)
     }
 
@@ -254,10 +303,18 @@ impl RootWindow {
         }).detach();
     }
 
+    fn direct_todo_link_enabled(&self) -> bool {
+        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "link")
+            && link_search::provider_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    }
+
     pub(super) fn todo_links_request(&self, query: &str) -> Option<Request> {
-        if !is_query(query) || !self.todo_edit_search_enabled()
+        if !self.todo_edit_search_enabled()
             || self.todo_links.as_ref().is_some_and(|projection| projection.source.admitted(self, query))
-            || self.search_catalog.providers.notes_owner().lock().ok()?.is_none() { return None; }
+        { return None; }
+        if is_query(query) {
+            if self.search_catalog.providers.notes_owner().lock().ok()?.is_none() { return None; }
+        } else if !direct_query(query) || !self.direct_todo_link_enabled() { return None; }
         let owner = self.todo_owner.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
         let snapshot = owner.snapshot();
         snapshot.actionable.then(|| Request { query: query.to_owned(), owner, snapshot, membership: Some((self.todo_membership_epoch.clone(), self.todo_membership_epoch.load(Ordering::Acquire))) })
@@ -275,6 +332,48 @@ impl RootWindow {
     }
 
     pub(super) fn activate_todo_link(&mut self, receipt: Arc<Receipt>, generation: u64, index: usize,
+        epoch: u64, source: ActivationSource, origin: LauncherResultActivationOrigin,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !receipt.source.direct {
+            self.apply_todo_link(receipt, generation, index, source, window, cx);
+            return;
+        }
+        if !receipt.current(self, generation, index) { return; }
+        let Some(native) = self.native_window else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let host = window.window_handle();
+        let focus = window.focused(cx);
+        if window.has_active_dialog(cx) || !self.external_owner_is_current(focus.as_ref(), window, cx)
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let signal = self.launcher_results.generation_signal.clone();
+        let activation = self.search_command_epoch_signal.clone();
+        let checked = receipt.clone();
+        let check = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            checked.durable_current(|| signal.load(Ordering::Acquire) == generation
+                && activation.load(Ordering::Acquire) == epoch
+                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity))
+        });
+        cx.spawn(async move |weak, cx| {
+            if !check.await { return; }
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    if root.search_command_epoch != epoch || root.restart_admission.is_fenced()
+                        || !root.external_owner_is_current(focus.as_ref(), window, cx)
+                        || window.has_active_dialog(cx) || root.dashboard_body_owned(cx)
+                        || !root.launcher_result_activation_is_live(origin, window, cx)
+                        || !json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
+                        || current_foreground_identity() != Some(native.identity) { return; }
+                    root.apply_todo_link(receipt, generation, index, source, window, cx);
+                });
+            });
+        }).detach();
+    }
+
+    fn apply_todo_link(&mut self, receipt: Arc<Receipt>, generation: u64, index: usize,
         source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.current(self, generation, index)
             || self.query.read(cx).value().as_str() != receipt.query() { return; }
@@ -299,6 +398,52 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn direct_todo_link_uses_stock_rows_and_only_hands_off_a_current_unique_id() {
+        use multi_launcher::platform::app_data::AppDataRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let path = dir.path().join(todo::TODO_FILE);
+        std::fs::write(&path, r#"[
+            {"id":"other task","text":"Target","done":false},
+            {"id":"duplicate","text":"One","done":false},
+            {"id":"duplicate","text":"Two","done":false}
+        ]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let snapshot = owner.snapshot();
+        let request = |query: &str| Request::pinned(query, owner.clone(), snapshot.clone());
+        let query = "link link://todo/other%20task";
+        assert!(direct_query(query));
+        assert!(!is_query(query));
+        assert!(request(query).project().is_none());
+        for other in ["link link://note/x", "link link://todo/", "link", "todo links id:x"] {
+            assert!(!direct_query(other));
+        }
+        let projection = request(query).project_for_launcher().unwrap();
+        assert_eq!(projection.rows.len(), 1);
+        let row = &projection.rows[0];
+        assert_eq!(row.action.action, "link:open:link://todo/other%20task");
+        assert_eq!(row.action.label, "Open link://todo/other%20task");
+        assert!(matches!(&row.destination, Destination::Set(query) if query == "todo links id:other task"));
+        assert!(row.durable_current(|| true));
+        assert!(!row.durable_current(|| false));
+        let filtered = request("link link://todo/other%20task !kind:link").project_for_launcher().unwrap();
+        assert!(filtered.rows.is_empty());
+        for id in ["missing", "duplicate", "other%20task#heading"] {
+            let retry = request(&format!("link link://todo/{id}")).project_for_launcher().unwrap();
+            assert_eq!(retry.rows.len(), 1);
+            assert_eq!(retry.rows[0].action.action, "query:link ");
+            assert!(matches!(&retry.rows[0].destination, Destination::Set(query) if query == "link "));
+        }
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guarded = request(query).with_membership(Some((epoch.clone(), 0))).project_for_launcher().unwrap();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!guarded.rows[0].durable_current(|| true));
+        std::fs::write(path, "[]").unwrap();
+        assert!(!row.durable_current(|| true));
+        owner.shutdown();
+    }
 
     #[::core::prelude::v1::test]
     fn todo_links_bare_usage_respects_filters_and_only_sets_the_query() {

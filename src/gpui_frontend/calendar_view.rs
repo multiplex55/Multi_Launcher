@@ -3,6 +3,7 @@
 mod editor;
 #[path = "calendar_child.rs"]
 pub(super) mod child;
+mod month;
 use super::*;
 use editor::{Editor, EditorAction};
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -357,6 +358,7 @@ pub(super) struct CalendarView {
     details_focus: FocusHandle,
     child_panel_focus: FocusHandle,
     day: NaiveDate,
+    month: month::Picker,
     mode: AgendaMode,
     mode_select: Entity<SelectState<Vec<AgendaModeChoice>>>,
     _mode_subscription: Subscription,
@@ -578,6 +580,7 @@ impl CalendarView {
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
+        self.month.focus = cx.focus_handle();
         self.details_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         let (selector, subscription) = Self::mode_selector(&self.mount, self.mode, window, cx);
@@ -693,6 +696,7 @@ impl CalendarView {
             details_focus: cx.focus_handle(),
             child_panel_focus: cx.focus_handle(),
             day: now.date(),
+            month: month::Picker::new(cx.focus_handle()),
             mode,
             mode_select,
             _mode_subscription: mode_subscription,
@@ -1611,7 +1615,7 @@ fn build_frame(
     let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
     let resize = workspace.reserve_capture(KEY, mount, PointerKind::Resize)?;
     let title_drag = div().id("calendar-title-drag").flex().flex_1().h_full()
-        .items_center().justify_center().child(Label::new("Calendar").text_size(px(metrics.heading_text_size)));
+        .items_center().justify_center().child(Label::new("Calendar").id("calendar-drag-title").text_size(px(metrics.heading_text_size)));
     let title = div().flex().flex_shrink_0().h(px(36.)).items_center().px_2()
         .child(floating_workspace::pointer_region(title_drag, movement, fitted, cx))
         .child(Button::new("calendar-popout").label("Pop Out").disabled(!view.read(cx).transfer_ready())
@@ -1629,7 +1633,7 @@ fn build_frame(
             if event.keystroke.modifiers == Modifiers::default()
                 && root.resize_floating_workspace_by_key(KEY, mount, event.keystroke.key.as_str(), window, cx)
             { cx.stop_propagation(); }
-        })).child(Label::new("↘"));
+        })).child(Label::new("↘").id("calendar-resize-icon"));
     let body = div().relative().flex().flex_1().min_h(px(0.)).min_w(px(0.))
         .child(view).child(floating_workspace::pointer_region(grip, resize, fitted, cx));
     Some(floating_workspace::floating_frame("calendar-floating-frame".into(), "Calendar", fitted,
@@ -1670,6 +1674,8 @@ impl Render for CalendarView {
         let child_rehost = child_mount.clone();
         let mut panel = div()
             .id(if self.rendering_child { "calendar-child-view" } else { "calendar-view" })
+            .role(Role::Group)
+            .aria_label(if self.rendering_child { "Calendar Event" } else { "Calendar" })
             .key_context(if self.rendering_child { "CalendarChildPane" } else { "CalendarPane" })
             .track_focus(if self.rendering_child { &self.child_panel_focus } else { &self.focus })
             .flex()
@@ -1700,7 +1706,7 @@ impl Render for CalendarView {
                     }
                 },
             ))
-            .child(Label::new(if self.rendering_child { "Calendar Event" } else { "Calendar" }))
+            .child(Label::new(if self.rendering_child { "Calendar Event" } else { "Calendar" }).id("calendar-panel-title"))
             .when(self.popout && !self.rendering_child, |panel| panel.child(
                 Button::new("calendar-dock").label("Dock").disabled(!self.transfer_ready())
                     .on_click({ let mount = self.mount_identity(); cx.listener(move |view, _, window, cx| {
@@ -1733,14 +1739,14 @@ impl Render for CalendarView {
                     .gap_1()
                     .max_h(px(160.))
                     .overflow_y_scroll()
-                    .child(Label::new(event.title.clone()))
+                    .child(Label::new(event.title.clone()).id("calendar-details-title"))
                     .child(Label::new(format!(
                         "{} – {}",
                         details.receipt.instance.start.format("%Y-%m-%d %H:%M"),
                         details.receipt.instance.end.format("%Y-%m-%d %H:%M")
-                    )))
-                    .children(event.notes.as_ref().map(|notes| Label::new(notes.clone())))
-                    .child(Label::new(format!("Tags: {}", event.tags.join(", "))));
+                    )).id("calendar-details-time"))
+                    .children(event.notes.as_ref().map(|notes| Label::new(notes.clone()).id("calendar-details-notes")))
+                    .child(Label::new(format!("Tags: {}", event.tags.join(", "))).id("calendar-details-tags"));
                 if event.recurrence.is_some() {
                     for (index, (kind, selected)) in [("Edit", details.edit_scope), ("Delete", details.delete_scope)].into_iter().enumerate() {
                         let mut row = div().id(("calendar-scope", index)).flex().flex_wrap().gap_1()
@@ -1762,7 +1768,7 @@ impl Render for CalendarView {
                     let cancel = receipt.clone();
                     let confirm_lease = details_lease.clone();
                     let cancel_lease = details_lease.clone();
-                    body = body.child(Label::new("Delete this calendar selection?"))
+                    body = body.child(Label::new("Delete this calendar selection?").id("calendar-delete-question"))
                         .child(Button::new("calendar-confirm-delete").label("Confirm delete")
                             .disabled(self.mutation_lease.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| view.details_action(&receipt, &confirm_lease, DetailsAction::Delete, window, cx))))
@@ -1823,7 +1829,7 @@ impl Render for CalendarView {
         }
         if self.rendering_child {
             let mount = self.render_child_mount.clone();
-            return panel.child(Label::new("This calendar selection is no longer available."))
+            return panel.child(Label::new("This calendar selection is no longer available.").id("calendar-stale-child-status"))
                 .child(Button::new("calendar-stale-child-close").label("Close")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if mount.as_ref().is_some_and(|m| view.child_mount_current(m, cx)) { view.close_child(window, cx); }
@@ -1843,14 +1849,12 @@ impl Render for CalendarView {
             let mount = self.mount.clone();
             let rendered_day = self.day;
             let rendered_mode = self.mode;
-            nav = nav.child(Button::new(id).label(label).on_click(cx.listener(
+            nav = nav.child(Button::new(id).label(label).disabled(!self.transfer_ready()).on_click(cx.listener(
                 move |view, _, window, cx| {
                     if mount.is_current()
                         && mount.matches(&view.mount)
-                        && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                        && view.details.is_none()
-                        && view.editor.is_none()
+                        && view.transfer_ready()
+                        && view.mode_change_current(window, cx)
                         && view.day == rendered_day
                         && view.mode == rendered_mode
                     {
@@ -1859,12 +1863,7 @@ impl Render for CalendarView {
                         } else {
                             view.day.checked_add_signed(ChronoDuration::days(offset))
                         };
-                        if let Some(day) = next.filter(|day| *day != view.day) {
-                            view.revoke_details();
-                            view.day = day;
-                            view.details = None;
-                            cx.notify();
-                        }
+                        if let Some(day) = next { view.select_day(day, cx); }
                     }
                 },
             )));
@@ -1900,18 +1899,18 @@ impl Render for CalendarView {
                     })),
             );
         if let Some(error) = &self.feedback {
-            panel = panel.child(Label::new(error.clone()));
+            panel = panel.child(Label::new(error.clone()).id("calendar-feedback"));
         }
         let owner = match state {
-            None => return panel.child(Label::new("Loading Calendar…")).into_any_element(),
+            None => return panel.child(Label::new("Loading Calendar…").id("calendar-loading")).into_any_element(),
             Some(Err(error)) => {
-                return panel.child(Label::new(format!("Could not load Calendar: {error}"))).into_any_element();
+                return panel.child(Label::new(format!("Could not load Calendar: {error}")).id("calendar-load-error")).into_any_element();
             }
             Some(Ok(owner)) => owner,
         };
         let snapshot = owner.snapshot();
         if let Some(status) = &snapshot.status {
-            panel = panel.child(Label::new(status.clone()));
+            panel = panel.child(Label::new(status.clone()).id("calendar-snapshot-status"));
         }
         let mount = self.mount.clone();
         let day = self.day;
@@ -1938,6 +1937,9 @@ impl Render for CalendarView {
             .id("calendar-agenda")
             .flex()
             .flex_col()
+            .flex_basis(px(184.))
+            .flex_grow(1.)
+            .min_w(px(0.))
             .gap_1()
             .max_h(px(220.))
             .overflow_y_scroll()
@@ -2000,7 +2002,7 @@ impl Render for CalendarView {
                 })),
             );
         }
-        panel = panel.child(agenda);
+        panel = self.with_month_picker(panel, agenda, owner, snapshot, cx);
         panel.into_any_element()
     }
 }
@@ -2602,6 +2604,26 @@ mod tests {
         assert!(owner.write_state_if_current(&snapshot, now.date(), now, || authority.current()).is_err());
         assert_eq!(std::fs::read(state).unwrap(), written);
         owner.shutdown();
+    }
+
+    #[test]
+    fn month_markers_follow_recurring_agenda_and_deduplicate_shared_dates() {
+        let weekly = RecurrenceRule {
+            frequency: RecurrenceFrequency::Weekly,
+            interval: 1,
+            weekly_days: vec![Weekday::Wed],
+            nth_weekday: None,
+            end: RecurrenceEnd::Never,
+            custom_unit: None,
+        };
+        let events = [
+            event("weekly", time(2, 11, 0), time(2, 11, 20), false, Some(weekly)),
+            event("other", time(16, 9, 0), time(16, 9, 30), false, None),
+        ];
+        let markers = super::month::marker_dates(&events, date(1));
+        assert_eq!(markers, [date(2), date(9), date(16), date(23), date(30)]);
+        assert_eq!(agenda_instances(&events, markers[2], AgendaMode::Day).len(), 2);
+        assert_eq!(agenda_instances(&events, markers[2], AgendaMode::Week).len(), 2);
     }
 
     #[test]

@@ -458,6 +458,7 @@ pub(super) struct FileOperationsCenterView {
     alternative: Option<(SourceNodeId, Entity<InputState>)>,
     selection_scope: Option<(Ticket, ReviewGeneration)>,
     activity_job: Option<TransferJobId>,
+    reorder_pending: bool,
 }
 
 impl FileOperationsCenterView {
@@ -476,19 +477,34 @@ impl FileOperationsCenterView {
         let owner = MountOwner::default();
         let receipt = owner.attach();
         let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+        let view = Self {
+            presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
+            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), reorder_pending: false,
+        };
+        view.watch_queue(cx);
+        view
+    }
+
+    fn watches_queue(&self, receipt: &MountReceipt) -> bool {
+        self.open() && receipt.is_current() && self.receipt.matches(receipt)
+    }
+
+    // A closed entity is reused on reopen. Bind the queue/history refresh to
+    // each mount so that an old task cannot resume after a rapid host change.
+    fn watch_queue(&self, cx: &mut Context<Self>) {
+        let receipt = self.receipt.clone();
         cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-                if weak.update(cx, |view: &mut Self, cx| {
-                    if view.open() { view.ensure_history(cx); cx.notify(); true } else { false }
-                }).unwrap_or(false) == false { break; }
+                if !receipt.is_current() || !weak.update(cx, |view, cx| {
+                    if !view.watches_queue(&receipt) { return false; }
+                    view.ensure_history(cx);
+                    cx.notify();
+                    true
+                }).unwrap_or(false) { break; }
             }
         }).detach();
-        Self {
-            presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
-            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
-            focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
-        }
     }
     pub(super) fn open(&self) -> bool { self.presentation != Presentation::Closed }
     pub(super) fn attached(&self) -> bool {
@@ -511,6 +527,7 @@ impl FileOperationsCenterView {
         self.mount = MountIdentity { generation: self.receipt.generation(), session_epoch: self.receipt.owner_identity() };
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.watch_queue(cx);
         cx.notify();
     }
     pub(super) fn set_popout(&mut self, popup: bool) {
@@ -789,10 +806,7 @@ impl FileOperationsCenterView {
                     let result = task.await;
                     let _ = weak.update(cx, |view, cx| {
                         if view.current(issued, cx) {
-                            view.draft.notice = Some(match result {
-                                Ok(_) => "Queued. Select Start to run the job.".into(),
-                                Err(error) => error,
-                            });
+                            view.draft.notice = result.err();
                             cx.notify();
                         }
                     });
@@ -803,28 +817,58 @@ impl FileOperationsCenterView {
         cx.notify();
     }
 
+    fn order_current(&self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.reorder_pending || self.draft.picker.is_some() || self.draft.pending.is_some()
+            || !self.current(ticket, cx) || !self.mounted(window.window_handle().window_id(), self.popout())
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+        { return false; }
+        #[cfg(windows)]
+        return checked_active_dialog_owner(window).ok().flatten().is_some_and(|owner| {
+            self.native == Some(owner) && current_foreground_identity() == Some(owner.identity)
+        });
+        #[cfg(not(windows))]
+        true
+    }
+
+    fn start_queue(&mut self, ticket: Ticket, displayed: &[(TransferJobId, bool)], window: &mut Window, cx: &mut Context<Self>) {
+        if !self.order_current(ticket, window, cx) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(_permit) = self.admission.admit() else { return; };
+        let jobs = root.read(cx).transfer_jobs.clone();
+        let result = match jobs.try_lock() {
+            Ok(mut jobs) => jobs.try_start_if_current(displayed),
+            Err(_) => Ok(None),
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.draft.notice = Some("The transfer queue is busy or changed. Review it before starting.".into()),
+            Err(error) => self.draft.notice = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn queue_command(&mut self, ticket: Ticket, command: QueueCommand, cx: &mut Context<Self>) {
         if !self.current(ticket, cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let jobs = root.read(cx).transfer_jobs.clone();
         let Some(permit) = self.admission.admit() else { return; };
         let client = {
-            let mut jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match command {
-                QueueCommand::Start => {
-                    if let Err(error) = jobs.start() { self.draft.notice = Some(error.to_string()); }
-                    cx.notify();
-                    return;
-                }
                 QueueCommand::Pause(id) => { jobs.pause(id); cx.notify(); return; }
                 QueueCommand::Resume(id) => { jobs.resume(id); cx.notify(); return; }
                 _ => jobs.queue_client(),
             }
         };
+        let reorder = matches!(command, QueueCommand::Reorder(_));
+        if reorder {
+            self.reorder_pending = true;
+            cx.notify();
+        }
         let task = cx.background_executor().spawn(async move {
             match command {
                 QueueCommand::Cancel(id) => client.try_cancel(id).map(|_| ()).map_err(|e| e.to_string()),
-                QueueCommand::Reorder(id, before) => client.try_reorder(id, before).map(|_| ()).map_err(|e| e.to_string()),
+                QueueCommand::Reorder(step) => step.apply(&client),
                 _ => Ok(()),
             }
         });
@@ -832,6 +876,10 @@ impl FileOperationsCenterView {
             let _permit = permit;
             let result = task.await;
             let _ = weak.update(cx, |view, cx| {
+                if reorder {
+                    view.reorder_pending = false;
+                    cx.notify();
+                }
                 if view.current(ticket, cx) {
                     if let Err(error) = result { view.draft.notice = Some(error); }
                     cx.notify();
@@ -1033,10 +1081,7 @@ impl FileOperationsCenterView {
                     let _ = weak.update(cx, |view, cx| {
                         if !view.history.finish_enqueue(ticket) { return; }
                         if view.mount == ticket.mount && view.open() {
-                            view.history.notice = Some(match result {
-                                Ok(()) => "Queued. Select Start to run the job.".into(),
-                                Err(error) => error,
-                            });
+                            view.history.notice = result.err();
                         }
                         cx.notify();
                     });
@@ -1048,8 +1093,42 @@ impl FileOperationsCenterView {
     }
 }
 
+enum QueueCommand { Pause(TransferJobId), Resume(TransferJobId), Cancel(TransferJobId), Reorder(QueueMove) }
+
 #[derive(Clone, Copy)]
-enum QueueCommand { Start, Pause(TransferJobId), Resume(TransferJobId), Cancel(TransferJobId), Reorder(TransferJobId, Option<TransferJobId>) }
+enum MoveDirection { Up, Down }
+
+#[derive(Clone)]
+struct QueueMove {
+    id: TransferJobId,
+    before: Option<TransferJobId>,
+    displayed: Arc<[(TransferJobId, bool)]>,
+}
+
+impl QueueMove {
+    fn new(displayed: &Arc<[(TransferJobId, bool)]>, index: usize, direction: MoveDirection) -> Option<Self> {
+        let &(id, armed) = displayed.get(index)?;
+        let neighbor = match direction {
+            MoveDirection::Up => index.checked_sub(1)?,
+            MoveDirection::Down => index + 1,
+        };
+        let &(other, other_armed) = displayed.get(neighbor)?;
+        if armed != other_armed { return None; }
+        let before = match direction {
+            MoveDirection::Up => Some(other),
+            MoveDirection::Down => displayed.get(neighbor + 1).map(|&(id, _)| id),
+        };
+        Some(Self { id, before, displayed: displayed.clone() })
+    }
+
+    fn apply(&self, client: &TransferQueueClient) -> Result<(), String> {
+        match client.try_reorder_if_current(self.id, self.before, &self.displayed) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("The transfer queue changed. Review the current order and try again.".into()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
 
 impl Render for FileOperationsCenterView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1081,9 +1160,8 @@ impl Render for FileOperationsCenterView {
         let weak = cx.weak_entity();
         let verification = Checkbox::new("file-operations-verify")
             .accessibility_label("Verify copied data").checked(verify).disabled(busy)
-            .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(verify))
-                .child(Label::new("Verify copied data")))
+            .min_h(px(24.)).flex_shrink_0()
+            .child(settings_editor::checkbox_content("Verify copied data", verify, cx))
             .on_change(move |state, _, _, app| {
                 let _ = weak.update(app, |view, cx| {
                     view.edit(ticket, action, state == CheckboxState::Checked, cx);
@@ -1301,10 +1379,15 @@ impl Render for FileOperationsCenterView {
         }
         if let Some(root) = self.root.upgrade() {
             let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+            let displayed: Arc<[_]> = snapshot.queued.iter().map(|job| (job.id, job.armed)).collect();
+            let start_order = displayed.clone();
+            let order_busy = self.reorder_pending || self.draft.picker.is_some() || self.draft.pending.is_some();
+            let awaiting_start = snapshot.queued.iter().any(|job| !job.armed);
             body = body.child(Label::new("Transfer queue"))
+                .when(awaiting_start, |body| body.child(Label::new("Queued. Select Start to run the job.").id("transfer-start-hint")))
                 .child(Button::new("start-transfers").label("Start")
-                    .disabled(!snapshot.queued.iter().any(|job| !job.armed))
-                    .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Start, cx))));
+                    .disabled(order_busy || !awaiting_start)
+                    .on_click(cx.listener(move |view, _, window, cx| view.start_queue(ticket, &start_order, window, cx))));
             if snapshot.persistence_uncertain || snapshot.newer_snapshot_incomplete {
                 body = body.child(Label::new("Transfer history persistence needs attention."));
             }
@@ -1321,14 +1404,23 @@ impl Render for FileOperationsCenterView {
             }
             for (index, job) in snapshot.queued.iter().enumerate() {
                 let id = job.id;
-                let before = index.checked_sub(1).map(|i| snapshot.queued[i].id);
+                let up = QueueMove::new(&displayed, index, MoveDirection::Up);
+                let down = QueueMove::new(&displayed, index, MoveDirection::Down);
                 let name = job.roots.first().map(|p| p.display().to_string()).unwrap_or_default();
                 body = body.child(Label::new(format!("{}#{} · {} · {}", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get())))
                     .child(div().flex().gap_2()
                         .child(Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
                             .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))))
-                        .child(Button::new(format!("move-queued-{}", id.get())).label("Move up").disabled(before.is_none())
-                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Reorder(id, before), cx)))));
+                        .child(Button::new(format!("move-queued-{}", id.get())).label("Move up").disabled(order_busy || up.is_none())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.order_current(ticket, window, cx) { return; }
+                                if let Some(step) = &up { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
+                            })))
+                        .child(Button::new(format!("move-down-queued-{}", id.get())).label("Move down").disabled(order_busy || down.is_none())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.order_current(ticket, window, cx) { return; }
+                                if let Some(step) = &down { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
+                            }))));
             }
             body = body.child(Label::new("Transfer job history"));
             for job in &snapshot.history {
@@ -2201,6 +2293,54 @@ mod tests {
         assert_eq!(std::fs::read(source).unwrap(), b"original");
     }
     #[test]
+    fn queued_moves_step_once_reject_stale_neighbors_and_never_start_jobs() {
+        use super::{MoveDirection::{Down, Up}, QueueMove};
+        use multi_launcher::file_transfer::{TransferJobId, TransferJobs};
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let mut jobs = TransferJobs::new(multi_launcher::activity::ActivityCenter::new());
+        let client = jobs.queue_client();
+        let enqueue = |name: &str| {
+            let source = dir.path().join(name);
+            std::fs::write(&source, name).unwrap();
+            let mut draft = Draft::default();
+            draft.select(source);
+            draft.destination = Some(destination.clone());
+            let (_, request, cancel) = draft.begin_review(mount(1)).unwrap();
+            let review = review_draft(&request, &cancel).unwrap();
+            client.enqueue(review.approve(review.generation(), &cancel).unwrap()).unwrap()
+        };
+        let order = || -> Arc<[(TransferJobId, bool)]> {
+            jobs.snapshot().queued.iter().map(|job| (job.id, job.armed)).collect()
+        };
+        let a = enqueue("a.txt");
+        let b = enqueue("b.txt");
+        let old_tail = QueueMove::new(&order(), 0, Down).unwrap();
+        let c = enqueue("c.txt");
+        assert!(old_tail.apply(&client).is_err());
+        let initial = order();
+        assert_eq!(&*initial, &[(a, false), (b, false), (c, false)]);
+        assert!(QueueMove::new(&initial, 0, Up).is_none());
+        assert!(QueueMove::new(&initial, 2, Down).is_none());
+        let stale_up = QueueMove::new(&initial, 2, Up).unwrap();
+        QueueMove::new(&initial, 0, Down).unwrap().apply(&client).unwrap();
+        assert!(stale_up.apply(&client).is_err());
+        assert_eq!(&*order(), &[(b, false), (a, false), (c, false)]);
+        QueueMove::new(&order(), 1, Down).unwrap().apply(&client).unwrap();
+        assert_eq!(&*order(), &[(b, false), (c, false), (a, false)]);
+        QueueMove::new(&order(), 2, Up).unwrap().apply(&client).unwrap();
+        assert_eq!(&*order(), &[(b, false), (a, false), (c, false)]);
+        let boundary = Arc::from([(b, true), (a, false), (c, false)]);
+        assert!(QueueMove::new(&boundary, 0, Down).is_none());
+        assert!(QueueMove::new(&boundary, 1, Up).is_none());
+        assert!(QueueMove::new(&boundary, 1, Down).unwrap().apply(&client).is_err());
+        assert_eq!(jobs.try_start_if_current(&initial).unwrap(), None);
+        assert!(jobs.snapshot().active.is_none());
+        assert!(std::fs::read_dir(&destination).unwrap().next().is_none());
+    }
+
+    #[test]
     fn file_operations_center_async_review_queue_and_start_are_separate() {
         use multi_launcher::file_transfer::TransferJobs;
         use std::time::{Duration, Instant};
@@ -2225,7 +2365,7 @@ mod tests {
         let first_job = jobs.snapshot().queued[0].id;
         assert!(!destination.join("source.bin").exists());
         assert!(!jobs.snapshot().queued[0].armed);
-        jobs.start().unwrap();
+        assert_eq!(jobs.try_start_if_current(&[(first_job, false)]).unwrap(), Some(1));
         let later_source = dir.path().join("later.bin");
         std::fs::write(&later_source, b"later bytes").unwrap();
         let mut later = Draft::default();
@@ -2404,7 +2544,12 @@ mod tests {
     fn file_operations_center_host_rechecks_modal_ownership_and_dock_receipts() {
         use super::{FileOperationsCenterView, RestartAdmission, WeakEntity, px, size};
         let mut app = gpui_test::TestAppContext::single();
-        app.update(gpui_kit::init);
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            super::super::appearance::apply_saved_theme(
+                &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+            );
+        });
         let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
             FileOperationsCenterView::new(window.window_handle(), None, WeakEntity::new_invalid(),
                 Arc::new(RestartAdmission::default()), cx)
@@ -2412,6 +2557,7 @@ mod tests {
         handle.update(&mut app, |view, window, cx| {
             let root = window.window_handle();
             let original = view.receipt.clone();
+            assert!(view.watches_queue(&original));
             let sources = vec![PathBuf::from("second"), PathBuf::from("first")];
             pick(&mut view.draft, PickerKind::Files, sources.clone());
             pick(&mut view.draft, PickerKind::Destination, vec!["output".into()]);
@@ -2427,6 +2573,8 @@ mod tests {
             view.set_popout(true);
             assert!(view.direct_candidate());
             assert!(!original.is_current());
+            assert!(!view.watches_queue(&original));
+            assert!(view.watches_queue(&view.receipt));
             assert!(!view.transfer_unblocked(false, true));
             view.set_rehosting(false);
             assert!(view.popout());
@@ -2444,6 +2592,15 @@ mod tests {
             assert_eq!(view.draft.sources, sources);
             assert_eq!(view.draft.transfer().unwrap(), original_transfer);
             assert_eq!(view.draft.revision, ticket.revision);
+            let docked = view.receipt.clone();
+            assert!(!view.watches_queue(&popup));
+            assert!(view.watches_queue(&docked));
+            view.shutdown();
+            assert!(!view.watches_queue(&docked));
+            view.replace_host(root, None, cx);
+            view.presentation = Presentation::Attached;
+            assert!(!view.watches_queue(&docked));
+            assert!(view.watches_queue(&view.receipt));
             view.set_rehosting(true);
             view.set_popout(true);
             assert!(!view.direct_candidate());

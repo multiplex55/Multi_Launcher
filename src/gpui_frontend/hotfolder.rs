@@ -1,5 +1,6 @@
 //! Attached, passive Hot Folder rule authoring. Only explicit Save calls the store.
 use super::*;
+mod history;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     commands::HotFolderCommand,
@@ -627,6 +628,7 @@ pub(super) struct HotFolderView {
     runtime: Arc<Mutex<HotFolderRuntimeDriver>>,
     preview: Option<HotFolderEnablePreview>,
     paused: bool,
+    report: Option<history::RuntimeReport>,
     snapshot: Option<HotFolderRulesSnapshot>,
     editor: Option<Editor>,
     delete_confirmation: Option<DeleteConfirmation>,
@@ -689,6 +691,7 @@ impl HotFolderView {
             runtime,
             preview: None,
             paused: false,
+            report: None,
             snapshot: None,
             editor: None,
             delete_confirmation: None,
@@ -821,6 +824,7 @@ impl HotFolderView {
             };
             let _ = weak.update_in(cx, |view, window, cx| {
                 if !view.finish(receipt, Pending::Control(id), window, cx) { return; }
+                view.report = None;
                 let (snapshot, completed) = match outcome {
                     Ok(value) => value,
                     Err(error) => {
@@ -840,6 +844,7 @@ impl HotFolderView {
                     return;
                 }
                 let result = snapshot.acknowledgements.iter().find(|ack| ack.request_id == id).map(|ack| ack.result.clone());
+                view.report = Some(history::RuntimeReport::from_snapshot(&snapshot));
                 view.paused = snapshot.paused;
                 view.snapshot = if snapshot.loaded { snapshot.store } else { None };
                 match result {
@@ -1326,7 +1331,7 @@ fn row(label: &'static str, content: impl IntoElement) -> impl IntoElement {
         .items_center()
         .flex_shrink_0()
         .gap_2()
-        .child(div().w(px(145.)).flex_shrink_0().child(Label::new(label)))
+        .child(div().w(px(145.)).flex_shrink_0().child(Label::new(label).id(format!("hf-field-caption-{label}"))))
         .child(div().min_w(px(0.)).flex_1().child(content))
 }
 
@@ -1382,14 +1387,14 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
         .w_full()
         .flex_shrink_0()
         .p_1()
-        .child(Label::new(format!("{}    {state}    {action}", rule.name)))
+        .child(Label::new(format!("{}    {state}    {action}", rule.name)).id(format!("hf-rule-title-{}", rule.id.as_str())))
         .child(directory_label(format!(
             "Watching: {}",
             rule.watched_root.display()
-        )))
+        )).id(format!("hf-rule-root-{}", rule.id.as_str())))
         .child(Label::new(format!(
             "{trigger} · {scope} · {filter} · temporary files {temporary}"
-        )))
+        )).id(format!("hf-rule-trigger-{}", rule.id.as_str())))
 }
 
 impl Render for HotFolderView {
@@ -1409,12 +1414,12 @@ impl Render for HotFolderView {
             .p_2()
             .overflow_y_scroll();
         match self.pending {
-            Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…")),
+            Some(Pending::Control(_)) => return body.child(Label::new("Waiting for Hot Folder…").id("hf-waiting")),
             // Keep the issued draft visible behind its modal directory chooser.
             Some(Pending::Choose) | Some(Pending::Sample) | Some(Pending::MacroPicker) | None => {}
         }
         if let Some(message) = &self.notice {
-            body = body.child(Label::new(message.clone()));
+            body = body.child(Label::new(message.clone()).id("hf-notice"));
         }
         if let Some(preview) = &self.preview {
             let receipt = self.receipt();
@@ -1432,10 +1437,10 @@ impl Render for HotFolderView {
                 _ => None,
             };
             return body
-                .child(Label::new(format!("Confirm enabling {}", preview.rule.name)))
-                .child(Label::new(format!("Watching: {}", preview.rule.watched_root.display())))
-                .child(Label::new(format!("Action: {:?}", preview.rule.action)))
-                .when_some(path_notice, |body, notice| body.child(Label::new(notice).w_full().whitespace_normal()))
+                .child(Label::new(format!("Confirm enabling {}", preview.rule.name)).id("hf-enable-name"))
+                .child(Label::new(format!("Watching: {}", preview.rule.watched_root.display())).id("hf-enable-root"))
+                .child(Label::new(format!("Action: {:?}", preview.rule.action)).id("hf-enable-action"))
+                .when_some(path_notice, |body, notice| body.child(Label::new(notice).id("hf-enable-notice").w_full().whitespace_normal()))
                 .child(div().flex().gap_1()
                     .child(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))))
                     .child(Button::new("hotfolder-cancel-enable").small().label("Cancel").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, false, window, cx)))));
@@ -1446,9 +1451,9 @@ impl Render for HotFolderView {
             let confirm = Button::new("hotfolder-confirm-delete").small().label("Confirm Delete")
                 .on_click(cx.listener(move |view, _, window, cx| view.delete_action(receipt, true, window, cx)));
             return body
-                .child(Label::new(format!("Delete rule {:?}?", confirmation.name)))
-                .child(Label::new("Only the rule will be deleted. Watched files are untouched."))
-                .when(!can_confirm, |body| body.child(Label::new("Cancel and reload to review the current rules.")))
+                .child(Label::new(format!("Delete rule {:?}?", confirmation.name)).id("hf-delete-name"))
+                .child(Label::new("Only the rule will be deleted. Watched files are untouched.").id("hf-delete-explanation"))
+                .when(!can_confirm, |body| body.child(Label::new("Cancel and reload to review the current rules.").id("hf-delete-stale")))
                 .child(div().flex().gap_1()
                     .when(can_confirm, |row| row.child(confirm))
                     .child(Button::new("hotfolder-cancel-delete").small().label("Cancel")
@@ -1502,7 +1507,7 @@ impl Render for HotFolderView {
                             .min_w(px(0.))
                             .child(directory_label(
                                 editor.rule.watched_root.display().to_string(),
-                            )),
+                            ).id("hf-draft-root")),
                     )
                 })
                 .child(
@@ -1528,7 +1533,7 @@ impl Render for HotFolderView {
             };
             let draft = editor.draft(cx);
             let mut form = body
-                .child(Label::new(if editor.mode == EditorMode::New { "New disabled rule" } else { "Edit rule · saving disables it" }))
+                .child(Label::new(if editor.mode == EditorMode::New { "New disabled rule" } else { "Edit rule · saving disables it" }).id("hf-draft-heading"))
                 .child(input(&editor.name, "Rule name"))
                 .child(row("Watched directory", watched))
                 .child(row("Trigger", div().flex().gap_1()
@@ -1553,7 +1558,7 @@ impl Render for HotFolderView {
             if let Some(picker) = &self.launcher_picker {
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
-                    if picker.choices.is_empty() { form = form.child(Label::new("No saved local applications available.")); }
+                    if picker.choices.is_empty() { form = form.child(Label::new("No saved local applications available.").id("hf-empty-launchers")); }
                     for (index, (name, action)) in picker.choices.iter().enumerate() {
                         let action = action.clone();
                         form = form.child(Button::new(SharedString::from(format!("hf-launcher-choice-{index}")))
@@ -1566,7 +1571,7 @@ impl Render for HotFolderView {
             if let Some(picker) = &self.macro_picker {
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
-                    if picker.choices.is_empty() { form = form.child(Label::new("No unattended MkMacros available.")); }
+                    if picker.choices.is_empty() { form = form.child(Label::new("No unattended MkMacros available.").id("hf-empty-macros")); }
                     for (index, (name, action)) in picker.choices.iter().enumerate() {
                         let action = action.clone();
                         form = form.child(Button::new(SharedString::from(format!("hf-macro-choice-{index}")))
@@ -1580,7 +1585,7 @@ impl Render for HotFolderView {
                 form = form.child(input(&editor.prefix, "Rename prefix")).child(input(&editor.suffix, "Rename suffix"));
             } else if let RuleAction::Copy { destination } | RuleAction::Move { destination } = &editor.rule.action {
                 form = form.child(row("Destination", div().flex().flex_wrap().gap_1()
-                    .child(directory_label(destination.display().to_string()))
+                    .child(directory_label(destination.display().to_string()).id("hf-draft-destination"))
                     .child(self.button("hf-destination", "Choose destination…", Intent::ChooseDestination, cx))));
             } else {
                 let description = match &editor.rule.action {
@@ -1588,10 +1593,10 @@ impl Render for HotFolderView {
                     RuleAction::RegisteredLauncherAction { reference, .. } => format!("Saved application: {:?}", reference.target),
                     _ => format!("Preserved external action: {}", editor.rule.action.kind_name()),
                 };
-                form = form.child(Label::new(description));
+                form = form.child(Label::new(description).id("hf-draft-action"));
             }
             form = form.child(row("Sample file", div().flex().flex_wrap().gap_1()
-                .child(directory_label(editor.sample.as_ref().map_or_else(|| "No sample selected".into(), |p| p.display().to_string())))
+                .child(directory_label(editor.sample.as_ref().map_or_else(|| "No sample selected".into(), |p| p.display().to_string())).id("hf-draft-sample"))
                 .child(self.button("hf-sample", "Choose sample…", Intent::ChooseSample, cx))))
                 .child(row("Sample event", div().flex().flex_wrap().gap_1()
                     .child(change("hf-created", if editor.sample_event == HotFolderEventKind::Created { "✓ Created" } else { "Created" }, EditorChange::SampleEvent(HotFolderEventKind::Created), cx))
@@ -1602,11 +1607,11 @@ impl Render for HotFolderView {
                 && result.request.matches(self.mount, &draft, editor.sample.as_ref(), editor.sample_event)
                 && self.sample_sources_current(result, cx)
             {
-                form = form.child(Label::new(result.description.clone()));
+                form = form.child(Label::new(result.description.clone()).id("hf-sample-result"));
             }
-            if let Err(error) = draft.validate() { form = form.child(Label::new(format!("Validation: {error}"))); }
+            if let Err(error) = draft.validate() { form = form.child(Label::new(format!("Validation: {error}")).id("hf-draft-validation")); }
             if stale {
-                form = form.child(Label::new("Stored rules changed or are unavailable. Reload and reopen the rule before saving."))
+                form = form.child(Label::new("Stored rules changed or are unavailable. Reload and reopen the rule before saving.").id("hf-draft-stale"))
                     .child(self.button("hotfolder-editor-reload", "Reload", Intent::Reload, cx));
             }
             return form
@@ -1625,18 +1630,18 @@ impl Render for HotFolderView {
                         .child(self.button("hotfolder-cancel", "Cancel Draft", Intent::Cancel, cx)),
                 );
         }
-        let Some(snapshot) = &self.snapshot else { return body; };
+        let Some(snapshot) = &self.snapshot else { return body.child(self.runtime_panel(cx)); };
         body = body.child(Label::new(format!(
             "Rules: {} · quarantined rows: {} · revision {}",
             snapshot.rules.len(), snapshot.quarantined_rows.len(), snapshot.revision
-        )));
+        )).id("hf-rules-count"));
         if let Some(reason) = snapshot.write_block_reason() {
-            body = body.child(Label::new(format!("Rules are read-only: {reason}")));
+            body = body.child(Label::new(format!("Rules are read-only: {reason}")).id("hf-rules-blocked"));
         }
         if snapshot.rules.is_empty() {
             body = body.child(Label::new(
                 "No rules yet. Add one with an explicit watched directory and action.",
-            ));
+            ).id("hf-rules-empty"));
         } else {
             body = body.child(
                 div()
@@ -1663,7 +1668,7 @@ impl Render for HotFolderView {
                     })),
             );
         }
-        body
+        body.child(self.runtime_panel(cx))
     }
 }
 
@@ -1756,6 +1761,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| {
                         if view.pending.is_some() { return; }
                         view.generation = view.generation.wrapping_add(1);
+                        view.report = Some(history::RuntimeReport::from_snapshot(&snapshot));
                         view.paused = snapshot.paused;
                         view.snapshot = if snapshot.loaded { snapshot.store } else { None };
                         if view.preview.as_ref().is_some_and(|p| !snapshot.enable_previews.iter().any(|current| current.request_id == p.request_id)) { view.preview = None; }
@@ -1809,6 +1815,7 @@ impl RootWindow {
                     if let (Some(view), Some(snapshot)) = (&root.hotfolder_view, snapshot) {
                         view.update(cx, |view, cx| {
                             view.generation = view.generation.wrapping_add(1);
+                            view.report = Some(history::RuntimeReport::from_snapshot(&snapshot));
                             view.paused = snapshot.paused;
                             view.snapshot = if snapshot.loaded { snapshot.store } else { None };
                             cx.notify();
@@ -2002,7 +2009,7 @@ fn build_frame(
         .h_full()
         .items_center()
         .justify_center()
-        .child(Label::new("Hot Folder Manager").text_size(px(metrics.heading_text_size)));
+        .child(Label::new("Hot Folder Manager").id("hf-heading").text_size(px(metrics.heading_text_size)));
     let title = div()
         .flex()
         .flex_shrink_0()
@@ -2046,7 +2053,7 @@ fn build_frame(
                 cx.stop_propagation();
             }
         }))
-        .child(Label::new("↘"));
+        .child(Label::new("↘").id("hf-resize"));
     let body = div()
         .relative()
         .flex()
@@ -2497,7 +2504,7 @@ mod tests {
                 open: true, mount: MountIdentity { generation: 1, session_epoch: 1 },
                 resize_focus: cx.focus_handle(), focus: cx.focus_handle(), root: WeakEntity::new_invalid(),
                 admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,
-                preview: None, paused: false, snapshot: None, editor: Some(editor),
+                preview: None, paused: false, report: None, snapshot: None, editor: Some(editor),
                 delete_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
                 macro_picker: None,
                 launcher_picker: None,

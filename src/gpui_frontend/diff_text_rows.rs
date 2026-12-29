@@ -1,6 +1,7 @@
 //! Virtualized side-by-side text results. Each comparison owns its scroll and
 //! highlight state, including when a folder child is temporarily in front of it.
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::diff::syntax::{HighlightKey, SyntaxCache, language_for_path};
 use multi_launcher::diff::text_compare::ChangeImportance;
 use std::cell::{OnceCell, RefCell};
@@ -18,8 +19,51 @@ impl Viewport {
         // A file may have been replaced with different text at the same revision.
         // A worker for the previous contents must never publish into this cache.
         self.colors = Rc::default();
+        self.fixed.0.borrow_mut().deferred_scroll_to_item = None;
         if let Some(state) = self.wrapped.get() {
             state.remeasure();
+        }
+    }
+
+    fn wrapped_state(&self, count: usize) -> &ListState {
+        let state = self
+            .wrapped
+            .get_or_init(|| ListState::new(count, ListAlignment::Top, px(150.)));
+        if state.item_count() != count {
+            let mut anchor = state.logical_scroll_top();
+            if anchor.item_ix >= count {
+                anchor.item_ix = count.saturating_sub(1);
+                anchor.offset_in_item = px(0.);
+            }
+            state.reset(count);
+            state.scroll_to(anchor);
+        }
+        state
+    }
+
+    pub(super) fn reveal(&self, index: usize, count: usize, wrap: bool) {
+        if index >= count {
+            return;
+        }
+        if !wrap {
+            self.fixed.scroll_to_item(index, ScrollStrategy::Nearest);
+            return;
+        }
+        let state = self.wrapped_state(count);
+        let viewport = state.viewport_bounds();
+        if let Some(bounds) = state.bounds_for_item(index)
+            && bounds.size.height <= viewport.size.height
+        {
+            if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
+                state.scroll_to_reveal_item(index);
+            }
+        } else {
+            // Unmeasured rows have no pixel height. Anchor by row so a distant
+            // difference is rendered directly, including very tall wrapped lines.
+            state.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -37,14 +81,7 @@ impl Viewport {
             row(comparison, index, &owner, app)
         };
         if wrap {
-            let state = self.wrapped.get_or_init(|| {
-                gpui_kit::ListState::new(count, gpui_kit::ListAlignment::Top, px(150.))
-            });
-            if state.item_count() != count {
-                let anchor = state.logical_scroll_top();
-                state.reset(count);
-                state.scroll_to(anchor);
-            }
+            let state = self.wrapped_state(count);
             gpui_kit::list(state.clone(), move |index, _, app| {
                 render(index, app).unwrap_or_else(|| Empty.into_any_element())
             })
@@ -146,6 +183,11 @@ fn row(
     Some(
         div()
             .id(("diff-text-row", index))
+            .when(model.current_row == Some(index), |row| {
+                row.bg(app.theme().list_active)
+                    .role(Role::Group)
+                    .aria_label(format!("Current comparison row {}", index + 1))
+            })
             .flex()
             .w_full()
             .min_h(px(25.))
@@ -310,7 +352,38 @@ fn highlight(
 
 #[cfg(test)]
 mod tests {
-    use super::{SyntaxCache, highlight, pane_weights, preview};
+    use super::{SyntaxCache, Viewport, highlight, pane_weights, preview};
+
+    #[test]
+    fn diff_text_reveal_anchors_unmeasured_rows_across_count_changes() {
+        let viewport = Viewport::default();
+        viewport.reveal(0, 0, true);
+        assert!(viewport.wrapped.get().is_none());
+        viewport.reveal(999, 1000, true);
+        let state = viewport.wrapped.get().unwrap();
+        assert_eq!(state.logical_scroll_top().item_ix, 999);
+        viewport.reveal(1000, 1000, true);
+        assert_eq!(state.logical_scroll_top().item_ix, 999);
+        assert_eq!(viewport.wrapped_state(5).logical_scroll_top().item_ix, 4);
+        viewport.reveal(1, 3, true);
+        assert_eq!(state.item_count(), 3);
+        assert_eq!(state.logical_scroll_top().item_ix, 1);
+        assert!(viewport.fixed.0.borrow().deferred_scroll_to_item.is_none());
+    }
+
+    #[test]
+    fn diff_text_fixed_reveal_is_bounded_and_retired_on_replacement() {
+        let mut viewport = Viewport::default();
+        viewport.reveal(7, 7, false);
+        assert!(viewport.fixed.0.borrow().deferred_scroll_to_item.is_none());
+        viewport.reveal(6, 7, false);
+        let request = viewport.fixed.0.borrow().deferred_scroll_to_item.unwrap();
+        assert_eq!(request.item_index, 6);
+        assert!(matches!(request.strategy, super::ScrollStrategy::Nearest));
+        assert!(viewport.wrapped.get().is_none());
+        viewport.invalidate();
+        assert!(viewport.fixed.0.borrow().deferred_scroll_to_item.is_none());
+    }
 
     #[test]
     fn diff_text_rule_matches_are_distinct_from_changes_and_explicit_ignores() {

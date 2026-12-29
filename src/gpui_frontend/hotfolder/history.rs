@@ -1,0 +1,285 @@
+//! Read-only observations. A refresh does not reload rules or restart watchers.
+use super::*;
+use multi_launcher::{
+    gui::hotfolder_runtime::HotFolderDriverSnapshot,
+    hotfolder::{HotFolderExecutionAction, HotFolderExecutionReceipt},
+};
+
+const HISTORY_ROWS: usize = 128;
+
+pub(super) struct RuntimeReport {
+    status: String,
+    details: Vec<String>,
+    history: Vec<String>,
+}
+
+impl RuntimeReport {
+    pub(super) fn from_snapshot(snapshot: &HotFolderDriverSnapshot) -> Self {
+        let state = match (snapshot.running, snapshot.paused, snapshot.plugin_enabled) {
+            (true, true, _) => "Paused",
+            (true, false, _) => "Running in the background",
+            (false, _, true) => "Starting or reconnecting",
+            _ => "Stopped",
+        };
+        let mut details = Vec::new();
+        if let Some(runtime) = &snapshot.runtime {
+            details.push(format!(
+                "Roots {} · rules {} · settling {} · ready {}",
+                runtime.active_roots,
+                runtime.active_rules,
+                runtime.pending_files,
+                runtime.ready_candidates
+            ));
+            for diagnostic in runtime.diagnostics.iter().take(8) {
+                let rule = diagnostic
+                    .rule_id
+                    .as_ref()
+                    .map_or_else(String::new, |id| format!(" · rule {}", id.as_str()));
+                details.push(format!("Watcher diagnostic: {:?}{rule}", diagnostic.kind));
+            }
+        }
+        let progress = snapshot.execution_progress;
+        if let Some(id) = progress.operation_id {
+            let cancel = if progress.cancellation_requested {
+                " · cancellation requested"
+            } else {
+                ""
+            };
+            details.push(format!(
+                "In-flight action #{id}{cancel} · awaiting terminal receipt"
+            ));
+        } else if snapshot
+            .execution
+            .as_ref()
+            .is_some_and(|execution| execution.active)
+        {
+            details.push("In-flight action · awaiting terminal receipt".into());
+        }
+        let history = if let Some(execution) = &snapshot.execution {
+            if execution.recovery_required > 0 {
+                details.push(format!(
+                    "{} recovery record(s) retained",
+                    execution.recovery_required
+                ));
+            }
+            if execution.journal_error.is_some() {
+                details.push("Execution journal error. History may be incomplete.".into());
+            }
+            if execution.receipts.is_empty() {
+                vec!["No terminal receipts yet.".into()]
+            } else {
+                execution
+                    .receipts
+                    .iter()
+                    .rev()
+                    .take(HISTORY_ROWS)
+                    .map(receipt_text)
+                    .collect()
+            }
+        } else {
+            vec!["History is available when Hot Folder is enabled.".into()]
+        };
+        Self {
+            status: state.into(),
+            details,
+            history,
+        }
+    }
+}
+
+fn basename(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || "(unknown file)".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn receipt_text(receipt: &HotFolderExecutionReceipt) -> String {
+    let action = match receipt.action {
+        HotFolderExecutionAction::RegisteredLauncherAction => "Registered action".into(),
+        other => format!("{other:?}"),
+    };
+    let time = i64::try_from(receipt.started_unix_nanos / 1_000_000_000)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map_or_else(
+            || "(time unavailable)".into(),
+            |utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            },
+        );
+    let durability = if receipt.durable {
+        "Durable terminal receipt"
+    } else {
+        "Terminal receipt not durable"
+    };
+    // Free-form errors can include paths. Show the failed phase and observed
+    // outputs without disclosing parent directories or external arguments.
+    let mut text = format!(
+        "{:?} · {action} · {time} · {} ms · {durability}\nRule {} · input {}",
+        receipt.status,
+        receipt.duration_ms,
+        receipt.rule_id.as_str(),
+        basename(&receipt.source_path)
+    );
+    if receipt.status != HotFolderTerminalStatus::Success {
+        text.push_str(&format!(" · phase {:?}", receipt.phase));
+    }
+    for output in receipt.outputs.iter().take(8) {
+        text.push_str(&format!(
+            "\nOutput {:?}: {}",
+            output.kind,
+            basename(&output.path)
+        ));
+    }
+    if let Some(id) = receipt.external_run_id {
+        text.push_str(&format!("\nOwned MkMacro run ID {id}"));
+    }
+    text
+}
+
+impl HotFolderView {
+    pub(super) fn runtime_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let receipt = self.receipt();
+        let state = self
+            .report
+            .as_ref()
+            .map_or("Unavailable", |report| report.status.as_str());
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(format!("Runtime snapshot · {state}")).id("hf-runtime-state"))
+                    .child(
+                        Button::new("hotfolder-refresh-status")
+                            .small()
+                            .label("Refresh status")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if !view.current(receipt, window, cx)
+                                    || view.pending.is_some()
+                                    || window.has_active_dialog(cx)
+                                    || window.has_active_prompt()
+                                    || view.editor.is_some()
+                                    || view.preview.is_some()
+                                    || view.delete_confirmation.is_some()
+                                {
+                                    return;
+                                }
+                                let snapshot = view
+                                    .runtime
+                                    .try_lock()
+                                    .ok()
+                                    .and_then(|driver| driver.checked_snapshot().ok());
+                                view.report = snapshot.as_ref().map(RuntimeReport::from_snapshot);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let Some(report) = &self.report {
+            panel = panel
+                .children(
+                    report
+                        .details
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .map(|(index, text)| {
+                            directory_label(text).id(format!("hf-runtime-detail-{index}"))
+                        }),
+                )
+                .child(Label::new("Terminal history").id("hf-history-heading"))
+                .child(
+                    div()
+                        .id("hotfolder-terminal-history")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .children(report.history.iter().cloned().enumerate().map(
+                            |(index, text)| {
+                                div().id(("hotfolder-terminal-row", index)).py_1().child(
+                                    directory_label(text).id(format!("hf-history-receipt-{index}")),
+                                )
+                            },
+                        )),
+                );
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HotFolderDriverSnapshot, RuntimeReport, basename};
+    use multi_launcher::hotfolder::{
+        HotFolderExecutionProgress, HotFolderExecutionSnapshot, HotFolderRuntimeSnapshot,
+    };
+
+    #[test]
+    fn runtime_report_distinguishes_candidate_progress_from_terminal_history() {
+        let mut snapshot = HotFolderDriverSnapshot {
+            running: true,
+            paused: true,
+            runtime: Some(HotFolderRuntimeSnapshot {
+                active_roots: 2,
+                active_rules: 3,
+                pending_files: 4,
+                ready_candidates: 5,
+                ..Default::default()
+            }),
+            execution_progress: HotFolderExecutionProgress {
+                operation_id: Some(77),
+                cancellation_requested: true,
+            },
+            ..Default::default()
+        };
+        let report = RuntimeReport::from_snapshot(&snapshot);
+        assert_eq!(report.status, "Paused");
+        assert_eq!(
+            report.details[0],
+            "Roots 2 · rules 3 · settling 4 · ready 5"
+        );
+        assert!(report.details[1].contains("#77 · cancellation requested"));
+        assert!(report.history[0].contains("available when Hot Folder is enabled"));
+        snapshot.execution_progress = Default::default();
+        snapshot.execution = Some(HotFolderExecutionSnapshot {
+            paused: true,
+            shutdown: false,
+            active: true,
+            completed_runs: 4,
+            suppressed_duplicates: 0,
+            suppressed_outputs: 0,
+            global_throttled_until: None,
+            tripped_rules: vec![],
+            recovery_required: 2,
+            receipts: vec![],
+            journal_error: Some("private/directory".into()),
+        });
+        let report = RuntimeReport::from_snapshot(&snapshot);
+        assert!(report.details[1].contains("awaiting terminal receipt"));
+        assert!(report.details[2].contains("2 recovery"));
+        assert!(report.details[3].contains("journal error"));
+        assert!(!report.details.join(" ").contains("private"));
+        assert_eq!(report.history, ["No terminal receipts yet."]);
+    }
+
+    #[test]
+    fn history_basename_never_falls_back_to_the_parent_path() {
+        assert_eq!(
+            basename(std::path::Path::new("private/folder/input.txt")),
+            "input.txt"
+        );
+        assert_eq!(
+            basename(std::path::Path::new("private/..")),
+            "(unknown file)"
+        );
+    }
+}

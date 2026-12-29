@@ -12,7 +12,7 @@ use multi_launcher::{
         },
         query::DiffOpenPayload,
         settings::DiffConfigV1,
-        text_compare::DiffRowKind,
+        text_compare::{DiffRowKind, NavigationDirection},
         watch::FilePairWatch,
         worker::CancellationToken,
     },
@@ -324,6 +324,24 @@ fn diff_side_index(side: DiffSide) -> usize {
     }
 }
 
+// Watcher refreshes replace both documents while retaining the workspace id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextNavigationTarget {
+    id: u64,
+    sources: [u64; 2],
+}
+
+fn text_navigation_key(key: &str, modifiers: Modifiers) -> Option<NavigationDirection> {
+    if modifiers != Modifiers::default() {
+        return None;
+    }
+    match key {
+        "f7" => Some(NavigationDirection::Previous),
+        "f8" => Some(NavigationDirection::Next),
+        _ => None,
+    }
+}
+
 struct Comparison {
     model: TextViewModel,
     lines: [Vec<Range<usize>>; 2],
@@ -332,6 +350,26 @@ struct Comparison {
 }
 
 impl Comparison {
+    fn navigation_target(&self, id: u64) -> Option<TextNavigationTarget> {
+        let result = self.model.comparison.as_ref()?;
+        if self.model.recalculating || self.model.comparison_error.is_some()
+            || result.navigation.all_difference_rows.is_empty()
+        {
+            return None;
+        }
+        Some(TextNavigationTarget {
+            id,
+            sources: [result.left_source_id, result.right_source_id],
+        })
+    }
+
+    fn navigate(&mut self, direction: NavigationDirection) {
+        self.model.navigate(direction);
+        if let (Some(index), Some(result)) = (self.model.current_row, &self.model.comparison) {
+            self.viewport.reveal(index, result.rows.len(), self.model.wrap);
+        }
+    }
+
     fn new(model: TextViewModel, settings: DiffConfigV1) -> Self {
         let lines = Self::index_sources(&model);
         Self::with_lines(model, lines, settings)
@@ -891,6 +929,62 @@ mod tests {
     }
 
     #[test]
+    fn diff_text_navigation_uses_only_plain_function_keys() {
+        use super::{Modifiers, NavigationDirection, text_navigation_key};
+        let plain = Modifiers::default();
+        assert!(matches!(text_navigation_key("f7", plain), Some(NavigationDirection::Previous)));
+        assert!(matches!(text_navigation_key("f8", plain), Some(NavigationDirection::Next)));
+        for key in ["f7", "f8"] {
+            assert!(text_navigation_key(key, Modifiers { shift: true, ..plain }).is_none());
+            assert!(text_navigation_key(key, Modifiers { control: true, ..plain }).is_none());
+        }
+        for key in ["tab", "enter", "escape", "up", "down", "f6", "f9"] {
+            assert!(text_navigation_key(key, plain).is_none());
+        }
+    }
+
+    #[test]
+    fn diff_text_navigation_wraps_and_rejects_retired_documents() {
+        use super::NavigationDirection::{Next, Previous};
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = ["left.txt", "right.txt"].map(|name| fixture.path().join(name));
+        let left = "first\nold\nmiddle\nremoved\nlast";
+        let right = "first\nnew\nmiddle\nadded\nlast";
+        std::fs::write(&paths[0], left).unwrap();
+        std::fs::write(&paths[1], right).unwrap();
+        let load = || {
+            let names = paths.each_ref().map(|path| path.to_string_lossy().into_owned());
+            let loaded = load_paths(names, DiffConfigV1::default(), &CancellationToken::default()).unwrap();
+            let super::LoadedComparison::Text { mut model, settings, .. } = loaded.comparison else {
+                panic!("expected text comparison");
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while model.recalculating {
+                assert!(std::time::Instant::now() < deadline, "comparison did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                model.poll();
+            }
+            assert!(model.comparison.is_some(), "{:?}", model.comparison_error);
+            super::Comparison::new(*model, settings)
+        };
+        let mut comparison = load();
+        let original = comparison.navigation_target(7).unwrap();
+        assert_ne!(comparison.navigation_target(8), Some(original));
+        for (direction, expected) in [(Next, 1), (Next, 3), (Next, 1), (Previous, 3), (Previous, 1)] {
+            comparison.navigate(direction);
+            assert_eq!(comparison.model.current_row, Some(expected));
+            assert_eq!(comparison.navigation_target(7), Some(original));
+        }
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), left);
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), right);
+        assert_ne!(load().navigation_target(7).unwrap(), original);
+        comparison.model.recalculating = true;
+        assert!(comparison.navigation_target(7).is_none());
+        std::fs::write(&paths[1], left).unwrap();
+        assert!(load().navigation_target(7).is_none());
+    }
+
+    #[test]
     fn diff_text_load_captures_original_plugin_split_and_model_display_policy() {
         let fixture = tempfile::tempdir().unwrap();
         let mut settings = DiffConfigV1 {
@@ -1059,6 +1153,7 @@ pub(super) struct DiffView {
     running: Rc<std::cell::Cell<bool>>,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
+    popout_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
     paths: [Entity<InputState>; 2],
     path_request: Option<PathRequest>,
@@ -1154,6 +1249,7 @@ impl DiffView {
         self.native = native;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.popout_focus = cx.focus_handle();
         self.inputs = texts.map(|text| {
             let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5));
             input.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -1192,11 +1288,17 @@ impl DiffView {
         let gesture = hash_dock::Gesture { source, foreground_authorized: true,
             visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire) };
         let target = !self.popout;
+        // replace_host rebuilds the controls, so only the source can prove ownership.
+        let outgoing_focus = window.focused(cx).filter(|_| target && self.owns_focus(window, cx));
         let receipt = self.receipt.clone();
         self.rehosting = true;
         self.transfer_source = Some((self.host, gesture, self.popout));
         cx.spawn(async move |_, cx| {
-            let _ = root.update(cx, |root, cx| root.start_hosted_rehost::<DiffView>(target, Some(gesture), receipt, None, None, cx));
+            let _ = root.update(cx, |root, cx| {
+                root.start_hosted_rehost_with_focus::<DiffView>(
+                    target, Some(gesture), receipt, None, None, outgoing_focus, cx,
+                );
+            });
         }).detach();
         cx.notify();
     }
@@ -1265,6 +1367,7 @@ impl DiffView {
             running,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            popout_focus: cx.focus_handle(),
             inputs: std::array::from_fn(|_| {
                 cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5))
             }),
@@ -1357,6 +1460,7 @@ impl DiffView {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+            || (!self.popout && self.popout_focus.is_focused(window))
     }
 
     pub(super) fn current_view_id(&self) -> u64 {
@@ -1974,6 +2078,38 @@ impl DiffView {
         cx.notify();
     }
 
+    fn text_navigation_target(&self) -> Option<TextNavigationTarget> {
+        if self.rehosting || self.folder_rules.is_some() || self.running.get()
+            || self.pending.is_some() || self.path_request.is_some() || self.path_picker.is_some()
+            || !matches!(&self.workspace.current_view.view, DomainView::TextCompare(_))
+        {
+            return None;
+        }
+        let id = self.current_view_id();
+        self.comparisons.get(&id)?.navigation_target(id)
+    }
+
+    fn navigate_text(
+        &mut self,
+        mount: MountIdentity,
+        target: TextNavigationTarget,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.callback_current(mount, window, cx) || self.composing(cx)
+            || self.text_navigation_target() != Some(target)
+        {
+            return false;
+        }
+        let Some(comparison) = self.comparisons.get_mut(&target.id) else {
+            return false;
+        };
+        comparison.navigate(direction);
+        cx.notify();
+        true
+    }
+
     fn render_result(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.workspace.current_view.id;
         if self.pending == Some(id) {
@@ -1998,7 +2134,11 @@ impl DiffView {
             return Some(Label::new(error.clone()).into_any_element());
         }
         let result = model.comparison.as_ref()?;
-        let summary = if result.raw_equal {
+        let summary = if let Some((number, count)) = model.current_row
+            .and_then(|row| result.difference_number(row, false))
+        {
+            format!("Difference {number} of {count}")
+        } else if result.raw_equal {
             "Submitted text is identical.".to_owned()
         } else if result.equal_under_rules {
             "The original text differs but matches under the comparison rules.".to_owned()
@@ -2045,6 +2185,7 @@ impl DiffView {
 impl Render for DiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mount = self.mount;
+        let target = self.text_navigation_target();
         let content = if self.folder_rules.is_some() {
             folder_rules::render(self, cx)
         } else {
@@ -2058,6 +2199,16 @@ impl Render for DiffView {
             .p_2()
             .track_focus(&self.focus)
             .key_context("DiffPane")
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if let Some(target) = target
+                    && let Some(direction) = text_navigation_key(
+                        event.keystroke.key.as_str(), event.keystroke.modifiers,
+                    )
+                    && view.navigate_text(mount, target, direction, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .when(self.popout, |body| body.child(
                 Button::new("diff-popup-dock").label("Dock").disabled(self.rehosting)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -2072,6 +2223,23 @@ impl DiffView {
     #[inline(never)]
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount;
+        let target = self.text_navigation_target();
+        let paths = self.render_path_draft(cx);
+        let navigation = [
+            ("Previous (F7)", NavigationDirection::Previous),
+            ("Next (F8)", NavigationDirection::Next),
+        ].into_iter().enumerate().map(|(index, (label, direction))| {
+            Button::new(("diff-text-nav", index))
+                .label(label)
+                .small()
+                .tab_stop(true)
+                .disabled(target.is_none())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Some(target) = target {
+                        view.navigate_text(mount, target, direction, window, cx);
+                    }
+                }))
+        });
         let inputs = div().flex().gap_2().children(
             ["Left text draft", "Right text draft"]
                 .into_iter()
@@ -2093,7 +2261,7 @@ impl DiffView {
             .flex_1()
             .min_h(px(0.0))
             .gap_2()
-            .child(self.render_path_draft(cx))
+            .child(paths)
             .child(inputs)
             .child(
                 div()
@@ -2116,7 +2284,10 @@ impl DiffView {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.callback_current(mount, window, cx) { view.back(window, cx); }
                             })),
-                    ),
+                    )
+                    .when(self.comparisons.contains_key(&self.current_view_id()), |bar| {
+                        bar.items_center().flex_wrap().children(navigation)
+                    }),
             )
             .children(
                 self.error
@@ -2783,6 +2954,7 @@ fn build_frame(
             title_drag, movement, fitted, cx,
         ))
         .child(Button::new("diff-popout").label("Pop Out").disabled(!view.read(cx).transfer_ready(cx))
+            .track_focus(&view.read(cx).popout_focus)
             .on_click({
                 let weak = view.downgrade();
                 move |_, window, app| { let _ = weak.update(app, |view, cx| {

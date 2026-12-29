@@ -13539,7 +13539,7 @@ impl RootWindow {
         }
         if let Some(request) = self.todo_links_request(&query) {
             self.start_relationship_search(
-                move || request.project(), |root, projection, _| root.install_todo_links(projection), query, scroll_to_search, cx,
+                move || request.project_for_launcher(), |root, projection, _| root.install_todo_links(projection), query, scroll_to_search, cx,
             );
             return false;
         }
@@ -13647,6 +13647,8 @@ impl RootWindow {
             ));
         }
         let todo_links = self.todo_links_rows(&query);
+        // Both command spellings use the checked Todo owner. Direct links already
+        // passed the Link router and retain both providers' admission checks.
         raw_provider_actions.extend(todo_links.iter().map(|row| ("todo".to_owned(), row.action.clone())));
         let timer_mutations: HashMap<_, _> = self.timer_search_rows_for_publication(&query)
             .into_iter().map(|entry| {
@@ -15950,7 +15952,7 @@ impl RootWindow {
             return;
         }
         if let LauncherResultOrigin::TodoLink(receipt) = &result.origin {
-            self.activate_todo_link(receipt.clone(), generation, index, source, window, cx);
+            self.activate_todo_link(receipt.clone(), generation, index, search_command_epoch, source, origin, window, cx);
             return;
         }
         if let LauncherResultOrigin::TodoEdit(entry) = result.origin {

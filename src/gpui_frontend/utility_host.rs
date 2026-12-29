@@ -3783,6 +3783,12 @@ fn restore_or_recover_dock_source<T: HostedUtility>(
         )
 }
 
+fn can_park_hosted_query<F: PartialEq>(
+    outgoing: &F, current: Option<&F>, committed: bool, blocked: bool,
+) -> bool {
+    committed && !blocked && current.is_none_or(|focus| focus == outgoing)
+}
+
 fn hosted_source_current<T: HostedUtility>(root: &WeakEntity<RootWindow>, workspace: &Entity<T>, host: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     cx.update(|app| host.update(app, |_, window, app| {
         let modal = window.has_active_dialog(app);
@@ -5670,6 +5676,21 @@ impl RootWindow {
         cold_origin: Option<ColdUtilityOrigin>,
         cx: &mut Context<Self>,
     ) {
+        self.start_hosted_rehost_with_focus::<T>(
+            popout, gesture, source, inherited, cold_origin, None, cx,
+        );
+    }
+
+    pub(super) fn start_hosted_rehost_with_focus<T: HostedUtility>(
+        &mut self,
+        popout: bool,
+        gesture: Option<hash_dock::Gesture>,
+        source: utility_mount::MountReceipt,
+        inherited: Option<(InheritedOrigin, EffectPermit)>,
+        cold_origin: Option<ColdUtilityOrigin>,
+        outgoing_focus: Option<FocusHandle>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = T::workspace(self) else {
             return;
         };
@@ -6295,6 +6316,33 @@ impl RootWindow {
                             cx.notify();
                         });
                     });
+                    // Preserve the launcher's local focus without activating it or
+                    // replacing another control selected during the transfer.
+                    if let (Some(outgoing), Some(gesture), Some(child)) = (outgoing_focus, gesture, native)
+                        && inherited.is_none() && cold_origin.is_none() && !activation_source_popout
+                        && activation_source.window_id() == root_window.window_id()
+                        && let Some(launcher) = root.upgrade()
+                    {
+                        let _ = update_kit_window_content(root_window, &launcher, cx, |root, host, cx| {
+                            let committed = mounted_receipt.is_current()
+                                && T::workspace(root).is_some_and(|view| view.entity_id() == workspace.entity_id())
+                                && workspace.read(cx).mounted(window.window_id(), true)
+                                && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id()
+                                    && popup.native == Some(child))
+                                && current_foreground_identity() == Some(child.identity)
+                                && checked_native_window(host).ok().flatten() == Some(gesture.source)
+                                && json_utility::native_host_current(
+                                    &root.root_visibility, gesture.visibility_revision, Some(gesture.source), false,
+                                );
+                            let blocked = root.restart_admission.is_fenced() || root.paste_settings_return.is_some()
+                                || host.has_active_prompt() || !root.gesture_query_destination_available(host, cx);
+                            #[cfg(windows)]
+                            let blocked = blocked || root.root_visibility.has_current_visibility_request();
+                            if can_park_hosted_query(&outgoing, host.focused(cx).as_ref(), committed, blocked) {
+                                root.query.focus_handle(cx).focus(host, cx);
+                            }
+                        });
+                    }
                     let _ =
                         update_kit_window_content(window, &workspace, cx, |view, window, cx| {
                             if mounted_receipt.is_current()
@@ -6594,6 +6642,17 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn hosted_query_parking_requires_committed_transfer_without_new_owner_or_blocker() {
+        use super::can_park_hosted_query as park;
+        for current in [Some(&1), None] {
+            assert!(park(&1, current, true, false));
+            assert!(!park(&1, current, false, false));
+            assert!(!park(&1, current, true, true));
+        }
+        assert!(!park(&1, Some(&2), true, false));
+    }
+
     #[::core::prelude::v1::test]
     fn mkmacro_native_child_step_search_rebind_rejects_old_manager_and_deferred_reset() {
         use super::{rebind_step_search_mount, utility_mount::MountOwner, UtilitySizeRevision};
