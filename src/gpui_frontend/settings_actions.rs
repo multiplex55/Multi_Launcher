@@ -542,6 +542,14 @@ fn timer_settings_focus(target: settings_navigation::Target, disabled: bool) -> 
     if disabled && target == TimerRefresh { DisableTimerUpdates } else { target }
 }
 
+fn feedback_search_focus(target: settings_navigation::Target, toasts: bool, timer_disabled: bool) -> settings_navigation::Target {
+    use settings_navigation::Target::*;
+    match target {
+        Duration | DurationValue if !toasts => Toasts,
+        _ => timer_settings_focus(target, timer_disabled),
+    }
+}
+
 fn resolve_timer_refresh(text: &str, baseline: f32, disabled: bool) -> Result<f32, &'static str> {
     if text == baseline.to_string() { return Ok(baseline); }
     match text.trim().parse::<f32>() {
@@ -1192,6 +1200,12 @@ impl ActionsSettings {
         });
     }
 
+
+    pub(super) fn search_destination(&self, target: settings_navigation::Target) -> Option<settings_navigation::Target> {
+        let draft = self.draft.as_ref()?;
+        let destination = feedback_search_focus(target, draft.toasts, draft.disable_timer_updates);
+        self.can_focus(destination).then_some(destination)
+    }
 
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
         use settings_navigation::Target::*;
@@ -3558,6 +3572,18 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_conditional_feedback_resolves_only_disabled_duration_and_timer_fields() {
+        use super::{feedback_search_focus as resolve, settings_navigation::Target::*};
+        for target in [Duration, DurationValue] {
+            assert_eq!(resolve(target, false, true), Toasts);
+            assert_eq!(resolve(target, true, true), target);
+        }
+        assert_eq!(resolve(TimerRefresh, false, true), DisableTimerUpdates);
+        assert_eq!(resolve(TimerRefresh, false, false), TimerRefresh);
+        assert_eq!(resolve(NoteExternalOpen, false, true), NoteExternalOpen);
+    }
+
     #[test]
     fn playback_jump_excludes_readonly_chords_without_renumbering_cancel() {
         use super::playback_shortcut_slots;

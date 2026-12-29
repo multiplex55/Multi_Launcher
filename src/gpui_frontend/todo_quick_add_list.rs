@@ -1,4 +1,4 @@
-//! The stock Todo quick-add window's retained list and management controls.
+//! Checked management controls shared by standalone Todos and Dashboard Quick Add.
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use gpui_kit::component::ActiveTheme as _;
@@ -50,9 +50,43 @@ struct RowFields {
     _tags_subscription: Subscription,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ListOrigin {
+    Dashboard(todo_quick_add::Origin),
+    Standalone,
+}
+
+#[derive(Clone)]
+pub(super) struct ListReceipt {
+    pub(super) origin: ListOrigin,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) host: WindowId,
+}
+
+impl From<todo_quick_add::Receipt> for ListReceipt {
+    fn from(receipt: todo_quick_add::Receipt) -> Self {
+        Self {
+            origin: ListOrigin::Dashboard(receipt.origin),
+            mount: receipt.mount,
+            host: receipt.host,
+        }
+    }
+}
+
+impl ListReceipt {
+    pub(super) fn dashboard(&self) -> Option<todo_quick_add::Receipt> {
+        let ListOrigin::Dashboard(origin) = &self.origin else { return None };
+        Some(todo_quick_add::Receipt {
+            origin: origin.clone(),
+            mount: self.mount.clone(),
+            host: self.host,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Authority {
-    pub(super) form: todo_quick_add::Receipt,
+    pub(super) form: ListReceipt,
     pub(super) snapshot: Arc<CheckedTodoSnapshot>,
 }
 
@@ -113,6 +147,18 @@ pub(super) enum Event {
 
 pub(super) type Handler = Rc<dyn Fn(Event, &mut Window, &mut Context<TodoQuickAddList>)>;
 
+pub(super) fn management_handler(root: WeakEntity<RootWindow>) -> Handler {
+    Rc::new(move |event, window, cx| {
+        let root = root.clone();
+        let list = cx.entity();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                root.handle_todo_quick_add_list(list, event, window, cx);
+            });
+        });
+    })
+}
+
 fn destructive_button_marker(button: Button, error: Hsla, enabled: bool) -> impl IntoElement {
     div()
         .relative()
@@ -155,7 +201,7 @@ struct Pending {
 }
 
 pub(super) struct TodoQuickAddList {
-    form: todo_quick_add::Receipt,
+    form: ListReceipt,
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
     filter: Entity<InputState>,
@@ -167,13 +213,14 @@ pub(super) struct TodoQuickAddList {
     clear_revision: u64,
     next_request: u64,
     pending: Option<Pending>,
+    adding: bool,
     feedback: Option<String>,
     handler: Handler,
 }
 
 impl TodoQuickAddList {
     pub(super) fn new(
-        form: todo_quick_add::Receipt,
+        form: ListReceipt,
         owner: Arc<CheckedTodoOwner>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -225,6 +272,7 @@ impl TodoQuickAddList {
             clear_revision: 0,
             next_request: 0,
             pending: None,
+            adding: false,
             feedback: None,
             handler,
         }
@@ -239,7 +287,7 @@ impl TodoQuickAddList {
 
     pub(super) fn replace_form_receipt(
         &mut self,
-        form: todo_quick_add::Receipt,
+        form: ListReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -343,7 +391,7 @@ impl TodoQuickAddList {
                     && fields.revision > revision
                     && !fields.tags.read(cx).has_active_composition()
                     && !fields.tags_conflict
-                    && tags_from_input(&fields.tags.read(cx).value()) != fields.base.tags
+                    && !tags_match(&fields.tags.read(cx).value(), &fields.base.tags)
                     && fields.base.tags == desired_tags;
                 retry_latest.then(|| fields.tags.clone())
             });
@@ -356,7 +404,38 @@ impl TodoQuickAddList {
     }
 
     fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.adding
+    }
+
+    pub(super) fn set_adding(&mut self, adding: bool, cx: &mut Context<Self>) {
+        self.adding = adding;
+        cx.notify();
+    }
+
+    pub(super) fn bound_to(&self, owner: &Arc<CheckedTodoOwner>) -> bool {
+        Arc::ptr_eq(owner, &self.owner)
+    }
+
+    pub(super) fn blocks_close(&self, cx: &App) -> bool {
+        self.busy() || self.rows.values().any(|fields| {
+            fields.priority_drag.borrow().is_some()
+                || fields.priority.read(cx).has_active_composition()
+                || fields.tags.read(cx).has_active_composition()
+                || fields.priority.read(cx).value().trim().parse::<u8>().ok() != Some(fields.base.priority)
+                || !tags_match(&fields.tags.read(cx).value(), &fields.base.tags)
+        })
+    }
+
+    pub(super) fn cancel_review(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.busy() && self.clear_review.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut App) {
+        self.filter.focus_handle(cx).focus(window, cx);
     }
 
     pub(super) fn is_busy(&self) -> bool {
@@ -851,7 +930,7 @@ impl TodoQuickAddList {
                         fields.priority_conflict = true;
                     }
                     let tags_value = fields.tags.read(cx).value();
-                    let tags_match_new = tags_from_input(&tags_value) == entry.tags;
+                    let tags_match_new = tags_match(&tags_value, &entry.tags);
                     let is_own_tags_postimage =
                         writing_tags.is_some_and(|(writing_key, desired)| {
                             writing_key == &key && desired == &entry.tags
@@ -1422,7 +1501,7 @@ impl TodoQuickAddList {
 
         let unchanged = match field {
             RowField::Priority => priority == old_base.priority,
-            RowField::Tags => tags_from_input(&tags) == old_base.tags,
+            RowField::Tags => tags_match(&tags, &old_base.tags),
         };
         if unchanged {
             if let Some(fields) = self.rows.get_mut(key) {
@@ -1486,6 +1565,11 @@ impl TodoQuickAddList {
             .child(Label::new(status))
             .into_any_element()
     }
+}
+
+// Existing tags need not round-trip through the comma-separated editor.
+fn tags_match(value: &str, saved: &[String]) -> bool {
+    value == saved.join(", ") || tags_from_input(value) == saved
 }
 
 fn tags_from_input(value: &str) -> Vec<String> {
@@ -1821,7 +1905,10 @@ impl Render for TodoQuickAddList {
                 .flex_col()
                 .items_start()
                 .min_w(px(0.0))
-                .max_h(px(88.0))
+                .max_h(px(match self.form.origin {
+                    ListOrigin::Standalone => 240.0,
+                    ListOrigin::Dashboard(_) => 88.0,
+                }))
                 .overflow_y_scroll()
                 .overflow_x_scroll()
                 .track_scroll(&self.scroll)
@@ -1830,5 +1917,129 @@ impl Render for TodoQuickAddList {
                 .child(rows),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use multi_launcher::platform::app_data::AppDataRoot;
+    use multi_launcher::plugins::todo::TODO_FILE;
+
+    fn with_standalone_list(
+        data: &str,
+        run: impl FnOnce(&mut TodoQuickAddList, &mut Window, &mut Context<TodoQuickAddList>, &RefCell<Vec<Event>>),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        std::fs::write(root.path().join(TODO_FILE), data).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let inbox = events.clone();
+        let (handle, list) = app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let receipt = ListReceipt {
+                    origin: ListOrigin::Standalone,
+                    mount: utility_mount::MountOwner::default().attach(),
+                    host: window.window_handle().window_id(),
+                };
+                cx.new(|cx| TodoQuickAddList::new(receipt, owner.clone(), window, cx,
+                    Rc::new(move |event, _, _| inbox.borrow_mut().push(event))))
+            }).unwrap()
+        });
+        app.update(|cx| {
+            update_kit_window_content(handle, &list, cx, |list, window, cx| {
+                list.sync_rows(window, cx);
+                run(list, window, cx, &events);
+            }).unwrap();
+        });
+        owner.shutdown();
+    }
+
+    #[::core::prelude::v1::test]
+    fn todo_quick_add_standalone_untouched_literal_tags_do_not_block_close_or_write_on_blur() {
+        with_standalone_list(r#"[{"id":"a","text":"One","done":false,"tags":[" a,b ","  keep   spaces  "]}]"#, |list, window, cx, events| {
+            let key = RowKey { id: "a".into(), occurrence: 0 };
+            let tags = list.rows[&key].tags.clone();
+            assert!(!list.blocks_close(cx));
+            list.commit_row_edit(&key, RowField::Tags, &tags, window, cx);
+            assert!(events.borrow().is_empty());
+            assert!(!list.blocks_close(cx));
+            assert_eq!(list.snapshot.entries[0].tags, [" a,b ", "  keep   spaces  "]);
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn todo_quick_add_standalone_rejects_cross_form_and_retired_review_actions() {
+        let data = r#"[{"id":"a","text":"Show","done":true},{"id":"b","text":"Hidden","done":true},{"id":"c","text":"Keep","done":false}]"#;
+        with_standalone_list(data, |list, window, cx, events| {
+            let first = list.receipt();
+            assert!(first.form.dashboard().is_none());
+            let mut dashboard = first.clone();
+            dashboard.form.origin = ListOrigin::Dashboard(todo_quick_add::Origin {
+                slot: dashboard::SlotIdentity::Id { id: "test".into(), widget: "todos".into(), occurrence: 0 },
+                generation: 1, epoch: 2, revision: 3,
+            });
+            assert!(!first.matches(&dashboard));
+            let other = cx.new(|cx| TodoQuickAddList::new(
+                dashboard.form.clone(), list.owner.clone(), window, cx, Rc::new(|_, _, _| panic!("unexpected dispatch")),
+            ));
+            list.filter.update(cx, |input, cx| input.set_value("Show", window, cx));
+            assert!(other.read(cx).filter.read(cx).value().is_empty());
+            list.begin_clear_review(window, cx);
+            let cancelled = list.clear_review.clone().unwrap();
+            assert_eq!(cancelled.reviewed.len(), 2);
+            assert!(list.cancel_review(cx));
+            list.confirm_clear(&cancelled, window, cx);
+            assert!(events.borrow().is_empty());
+            list.begin_clear_review(window, cx);
+            let review = list.clear_review.clone().unwrap();
+            list.confirm_clear(&cancelled, window, cx);
+            assert!(events.borrow().is_empty());
+            list.confirm_clear(&review, window, cx);
+            assert!(list.blocks_close(cx));
+            let Event::ClearCompleted { request, reviewed } = events.borrow_mut().pop().unwrap() else { panic!("wrong event") };
+            assert_eq!(reviewed, review.reviewed);
+            assert!(list.request_current(&request, window));
+            let after = list.owner.clear_completed_checked(&first.snapshot, &reviewed, || true).unwrap();
+            assert!(list.finish_request(&request, Ok(after), window, cx));
+            assert!(!list.blocks_close(cx));
+            assert_eq!(list.snapshot.entries.len(), 1);
+            assert_eq!(list.snapshot.entries[0].id, "c");
+            assert!(!list.authority_current(&first, window, cx));
+            assert!(list.clear_review.is_none());
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn todo_quick_add_standalone_rejects_concurrent_refresh_duplicate_ids_and_failed_load() {
+        with_standalone_list(r#"[{"id":"a","text":"One","done":false}]"#, |list, window, cx, events| {
+            let before = list.receipt();
+            let key = RowKey { id: "a".into(), occurrence: 0 };
+            let priority = list.rows[&key].priority.clone();
+            priority.update(cx, |input, cx| input.set_value("4", window, cx));
+            assert!(list.blocks_close(cx));
+            list.commit_row_edit(&key, RowField::Priority, &priority, window, cx);
+            let Event::Edit { request, id, desired, revision, .. } = events.borrow_mut().pop().unwrap() else { panic!("missing edit") };
+            assert!(list.edit_event_current(&request, &id, &desired, revision, window, cx));
+            list.owner.append("Concurrent".into(), "", 0, || true).unwrap();
+            assert!(!list.edit_event_current(&request, &id, &desired, revision, window, cx));
+            assert!(!list.authority_current(&before, window, cx));
+            assert_eq!(list.owner.snapshot().entries[0].priority, 0);
+        });
+        with_standalone_list(r#"[{"id":"a","text":"One","done":true},{"id":"a","text":"Two","done":true}]"#, |list, window, cx, events| {
+            assert!(!list.clear_is_writable());
+            assert!(!list.row_is_writable(0, &list.snapshot.entries[0]));
+            list.begin_clear_review(window, cx);
+            assert!(list.clear_review.is_none() && events.borrow().is_empty());
+        });
+        with_standalone_list("invalid", |list, window, cx, events| {
+            assert!(list.is_read_only());
+            list.begin_clear_review(window, cx);
+            assert!(list.clear_review.is_none() && events.borrow().is_empty());
+        });
     }
 }

@@ -14,6 +14,16 @@ use multi_launcher::settings::{
 pub(super) const SEARCH_INPUT_COUNT: usize = 16;
 pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish.";
 
+fn conditional_search_focus(target: Target, grid: bool, follow_mouse: bool, static_enabled: bool) -> Target {
+    use Target::*;
+    match target {
+        Rows | Columns | Respect | PluginOptOut if !grid => Grid,
+        StaticPosition | StaticX | StaticY | StaticWidth | StaticHeight if follow_mouse => FollowMouse,
+        StaticX | StaticY | StaticWidth | StaticHeight if !static_enabled => StaticPosition,
+        _ => target,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SettingRow {
     Scale(usize, Target, Target, &'static str, &'static str),
@@ -792,6 +802,12 @@ impl SearchSettings {
                 })
             })
             .collect();
+    }
+
+    pub(super) fn search_destination(&self, target: Target) -> Option<Target> {
+        let draft = self.draft.as_ref()?;
+        let destination = conditional_search_focus(target, draft.grid, draft.follow_mouse, draft.static_enabled);
+        self.can_focus(destination).then_some(destination)
     }
 
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
@@ -2296,6 +2312,25 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_conditional_search_follows_live_grid_and_placement_without_changing_hits() {
+        use super::{Target::*, conditional_search_focus as resolve};
+        for target in [Rows, Columns, Respect, PluginOptOut] {
+            assert_eq!(resolve(target, false, false, false), Grid);
+            assert_eq!(resolve(target, true, false, false), target);
+        }
+        for target in [StaticX, StaticY, StaticWidth, StaticHeight] {
+            for enabled in [false, true] {
+                assert_eq!(resolve(target, true, true, enabled), FollowMouse);
+            }
+            assert_eq!(resolve(target, true, false, false), StaticPosition);
+            assert_eq!(resolve(target, true, false, true), target);
+        }
+        assert_eq!(resolve(StaticPosition, false, true, false), FollowMouse);
+        assert_eq!(resolve(StaticPosition, false, false, false), StaticPosition);
+        assert_eq!(resolve(OffscreenX, false, true, false), OffscreenX);
+    }
+
     #[test]
     fn settings_footer_route_jump_requires_saved_and_active_preferences() {
         use super::{MainRouteSnapshot, Settings, jump_route_verified};

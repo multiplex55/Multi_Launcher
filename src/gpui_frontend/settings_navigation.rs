@@ -965,10 +965,11 @@ impl SettingsNavigation {
         let epoch = self.query_epoch;
         let query = self.input.read(cx).value().to_string();
         let focus = self.input.focus_handle(cx);
+        let destination = issued_destination(root_entity.read(cx), &target, cx);
         let serial = self.delivery_serial.issue();
         let generation = self.pages.generation;
         window.on_next_frame(move |window, app| {
-            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, query, target, focus, window, app)
+            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, query, target, destination, focus, window, app)
         });
         true
     }
@@ -1018,7 +1019,7 @@ impl SettingsNavigation {
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
-                let availability = search_result_availability(target, target_available(root, target, cx), note_options_malformed)
+                let availability = search_result_availability(target, search_destination(root, target, cx).is_some(), note_options_malformed)
                     .or_else(|| {
                         // Removing existing hits during a save shifts the control under the pointer.
                         let section = target.main_section()?;
@@ -1070,6 +1071,7 @@ fn navigate(
     serial: u64,
     expected_query: String,
     target: SearchTarget,
+    destination: Option<Target>,
     focus: FocusHandle,
     window: &mut Window,
     app: &mut App,
@@ -1187,6 +1189,8 @@ fn navigate(
             return;
         }
     };
+    let requested = target;
+    let Some(target) = current_destination(destination, search_destination(state, requested, app)) else { return; };
     focus.focus(window, app);
     let section = target.main_section();
     let revision = root_entity.update(app, |root, cx| {
@@ -1196,7 +1200,7 @@ fn navigate(
         }
         root.settings_editor.disclosure_revision()
     });
-    let delivery = NavigationDelivery { root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, section, revision };
+    let delivery = NavigationDelivery { root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, requested, target, focus, section, revision };
     window.on_next_frame(move |window, app| delivery.deliver(2, window, app));
 }
 
@@ -1445,6 +1449,7 @@ struct NavigationDelivery {
     epoch: u64,
     serial: u64,
     expected_query: String,
+    requested: Target,
     target: Target,
     focus: FocusHandle,
     section: Option<MainSection>,
@@ -1479,9 +1484,12 @@ impl NavigationDelivery {
                     &self.issued, &state.mount, self.epoch, state.query_epoch,
                     &self.expected_query, state.input.read(cx).value().as_str(),
                 )
-                || !state.catalog.search(&self.expected_query).iter()
-                    .any(|entry| Target::from_id(entry.id.as_str()) == Some(self.target))
-                || !target_available(root, self.target, cx)
+                || !search_delivery_current(
+                    self.requested, self.target,
+                    state.catalog.search(&self.expected_query).iter()
+                        .filter_map(|entry| Target::from_id(entry.id.as_str())),
+                    search_destination(root, self.requested, cx),
+                )
             {
                 return false;
             }
@@ -1727,6 +1735,39 @@ impl RootWindow {
 }
 
 
+fn issued_destination(root: &RootWindow, hit: &SearchTarget, cx: &App) -> Option<Target> {
+    match hit {
+        SearchTarget::Main(target) => search_destination(root, *target, cx),
+        SearchTarget::Plugin(_) => None,
+    }
+}
+
+fn current_destination(issued: Option<Target>, live: Option<Target>) -> Option<Target> {
+    issued.filter(|target| Some(*target) == live)
+}
+
+// A result keeps its catalog identity even when the current draft points
+// focus at a prerequisite. Never deliver a queued reveal to a changed route.
+fn search_delivery_current(
+    requested: Target,
+    destination: Target,
+    mut hits: impl Iterator<Item = Target>,
+    current: Option<Target>,
+) -> bool {
+    current_destination(Some(destination), current).is_some() && hits.any(|hit| hit == requested)
+}
+
+fn search_destination(root: &RootWindow, target: Target, cx: &App) -> Option<Target> {
+    use Target::*;
+    match target {
+        Rows | Columns | Respect | PluginOptOut | StaticPosition | StaticX | StaticY | StaticWidth | StaticHeight =>
+            root.settings_search.as_ref()?.read(cx).search_destination(target),
+        Duration | DurationValue | TimerRefresh =>
+            root.settings_actions.as_ref()?.read(cx).search_destination(target),
+        _ => target_available(root, target, cx).then_some(target),
+    }
+}
+
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     if let Target::ThemeField(field) = target {
         return root.settings_theme.as_ref().is_some_and(|view| view.read(cx).can_focus_target(field));
@@ -1888,6 +1929,7 @@ impl Render for SettingsNavigation {
                             || !current.pages.enabled(&target) {
                             return;
                         }
+                        let destination = issued_destination(root_entity.read(app), &target, app);
                         let serial = nav.update(app, |view, cx| {
                             view.pages.selected = Some(target.clone());
                             cx.notify();
@@ -1900,7 +1942,7 @@ impl Render for SettingsNavigation {
                         let focus = focus.clone();
                         let target = target.clone();
                         window.on_next_frame(move |window, app| {
-                            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, expected_query, target, focus, window, app);
+                            navigate(root, weak, receipt, frame_mount, issued, epoch, generation, serial, expected_query, target, destination, focus, window, app);
                         });
                     });
             // Preserve Button's native fresh Enter click and the same checked
@@ -1919,6 +1961,38 @@ impl Render for SettingsNavigation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_conditional_first_frame_rejects_redirect_before_expansion() {
+        use super::{Target::*, current_destination};
+        for (issued, changed) in [
+            (Grid, Rows), (StaticPosition, FollowMouse), (StaticX, StaticPosition),
+            (DurationValue, Toasts), (DisableTimerUpdates, TimerRefresh),
+        ] {
+            assert_eq!(current_destination(Some(issued), Some(issued)), Some(issued));
+            assert_eq!(current_destination(Some(issued), Some(changed)), None);
+            assert_eq!(current_destination(Some(changed), Some(issued)), None);
+            assert_eq!(current_destination(Some(issued), None), None);
+            assert_eq!(current_destination(None, Some(issued)), None);
+        }
+    }
+
+    #[test]
+    fn settings_conditional_delivery_rejects_stale_hit_route_and_unavailable_owner() {
+        use super::{Target::*, search_delivery_current as current};
+        for (requested, prerequisite) in [
+            (Rows, Grid), (Columns, Grid), (PluginOptOut, Grid), (Respect, Grid),
+            (StaticX, FollowMouse), (StaticHeight, StaticPosition),
+            (Duration, Toasts), (DurationValue, Toasts), (TimerRefresh, DisableTimerUpdates),
+        ] {
+            let hits = || std::iter::once(requested);
+            assert!(current(requested, prerequisite, hits(), Some(prerequisite)));
+            assert!(!current(requested, prerequisite, hits(), Some(requested)));
+            assert!(!current(requested, requested, hits(), Some(prerequisite)));
+            assert!(!current(requested, prerequisite, hits(), None));
+            assert!(!current(requested, prerequisite, std::iter::once(prerequisite), Some(prerequisite)));
+        }
+    }
+
     use super::{DeliverySerial, MainSection, SearchAvailability, Target, current_provider,
         navigation_receipt_current, search_result_availability};
     use super::{InstalledLauncherProviders, SettingsCatalog};

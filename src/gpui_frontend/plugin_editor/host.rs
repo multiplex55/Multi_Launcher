@@ -135,7 +135,16 @@ impl PluginEditorView {
             self.close(plugin_mount_identity(&self.mount), window, cx);
             return;
         }
-        if !self.current_window(window) || window.has_active_dialog(cx) {
+        self.request_popup_close(window, cx, |_| {});
+    }
+
+    pub(super) fn request_popup_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_closed: impl FnOnce(&mut App) + 'static,
+    ) {
+        if !self.popout || !self.current_window(window) || window.has_active_prompt() || window.has_active_dialog(cx) {
             return;
         }
         let id = window.window_handle().window_id();
@@ -146,6 +155,7 @@ impl PluginEditorView {
                 .update(app, |view, cx| {
                     if !receipt.matches(&view.mount)
                         || !view.current_window(window)
+                        || window.has_active_prompt()
                         || window.has_active_dialog(cx)
                         || !view.native_close_current(id, cx)
                     {
@@ -160,6 +170,7 @@ impl PluginEditorView {
                 .unwrap_or(false);
             if approved {
                 window.remove_window();
+                on_closed(app);
             }
         });
     }

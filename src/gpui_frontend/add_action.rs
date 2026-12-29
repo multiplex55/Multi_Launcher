@@ -183,6 +183,23 @@ fn clear_app_diagnostic(status: &mut Option<String>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppEditorMenuAction {
+    Open,
+    Close,
+    Keep,
+}
+
+fn app_editor_menu_action(open: bool, operation_pending: bool, has_draft: bool) -> AppEditorMenuAction {
+    if operation_pending || has_draft {
+        AppEditorMenuAction::Keep
+    } else if open {
+        AppEditorMenuAction::Close
+    } else {
+        AppEditorMenuAction::Open
+    }
+}
+
 pub(super) struct AppEditorState {
     pub(super) open: bool,
     mount_owner: utility_mount::MountOwner,
@@ -1033,7 +1050,43 @@ impl RootWindow {
         else { self.edit_app(selection, window, cx); }
         self.publish_app_editor_search_actions(snapshot.verified_folders, window, cx);
     }
-    /// The menu route supplies its live origin before dismissing the menu.
+    pub(super) fn toggle_app_editor_from_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.restart_admission.is_fenced() {
+            return;
+        }
+        let previous = self.root_menu_previous_focus.clone()
+            .filter(|focus| self.focus_handle.contains(focus, window));
+        match app_editor_menu_action(
+            self.app_editor.open,
+            self.app_editor.operation_pending(),
+            self.app_editor.draft.is_some(),
+        ) {
+            AppEditorMenuAction::Keep => return,
+            AppEditorMenuAction::Open => {
+                let origin = previous.unwrap_or_else(|| self.query.focus_handle(cx));
+                self.open_app_editor(Some(origin), window, cx);
+            }
+            AppEditorMenuAction::Close => {
+                // Menu focus temporarily masks the editor's usual close-time focus check.
+                // Never restore a control from the catalog that is about to unmount.
+                let destination = previous.into_iter().chain(self.app_editor.return_focus.clone())
+                    .find(|focus| self.focus_handle.contains(focus, window)
+                        && !self.app_editor.owner_focus.contains(focus, window)
+                        && focus != &self.app_editor.resize_focus)
+                    .unwrap_or_else(|| self.query.focus_handle(cx));
+                self.close_app_editor(window, cx);
+                destination.focus(window, cx);
+            }
+        }
+        if self.file_menu_open {
+            self.root_menu_action_routed_focus = true;
+        }
+    }
+
     pub(super) fn open_app_editor(
         &mut self,
         origin: Option<FocusHandle>,
@@ -3511,6 +3564,18 @@ fn floating_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_editor_menu_toggles_only_an_idle_catalog() {
+        use super::{AppEditorMenuAction::*, app_editor_menu_action};
+        assert_eq!(app_editor_menu_action(false, false, false), Open);
+        assert_eq!(app_editor_menu_action(true, false, false), Close);
+        for open in [false, true] {
+            assert_eq!(app_editor_menu_action(open, true, false), Keep);
+            assert_eq!(app_editor_menu_action(open, false, true), Keep);
+            assert_eq!(app_editor_menu_action(open, true, true), Keep);
+        }
+    }
+
     use super::{
         AddAppWrites, CatalogAction, CatalogReads, CatalogSelection, DraftMode, UsageRepairKeys,
         app_editor_frame_rect, app_editor_mount_matches, apply_usage_repair_keys, catalog_filter,

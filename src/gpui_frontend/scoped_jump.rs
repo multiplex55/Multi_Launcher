@@ -242,6 +242,8 @@ fn grip_jump_current(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorScope {
     QuickNotes,
+    Calendar,
+    CalendarChild,
     Pad,
     Reference,
     Dependencies,
@@ -251,7 +253,11 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let has = |name| context_stack_has_primary(contexts, name);
     // A child may share the Pad's window. Never fall through to the parent
     // or Dashboard when the focused child has no available Jump targets.
-    if has("CalculationReference") {
+    if has("CalendarChildPane") {
+        Some(EditorScope::CalendarChild)
+    } else if has("CalendarPane") {
+        Some(EditorScope::Calendar)
+    } else if has("CalculationReference") {
         Some(EditorScope::Reference)
     } else if has("CalculationDependencies") {
         Some(EditorScope::Dependencies)
@@ -376,6 +382,7 @@ pub(super) fn dispatch(
     let mut clipboard_view = None;
     let mut table_view = None;
     let mut quick_notes = None;
+    let mut calendar = None;
     let mut pad = None;
     let mut reference = None;
     let handled = root.update(app, |root, cx| {
@@ -442,6 +449,7 @@ pub(super) fn dispatch(
                 EditorScope::Reference => reference = root.reference_view(cx),
                 EditorScope::Pad => pad = root.calculation_pad_view.clone(),
                 EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
+                EditorScope::Calendar | EditorScope::CalendarChild => calendar = root.calendar_view.clone(),
                 EditorScope::Dependencies => {}
             }
             return false;
@@ -531,6 +539,15 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
+    if let Some(view) = calendar {
+        return view.update(app, |view, cx| {
+            if editor == Some(EditorScope::CalendarChild) {
+                view.handle_calendar_child_jump(receipt, window, cx)
+            } else {
+                view.handle_calendar_jump(receipt, window, cx)
+            }
+        });
+    }
     if let Some(view) = reference {
         return view.update(app, |view, cx| view.handle_reference_jump(receipt, window, cx));
     }
@@ -637,6 +654,9 @@ mod tests {
         assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
         assert_eq!(route(&["RootWindow", "QuickNotesPane"]), Some(QuickNotes));
         assert_eq!(route(&["QuickNotesWindow"]), Some(QuickNotes));
+        assert_eq!(route(&["RootWindow", "CalendarPane"]), Some(Calendar));
+        assert_eq!(route(&["CalendarPane", "CalendarChildPane"]), Some(CalendarChild));
+        assert_eq!(route(&["CalendarChildPane"]), Some(CalendarChild));
         assert_eq!(route(&["CalculationPadWindow", "CalculationPad"]), Some(Pad));
         assert_eq!(route(&["CalculationPad", "CalculationReference"]), Some(Reference));
         assert_eq!(route(&["CalculationReference"]), Some(Reference));

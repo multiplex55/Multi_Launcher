@@ -362,10 +362,6 @@ impl RenderOnce for AttachedFrame {
                 .child(Label::new("Calendar Event").text_size(px(self.metrics.heading_text_size)));
             let title = div().flex().flex_shrink_0().h(px(36.)).items_center().px_2()
                 .child(floating_workspace::pointer_region(drag, movement, fitted, cx))
-                .child(Button::new("calendar-child-popout").label("Pop Out").disabled(!view.read(cx).ready(cx))
-                    .on_click({ let weak = view.downgrade(); let mount = view.read(cx).mount.clone(); move |_, window, app| {
-                        let _ = weak.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) { view.request_rehost(window, cx); } });
-                    }}))
                 .child(Button::new("calendar-child-close").label("×").accessibility_label("Close Calendar Event").tab_stop(false)
                     .on_click({ let weak = view.downgrade(); let mount = view.read(cx).mount.clone(); move |_, window, app| {
                         let _ = weak.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) { view.close_request(window, cx); } });
@@ -397,17 +393,16 @@ impl RenderOnce for AttachedFrame {
 impl Render for CalendarChild {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open || !self.mount.is_current() { return Empty.into_any_element(); }
-        let mount = self.mount.clone();
         let mut panel = div().id("calendar-child").track_focus(&self.focus).flex().flex_col().flex_1().min_h(px(0.));
         if let Some(error) = &self.error { panel = panel.child(Label::new(error.clone())); }
-        if self.popout {
-            panel = panel.child(Button::new("calendar-child-dock").label("Dock").disabled(!self.ready(cx))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if mount.is_current() && mount.matches(&view.mount) { view.request_rehost(window, cx); }
-                })));
-        }
         if let Some(parent) = self.parent.upgrade() {
-            let body = parent.update(cx, |parent, cx| parent.render_child_panel(window, cx, self.mount.clone()));
+            let body = parent.update(cx, |parent, cx| {
+                // The child is borrowed for render. Pass its presentation instead of reading it again.
+                parent.child_jump.host_control = Some((self.popout, self.rehosting));
+                let body = parent.render_child_panel(window, cx, self.mount.clone());
+                parent.child_jump.host_control = None;
+                body
+            });
             panel = panel.child(body);
         }
         panel.into_any_element()

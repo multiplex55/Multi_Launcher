@@ -345,7 +345,7 @@ impl TodoQuickAdd {
         self.priority_drag.borrow_mut().take();
         let receipt = self.receipt.clone();
         let _ = self.list.update(cx, |list, cx| {
-            list.replace_form_receipt(receipt, window, cx);
+            list.replace_form_receipt(receipt.into(), window, cx);
         });
         self.feedback = None;
         self.bump_revision();
@@ -833,16 +833,9 @@ impl RootWindow {
                 host: window.window_handle().window_id(),
             };
             let root = cx.weak_entity();
-            let list_handler: todo_quick_add_list::Handler = Rc::new(move |event, window, cx| {
-                let root = root.clone();
-                window.defer(cx, move |window, app| {
-                    let _ = root.update(app, |root, cx| {
-                        root.handle_todo_quick_add_list(event, window, cx);
-                    });
-                });
-            });
+            let list_handler = todo_quick_add_list::management_handler(root);
             let list = cx.new(|cx| {
-                todo_quick_add_list::TodoQuickAddList::new(receipt, owner, window, cx, list_handler)
+                todo_quick_add_list::TodoQuickAddList::new(receipt.into(), owner, window, cx, list_handler)
             });
             let view =
                 cx.new(|cx| TodoQuickAdd::new(origin, mount.clone(), list, window, cx, handler));
@@ -994,21 +987,28 @@ impl RootWindow {
         }
     }
 
-    fn handle_todo_quick_add_list(
+    pub(super) fn handle_todo_quick_add_list(
         &mut self,
+        list_view: Entity<todo_quick_add_list::TodoQuickAddList>,
         event: todo_quick_add_list::Event,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(form_view) = self.todo_quick_add.clone() else {
-            return;
-        };
-        let list_view = form_view.read(cx).list.clone();
         match event {
             todo_quick_add_list::Event::SubmitFromFilter {
                 authority,
                 filter_revision,
             } => {
+                let Some(receipt) = authority.form.dashboard() else {
+                    if let Some(form) = &self.todo_list_view {
+                        todo_list::TodoListView::queue_filter_submit(
+                            form, list_view, authority, filter_revision, window, cx,
+                        );
+                    }
+                    return;
+                };
+                let Some(form_view) = self.todo_quick_add.clone() else { return };
+                if form_view.read(cx).list != list_view { return; }
                 let todo_view_closed = self
                     .todo_view
                     .as_ref()
@@ -1025,7 +1025,7 @@ impl RootWindow {
                     )
                     || !self
                         .dashboard_source
-                        .todo_quick_add_slot_current(&authority.form.origin)
+                        .todo_quick_add_slot_current(&receipt.origin)
                     || !list_view.read(cx).filter_submission_current(
                         &authority,
                         filter_revision,
@@ -1033,7 +1033,7 @@ impl RootWindow {
                         cx,
                     )
                     || !list_view.read(cx).filter_is_focused(window, cx)
-                    || !form_view.read(cx).receipt_current(&authority.form, window)
+                    || !form_view.read(cx).receipt_current(&receipt, window)
                 {
                     return;
                 }
@@ -1050,7 +1050,6 @@ impl RootWindow {
                 if native.is_none() || self.restart_admission.is_fenced() {
                     return;
                 }
-                let receipt = authority.form.clone();
                 let _ = form_view.update(cx, |form, cx| {
                     form.submit_from_filter(&receipt, window, cx);
                 });
@@ -1185,24 +1184,29 @@ impl RootWindow {
     ) {
         let receipt = request.authority.form.clone();
         let snapshot = request.authority.snapshot.clone();
-        let root_view = self.todo_quick_add.clone();
-        let request_current = root_view.as_ref().is_some_and(|form| {
-            form.read(cx).receipt_current(&receipt, window)
-                && form.read(cx).list == list_view
-                && list_view.read(cx).request_current(&request, window)
-        });
-        let add_in_progress = root_view
-            .as_ref()
-            .is_some_and(|form| form.read(cx).pending());
-        let source_current = self
-            .dashboard_source
-            .todo_quick_add_slot_current(&receipt.origin);
+        let request_current = list_view.read(cx).request_current(&request, window);
+        let mut standalone_lease = None;
+        let (key, source_current, add_in_progress) = if let Some(form_receipt) = receipt.dashboard() {
+            let form = self.todo_quick_add.as_ref().map(|view| view.read(cx));
+            (
+                FLOATING_KEY,
+                form.is_some_and(|form| {
+                    form.receipt_current(&form_receipt, window)
+                        && form.list == list_view
+                        && self.dashboard_source.todo_quick_add_slot_current(&form_receipt.origin)
+                }),
+                form.is_some_and(|form| form.pending()),
+            )
+        } else {
+            standalone_lease = self.standalone_todo_write_lease(&list_view, &receipt, window, cx);
+            (todo_list::KEY, standalone_lease.is_some(), false)
+        };
         let native = self.native_window.filter(|native| {
             window.is_window_active()
                 && !window.has_active_dialog(cx)
                 && self.floating_workspace_host_is_current()
                 && self.floating_workspace_mount_is_current(
-                    FLOATING_KEY,
+                    key,
                     identity(&receipt.mount),
                     cx,
                 )
@@ -1252,13 +1256,21 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let worker_receipt = receipt.clone();
         let worker_snapshot = snapshot.clone();
+        let slot = self.todo_owner.clone();
+        let lease = standalone_lease.as_ref().map(|pending| pending.lease.clone());
         let task = cx.background_executor().spawn(async move {
             let result = write(
                 owner.clone(),
                 Box::new(move || {
                     worker_receipt.mount.is_current()
                         && !admission.is_fenced()
-                        && source.todo_quick_add_slot_current(&worker_receipt.origin)
+                        && match &worker_receipt.origin {
+                            todo_quick_add_list::ListOrigin::Dashboard(origin) =>
+                                source.todo_quick_add_slot_current(origin),
+                            todo_quick_add_list::ListOrigin::Standalone =>
+                                lease.as_ref().is_some_and(|lease|
+                                    todo_list::write_owner_current(&slot, &owner, &worker_receipt.mount, lease)),
+                        }
                         && Arc::ptr_eq(&owner.snapshot(), &worker_snapshot)
                         && json_utility::native_host_current(
                             &visibility,
@@ -1274,6 +1286,7 @@ impl RootWindow {
         let list_view = list_view.downgrade();
         cx.spawn(async move |_, cx| {
             let (_permit, result) = task.await;
+            drop(standalone_lease);
             let _ = destination.update(cx, |_, window, app| {
                 let _ = list_view.update(app, |list, cx| {
                     list.finish_request(&request, result, window, cx);

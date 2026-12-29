@@ -42,6 +42,8 @@ pub(super) struct ListRow {
     pub click_through: bool,
     pub topmost: bool,
     pub confirmed: bool,
+    pub opacity: u8,
+    pub controls_available: bool,
     pub live_status: Option<PinLiveStatus>,
     pub live_available: bool,
 }
@@ -1121,7 +1123,7 @@ impl Host {
                 let source = pin.current_image_handle()?;
                 let host = self.windows.get(&pin.id())?;
                 let live_status = pin.live_status();
-                let live_available = live_status.is_some() && host.active.load(Ordering::Acquire)
+                let controls_available = host.active.load(Ordering::Acquire)
                     && host.view.read(app).mount == Some(host.mount)
                     && host.window.window_id() == host.mount.mount.0
                     && native_window_is_valid(host.mount.mount.1);
@@ -1132,8 +1134,10 @@ impl Host {
                     click_through: pin.click_through(),
                     topmost: pin.always_on_top(),
                     confirmed: host.native_controls == Some(NativeControls::from_pin(pin)),
+                    opacity: pin.opacity_percent(),
+                    controls_available,
+                    live_available: live_status.is_some() && controls_available,
                     live_status,
-                    live_available,
                 })
             })
             .collect()
@@ -1506,12 +1510,28 @@ pub(super) fn recover_from_list(
     });
 }
 
-pub(super) fn toggle_live_from_list(
+pub(super) enum ListChange<'a> {
+    Live(&'a PinLiveStatus),
+    Opacity { rendered: u8, value: Option<u8> },
+}
+
+fn list_opacity_action(list_current: bool, pin_current: bool, rendered: u8, current: u8, value: Option<u8>) -> Option<Control> {
+    if !list_current || !pin_current || rendered != current { return None; }
+    match value {
+        None => Some(Control::ResetOpacity),
+        Some(value) if (multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT
+            ..=multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT).contains(&value) =>
+            Some(Control::Opacity(i16::from(value) - i16::from(current))),
+        _ => None,
+    }
+}
+
+pub(super) fn change_from_list(
     root: &WeakEntity<RootWindow>,
     list: floating_workspace::MountIdentity,
     revision: u64,
     requested: PinMount,
-    rendered: &PinLiveStatus,
+    change: ListChange<'_>,
     parent: &mut Window,
     app: &mut App,
 ) {
@@ -1530,13 +1550,28 @@ pub(super) fn toggle_live_from_list(
         let Some(host) = root.pinboard_host.windows.get(&requested.id) else { return; };
         let pin_current = host.active.load(Ordering::Acquire)
             && current_list_target(root.pinboard.read(cx), host.mount, requested);
-        let Some(action) = root.pinboard.read(cx).get(requested.id).and_then(Pin::live_status)
-            .and_then(|current| admitted_list_live_action(list_current, pin_current, host.mount, requested, rendered, &current)) else { return; };
-        if root.apply_pin_control(requested, action, Some(rendered), None, cx).is_some() {
+        let Some(pin) = root.pinboard.read(cx).get(requested.id) else { return; };
+        let (action, live) = match change {
+            ListChange::Live(rendered) => {
+                let Some(action) = pin.live_status()
+                    .and_then(|current| admitted_list_live_action(list_current, pin_current, host.mount, requested, rendered, &current)) else { return; };
+                (action, Some(rendered))
+            }
+            ListChange::Opacity { rendered, value } => {
+                let Some(action) = list_opacity_action(list_current, pin_current, rendered, pin.opacity_percent(), value) else { return; };
+                (action, None)
+            }
+        };
+        if let Some((controls, confirmed)) = root.apply_pin_control(requested, action, live, None, cx) {
             if let Some(host) = root.pinboard_host.windows.get(&requested.id) {
                 let status = root.pinboard.read(cx).get(requested.id).and_then(Pin::live_status);
                 host.view.update(cx, |view, cx| {
-                    if view.mount == Some(requested) { view.live_status = status; cx.notify(); }
+                    if view.mount == Some(requested) {
+                        view.controls = controls;
+                        view.native_confirmed = confirmed;
+                        view.live_status = status;
+                        cx.notify();
+                    }
                 });
             }
             cx.notify();
@@ -1949,6 +1984,33 @@ mod tests {
     }
 
     #[test]
+    fn pin_list_opacity_rejects_stale_rows_and_keeps_failed_writes_unconfirmed() {
+        use super::list_opacity_action;
+        let initial = NativeControls { topmost: true, click_through: true, opacity: 70 };
+        let mut pins = [(initial, Some(initial)); 2];
+        let mut writes = Vec::new();
+        let mut apply = |list, pin, rendered, value, result: Result<(), String>| {
+            let (desired, confirmed) = &mut pins[0];
+            let action = list_opacity_action(list, pin, rendered, desired.opacity, value)?;
+            *desired = desired.changed(action);
+            writes.push(*desired);
+            let _ = acknowledge_native(confirmed, *desired, result);
+            Some((*desired, *confirmed))
+        };
+        assert_eq!(apply(false, true, 70, None, Ok(())), None);
+        assert_eq!(apply(true, false, 70, None, Ok(())), None);
+        assert_eq!(apply(true, true, 69, None, Ok(())), None);
+        assert_eq!(apply(true, true, 70, Some(101), Ok(())), None);
+        let dim = NativeControls { opacity: 43, ..initial };
+        assert_eq!(apply(true, true, 70, Some(43), Err("rejected".into())), Some((dim, None)));
+        assert_eq!(apply(true, true, 70, None, Ok(())), None);
+        let reset = NativeControls { opacity: 100, ..initial };
+        assert_eq!(apply(true, true, 43, None, Ok(())), Some((reset, Some(reset))));
+        assert_eq!(writes, [dim, reset]);
+        assert_eq!(pins[1], (initial, Some(initial)));
+    }
+
+    #[test]
     fn pin_window_list_close_rejects_reused_windows_and_retired_models() {
         let mut board = Pinboard::default();
         let identity = board
@@ -1973,6 +2035,14 @@ mod tests {
             visibility_revision: 3,
         };
         assert!(current_list_target(&board, rendered, rendered));
+        let identity = board.reserve_capture(PinCaptureOperationId::new(11).unwrap()).unwrap();
+        board.reserve_selected_rect(identity, rect).unwrap();
+        board.stage_capture(identity, rect, image::RgbaImage::new(1, 1)).unwrap();
+        let sibling = PinMount { id: board.commit_capture(identity).unwrap(), ..rendered };
+        assert!(current_list_target(&board, sibling, sibling));
+        assert!(super::list_opacity_action(
+            true, current_list_target(&board, sibling, rendered), 100, 100, Some(40)
+        ).is_none());
         let reused = PinMount {
             mount: (WindowId::from(2), native),
             ..rendered
@@ -1985,6 +2055,7 @@ mod tests {
         assert!(!current_list_target(&board, superseded, rendered));
         assert!(board.close(id));
         assert!(!current_list_target(&board, rendered, rendered));
+        assert!(current_list_target(&board, sibling, sibling));
     }
 
     #[test]

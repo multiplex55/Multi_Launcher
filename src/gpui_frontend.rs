@@ -1484,6 +1484,7 @@ impl RenderOnce for LauncherMenuBar {
                 let action_context = file_action_context.clone();
                 let editor_context = file_action_context.clone();
                 let hash_context = file_action_context.clone();
+                let pins_context = file_action_context.clone();
                 let activity_context = file_action_context.clone();
                 let restart_context = file_action_context.clone();
                 menu.submenu("Apps", window, cx, move |menu, _, _| {
@@ -1510,6 +1511,13 @@ impl RenderOnce for LauncherMenuBar {
                             }),
                     )
                 })
+                .item(
+                    PopupMenuItem::new("Pin List")
+                        .action(Box::new(OpenPinList))
+                        .on_click(move |_, window, app| {
+                            pins_context.dispatch_action(&OpenPinList, window, app);
+                        }),
+                )
                 .item(
                     PopupMenuItem::new("Activity")
                         .action(Box::new(OpenActivity))
@@ -3086,6 +3094,7 @@ gpui_kit::actions!([
     ToggleCoordinateHudProbe,
     ToggleSettings,
     OpenAppEditor,
+    OpenPinList,
     OpenActivity,
     OpenPluginEditor,
     ToggleRetainedWindow,
@@ -3342,6 +3351,7 @@ struct RootWindow {
     external_drop: external_drop::State,
     bookmark_authoring: bookmark_authoring::State,
     plugin_editor: Option<Entity<plugin_editor::PluginEditorView>>,
+    plugin_editor_pinned: bool,
     plugin_editor_initial_entry: Option<plugin_editor::InitialEntry>,
     plugin_editor_popup: Option<utility_mount::UtilityPopup>,
     plugin_editor_retiring: Vec<RetiringHashWindow>,
@@ -21448,20 +21458,18 @@ impl Render for RootWindow {
                 this.toggle_settings_editor(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenPluginEditor, window, cx| {
-                if !this.restart_admission.is_fenced() {
-                    if this.file_menu_open { this.root_menu_action_routed_focus = true; }
-                    this.open_plugin_editor(window, cx);
-                }
+                this.toggle_plugin_editor_from_menu(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenAppEditor, window, cx| {
-                if !this.restart_admission.is_fenced() {
-                    let origin = this.root_menu_previous_focus.clone()
-                        .filter(|focus| this.focus_handle.contains(focus, window))
-                        .unwrap_or_else(|| this.query.focus_handle(cx));
-                    if this.file_menu_open {
-                        this.root_menu_action_routed_focus = true;
+                this.toggle_app_editor_from_menu(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenPinList, window, cx| {
+                match this.open_pinboard_list(window, cx) {
+                    Ok(()) => this.root_menu_action_routed_focus = this.file_menu_open,
+                    Err(error) => {
+                        this.launcher_search_error = Some(error);
+                        cx.notify();
                     }
-                    this.open_app_editor(Some(origin), window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenActivity, window, cx| {
@@ -25214,6 +25222,7 @@ pub(crate) fn run_foundation_window(
                 external_drop: external_drop::State::default(),
                 bookmark_authoring: bookmark_authoring::State::default(),
                 plugin_editor: None,
+                plugin_editor_pinned: saved_pinned_panels.contains(&Panel::Plugins),
                 plugin_editor_initial_entry: None,
                 plugin_editor_popup: None,
                 plugin_editor_retiring: Vec::new(),

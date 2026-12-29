@@ -4,6 +4,10 @@ use super::search_providers::StaticPinboard;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use pinboard_capture::PinMount;
+use pinboard_host::ListChange;
+use std::{cell::Cell, rc::Rc};
 use multi_launcher::{commands::PinboardCommand, pinboard::Pinboard, plugin::Plugin};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::PinboardList;
@@ -126,6 +130,14 @@ pub(super) fn current_provider(
         .any(|(name, row)| name == "pinboard" && row == *action)
 }
 
+struct OpacityEditor {
+    target: PinMount,
+    revision: u64,
+    rendered: Rc<Cell<u8>>,
+    slider: Entity<SliderState>,
+    _subscription: Subscription,
+}
+
 pub(super) struct PinboardListView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
@@ -137,6 +149,7 @@ pub(super) struct PinboardListView {
     recover_all: FocusHandle,
     owner: WeakEntity<RootWindow>,
     pinboard: Entity<Pinboard>,
+    opacity: Vec<OpacityEditor>,
 }
 
 impl PinboardListView {
@@ -162,6 +175,7 @@ impl PinboardListView {
             recover_all: cx.focus_handle(),
             owner,
             pinboard,
+            opacity: Vec::new(),
         }
     }
 
@@ -188,12 +202,59 @@ impl PinboardListView {
 
     pub(super) fn retire(&mut self) {
         self.lifetime.retire();
+        self.opacity.clear();
         self.open = false;
+    }
+
+    fn opacity_editor(&mut self, target: PinMount, revision: u64, opacity: u8, enabled: bool,
+        window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let list = self.mount;
+        let owner = self.owner.clone();
+        let id = target.id.get();
+        let slider = if let Some(editor) = self.opacity.iter().find(|editor| editor.target == target) {
+            if editor.rendered.replace(opacity) != opacity {
+                editor.slider.update(cx, |state, cx| state.set_value(f32::from(opacity), window, cx));
+            }
+            editor.slider.clone()
+        } else {
+            let slider = cx.new(|_| SliderState::new()
+                .min(f32::from(multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT))
+                .max(f32::from(multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT))
+                .step(1.).default_value(f32::from(opacity)));
+            let rendered = Rc::new(Cell::new(opacity));
+            let previous = rendered.clone();
+            let slider_owner = owner.clone();
+            let subscription = window.subscribe(&slider, cx, move |slider, event: &SliderEvent, window, app| {
+                let SliderEvent::Change(SliderValue::Single(value)) = event else { return; };
+                let rendered = previous.get();
+                pinboard_host::change_from_list(&slider_owner, list, revision, target,
+                    ListChange::Opacity { rendered, value: Some(value.round() as u8) }, window, app);
+                let current = slider_owner.upgrade().and_then(|root| {
+                    root.read(app).pinboard.read(app).get(target.id).map(|pin| pin.opacity_percent())
+                }).unwrap_or(rendered);
+                previous.set(current);
+                if f32::from(current) != *value {
+                    slider.update(app, |state, cx| state.set_value(f32::from(current), window, cx));
+                }
+            });
+            self.opacity.push(OpacityEditor { target, revision, rendered, slider: slider.clone(), _subscription: subscription });
+            slider
+        };
+        div().flex().flex_wrap().items_center().gap_1()
+            .child(Label::new(format!("Opacity {opacity}%")).id(SharedString::from(format!("pin-list-opacity-{id}"))))
+            .child(Slider::new(&slider).accessibility_label(format!("Pin {id} opacity"))
+                .disabled(!enabled).w(px(128.)).h(px(24.)))
+            .child(Button::new(SharedString::from(format!("pin-list-reset-{id}")))
+                .label("Reset 100%").disabled(!enabled).tab_stop(enabled)
+                .on_click(move |_, window, app| {
+                    pinboard_host::change_from_list(&owner, list, revision, target,
+                        ListChange::Opacity { rendered: opacity, value: None }, window, app);
+                }))
     }
 }
 
 impl Render for PinboardListView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open || !self.receipt.is_current() {
             return Empty.into_any_element();
         }
@@ -205,6 +266,7 @@ impl Render for PinboardListView {
         let enabled = !root.pinboard_host.is_busy() && !root.restart_admission.is_fenced();
         let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
         let mounts = rows.iter().map(|row| row.mount).collect::<Vec<_>>();
+        self.opacity.retain(|editor| editor.revision == revision && mounts.contains(&editor.target));
         let recover = rows
             .iter()
             .filter(|row| row.click_through || !row.confirmed)
@@ -308,7 +370,7 @@ impl Render for PinboardListView {
                         .child(Button::new(SharedString::from(format!("screenshot-pin-live-toggle-{id}")))
                             .label(label).disabled(!can_toggle).tab_stop(can_toggle)
                             .on_click(move |_, window, app| {
-                                pinboard_host::toggle_live_from_list(&live_owner, mount, revision, target, &rendered, window, app);
+                                pinboard_host::change_from_list(&live_owner, mount, revision, target, ListChange::Live(&rendered), window, app);
                             }))
                 });
                 let status = if !row.confirmed {
@@ -346,6 +408,7 @@ impl Render for PinboardListView {
                                     .child(Label::new(status).id(SharedString::from(format!(
                                         "screenshot-pin-status-{id}"
                                     ))))
+                                    .child(self.opacity_editor(target, revision, row.opacity, enabled && row.controls_available, window, cx))
                                     .children(live)
                                     .child(
                                         div()

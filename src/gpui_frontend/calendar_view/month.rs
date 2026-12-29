@@ -173,6 +173,7 @@ impl CalendarView {
     pub(super) fn select_day(&mut self, day: NaiveDate, cx: &mut Context<Self>) {
         self.month.selected_event = None;
         if day != self.day && agenda_range(day, self.mode).is_some() {
+            self.jump.invalidate();
             self.revoke_details();
             self.day = day;
             self.details = None;
@@ -246,7 +247,7 @@ impl CalendarView {
                         })
                         .id("calendar-agenda-title"),
                     )
-                    .child(
+                    .child(self.jump.button(
                         Button::new("calendar-new-event")
                             .small()
                             .label("+ Add")
@@ -255,7 +256,8 @@ impl CalendarView {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 add.open_editor(view, false, window, cx);
                             })),
-                    ),
+                        jump::Control::Add, "Add event", None, None, cx,
+                    )),
             )
             .child(agenda);
         let mut header = div().flex().items_center().gap_1();
@@ -280,8 +282,7 @@ impl CalendarView {
             ),
         ] {
             let ticket = selection.clone();
-            header = header.child(
-                Button::new(id)
+            let button = Button::new(id)
                     .small()
                     .label(caption)
                     .accessibility_label(label)
@@ -297,8 +298,17 @@ impl CalendarView {
                         {
                             view.select_day(day, cx);
                         }
-                    })),
-            );
+                    }));
+            let control = match id {
+                "calendar-prev-month" => jump::Control::Previous,
+                "calendar-next-month" => jump::Control::Next,
+                _ => jump::Control::Today,
+            };
+            header = header.child(if enabled && destination.is_some() {
+                self.jump.button(button, control, label, None, None, cx)
+            } else {
+                button.into_any_element()
+            });
         }
         let cell = || div().flex_1().min_w(px(0.)).flex().justify_center();
         let mut grid = div()
@@ -344,7 +354,7 @@ impl CalendarView {
                     .h(px(24.))
                     .selected(selected)
                     .label(format!("{}{}", date.day(), if marked { "•" } else { "" }))
-                    .accessibility_label(label)
+                    .accessibility_label(label.clone())
                     .disabled(!enabled)
                     .tab_stop(selected && enabled)
                     .when(selected, |button| button.track_focus(&focus))
@@ -357,7 +367,9 @@ impl CalendarView {
                             view.month.focus.focus(window, cx);
                         }
                     }));
-                row = row.child(cell().child(button));
+                let button = self.jump.button(button, jump::Control::Date(date), &label,
+                    selected.then(|| focus.clone()), None, cx);
+                row = row.child(cell().child(div().w_full().child(button)));
             }
             grid = grid.child(row);
         }

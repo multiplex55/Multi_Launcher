@@ -7,6 +7,10 @@ use multi_launcher::plugins::calendar::{
     RecurrenceEnd, RecurrenceFrequency, RecurrenceRule, RecurrenceScope, Reminder, new_event_id,
 };
 
+fn toggle_row_height(metrics: multi_launcher::gui::theme::ThemeMetrics) -> f32 {
+    jump_mode::jump_badge_height(metrics).ceil() + 1.
+}
+
 const LABELS: [&str; 10] = [
     "Title",
     "Start date (YYYY-MM-DD)",
@@ -387,20 +391,25 @@ impl Editor {
         })
     }
 
-    pub(super) fn render(&self, busy: bool, cx: &mut Context<CalendarView>) -> impl IntoElement {
+    pub(super) fn jump_mode(&self) -> child_jump::Mode {
+        if self.confirming_discard {child_jump::Mode::Discard}
+        else {child_jump::Mode::Editor(self.frequency,self.unit,self.end_mode)}
+    }
+
+    pub(super) fn render(&self, busy: bool, paint: &child_jump::Paint<'_>, cx: &mut Context<CalendarView>) -> impl IntoElement {
         if self.confirming_discard {
             let keep = self.lease.clone();
             let discard = self.lease.clone();
             return div().id("calendar-discard-review").flex().flex_col().gap_2()
                 .child(Label::new("Discard this event draft?"))
-                .child(Button::new("calendar-keep").label("Keep editing").track_focus(&self.keep_focus)
+                .child(paint.target("Keep editing", self.keep_focus.clone(),multi_launcher::launcher::jump_mode::TargetKind::Button, Button::new("calendar-keep").label("Keep editing").track_focus(&self.keep_focus)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.editor_action(&keep, EditorAction::Keep, window, cx)
-                    })))
-                .child(Button::new("calendar-discard").label("Discard")
+                    })), cx))
+                .child(paint.button("Discard", Button::new("calendar-discard").label("Discard")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.editor_action(&discard, EditorAction::Discard, window, cx)
-                    })));
+                    })), cx));
         }
         let mut form = div()
             .id("calendar-event-editor")
@@ -415,7 +424,7 @@ impl Editor {
         let field = |i: usize| {
             div().id(("calendar-field", i)).flex().flex_col().min_w(px(0.))
                 .child(Label::new(LABELS[i]).id(("calendar-field-label", i)))
-                .child(Input::new(&self.inputs[i]).aria_label(LABELS[i]).disabled(busy))
+                .child(paint.input(LABELS[i],self.inputs[i].focus_handle(cx),Input::new(&self.inputs[i]).aria_label(LABELS[i]).disabled(busy),cx))
         };
         let pair = |i| div().flex().flex_wrap().gap_2()
             .child(field(i).flex_basis(px(146.)).flex_grow(1.))
@@ -423,27 +432,34 @@ impl Editor {
         let toggle = |id: &'static str, label: &'static str, checked: bool, action: fn(bool) -> EditorAction| {
             let lease = self.lease.clone();
             let owner = cx.entity().downgrade();
-            Checkbox::new(id).checked(checked).disabled(busy).accessibility_label(label)
+            let focus = paint.focus(label, cx);
+            let checkbox = Checkbox::new(id).track_focus(&focus).checked(checked).disabled(busy).accessibility_label(label)
                     .child(settings_editor::checkbox_content(label, checked, cx))
                     .on_change(move |state, _, window, app| {
                         let _ = owner.update(app, |view, cx| {
                             view.editor_action(&lease, action(state == CheckboxState::Checked), window, cx);
                         });
-                    })
+                    });
+            // The stock checkbox content is shorter than a Jump badge. Measure a full
+            // row while leaving the checkbox itself in charge of focus and clicks.
+            let row = div().flex().items_center().w_full()
+                .min_h(px(toggle_row_height(appearance::current(cx).metrics)))
+                .child(checkbox);
+            paint.target(label, focus, multi_launcher::launcher::jump_mode::TargetKind::Checkbox, row, cx)
         };
         form = form.child(field(0)).child(pair(1))
             .child(toggle("calendar-all-day", "All day", self.all_day, EditorAction::AllDay))
             .child(pair(3)).child(field(5))
             .child(Label::new("Notes").id("calendar-notes-label"))
-            .child(Textarea::new(&self.notes).aria_label("Notes").readonly(busy))
+            .child(paint.input("Notes",self.notes.focus_handle(cx),Textarea::new(&self.notes).aria_label("Notes").readonly(busy),cx))
             .child(toggle("calendar-repeat", "Enable recurrence", self.frequency != Frequency::None, EditorAction::Repeat));
         let choice = |id: &'static str, label: &'static str, selected, action| {
             let lease = self.lease.clone();
-            Button::new(format!("calendar-{id}-{label}")).small().label(label)
+            paint.button(&format!("{id} {label}"), Button::new(format!("calendar-{id}-{label}")).small().label(label)
                 .selected(selected).disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.editor_action(&lease, action, window, cx);
-                }))
+                })),cx)
         };
         if self.frequency != Frequency::None {
             let mut row = div().flex().flex_wrap().gap_1();
@@ -475,12 +491,12 @@ impl Editor {
                         day
                     );
                     row = row.child(
-                        Button::new(format!("calendar-weekday-{day}"))
+                        paint.button(&format!("Weekday {day}"), Button::new(format!("calendar-weekday-{day}"))
                             .label(label)
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.editor_action(&lease, EditorAction::Weekday(day), window, cx)
-                            })),
+                            })), cx),
                     );
                 }
                 form = form.child(row);
@@ -494,9 +510,9 @@ impl Editor {
                 form = form.child(field(9));
             } else if self.end_mode == EndMode::Count {
                 form = form.child(Label::new("Repeat count").id("calendar-count-label")).child(
-                    Input::new(&self.count)
+                    paint.input("Repeat count",self.count.focus_handle(cx),Input::new(&self.count)
                         .aria_label("Repeat count")
-                        .disabled(busy),
+                        .disabled(busy),cx),
                 );
             }
         }
@@ -515,20 +531,20 @@ impl Editor {
                     .flex_shrink_0()
                     .gap_2()
                     .child(
-                        Button::new("calendar-save-event")
+                        paint.button("Save", Button::new("calendar-save-event")
                             .label("Save")
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.save_editor(&save, window, cx)
-                            })),
+                            })), cx),
                     )
                     .child(
-                        Button::new("calendar-cancel-event")
+                        paint.button("Cancel", Button::new("calendar-cancel-event")
                             .label("Cancel")
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.editor_action(&cancel, EditorAction::Cancel, window, cx)
-                            })),
+                            })), cx),
                     ),
             );
         }
@@ -701,6 +717,28 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::{Draft, EndMode, Frequency, RecurrenceEnd, Unit, Weekday};
+
+    #[::core::prelude::v1::test]
+    fn calendar_child_jump_checkbox_rows_fit_badges_but_respect_scroll_clipping() {
+        use super::*;
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use multi_launcher::launcher::jump_mode::{TargetKind, TargetMetadata};
+        let metrics = resolve_theme(&Default::default(), SystemAppearance::Dark).metrics;
+        let core = scoped_jump::ScopedJump::new("calendar-child",
+            JumpModeController::new(true, Default::default(), Default::default()));
+        let height = toggle_row_height(metrics);
+        for label in ["All day", "Enable recurrence"] {
+            let id = core.id(label);
+            for (visible, expected) in [(height, true), (jump_mode::jump_badge_height(metrics) - 1., false)] {
+                let mut draft = JumpGeometryDraft::new(core.generation);
+                let bounds = |h| Bounds::new(point(px(0.), px(0.)), size(px(180.), px(h)));
+                let meta = TargetMetadata::new(id.clone(), label, TargetKind::Checkbox, 0);
+                draft.targets.push(clipped_jump_geometry(meta, bounds(height), bounds(visible)).unwrap());
+                let frame = draft.finish(None, &[], &core.controller.alphabet(), metrics);
+                assert_eq!(frame.has_target(&id), expected);
+            }
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn calendar_discard_review_focuses_keep_and_remembers_only_the_edited_field() {

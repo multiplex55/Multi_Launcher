@@ -269,6 +269,12 @@ pub(super) struct ReplaceRuntime {
 
 impl ReplaceRuntime {
     fn accept_receipt(&mut self, receipt: ReplaceRecoveryReceipt) {
+        // The executor reports a refusal as an operation result, without
+        // journaling it. The caller displays its message separately. A cancelled
+        // Restore or Recover must leave the original transaction actionable.
+        if receipt.status() == ReplaceTransactionStatus::Refused {
+            return;
+        }
         if let Some(existing) = self.receipts.iter_mut().find(|existing| existing.id() == receipt.id()) {
             *existing = receipt;
         } else {
@@ -756,10 +762,13 @@ impl SearchReplaceView {
             SearchReplaceView::focus(self, window, cx);
             return;
         };
+        // Dock acknowledges the destination by focusing this mount's pane
+        // before the old popup retires. A child chosen meanwhile keeps focus.
+        let dock_acknowledged = !self.popout && self.focus.is_focused(window);
         if self.host_close_blocked() || self.admission.is_fenced()
             || window.has_active_prompt() || window.has_active_dialog(cx)
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-            || window.focused(cx) != baseline
+            || (!dock_acknowledged && window.focused(cx) != baseline)
             || self.native.is_some_and(|native| !native_window_is_valid(native)
                 || current_foreground_identity() != Some(native.identity))
         {
@@ -1941,6 +1950,36 @@ mod tests {
         }
     }
     #[test]
+    fn search_replace_refusal_preserves_retry_and_recovery_gates_on_reload() {
+        use super::*;
+        let receipt = |id: &str, status: ReplaceTransactionStatus| -> ReplaceRecoveryReceipt {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "search_revision": 1, "search_generation": 1,
+                "replacement_revision": 1, "status": status, "entries": [],
+                "message": format!("{status:?}")
+            })).unwrap()
+        };
+        let mut runtime = ReplaceRuntime {
+            worker: None, directory: PathBuf::new(), receipts: Vec::new(), error: None, busy: false,
+        };
+        use ReplaceTransactionStatus as Status;
+        runtime.accept_receipt(receipt("", Status::Refused));
+        assert!(runtime.receipts.is_empty());
+        for status in [Status::Applied, Status::Partial, Status::Applying, Status::Restoring, Status::RecoveryRequired] {
+            let original = receipt("transaction", status);
+            runtime.accept_receipt(original.clone());
+            runtime.accept_receipt(receipt("transaction", Status::Refused));
+            assert_eq!(runtime.receipts, [original.clone()]);
+            runtime.merge_loaded_receipts(vec![original.clone()]);
+            assert_eq!(runtime.receipts, [original]);
+            assert_eq!(runtime.blocks_apply(), status.blocks_new_apply());
+        }
+        runtime.accept_receipt(receipt("transaction", Status::Restored));
+        runtime.merge_loaded_receipts(vec![receipt("transaction", Status::Applied)]);
+        assert_eq!(runtime.receipts[0].status(), Status::Restored);
+    }
+
+    #[test]
     fn search_replace_remembers_popup_only_on_fresh_open() {
         use super::{SearchReplaceView, utility_host::HostedUtility};
         use multi_launcher::settings::RememberedPresentation::{Docked, Popout};
@@ -2059,6 +2098,8 @@ mod tests {
             assert!(view.scope.recursive && view.scope.regex);
             assert!(view.review.as_ref().unwrap().approved.contains(&id));
             assert!(view.review.as_ref().unwrap().candidate.is_some());
+            view.focus(window, cx);
+            assert!(view.focus.is_focused(window));
             view.focus_arrival(window, cx);
             assert!(view.query.focus_handle(cx).is_focused(window));
             assert!(view.owns_focus(window, cx));

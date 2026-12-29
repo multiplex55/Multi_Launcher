@@ -2,7 +2,8 @@
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
-use multi_launcher::plugins::todo::{CheckedTodoOwner, quick_add_filtered_indices};
+use multi_launcher::plugins::todo::CheckedTodoOwner;
+use todo_quick_add_list::{Authority, ListOrigin, ListReceipt, TodoQuickAddList};
 use note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use todo_quick_add::Draft;
 
@@ -23,7 +24,7 @@ fn owner_from(slot: &OwnerSlot) -> Result<Arc<CheckedTodoOwner>, String> {
         .unwrap_or_else(|| Err("Loading Todos…".into()))
 }
 
-fn write_owner_current(
+pub(super) fn write_owner_current(
     slot: &OwnerSlot,
     owner: &Arc<CheckedTodoOwner>,
     receipt: &utility_mount::MountReceipt,
@@ -36,6 +37,10 @@ fn write_owner_current(
         && slot.try_lock().is_ok_and(
             |slot| matches!(slot.as_ref(), Some(Ok(current)) if Arc::ptr_eq(current, owner)),
         )
+}
+
+fn filter_submit_allowed(todo_view_open: bool, jump_active: bool, draft: &Draft, current: &Draft) -> bool {
+    !todo_view_open && !jump_active && draft == current
 }
 
 fn priority_value(value: &str, previous: u8) -> u8 {
@@ -60,13 +65,13 @@ fn accepted_reset(submitted: &Draft, current: &Draft, success: bool) -> Option<D
     })
 }
 
-struct PendingAdd {
-    lease: Arc<AtomicBool>,
+pub(super) struct PendingWrite {
+    pub(super) lease: Arc<AtomicBool>,
     _blur: Subscription,
     _activation: Subscription,
 }
 
-impl Drop for PendingAdd {
+impl Drop for PendingWrite {
     fn drop(&mut self) {
         self.lease.store(false, Ordering::Release);
     }
@@ -84,12 +89,12 @@ pub(super) struct TodoListView {
     text: Entity<InputState>,
     tags: Entity<InputState>,
     priority: Entity<InputState>,
-    filter: Entity<InputState>,
+    list: Option<Entity<TodoQuickAddList>>,
     previous_priority: u8,
     drag: Option<NumberDrag>,
     persist_tags: bool,
     revision: u64,
-    pending: Option<PendingAdd>,
+    pending: Option<PendingWrite>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -113,8 +118,7 @@ impl TodoListView {
         let text = cx.new(|cx| InputState::new(window, cx));
         let tags = cx.new(|cx| InputState::new(window, cx));
         let priority = cx.new(|cx| InputState::new(window, cx).default_value("0"));
-        let filter = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = [&text, &tags, &priority, &filter]
+        let subscriptions = [&text, &tags, &priority]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(
@@ -122,12 +126,6 @@ impl TodoListView {
                     window,
                     |view, source, event: &InputEvent, window, cx| {
                         if !view.open || view.pending.is_some() || !view.receipt.is_current() {
-                            return;
-                        }
-                        if *source == view.filter {
-                            if matches!(event, InputEvent::Change) {
-                                cx.notify();
-                            }
                             return;
                         }
                         match event {
@@ -166,7 +164,7 @@ impl TodoListView {
             text,
             tags,
             priority,
-            filter,
+            list: None,
             previous_priority: 0,
             drag: None,
             persist_tags,
@@ -189,12 +187,13 @@ impl TodoListView {
     }
 
     pub(super) fn restart_blocker(&self, cx: &App) -> Option<&'static str> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.list.as_ref().is_some_and(|list| list.read(cx).is_busy()) {
             Some(todo_view::WAIT)
         } else if self.open
             && (!self.text.read(cx).value().is_empty()
                 || !self.tags.read(cx).value().is_empty()
-                || self.priority.read(cx).value().as_str() != "0")
+                || self.priority.read(cx).value().as_str() != "0"
+                || self.list.as_ref().is_some_and(|list| list.read(cx).blocks_close(cx)))
         {
             Some("Close Todos or finish the Todo draft before restarting.")
         } else {
@@ -235,8 +234,54 @@ impl TodoListView {
             && owner_from(&self.owner).is_ok_and(|owner| owner.snapshot().actionable)
     }
 
+    fn write_lease(&self, window: &mut Window, cx: &mut Context<Self>) -> PendingWrite {
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = lease.clone();
+        let activation = lease.clone();
+        PendingWrite {
+            lease,
+            _blur: cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+                blur.store(false, Ordering::Release);
+            }),
+            _activation: cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    activation.store(false, Ordering::Release);
+                }
+            }),
+        }
+    }
+
+    pub(super) fn queue_filter_submit(
+        form: &Entity<Self>,
+        list: Entity<TodoQuickAddList>,
+        authority: Authority,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        // submit reads RootWindow again. Release the dispatch borrow first.
+        let draft = form.read(cx).draft(cx);
+        let form = form.downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = form.update(app, |form, cx| {
+                let Some(root) = form.root.upgrade() else { return };
+                let root = root.read(cx);
+                let todo_view_open = root.todo_view.as_ref().is_some_and(|view| view.read(cx).open);
+                if filter_submit_allowed(todo_view_open, root.search_jump_mode.enabled(), &draft, &form.draft(cx))
+                    && form.list.as_ref() == Some(&list)
+                    && form.receipt.matches(&authority.form.mount)
+                    && list.read(cx).filter_submission_current(&authority, revision, window, cx)
+                    && list.read(cx).filter_is_focused(window, cx)
+                {
+                    form.submit(window, cx);
+                }
+            });
+        });
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable(window, cx)
+            || self.list.as_ref().is_some_and(|list| list.read(cx).is_busy())
             || !self.focus.contains_focused(window, cx)
             || self.text.read(cx).value().trim().is_empty()
         {
@@ -246,7 +291,7 @@ impl TodoListView {
             return;
         };
         let root = root.read(cx);
-        if root
+        if !root.todo_membership_enabled() || root
             .root_window
             .is_none_or(|host| host.window_id() != window.window_handle().window_id())
             || !root.floating_workspace.is_mounted(KEY, self.mount)
@@ -283,21 +328,14 @@ impl TodoListView {
         let destination = window.window_handle();
         // The fields become disabled during the write. Keep focus inside this
         // pane so that disabling the submitting field cannot revoke its own Add.
+        let from_filter = self.list.as_ref().is_some_and(|list| list.read(cx).filter_is_focused(window, cx));
         self.focus.focus(window, cx);
-        let lease = Arc::new(AtomicBool::new(true));
-        let blur = lease.clone();
-        let activation = lease.clone();
-        self.pending = Some(PendingAdd {
-            lease: lease.clone(),
-            _blur: cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
-                blur.store(false, Ordering::Release);
-            }),
-            _activation: cx.observe_window_activation(window, move |_, window, _| {
-                if !window.is_window_active() {
-                    activation.store(false, Ordering::Release);
-                }
-            }),
-        });
+        let pending = self.write_lease(window, cx);
+        let lease = pending.lease.clone();
+        self.pending = Some(pending);
+        if let Some(list) = &self.list {
+            list.update(cx, |list, cx| list.set_adding(true, cx));
+        }
         self.drag = None;
         self.error = None;
         cx.notify();
@@ -320,6 +358,9 @@ impl TodoListView {
                     let Some(pending) = view.pending.take() else {
                         return;
                     };
+                    if let Some(list) = &view.list {
+                        list.update(cx, |list, cx| list.set_adding(false, cx));
+                    }
                     // A focus change after the atomic write cannot undo it.
                     // Settle the submitted draft, but leave the new focus alone.
                     if let Some(reset) = accepted_reset(&draft, &view.draft(cx), result.is_ok()) {
@@ -339,7 +380,11 @@ impl TodoListView {
                             && !window.has_active_prompt()
                             && !window.has_active_dialog(cx)
                         {
-                            view.text.focus_handle(cx).focus(window, cx);
+                            if from_filter && let Some(list) = &view.list {
+                                list.update(cx, |list, cx| list.focus_filter(window, cx));
+                            } else {
+                                view.text.focus_handle(cx).focus(window, cx);
+                            }
                         }
                     }
                     view.error = result.err();
@@ -353,7 +398,21 @@ impl TodoListView {
 
 impl Render for TodoListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = owner_from(&self.owner).map(|owner| owner.snapshot());
+        let owner = owner_from(&self.owner);
+        if let Ok(owner) = &owner
+            && self.list.as_ref().is_none_or(|list| !list.read(cx).bound_to(owner))
+        {
+            let receipt = ListReceipt {
+                origin: ListOrigin::Standalone,
+                mount: self.receipt.clone(),
+                host: window.window_handle().window_id(),
+            };
+            let handler = todo_quick_add_list::management_handler(self.root.clone());
+            self.list = Some(cx.new(|cx| {
+                TodoQuickAddList::new(receipt, owner.clone(), window, cx, handler)
+            }));
+        }
+        let snapshot = owner.map(|owner| owner.snapshot());
         let status = match &snapshot {
             Ok(snapshot) if !snapshot.actionable => Some(format!(
                 "Todos are read-only because loading failed: {}",
@@ -522,39 +581,6 @@ impl Render for TodoListView {
                 .max_w(px(240.))
                 .disabled(disabled)
         };
-        let mut rows = div()
-            .id("todo-list-rows")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap(px(3.))
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .overflow_x_scroll();
-        if let Ok(snapshot) = snapshot {
-            let filter = self.filter.read(cx).value();
-            for index in quick_add_filtered_indices(&snapshot.entries, &filter) {
-                let entry = &snapshot.entries[index];
-                if entry.id.is_empty() {
-                    continue;
-                }
-                let id = |field: &str| {
-                    SharedString::from(format!("todo-list-{field}-{}-{index}", entry.id))
-                };
-                rows = rows.child(
-                    div()
-                        .id(id("row"))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(Label::new(if entry.done { "☑" } else { "☐" }).id(id("done")))
-                        .child(Label::new(entry.text.replace('\n', " ")).id(id("text")))
-                        .child(Label::new(entry.priority.to_string()).id(id("priority")))
-                        .child(Label::new(entry.tags.join(", ")).id(id("tags"))),
-                );
-            }
-        }
         div()
             .id("todo-list-form")
             .key_context("TodoListPane")
@@ -584,16 +610,39 @@ impl Render for TodoListView {
                         .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
                 ),
             )
-            .child(div().h(px(1.)).flex_shrink_0().bg(theme.input))
-            .child(
-                row("todo-list-filter-label", "Filter").child(field(&self.filter, "Filter Todos", false)),
-            )
-            .child(Label::new("Todo list").id("todo-list-heading").text_size(px(13.)))
-            .child(rows)
+            .when_some(self.list.clone().filter(|_| snapshot.as_ref().is_ok_and(|s| s.actionable)),
+                |form, list| form.child(list))
     }
 }
 
 impl RootWindow {
+    pub(super) fn standalone_todo_write_lease(
+        &self,
+        list: &Entity<TodoQuickAddList>,
+        receipt: &ListReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PendingWrite> {
+        let form = self.todo_list_view.as_ref()?;
+        let current = form.read(cx);
+        if receipt.origin != ListOrigin::Standalone
+            || !current.open || current.pending.is_some()
+            || current.list.as_ref() != Some(list)
+            || !current.receipt.matches(&receipt.mount) || !receipt.mount.is_current()
+            || receipt.host != window.window_handle().window_id()
+            || self.root_window != Some(window.window_handle())
+            || self.floating_workspace.focused_window() != Some(KEY)
+            || !self.floating_workspace.is_mounted(KEY, current.mount)
+            || !self.todo_membership_enabled()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || window.has_active_prompt()
+            || self.native_window.is_none_or(|native| checked_active_dialog_owner(window).ok().flatten() != Some(native))
+        {
+            return None;
+        }
+        Some(form.update(cx, |view, cx| view.write_lease(window, cx)))
+    }
+
     pub(super) fn open_todo_list_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.open_todo_list_view_inner(window, cx);
     }
@@ -655,6 +704,13 @@ impl RootWindow {
         if view.read(cx).pending.is_some() {
             return;
         }
+        if view.read(cx).list.as_ref().is_some_and(|list| list.read(cx).blocks_close(cx)) {
+            view.update(cx, |view, cx| {
+                view.error = Some("Finish or correct the Todo row edit before closing.".into());
+                cx.notify();
+            });
+            return;
+        }
         view.update(cx, |view, cx| {
             view.lifetime.retire();
             view.open = false;
@@ -682,6 +738,7 @@ impl RootWindow {
             return false;
         }
         let mount = view.mount;
+        let list = view.list.clone();
         if window.has_active_dialog(cx) || !self.floating_workspace_mount_is_current(KEY, mount, cx)
         {
             return false;
@@ -689,7 +746,9 @@ impl RootWindow {
         window.prevent_default();
         if !held && !self.pane_escape_latched {
             self.pane_escape_latched = true;
-            self.close_todo_list_view(mount, window, cx);
+            if !list.is_some_and(|list| list.update(cx, |list, cx| list.cancel_review(cx))) {
+                self.close_todo_list_view(mount, window, cx);
+            }
         }
         true
     }
@@ -933,6 +992,23 @@ mod tests {
         let mut forged = action;
         forged.label.push('!');
         assert!(!todo_view::current_provider("todo", &forged, None, None));
+    }
+
+    #[test]
+    fn todo_list_filter_enter_rechecks_view_todos_jump_and_draft_after_dispatch() {
+        let draft = Draft {
+            revision: 1,
+            text: "Standalone".into(),
+            tags: String::new(),
+            priority: 0,
+            persist_tags: false,
+        };
+        assert!(super::filter_submit_allowed(false, false, &draft, &draft));
+        assert!(!super::filter_submit_allowed(true, false, &draft, &draft));
+        assert!(!super::filter_submit_allowed(false, true, &draft, &draft));
+        let mut newer = draft.clone();
+        newer.revision += 1;
+        assert!(!super::filter_submit_allowed(false, false, &draft, &newer));
     }
 
     #[test]

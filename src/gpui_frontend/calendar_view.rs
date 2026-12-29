@@ -4,6 +4,9 @@ mod editor;
 #[path = "calendar_child.rs"]
 pub(super) mod child;
 mod month;
+mod jump;
+#[path = "calendar_child_jump.rs"]
+mod child_jump;
 use super::*;
 use editor::{Editor, EditorAction};
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -423,6 +426,8 @@ struct OpenReceipt {
 }
 
 pub(super) struct CalendarView {
+    jump: jump::ParentJump,
+    child_jump: child_jump::Jump,
     pub open: bool,
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
@@ -446,6 +451,7 @@ pub(super) struct CalendarView {
     month: month::Picker,
     mode: AgendaMode,
     mode_select: Entity<SelectState<Vec<AgendaModeChoice>>>,
+    mode_trigger: FocusHandle,
     _mode_subscription: Subscription,
     details: Option<Details>,
     editor: Option<Editor>,
@@ -503,6 +509,7 @@ impl CalendarView {
         cx.notify();
     }
     fn open_child(&mut self, kind: child::Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump.invalidate();
         let Some(root) = self.root.upgrade() else { return; };
         let parent = cx.entity().downgrade();
         let _ = root.update(cx, |root, cx| root.open_calendar_child(parent, kind, window, cx));
@@ -671,10 +678,12 @@ impl CalendarView {
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
+        self.jump = jump::ParentJump::new(self.jump.core.controller.fresh(), &self.focus, window, cx);
         self.month.focus = cx.focus_handle();
         self.details_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         let (selector, subscription) = Self::mode_selector(&self.mount, self.mode, window, cx);
+        self.mode_trigger = selector.read(cx).focus_handle(cx);
         self.mode_select = selector;
         self._mode_subscription = subscription;
         self.focus_guard = None;
@@ -718,6 +727,7 @@ impl CalendarView {
                         view.revoke_details();
                         view.details = None;
                         view.month.selected_event = None;
+                        view.jump.invalidate();
                         view.mode = *selected;
                         cx.notify();
                     }
@@ -760,6 +770,7 @@ impl CalendarView {
         root: WeakEntity<RootWindow>,
         owner: OwnerSlot,
         now: NaiveDateTime,
+        controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -767,7 +778,10 @@ impl CalendarView {
         let mount = mount_owner.attach();
         let mode = AgendaMode::Day;
         let (mode_select, mode_subscription) = Self::mode_selector(&mount, mode, window, cx);
+        let focus = cx.focus_handle();
         Self {
+            child_jump: child_jump::Jump::new(controller.fresh(), cx),
+            jump: jump::ParentJump::new(controller, &focus, window, cx),
             open: true,
             root,
             host: window.window_handle(),
@@ -784,12 +798,13 @@ impl CalendarView {
             transfer_source: None,
             gesture_restore: None,
             resize_focus: cx.focus_handle(),
-            focus: cx.focus_handle(),
+            focus,
             details_focus: cx.focus_handle(),
             child_panel_focus: cx.focus_handle(),
             day: now.date(),
             month: month::Picker::new(cx.focus_handle()),
             mode,
+            mode_trigger: mode_select.read(cx).focus_handle(cx),
             mode_select,
             _mode_subscription: mode_subscription,
             details: None,
@@ -1338,8 +1353,14 @@ impl CalendarView {
             }
             DetailsAction::EditScope(scope) => self.details.as_mut().unwrap().edit_scope = scope,
             DetailsAction::DeleteScope(scope) => self.details.as_mut().unwrap().delete_scope = scope,
-            DetailsAction::RequestDelete => self.details.as_mut().unwrap().confirming_delete = true,
-            DetailsAction::CancelDelete => self.details.as_mut().unwrap().confirming_delete = false,
+            DetailsAction::RequestDelete => {
+                self.details.as_mut().unwrap().confirming_delete = true;
+                self.child_jump.cancel_delete.focus(window, cx);
+            }
+            DetailsAction::CancelDelete => {
+                self.details.as_mut().unwrap().confirming_delete = false;
+                self.details_focus.focus(window, cx);
+            }
             DetailsAction::Edit => {
                 if !self.child_can_open(child::Kind::Editor, true, cx) { return; }
                 let scope = if event.recurrence.is_some() { edit_scope } else { RecurrenceScope::All };
@@ -1621,6 +1642,7 @@ impl HostedUtility for CalendarView {
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.jump.invalidate();
         self.rehosting = value;
         if !value { self.transfer_source = None; self.gesture_restore = None; }
         cx.notify();
@@ -1631,6 +1653,7 @@ impl HostedUtility for CalendarView {
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus.focus(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus.focus(window, cx); }
     fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.jump.invalidate();
         self.revoke_open();
         self.revoke_details();
         self.open = false;
@@ -1764,12 +1787,6 @@ fn build_frame(
         .items_center().justify_center().child(Label::new("Calendar").id("calendar-drag-title").text_size(px(metrics.heading_text_size)));
     let title = div().flex().flex_shrink_0().h(px(36.)).items_center().px_2()
         .child(floating_workspace::pointer_region(title_drag, movement, fitted, cx))
-        .child(Button::new("calendar-popout").label("Pop Out").disabled(!view.read(cx).transfer_ready())
-            .on_click({ let weak = view.downgrade(); move |_, window, app| {
-                let _ = weak.update(app, |view, cx| {
-                    if view.callback_current(mount, window, cx) { view.request_rehost(window, cx); }
-                });
-            }}))
         .child(Button::new("calendar-close").label("×").accessibility_label("Close Calendar").tab_stop(false)
             .on_click(cx.listener(move |root, _, window, cx| root.close_calendar_frame(mount, window, cx))));
     let grip = div().id("calendar-resize").absolute().bottom_0().right_0().size(px(20.))
@@ -1817,7 +1834,6 @@ impl Render for CalendarView {
         let rendering_child = self.rendering_child;
         let child_mount = self.render_child_mount.clone();
         let child_escape = child_mount.clone();
-        let child_rehost = child_mount.clone();
         let mut panel = div()
             .id(if self.rendering_child { "calendar-child-view" } else { "calendar-view" })
             .role(Role::Group)
@@ -1852,147 +1868,22 @@ impl Render for CalendarView {
                     }
                 },
             ))
-            .child(Label::new(if self.rendering_child { "Calendar Event" } else { "Calendar" }).id("calendar-panel-title"))
-            .when(self.popout && !self.rendering_child, |panel| panel.child(
-                Button::new("calendar-dock").label("Dock").disabled(!self.transfer_ready())
-                    .on_click({ let mount = self.mount_identity(); cx.listener(move |view, _, window, cx| {
-                        if view.callback_current(mount, window, cx) { view.request_rehost(window, cx); }
-                    }) })
-            ))
-            .when(self.rendering_child && self.popout && self.host.window_id() == window.window_handle().window_id(), |panel| panel.child(
-                Button::new("calendar-child-inline-popout").label("Pop Out")
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(mount) = child_rehost.clone() { view.request_child_rehost(mount, window, cx); }
-                    }))
-            ));
-        let state = self.owner.lock().ok().and_then(|slot| slot.clone());
-        if self.rendering_child && let Some(editor) = &self.editor {
-            return panel.child(editor.render(self.mutation_lease.is_some(), cx)).into_any_element();
-        }
-        if self.rendering_child && let (Some(details), Some(Ok(owner))) = (&self.details, &state) {
-            let snapshot = owner.snapshot();
-            if details.lease.load(Ordering::Acquire)
-                && details_receipt_is_current(&snapshot, self.day, self.mode, &details.receipt)
-                && let Some(event) = unique_event(&snapshot, &details.receipt.instance)
-            {
-                let close = self.mount.clone();
-                let details_lease = details.lease.clone();
-                let expected_receipt = details.receipt.clone();
-                let owner = owner.clone();
-                let mut body = div()
-                    .id("calendar-details-body")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Label::new(event.title.clone()).id("calendar-details-title"))
-                    .child(Label::new(details_time(&details.receipt.instance)).id("calendar-details-time"))
-                    .children(event.notes.as_ref().map(|notes| Label::new(notes.clone()).id("calendar-details-notes")))
-                    .child(Label::new(format!("Tags: {}", if event.tags.is_empty() { "—".into() } else { event.tags.join(", ") })).id("calendar-details-tags"));
-                if event.recurrence.is_some() {
-                    for (index, (kind, selected)) in [("Edit", details.edit_scope), ("Delete", details.delete_scope)].into_iter().enumerate() {
-                        let mut row = div().id(("calendar-scope", index)).flex().flex_wrap().gap_1()
-                            .child(Label::new(format!("{kind} scope")).id(("calendar-scope-label", index)));
-                        for scope in [RecurrenceScope::This, RecurrenceScope::ThisAndFollowing, RecurrenceScope::All] {
-                            let receipt = details.receipt.clone();
-                            let lease = details_lease.clone();
-                            let action = if kind == "Edit" { DetailsAction::EditScope(scope) } else { DetailsAction::DeleteScope(scope) };
-                            row = row.child(Button::new(format!("calendar-{kind}-scope-{}", scope.label()))
-                                .label(format!("{}{}", if scope == selected { "✓ " } else { "" }, scope.label()))
-                                .disabled(self.mutation_lease.is_some() || details.confirming_delete)
-                                .on_click(cx.listener(move |view, _, window, cx| view.details_action(&receipt, &lease, action, window, cx))));
-                        }
-                        body = body.child(row);
-                    }
-                }
-                if details.confirming_delete {
-                    let receipt = details.receipt.clone();
-                    let cancel = receipt.clone();
-                    let confirm_lease = details_lease.clone();
-                    let cancel_lease = details_lease.clone();
-                    body = body.child(Label::new("Delete this calendar selection?").id("calendar-delete-question"))
-                        .child(Button::new("calendar-confirm-delete").label("Confirm delete")
-                            .disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&receipt, &confirm_lease, DetailsAction::Delete, window, cx))))
-                        .child(Button::new("calendar-cancel-delete").label("Cancel")
-                            .disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&cancel, &cancel_lease, DetailsAction::CancelDelete, window, cx))));
-                } else {
-                    let edit = details.receipt.clone();
-                    let duplicate = edit.clone();
-                    let delete = edit.clone();
-                    let edit_lease = details_lease.clone();
-                    let duplicate_lease = details_lease.clone();
-                    let delete_lease = details_lease.clone();
-                    body = body.child(div().flex().flex_wrap().gap_2()
-                        .child(Button::new("calendar-edit-event").label("Edit").disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&edit, &edit_lease, DetailsAction::Edit, window, cx))))
-                        .child(Button::new("calendar-duplicate-event").label("Duplicate").disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&duplicate, &duplicate_lease, DetailsAction::Duplicate, window, cx))))
-                        .child(Button::new("calendar-delete-event").label("Delete").disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| view.details_action(&delete, &delete_lease, DetailsAction::RequestDelete, window, cx)))));
-                    let snooze = details.receipt.clone();
-                    let snooze_lease = details_lease.clone();
-                    body = body.child(div().flex().flex_wrap().items_center().gap_1()
-                        .child(Label::new("Snooze (minutes)").id("calendar-snooze-label"))
-                        .child(div().w(px(80.)).child(Input::new(&details.snooze_minutes)
-                            .aria_label("Snooze minutes").disabled(self.mutation_lease.is_some())))
-                        .child(Button::new("calendar-snooze").label("Snooze")
-                            .disabled(self.mutation_lease.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.details_action(&snooze, &snooze_lease, DetailsAction::Snooze, window, cx);
-                            }))));
-                    if event.recurrence.is_some() {
-                        body = body.child(Label::new("Snooze moves the entire series.").id("calendar-snooze-series"));
-                    }
-                }
-                if let Some(error) = &details.error {
-                    body = body.child(Label::new(error.clone()).id("calendar-details-error"));
-                }
-                return panel.child(
-                    div()
-                        .id("calendar-details")
-                        .track_focus(&self.details_focus)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            Button::new("calendar-details-close")
-                                .label("Close details")
-                            .disabled(self.mutation_lease.is_some())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    let live = owner.snapshot();
-                                    if view.mutation_lease.is_none() && close.is_current()
-                                        && close.matches(&view.mount)
-                                        && details_lease.load(Ordering::Acquire)
-                                        && view.details.as_ref().is_some_and(|d| Arc::ptr_eq(&d.lease, &details_lease))
-                                        && view.child_current(child::Kind::Details, window, cx)
-                                        && !window.has_active_dialog(cx)
-                                        && view.details.as_ref().is_some_and(|details| {
-                                            same_agenda_receipt(&details.receipt, &expected_receipt)
-                                                && details_receipt_is_current(
-                                                    &live,
-                                                    view.day,
-                                                    view.mode,
-                                                    &expected_receipt,
-                                                )
-                                        })
-                                    {
-                                        view.close_child(window, cx);
-                                    }
-                                })),
-                        )
-                        .child(body),
-                ).into_any_element();
-            }
-        }
+            .when(self.rendering_child, |panel| panel.child(Label::new("Calendar Event").id("calendar-panel-title")));
         if self.rendering_child {
-            let mount = self.render_child_mount.clone();
-            return panel.child(Label::new("This calendar selection is no longer available.").id("calendar-stale-child-status"))
-                .child(Button::new("calendar-stale-child-close").label("Close")
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if mount.as_ref().is_some_and(|m| view.child_mount_current(m, cx)) { view.close_child(window, cx); }
-                    }))).into_any_element();
+            return self.render_calendar_child(panel, window, cx);
         }
+        let state = self.owner.lock().ok().and_then(|slot| slot.clone());
+        let source = state.as_ref().and_then(|result| result.as_ref().ok());
+        let snapshot = source.map(|owner| owner.snapshot());
+        self.begin_parent_jump(source, snapshot.as_ref());
+        let presentation = Button::new(if self.popout { "calendar-dock" } else { "calendar-popout" })
+            .label(if self.popout { "Dock" } else { "Pop Out" })
+            .disabled(!self.transfer_ready())
+            .on_click({ let mount = self.mount_identity(); cx.listener(move |view, _, window, cx| {
+                if view.callback_current(mount, window, cx) { view.request_rehost(window, cx); }
+            }) });
+        panel = panel.child(div().flex().gap_2().items_center().child(Label::new("Calendar").id("calendar-panel-title"))
+            .child(self.jump.button(presentation, jump::Control::Presentation, "Dock or pop out", None, None, cx)));
         let mut nav = div()
             .id("calendar-navigation")
             .flex()
@@ -2007,7 +1898,7 @@ impl Render for CalendarView {
             let mount = self.mount.clone();
             let rendered_day = self.day;
             let rendered_mode = self.mode;
-            nav = nav.child(Button::new(id).label(label).disabled(!self.transfer_ready()).on_click(cx.listener(
+            let button = Button::new(id).label(label).disabled(!self.transfer_ready()).on_click(cx.listener(
                 move |view, _, window, cx| {
                     if mount.is_current()
                         && mount.matches(&view.mount)
@@ -2024,7 +1915,8 @@ impl Render for CalendarView {
                         if let Some(day) = next { view.select_day(day, cx); }
                     }
                 },
-            )));
+            ));
+            nav = nav.child(self.jump.button(button, jump::Control::Day(offset), label, None, None, cx));
         }
         nav = nav.child(
             div()
@@ -2033,13 +1925,14 @@ impl Render for CalendarView {
                 .items_center()
                 .gap_1()
                 .child(Label::new("View").id("calendar-view-mode-label"))
-                .child(
+                .child(self.jump.selector(
                     Select::new(&self.mode_select)
                         .id("calendar-view-mode")
                         .accessibility_label("Calendar view")
                         .w(px(88.))
                         .small(),
-                ),
+                    self.mode_trigger.clone(), cx,
+                )),
         );
         panel = panel
             .child(nav)
@@ -2047,7 +1940,7 @@ impl Render for CalendarView {
                 Label::new(format!("{}", self.day.format("%A, %B %-d, %Y")))
                     .id("calendar-selected-date"),
             )
-            .child(
+            .child(self.jump.button(
                 Button::new("calendar-close")
                     .label("Close")
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -2055,7 +1948,8 @@ impl Render for CalendarView {
                             view.close(window, cx);
                         }
                     })),
-            );
+                jump::Control::Close, "Close", None, None, cx,
+            ));
         if let Some(error) = &self.feedback {
             panel = panel.child(Label::new(error.clone()).id("calendar-feedback"));
         }
@@ -2066,7 +1960,7 @@ impl Render for CalendarView {
             }
             Some(Ok(owner)) => owner,
         };
-        let snapshot = owner.snapshot();
+        let Some(snapshot) = snapshot else { return panel.into_any_element(); };
         if let Some(status) = &snapshot.status {
             panel = panel.child(Label::new(status.clone()).id("calendar-snapshot-status"));
         }
@@ -2114,24 +2008,28 @@ impl Render for CalendarView {
                 range_end,
                 instance,
             };
-            agenda = agenda.child(
-                Button::new(SharedString::from(format!(
+            let jump_receipt = receipt.clone();
+            let button = Button::new(SharedString::from(format!(
                     "calendar-occurrence-{}-{}-{}-{index}",
                     snapshot.revision,
                     self.day.format("%Y%m%d"),
                     self.mode.id(),
                 )))
-                .label(label)
+                .label(label.clone())
                 .disabled(!allowed)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) {
                         view.select(receipt.clone(), window, cx);
                     }
-                })),
-            );
+                }));
+            agenda = agenda.child(if allowed {
+                self.jump.button(button, jump::Control::Occurrence(index), &label, None, Some(jump_receipt), cx)
+            } else {
+                button.into_any_element()
+            });
         }
         panel = self.with_month_picker(panel, agenda, owner, snapshot, cx);
-        panel.into_any_element()
+        panel.children(self.publish_parent_jump(cx)).into_any_element()
     }
 }
 
@@ -2187,7 +2085,8 @@ impl RootWindow {
         } else {
             let root = cx.entity().downgrade();
             let owner = self.calendar_owner.clone();
-            let view = cx.new(|cx| CalendarView::new(root, owner, now, window, cx));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| CalendarView::new(root, owner, now, controller, window, cx));
             self.calendar_view = Some(view.clone());
             view
         };
@@ -2483,7 +2382,8 @@ impl RootWindow {
         } else {
             let root = cx.entity().downgrade();
             let owner = self.calendar_owner.clone();
-            let view = cx.new(|cx| CalendarView::new(root, owner, now, window, cx));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| CalendarView::new(root, owner, now, controller, window, cx));
             self.calendar_view = Some(view.clone());
             view
         };

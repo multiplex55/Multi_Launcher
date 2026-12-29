@@ -54,6 +54,21 @@ enum CloseDecision {
     Close,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MenuAction { Open, Keep, Wait, CloseAttached, ClosePopup }
+
+fn menu_action(open: bool, pinned: bool, pending: bool, popout: bool) -> MenuAction {
+    if !open { MenuAction::Open }
+    else if pinned { MenuAction::Keep }
+    else if pending { MenuAction::Wait }
+    else if popout { MenuAction::ClosePopup }
+    else { MenuAction::CloseAttached }
+}
+
+fn popup_return_allowed(closed: bool, same_session: bool, menu_active: bool, newer_focus: bool) -> bool {
+    closed && same_session && !menu_active && !newer_focus
+}
+
 #[derive(Clone)]
 struct EditorHost {
     mount: utility_mount::MountReceipt,
@@ -1982,6 +1997,115 @@ pub(super) fn render_current_frame(
 }
 
 impl RootWindow {
+    pub(super) fn toggle_plugin_editor_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = window.window_handle().window_id();
+        if !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|host| host.window_id() != source)
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let action = self.plugin_editor.as_ref().map_or(MenuAction::Open, |view| {
+            let editor = view.read(cx);
+            menu_action(editor.open, self.plugin_editor_pinned, editor.native_pending(cx), editor.popout)
+        });
+        match action {
+            MenuAction::Open => {
+                if self.file_menu_open { self.root_menu_action_routed_focus = true; }
+                self.open_plugin_editor(window, cx);
+                return;
+            }
+            MenuAction::Keep => return,
+            MenuAction::Wait => {
+                if let Some(view) = &self.plugin_editor {
+                    view.update(cx, |editor, cx| {
+                        editor.status = Some(editor.pending_message().into());
+                        cx.notify();
+                    });
+                }
+                return;
+            }
+            MenuAction::CloseAttached | MenuAction::ClosePopup => {}
+        }
+        let Some(view) = self.plugin_editor.clone() else { return; };
+        let editor = view.read(cx);
+        let receipt = editor.mount.clone();
+        let host = editor.host;
+        let popout = action == MenuAction::ClosePopup;
+        let launcher = window.window_handle();
+        let issued_focus = window.focused(cx);
+        let return_focus = self.root_menu_previous_focus.clone().into_iter()
+            .chain(editor.return_focus.clone())
+            .find(|focus| focus != &self.focus_handle && self.focus_handle.contains(focus, window));
+        let session = editor.session;
+        if !popout && self.root_menu_previous_focus.as_ref().is_some_and(|focus| editor.focus.contains(focus, window)) {
+            self.root_menu_previous_focus = editor.return_focus.clone()
+                .filter(|focus| self.focus_handle.contains(focus, window))
+                .or_else(|| Some(self.query.focus_handle(cx)));
+        }
+        // Close uses the owning window and updates the root. Release the menu's
+        // root borrow first, then revalidate both the launcher and the editor.
+        let root = cx.weak_entity();
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        window.defer(cx, move |window, app| {
+            let Some(root) = root.upgrade() else { return; };
+            if window.has_active_prompt() || window.has_active_dialog(app) { return; }
+            let root = root.read(app);
+            let editor = view.read(app);
+            if root.plugin_editor_pinned || !root.floating_workspace_host_is_current()
+                || root.root_visibility.request_revision.load(Ordering::Acquire) != revision
+                || root.root_window.is_none_or(|handle| handle.window_id() != source)
+                || root.plugin_editor.as_ref().is_none_or(|current| current.entity_id() != view.entity_id())
+                || !receipt.matches(&editor.mount) || !editor.mounted(host.window_id(), popout)
+                || editor.native_pending(app)
+            {
+                return;
+            }
+            if popout {
+                let owner = editor.root.clone();
+                let editor_id = view.entity_id();
+                let _ = update_kit_window_content(host, &view, app, |editor, window, cx| {
+                    if !window.has_active_prompt() && editor.native_close_current(host.window_id(), cx) {
+                        // Native shutdown clears the editor's origin. Return only after
+                        // the guarded close succeeds, without taking focus from a newer owner.
+                        editor.request_popup_close(window, cx, move |app| {
+                            let _ = launcher.update(app, |_, window, app| {
+                                if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(app) {
+                                    return;
+                                }
+                                let Some(owner) = owner.upgrade() else { return; };
+                                let root = owner.read(app);
+                                if !root.floating_workspace_host_is_current()
+                                    || root.root_visibility.request_revision.load(Ordering::Acquire) != revision
+                                    || root.root_window.is_none_or(|host| host.window_id() != source)
+                                {
+                                    return;
+                                }
+                                let Some(view) = root.plugin_editor.as_ref().filter(|view| view.entity_id() == editor_id) else { return; };
+                                let editor = view.read(app);
+                                let newer_focus = window.focused(app).is_some_and(|focus| {
+                                    Some(&focus) != issued_focus.as_ref() && focus != root.focus_handle
+                                        && root.focus_handle.contains(&focus, window)
+                                });
+                                if !popup_return_allowed(
+                                    !editor.open,
+                                    editor.session == session.wrapping_add(1).max(1),
+                                    root.file_menu_open || root.settings_menu_open || root.help_menu_open,
+                                    newer_focus,
+                                ) { return; }
+                                let target = return_focus.filter(|focus| root.focus_handle.contains(focus, window))
+                                    .unwrap_or_else(|| root.query.focus_handle(app));
+                                target.focus(window, app);
+                            });
+                        });
+                    }
+                });
+            } else if host.window_id() == source {
+                view.update(app, |editor, cx| editor.request_close(window, cx));
+            }
+        });
+    }
+
     fn reconcile_gesture_membership(&mut self, cx: &mut Context<Self>) {
         let Some(owner) = self.gesture_owner.clone() else { return; };
         let enabled = !self.plugin_membership_uncertain
@@ -2441,6 +2565,31 @@ mod tests {
         assert_eq!(PendingKind::MembershipSave.message(), "Wait for the plugin membership save.");
         assert_eq!(PendingKind::CapabilitySave(PluginCapabilityLeaf::Search).message(), "Wait for the plugin Search capability save.");
     }
+    #[test]
+    fn plugin_editor_popup_menu_return_requires_closed_session_and_no_new_focus_owner() {
+        use super::popup_return_allowed;
+        assert!(popup_return_allowed(true, true, false, false));
+        assert!(!popup_return_allowed(false, true, false, false));
+        assert!(!popup_return_allowed(true, false, false, false));
+        assert!(!popup_return_allowed(true, true, true, false));
+        assert!(!popup_return_allowed(true, true, false, true));
+    }
+
+    #[test]
+    fn plugin_editor_menu_toggles_only_open_unpinned_idle_hosts() {
+        use super::{menu_action, MenuAction::*};
+        for popout in [true, false] {
+            for pinned in [true, false] {
+                assert_eq!(menu_action(false, pinned, false, popout), Open);
+            }
+            assert_eq!(menu_action(true, true, false, popout), Keep);
+            assert_eq!(menu_action(true, true, true, popout), Keep);
+            assert_eq!(menu_action(true, false, true, popout), Wait);
+        }
+        assert_eq!(menu_action(true, false, false, false), CloseAttached);
+        assert_eq!(menu_action(true, false, false, true), ClosePopup);
+    }
+
     #[test]
     fn attached_close_requires_exact_live_mount_and_waits_for_pending_work() {
         let owner = utility_mount::MountOwner::default();
