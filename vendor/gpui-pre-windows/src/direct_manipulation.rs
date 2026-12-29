@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui::*;
 use gpui_util::ResultExt;
 use windows::Win32::{
@@ -19,6 +19,7 @@ use crate::*;
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
 pub(crate) struct DirectManipulationHandler {
+    closed: Cell<bool>,
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
     viewport: IDirectManipulationViewport,
@@ -79,6 +80,7 @@ impl DirectManipulationHandler {
             update_manager.Update(None)?;
 
             Ok(Self {
+                closed: Cell::new(false),
                 manager,
                 update_manager,
                 viewport,
@@ -95,6 +97,9 @@ impl DirectManipulationHandler {
     }
 
     pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+        if self.closed.get() {
+            return;
+        }
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
@@ -106,6 +111,9 @@ impl DirectManipulationHandler {
     }
 
     pub fn update(&self) {
+        if self.closed.get() {
+            return;
+        }
         unsafe {
             self.update_manager.Update(None).log_err();
         }
@@ -114,15 +122,23 @@ impl DirectManipulationHandler {
     pub fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
     }
+    // The last Rc can outlive the HWND. Deactivate during native teardown,
+    // before the viewport's COM callbacks can re-enter this handler.
+    pub(crate) fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        unsafe {
+            self.viewport.Stop().context("stopping Direct Manipulation").log_err();
+            self.viewport.Abandon().context("abandoning Direct Manipulation viewport").log_err();
+            self.manager.Deactivate(self.window).context("deactivating Direct Manipulation window").log_err();
+        }
+    }
 }
 
 impl Drop for DirectManipulationHandler {
     fn drop(&mut self) {
-        unsafe {
-            self.viewport.Stop().log_err();
-            self.viewport.Abandon().log_err();
-            self.manager.Deactivate(self.window).log_err();
-        }
+        self.close();
     }
 }
 

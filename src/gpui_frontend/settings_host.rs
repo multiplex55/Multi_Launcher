@@ -769,6 +769,8 @@ impl Render for SettingsNativeWindow {
             });
         div()
             .id("settings-native-shell")
+            .role(Role::Group)
+            .aria_label(if theme_page { "Theme Settings" } else { "Settings" })
             .track_focus(&owner_focus)
             .key_context("SettingsEditor")
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {

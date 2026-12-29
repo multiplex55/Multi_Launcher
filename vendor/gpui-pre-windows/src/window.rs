@@ -55,6 +55,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub(crate) native_retired: Arc<parking_lot::RwLock<bool>>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -95,6 +96,7 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
+    lifetime: NativeLifetime,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: WindowsWindowState,
@@ -109,6 +111,76 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+}
+
+// The owner-thread state belongs to this window instance, not the numeric HWND,
+// which Windows may reuse before a deferred close task runs.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NativePhase {
+    #[default]
+    Live,
+    CheckingClose,
+    WaitingForDialogs,
+    Destroying,
+    Destroyed,
+}
+
+#[derive(Default)]
+struct NativeLifetime {
+    phase: Cell<NativePhase>,
+    drag_drop_registered: Cell<bool>,
+}
+
+impl NativeLifetime {
+    fn live(&self) -> bool {
+        matches!(self.phase.get(), NativePhase::Live | NativePhase::CheckingClose)
+    }
+
+    fn approve_close(&self, check: impl FnOnce() -> bool) -> bool {
+        if self.phase.get() != NativePhase::Live {
+            return false;
+        }
+        self.phase.set(NativePhase::CheckingClose);
+        let approved = check();
+        // The application may have removed this very window inside its veto hook.
+        if self.phase.get() != NativePhase::CheckingClose {
+            return false;
+        }
+        self.phase.set(if approved {
+            NativePhase::Destroying
+        } else {
+            NativePhase::Live
+        });
+        approved
+    }
+
+    fn defer_close(&self) -> bool {
+        if !self.live() {
+            return false;
+        }
+        self.phase.set(NativePhase::WaitingForDialogs);
+        true
+    }
+
+    fn wait_for_active_dialog(&self, active: bool) -> bool {
+        if !active || self.phase.get() != NativePhase::Destroying {
+            return false;
+        }
+        self.phase.set(NativePhase::WaitingForDialogs);
+        true
+    }
+
+    fn resume_close(&self) -> bool {
+        if self.phase.get() != NativePhase::WaitingForDialogs {
+            return false;
+        }
+        self.phase.set(NativePhase::Destroying);
+        true
+    }
+
+    fn mark_destroyed(&self) -> bool {
+        self.phase.replace(NativePhase::Destroyed) != NativePhase::Destroyed
+    }
 }
 
 impl WindowsWindowState {
@@ -171,6 +243,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            native_retired: Arc::default(),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -260,6 +333,9 @@ impl WindowsWindowInner {
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
     pub(crate) fn visibility(&self) -> WindowVisibility {
+        if !self.lifetime.live() {
+            return WindowVisibility::Hidden;
+        }
         let is_visible =
             unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
         if is_visible {
@@ -286,6 +362,7 @@ impl WindowsWindowInner {
 
         Ok(Rc::new(Self {
             hwnd,
+            lifetime: NativeLifetime::default(),
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
@@ -303,10 +380,61 @@ impl WindowsWindowInner {
         }))
     }
 
+    fn retire_native_work(&self) {
+        *self.state.native_retired.write() = true;
+        self.state.callbacks.retire_status();
+        self.dialog_owner.close();
+    }
+
+    fn release_native_resources(&self) {
+        // Claim before COM calls, which can pump messages and re-enter teardown.
+        if self.lifetime.drag_drop_registered.take() {
+            unsafe { RevokeDragDrop(self.hwnd) }
+                .context("revoking the window drag-drop registration")
+                .log_err();
+        }
+        self.state.direct_manipulation.close();
+    }
+
+    pub(crate) fn approve_native_close(self: &Rc<Self>) -> bool {
+        if !self.lifetime.approve_close(|| {
+            let Some(mut callback) = self.state.callbacks.should_close.take() else {
+                return true;
+            };
+            let approved = callback();
+            if !approved && self.lifetime.live() {
+                self.state.callbacks.should_close.set(Some(callback));
+            }
+            approved
+        }) {
+            return false;
+        }
+        self.retire_native_work();
+        if self.lifetime.wait_for_active_dialog(!self.dialog_owner.is_idle()) {
+            self.destroy_after_dialogs();
+            return false;
+        }
+        self.release_native_resources();
+        self.lifetime.phase.get() == NativePhase::Destroying
+    }
+
+    pub(crate) fn native_destroyed(&self) -> bool {
+        if !self.lifetime.mark_destroyed() {
+            return false;
+        }
+        // Parent destruction can skip WM_CLOSE entirely.
+        self.retire_native_work();
+        self.release_native_resources();
+        true
+    }
+
     fn toggle_fullscreen(self: &Rc<Self>) {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                if !this.lifetime.live() {
+                    return;
+                }
                 let StyleAndBounds {
                     style,
                     x,
@@ -631,21 +759,38 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        if !self.0.lifetime.defer_close() {
+            return;
+        }
         // Queued WM_ACTIVATE and WM_SHOWWINDOW reports can outlive the GPUI
         // window while the HWND waits for native dialogs to finish.
-        self.0.state.callbacks.retire_status();
-        self.0.dialog_owner.close();
-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
+        self.0.retire_native_work();
+        self.0.destroy_after_dialogs();
+    }
+}
+
+impl WindowsWindowInner {
+    fn destroy_after_dialogs(self: &Rc<Self>) {
+        if self.lifetime.phase.get() != NativePhase::WaitingForDialogs {
+            return;
+        }
+        unsafe { ShowWindowAsync(self.hwnd, SW_HIDE) }
+            .ok()
+            .context("hiding the retiring window")
+            .log_err();
         // clone this `Rc` to prevent early release of the pointer
-        let this = self.0.clone();
-        self.0
-            .executor
+        let this = self.clone();
+        self.executor
             .spawn(async move {
                 this.dialog_owner.when_idle().await;
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
+                if !this.lifetime.resume_close() {
+                    return;
+                }
+                this.release_native_resources();
+                if this.lifetime.phase.get() == NativePhase::Destroying {
+                    unsafe { DestroyWindow(this.hwnd) }
+                        .context("destroying the retired window")
+                        .log_err();
                 }
             })
             .detach();
@@ -674,16 +819,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let hwnd = self.0.hwnd;
+        let this = self.0.clone();
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
 
         self.0
             .executor
             .spawn(async move {
+                if !this.lifetime.live() {
+                    return;
+                }
                 unsafe {
                     SetWindowPos(
-                        hwnd,
+                        this.hwnd,
                         None,
                         bounds.origin.x.0,
                         bounds.origin.y.0,
@@ -839,7 +987,13 @@ impl PlatformWindow for WindowsWindow {
         self.0
             .executor
             .spawn(async move {
+                if !this.lifetime.live() {
+                    return;
+                }
                 this.set_window_placement().log_err();
+                if !this.lifetime.live() {
+                    return;
+                }
 
                 unsafe {
                     // If the window is minimized, restore it.
@@ -892,13 +1046,16 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.0.hwnd;
+        let this = self.0.clone();
         self.0
             .executor
             .spawn(async move {
+                if !this.lifetime.live() {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
@@ -1491,8 +1648,7 @@ unsafe extern "system" fn window_procedure(
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
         if msg == WM_NCDESTROY {
-            inner.state.callbacks.retire_status();
-            inner.dialog_owner.close();
+            inner.native_destroyed();
         }
         inner.handle_msg(hwnd, msg, wparam, lparam)
     } else {
@@ -1546,6 +1702,7 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
         RegisterDragDrop(window_handle, &drag_drop_handler)
             .context("unable to register drag-drop event")?;
     }
+    window.lifetime.drag_drop_registered.set(true);
     Ok(())
 }
 
@@ -1707,9 +1864,84 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Callbacks, ClickState};
+    use super::{Callbacks, ClickState, NativeLifetime};
     use gpui::{DevicePixels, MouseButton, WindowVisibility, point};
     use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[test]
+    fn native_lifetime_close_veto_preserves_registration_and_blocks_reentry() {
+        let lifetime = NativeLifetime::default();
+        lifetime.drag_drop_registered.set(true);
+        assert!(!lifetime.approve_close(|| {
+            assert!(!lifetime.approve_close(|| panic!("reentered veto hook")));
+            false
+        }));
+        assert!(lifetime.live());
+        assert!(lifetime.drag_drop_registered.get());
+        assert!(lifetime.approve_close(|| true));
+        assert!(!lifetime.live());
+        assert!(lifetime.drag_drop_registered.take());
+        assert!(lifetime.mark_destroyed());
+        assert!(!lifetime.drag_drop_registered.take());
+        assert!(!lifetime.defer_close());
+        assert!(!lifetime.mark_destroyed());
+    }
+
+    #[test]
+    fn native_lifetime_approved_close_waits_only_for_active_dialog() {
+        let idle = NativeLifetime::default();
+        assert!(idle.approve_close(|| true));
+        assert!(!idle.wait_for_active_dialog(false));
+        assert!(!idle.resume_close());
+
+        let busy = NativeLifetime::default();
+        assert!(busy.approve_close(|| true));
+        assert!(busy.wait_for_active_dialog(true));
+        assert!(!busy.approve_close(|| panic!("reentered approved close")));
+        assert!(!busy.defer_close());
+        assert!(!busy.wait_for_active_dialog(true));
+        assert!(busy.resume_close());
+        assert!(!busy.resume_close());
+    }
+
+    #[test]
+    fn native_lifetime_drop_inside_close_hook_has_one_deferred_owner() {
+        let lifetime = NativeLifetime::default();
+        assert!(!lifetime.approve_close(|| {
+            assert!(lifetime.defer_close());
+            true
+        }));
+        assert!(!lifetime.approve_close(|| panic!("a dialog still owns this window")));
+        assert!(!lifetime.defer_close());
+        assert!(lifetime.resume_close());
+        assert!(!lifetime.resume_close());
+        assert!(lifetime.mark_destroyed());
+        assert!(!lifetime.defer_close());
+    }
+
+    #[test]
+    fn native_lifetime_external_destroy_revokes_delayed_work_before_handle_reuse() {
+        let old = NativeLifetime::default();
+        assert!(old.defer_close());
+        assert!(old.mark_destroyed());
+        let replacement = NativeLifetime::default();
+        assert!(!old.resume_close());
+        assert!(!old.live());
+        assert!(replacement.live());
+        assert!(replacement.approve_close(|| true));
+    }
+
+    #[test]
+    fn native_lifetime_external_destroy_during_veto_cannot_restore_authority() {
+        let lifetime = NativeLifetime::default();
+        assert!(!lifetime.approve_close(|| {
+            assert!(lifetime.mark_destroyed());
+            false
+        }));
+        assert!(!lifetime.live());
+        assert!(!lifetime.defer_close());
+        assert!(!lifetime.approve_close(|| panic!("window already destroyed")));
+    }
 
     #[test]
     fn window_status_callbacks_stop_after_retirement() {

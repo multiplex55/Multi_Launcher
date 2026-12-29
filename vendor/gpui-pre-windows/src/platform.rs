@@ -39,14 +39,30 @@ use windows::{
 use crate::*;
 use gpui::*;
 
+#[derive(Clone)]
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    native_retired: Arc<RwLock<bool>>,
 }
 
 impl TrackedWindow {
     fn as_raw(&self) -> HWND {
         self.handle.as_raw()
+    }
+
+    fn is_live(&self) -> bool {
+        !*self.native_retired.read()
+    }
+
+    // WM_DESTROY precedes removal from the platform list. Serialize only
+    // non-dispatching calls with this instance's retirement. A synchronous
+    // SendMessageW could re-enter teardown and must never hold this guard.
+    fn with_live_handle(&self, action: impl FnOnce(HWND)) {
+        let retired = self.native_retired.read();
+        if !*retired {
+            action(self.as_raw());
+        }
     }
 }
 
@@ -298,8 +314,10 @@ impl WindowsPlatform {
         self.raw_window_handles
             .read()
             .iter()
-            .for_each(|handle| unsafe {
-                PostMessageW(Some(handle.as_raw()), message, wparam, lparam).log_err();
+            .for_each(|window| {
+                window.with_live_handle(|handle| unsafe {
+                    PostMessageW(Some(handle), message, wparam, lparam).log_err();
+                });
             });
     }
 
@@ -377,7 +395,7 @@ impl WindowsPlatform {
         self.raw_window_handles
             .read()
             .iter()
-            .find(|hwnd| hwnd.as_raw() == active_window_hwnd)
+            .find(|hwnd| hwnd.as_raw() == active_window_hwnd && hwnd.is_live())
             .map(|hwnd| hwnd.as_raw())
     }
 
@@ -463,22 +481,23 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        unsafe {
+                    for window in all_windows.read().iter() {
+                        window.with_live_handle(|hwnd| unsafe {
                             if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
+                                if IsWindowVisible(hwnd).as_bool()
+                                    && !IsIconic(hwnd).as_bool()
                                 {
-                                    hwnd.frame_signal.record(signal_at, signal_source);
+                                    window.frame_signal.record(signal_at, signal_source);
                                 } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
-                                    hwnd.frame_signal.take();
+                                    window.frame_signal.take();
                                 }
                             }
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                            RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE)
                                 .ok()
+                                .context("invalidating a live GPUI window")
                                 .log_err();
-                        }
+                        });
                     }
                 }
             })
@@ -752,6 +771,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            native_retired: window.state.native_retired.clone(),
         });
 
         Ok(Box::new(window))
@@ -1007,7 +1027,7 @@ impl Platform for WindowsPlatform {
             return;
         }
 
-        for handle in self.raw_window_handles.read().iter() {
+        for handle in self.raw_window_handles.read().iter().filter(|w| w.is_live()) {
             let Some(window) = window_from_hwnd(handle.as_raw()) else {
                 continue;
             };
@@ -1176,7 +1196,7 @@ impl WindowsPlatformInner {
             .upgrade()?
             .read()
             .iter()
-            .find(|window| window.as_raw() == hwnd)
+            .find(|window| window.as_raw() == hwnd && window.is_live())
             .and_then(|window| window_from_hwnd(window.as_raw()))
     }
 
@@ -1296,10 +1316,12 @@ impl WindowsPlatformInner {
             return false;
         };
         let mut lock = all_windows.write();
-        let index = lock
+        let Some(index) = lock
             .iter()
-            .position(|handle| handle.as_raw() == target_window)
-            .unwrap();
+            .position(|handle| handle.as_raw() == target_window && !handle.is_live())
+        else {
+            return false;
+        };
         lock.remove(index);
 
         lock.is_empty()
@@ -1760,6 +1782,20 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
+// A synchronous send can require the UI thread to open or retire a window.
+// Recheck each instance after taking a snapshot and release both locks before dispatch.
+fn for_each_recovery_window(
+    windows: &RwLock<SmallVec<[TrackedWindow; 4]>>,
+    mut dispatch: impl FnMut(HWND),
+) {
+    let snapshot = windows.read().clone();
+    for window in snapshot {
+        if window.is_live() {
+            dispatch(window.as_raw());
+        }
+    }
+}
+
 fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
@@ -1786,27 +1822,27 @@ fn handle_gpu_device_lost(
     }
 
     if let Some(all_windows) = all_windows.upgrade() {
-        for window in all_windows.read().iter() {
+        for_each_recovery_window(&all_windows, |hwnd| {
             unsafe {
                 SendMessageW(
-                    window.as_raw(),
+                    hwnd,
                     WM_GPUI_GPU_DEVICE_LOST,
                     Some(WPARAM(validation_number)),
                     Some(lparam),
                 );
             }
-        }
+        });
         std::thread::sleep(std::time::Duration::from_millis(200));
-        for window in all_windows.read().iter() {
+        for_each_recovery_window(&all_windows, |hwnd| {
             unsafe {
                 SendMessageW(
-                    window.as_raw(),
+                    hwnd,
                     WM_GPUI_FORCE_UPDATE_WINDOW,
                     Some(WPARAM(validation_number)),
                     None,
                 );
             }
-        }
+        });
     }
     Ok(())
 }
@@ -1929,6 +1965,49 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
+
+    #[test]
+    fn native_retirement_during_gpu_recovery_can_mutate_the_window_list() {
+        use super::{Arc, HWND, PlatformFrameSignal, RwLock, TrackedWindow};
+        let windows = RwLock::new(super::SmallVec::from_vec(
+            (0..2).map(|_| TrackedWindow {
+                handle: HWND::default().into(),
+                frame_signal: Arc::new(PlatformFrameSignal::new()),
+                native_retired: Arc::new(RwLock::new(false)),
+            }).collect(),
+        ));
+        let mut calls = 0;
+        super::for_each_recovery_window(&windows, |_| {
+            let mut list = windows.try_write().expect("dispatch holds the window list");
+            for window in list.drain(..) {
+                *window.native_retired.try_write().expect("dispatch holds the retirement lock") = true;
+            }
+            calls += 1;
+        });
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn native_retirement_prevents_redraw_before_queued_removal_and_handle_reuse() {
+        use super::{Arc, HWND, PlatformFrameSignal, RwLock, TrackedWindow};
+        let make_window = || TrackedWindow {
+            handle: HWND::default().into(),
+            frame_signal: Arc::new(PlatformFrameSignal::new()),
+            native_retired: Arc::new(RwLock::new(false)),
+        };
+        let first = make_window();
+        let mut calls = 0;
+        first.with_live_handle(|_| {
+            assert!(first.native_retired.try_write().is_none());
+            calls += 1;
+        });
+        *first.native_retired.write() = true;
+        let replacement = make_window();
+        assert_eq!(first.as_raw(), replacement.as_raw());
+        first.with_live_handle(|_| panic!("retired instance was redrawn"));
+        replacement.with_live_handle(|_| calls += 1);
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn test_read_credential_with_username() {
