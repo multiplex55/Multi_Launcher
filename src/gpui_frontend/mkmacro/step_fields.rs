@@ -1696,7 +1696,7 @@ Normal Run and macro hotkeys ignore breakpoints."
     }
 
     pub(super) fn preserves_numeric_text(&self, cx: &App) -> bool {
-        self.has_pending_numeric_text()
+        self.signature_editor.invalid(cx) || self.has_pending_numeric_text()
             || self.step_rows.iter().any(|(&(owner, _), row)| {
                 Some(owner) == self.selected
                     && row.fields.iter().enumerate().any(|(index, field)| {

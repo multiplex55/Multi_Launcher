@@ -31,6 +31,7 @@ mod recording_controls;
 #[cfg(windows)]
 pub(super) use recording_controls::drain_recorder_shortcuts;
 mod properties_presentation;
+mod signature_editor;
 mod runtime_inspector;
 mod repeat_authoring;
 mod step_clipboard;
@@ -287,6 +288,7 @@ pub(super) struct Manager {
     description: Entity<TextareaState>,
     description_subscription: Option<Subscription>,
     property_presentation: properties_presentation::Presentation,
+    signature_editor: signature_editor::Editor,
     runtime_inspector_open: bool,
     runtime_inspector_show_internal: bool,
     runtime_inspector_builtins_open: bool,
@@ -365,7 +367,7 @@ impl Manager {
             return Err("The macro changed after directory publication.");
         }
         self.select(Some(id), window, cx);
-        self.property_presentation.reveal_playback();
+        self.property_presentation.reveal_activation();
         self.open_playback_hotkey(id, window, cx);
         cx.notify();
         Ok(())
@@ -408,6 +410,7 @@ impl Manager {
             description,
             description_subscription: None,
             property_presentation,
+            signature_editor: Default::default(),
             runtime_inspector_open: false,
             runtime_inspector_show_internal: false,
             runtime_inspector_builtins_open: false,
@@ -546,6 +549,7 @@ impl Manager {
 
     pub(super) fn dirty(&self, cx: &App) -> bool {
         self.has_pending_numeric_text()
+            || self.signature_editor.invalid(cx)
             || self.pending_playback_value(cx)
             || self.selected().is_some_and(|item| {
                 item.description != self.description.read(cx).value().to_string()
@@ -1046,6 +1050,7 @@ impl Manager {
         self.description_epoch = Arc::new(());
         self.watch_description(cx);
         self.install_playback_properties(true, window, cx);
+        self.install_signature_editor(window, cx);
         let name = self
             .selected()
             .map(|item| item.name.clone())
@@ -1092,6 +1097,7 @@ impl Manager {
 
     fn focus_is_exact(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
+            || self.signature_editor.owns_focus(window, cx)
             || self.focus.contains_focused(window, cx)
             || self.marker_menu.owns_focus(window, cx)
             || self
@@ -1117,6 +1123,11 @@ impl Manager {
         self.host = host;
         self.native = native;
         let previous = std::mem::replace(&mut self.mount, self.owner.attach());
+        // A failed transfer can restore the original fields under a new mount
+        // without committing new inputs. Rebind before accepting edits there.
+        if self.field_host == host.window_id() {
+            self.rebind_signature_fields(cx);
+        }
         self.find.rebind_geometry_parent(&previous, &self.mount, cx);
         self.rebind_annotation_geometry(&previous, cx);
     }
@@ -1422,6 +1433,16 @@ impl Manager {
             self.sync_description_draft_value(cx);
         } else {
             self.sync_description_draft(cx);
+        }
+        if self.signature_editor.invalid(cx) {
+            let message = "Correct the signature default before saving.";
+            if let Some(request) = marker.as_ref() {
+                self.fail_marker_preflight(request, message, cx);
+            } else {
+                self.status = Some(message.into());
+            }
+            cx.notify();
+            return;
         }
         if !self.settle_playback_values(window, cx) {
             if let Some(request) = marker.as_ref() {
@@ -1846,6 +1867,11 @@ impl Manager {
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.signature_editor.invalid(cx) {
+            self.status = Some("Correct the signature default before moving the editor.".into());
+            cx.notify();
+            return;
+        }
         if self.package_panel.is_some() || self.playback_hotkey.is_some() || self.busy()
             || self.authoring_confirmation.is_some()
             || self.folder_delete_pending()
@@ -1992,7 +2018,7 @@ impl Manager {
         source: &utility_mount::MountReceipt,
         cx: &App,
     ) -> Result<Option<u64>, String> {
-        if self.playback_hotkey.is_some() || self.child_blocks_manager(cx)
+        if self.playback_hotkey.is_some() || self.child_blocks_manager(cx) || self.signature_editor.invalid(cx)
             || self.recording_review_depends_on_manager_host(cx)
             || !source.matches(&self.mount)
             || !source.is_current()
@@ -2132,6 +2158,7 @@ impl Manager {
         self.field_host = window.window_handle().window_id();
         self.watch(cx);
         self.install_playback_properties(false, window, cx);
+        self.install_signature_editor(window, cx);
         Ok(())
     }
 
@@ -2330,10 +2357,16 @@ impl Manager {
             .child(self.properties_heading(cx));
         let Some(item) = self.selected() else {
             return area
-                .child(properties.child(
-                    Label::new("Select a macro to edit its properties and steps.")
-                        .id("mkmacro-properties-empty"),
-                ))
+                .child(div().id("mkmacro-property-scroll").min_h(px(0.)).overflow_y_scroll()
+                    .track_scroll(&self.property_scroll)
+                    .child(properties
+                        .child(Label::new(if self.property_presentation.show_sections() {
+                            "Select a macro to edit its properties."
+                        } else { "No macro selected." }).id("mkmacro-properties-empty"))
+                        .when(self.property_presentation.show_sections(), |area| {
+                            area.child(self.recording_properties(cx))
+                        }))
+                    .vertical_scrollbar(&self.property_scroll))
                 .child(self.runtime_inspector(cx))
                 .children(self.diagnostics_panel(cx))
                 .into_any_element();
@@ -2389,7 +2422,10 @@ impl Manager {
         let properties = properties
             .child(self.identity_properties(item, locked, cx))
             .when(self.property_presentation.show_sections(), |area| {
-                area.child(self.playback_properties_view(item, locked, cx))
+                area.child(self.activation_properties(item, cx))
+                    .child(self.playback_properties_view(item, locked, cx))
+                    .child(self.signature_properties(item, locked, cx))
+                    .child(self.recording_properties(cx))
             });
         let inline_diagnostics = self.inline_diagnostics(item.id);
         let flat = step_fields::flat_step_rows(&item.steps);
@@ -2623,7 +2659,7 @@ impl Manager {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(self.identity_disclosure(cx))
+                .child(self.property_disclosure(properties_presentation::Disclosure::Identity, "mkmacro-identity-disclosure", "Identity", cx))
                 .when(self.property_presentation.identity_open(), |identity| identity
                 .child(
                     div()
@@ -2658,6 +2694,7 @@ impl Manager {
             div()
                 .id("mkmacro-compact-identity")
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(Label::new(item.name.clone()).id("mkmacro-summary-name"))

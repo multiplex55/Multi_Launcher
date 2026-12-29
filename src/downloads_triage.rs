@@ -139,6 +139,21 @@ pub fn set_profile_reviewed(
     store.set_reviewed(&entries.iter().collect::<Vec<_>>(), reviewed, cancellation)
 }
 
+/// Save a suggested folder without authorizing a transfer or changing the scan root.
+pub fn set_profile_destination(
+    profile: &AppDataRoot,
+    destination: &Path,
+    cancellation: &ScanCancellation,
+) -> anyhow::Result<()> {
+    crate::file_transfer::inspect_parent(destination, cancellation)
+        .map_err(|error| anyhow::anyhow!("Invalid Downloads destination: {error:?}"))?;
+    let mut store = DownloadsStore::open(profile)?;
+    let mut preferences = store.preferences();
+    anyhow::ensure!(!cancellation.is_cancelled(), "Downloads destination selection cancelled.");
+    preferences.destination = Some(destination.to_path_buf());
+    store.set_preferences(&preferences)
+}
+
 /// Save a root selection while preserving other profile preferences.
 pub fn set_profile_root(profile: &AppDataRoot, root: Option<&Path>) -> anyhow::Result<()> {
     if let Some(path) = root {
@@ -348,6 +363,33 @@ mod tests {
         assert!(!scan_profile(&profile, &cancel, SystemTime::now()).unwrap().rows()[0].reviewed());
         assert_eq!(std::fs::read(path).unwrap(), b"changed fixture contents");
     }
+    #[test]
+    fn downloads_suggestion_preserves_root_reviews_and_rejects_invalid_or_cancelled_changes() {
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(profile_dir.path());
+        let file = root.path().join("fixture.zip");
+        std::fs::write(&file, b"fixture").unwrap();
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let cancel = ScanCancellation::new();
+        let scan = scan_profile(&profile, &cancel, SystemTime::now()).unwrap();
+        set_profile_reviewed(&profile, &[scan.rows()[0].entry().clone()], true, &cancel).unwrap();
+        set_profile_destination(&profile, destination.path(), &cancel).unwrap();
+        for invalid in [Path::new("relative"), file.as_path(), root.path().join("missing").as_path()] {
+            assert!(set_profile_destination(&profile, invalid, &cancel).is_err());
+        }
+        let cancelled = ScanCancellation::new();
+        cancelled.cancel();
+        assert!(set_profile_destination(&profile, root.path(), &cancelled).is_err());
+        let restored = scan_profile(&profile, &cancel, SystemTime::now()).unwrap();
+        assert_eq!(restored.suggested_destination(), Some(destination.path()));
+        assert_eq!(DownloadsStore::open(&profile).unwrap().preferences().root.as_deref(), Some(root.path()));
+        assert!(restored.rows()[0].reviewed());
+        assert!(std::fs::read_dir(destination.path()).unwrap().next().is_none());
+        assert_eq!(std::fs::read(file).unwrap(), b"fixture");
+    }
+
     #[test]
     fn downloads_selected_root_preserves_destination_and_rejects_relative_paths() {
         let profile_dir = tempfile::tempdir().unwrap();

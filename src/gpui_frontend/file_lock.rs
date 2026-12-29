@@ -25,6 +25,18 @@ pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&Ha
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessKey { generation: u64, pid: u32, created: u64 }
 
+fn process_target(
+    rows: &[ProcessKey],
+    origin: ProcessKey,
+    position: usize,
+    direction: isize,
+) -> Option<(usize, ProcessKey)> {
+    if rows.get(position) != Some(&origin) { return None; }
+    let index = position.saturating_add_signed(direction).min(rows.len() - 1);
+    let key = rows[index];
+    (key.generation == origin.generation).then_some((index, key))
+}
+
 fn attempt_current(mount: &utility_mount::MountReceipt, issued: u64, current: u64, open: bool, host: bool) -> bool {
     mount.is_current() && issued == current && open && host
 }
@@ -89,6 +101,8 @@ pub(super) struct FileLockView {
     resize_focus: FocusHandle,
     pub(super) choose_focus: FocusHandle,
     rows_scroll: ScrollHandle,
+    process_keys: Vec<ProcessKey>,
+    process_focus: Vec<FocusHandle>,
     message: Option<String>,
 }
 
@@ -120,6 +134,7 @@ impl FileLockView {
             owner, mount, popout: false, rehosting: false, staging: false, presentation_error: None, geometry_error: None, session, wake, selected_file: None, submitted: None, selected: None, picker: false,
             picker_attempt: 0, permit: None, action_lease: None, action_pending: false, action_blur: None, action_activation: None, action_escape_waiting: false,
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(),
+            process_keys: Vec::new(), process_focus: Vec::new(),
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), choose_focus: cx.focus_handle(), rows_scroll: ScrollHandle::new(), message: None }
     }
     pub(super) fn host_close_blocked(&self) -> bool { self.picker || self.rehosting || self.action_pending }
@@ -128,6 +143,8 @@ impl FileLockView {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
         self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle();
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle();
+        self.process_keys.clear();
+        self.process_focus.clear();
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_mounted_in(window.window_handle().window_id(), self.popout) { self.choose_focus.focus(window, cx); }
@@ -250,6 +267,40 @@ impl FileLockView {
         }).detach();
         cx.notify();
     }
+    fn select_process(
+        &mut self,
+        issued: &utility_mount::MountReceipt,
+        inspection: &Arc<multi_launcher::file_lock::FileLockInspection>,
+        origin: ProcessKey,
+        position: usize,
+        direction: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.picker || !issued.is_current() || !issued.matches(&self.mount)
+            || !self.current(window, cx)
+            || !submission_current(self.submitted.as_ref(), self.selected_file.as_ref(), origin.generation)
+            || self.selected_file.as_ref() != Some(&inspection.path)
+        { return false; }
+        let snapshot = self.session.view();
+        if snapshot.generation() != origin.generation || !snapshot.inspection_is_current()
+            || !snapshot.inspection().is_some_and(|current| Arc::ptr_eq(current, inspection))
+        { return false; }
+        let Some((index, key)) = process_target(&self.process_keys, origin, position, direction) else {
+            return false;
+        };
+        if !inspection.processes.get(index).is_some_and(|process|
+            process.process_id == key.pid && process.creation_filetime == key.created)
+        { return false; }
+        let Some(focus) = self.process_focus.get(index) else { return false; };
+        focus.focus(window, cx);
+        if !focus.is_focused(window) { return false; }
+        self.selected = Some(key);
+        self.rows_scroll.scroll_to_item(index);
+        cx.notify();
+        true
+    }
+
     fn inspect(&mut self, path: PathBuf, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker || !self.current(window, cx) || self.selected_file.as_ref() != Some(&path)
             || self.session.view().generation() != generation || self.session.view().is_busy() { return; }
@@ -354,36 +405,54 @@ impl Render for FileLockView {
             FileLockSessionStatus::Complete => "Inspection complete.".to_owned(),
             FileLockSessionStatus::Closed => "Inspector closed.".to_owned(),
         }}));
+        let keys: Vec<_> = current_inspection.iter().flat_map(|inspection| inspection.processes.iter())
+            .take(multi_launcher::file_lock::MAX_REPORTED_FILE_USERS)
+            .map(|process| ProcessKey { generation, pid: process.process_id, created: process.creation_filetime })
+            .collect();
+        if self.process_keys != keys {
+            self.process_focus = keys.iter().map(|_| cx.focus_handle()).collect();
+            self.process_keys = keys;
+            self.rows_scroll.scroll_to_item(0);
+        }
         if let Some(inspection) = current_inspection {
             panel = panel.child(actions::report_actions(self, inspection.clone(), generation, cx));
             if inspection.reports_no_processes() { panel = panel.child(Label::new("Windows reported no processes using this file.")); }
             let mut rows = div().id("file-lock-processes").flex().flex_col().gap_1().max_h(px(300.0)).overflow_y_scroll().track_scroll(&self.rows_scroll);
-            for process in inspection.processes.iter().take(multi_launcher::file_lock::MAX_REPORTED_FILE_USERS) {
-                let key = ProcessKey { generation, pid: process.process_id, created: process.creation_filetime };
+            for (position, (process, &key)) in inspection.processes.iter().zip(&self.process_keys).enumerate() {
                 let label = if !process.application_name.is_empty() { process.application_name.clone() }
                     else if !process.service_name.is_empty() { process.service_name.clone() } else { "Process details unavailable".into() };
                 let executable = process.executable_path.as_ref().map_or_else(|| "Executable provenance unavailable".into(), |path| path.display().to_string());
                 let issued = mount.clone();
-                rows = rows.child(div().flex().flex_col().gap_1().min_w(px(0.0))
-                    .child(Button::new(SharedString::from(format!("file-lock-process-{}-{}", key.pid, key.created)))
-                    .label(format!("PID {} · {}", key.pid, label)).tab_stop(true).selected(self.selected == Some(key)).on_click(cx.listener(move |view, _, window, cx| {
-                        if issued.is_current() && issued.matches(&view.mount) && view.current(window, cx) {
-                            let snapshot = view.session.view();
-                            if submission_current(view.submitted.as_ref(), view.selected_file.as_ref(), key.generation)
-                                && snapshot.generation() == key.generation && snapshot.inspection_is_current()
-                                && snapshot.inspection().is_some_and(|result| view.selected_file.as_ref() == Some(&result.path))
-                                && snapshot.inspection().is_some_and(|result| result.processes.iter().any(|process|
-                                    process.process_id == key.pid && process.creation_filetime == key.created)) {
-                                view.selected = Some(key); cx.notify();
-                            }
+                let key_mount = mount.clone();
+                let click_inspection = inspection.clone();
+                let key_inspection = inspection.clone();
+                let focus = &self.process_focus[position];
+                let key_focus = focus.clone();
+                rows = rows.child(div().flex().flex_col().flex_shrink_0().gap_1().min_w(px(0.0))
+                    .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        if window.default_prevented() || event.keystroke.modifiers != Modifiers::default()
+                            || !key_focus.is_focused(window) { return; }
+                        let direction = match event.keystroke.key.as_str() {
+                            "up" => -1, "down" => 1, _ => return,
+                        };
+                        if view.select_process(&key_mount, &key_inspection, key, position, direction, window, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
                         }
+                    }))
+                    .child(Button::new(SharedString::from(format!("file-lock-process-{}-{}", key.pid, key.created)))
+                    .track_focus(focus)
+                    .label(format!("PID {} · {}", key.pid, label)).tab_stop(true).selected(self.selected == Some(key)).on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_process(&issued, &click_inspection, key, position, 0, window, cx);
                     })))
                     .child(Label::new(format!("Started {} · FILETIME {}", process_start(key.created), key.created))
                         .w_full().min_w(px(0.0)).whitespace_normal())
+                    .when(!process.service_name.is_empty(), |row| row.child(
+                        Label::new(format!("Service: {}", process.service_name)).w_full().min_w(px(0.0)).whitespace_normal()))
                     .child(Label::new(format!("Executable: {executable}"))
                         .w_full().min_w(px(0.0)).whitespace_normal()));
             }
-            panel = panel.child(rows);
+            panel = panel.child(rows.vertical_scrollbar(&self.rows_scroll));
             if !inspection.reports_no_processes() {
                 panel = panel.child(Label::new("Windows reports users of this file. The list does not establish which process is denying access.")
                     .w_full().min_w(px(0.0)).whitespace_normal());
@@ -488,6 +557,27 @@ impl RootWindow {
 mod tests {
     use super::{apply_file_prefill, attempt_current, current_provider, inherited_prefers_popout, key_may_close, prefill_changes_file, rehost_allowed, submission_current, ProcessKey};
     use multi_launcher::plugin::Plugin;
+    #[test]
+    fn file_lock_process_navigation_clamps_and_reveals_the_exact_row() {
+        let rows: Vec<_> = (0..32).map(|pid| ProcessKey { generation: 7, pid, created: 11 }).collect();
+        assert_eq!(super::process_target(&[], rows[0], 0, 1), None);
+        assert_eq!(super::process_target(&rows, rows[0], 0, -1), Some((0, rows[0])));
+        assert_eq!(super::process_target(&rows, rows[31], 31, 1), Some((31, rows[31])));
+        assert_eq!(super::process_target(&rows, rows[29], 29, 1), Some((30, rows[30])));
+        assert_eq!(super::process_target(&rows, rows[30], 30, -1), Some((29, rows[29])));
+        assert_eq!(super::process_target(&rows, rows[30], 30, 0), Some((30, rows[30])));
+    }
+
+    #[test]
+    fn file_lock_process_navigation_rejects_refresh_reorder_and_pid_reuse() {
+        let key = ProcessKey { generation: 7, pid: 21, created: 11 };
+        let next = ProcessKey { pid: 22, ..key };
+        for stale in [ProcessKey { generation: 6, ..key }, ProcessKey { created: 10, ..key }, next] {
+            assert_eq!(super::process_target(&[key, next], stale, 0, 1), None);
+        }
+        assert_eq!(super::process_target(&[key, ProcessKey { generation: 8, ..next }], key, 0, 1), None);
+    }
+
     #[test]
     fn exact_provider_and_stale_picker_receipts() {
         let row = multi_launcher::plugins::file_lock::FileLockPlugin.search("FileLock").pop().unwrap();

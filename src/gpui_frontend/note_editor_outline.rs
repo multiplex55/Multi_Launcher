@@ -355,6 +355,10 @@ impl Outline {
         self.open
     }
 
+    pub(super) fn has_active_composition(&self, cx: &App) -> bool {
+        self.inputs.fields.iter().any(|input| input.read(cx).has_active_composition())
+    }
+
     pub(super) fn composing(&self, window: &mut Window, cx: &mut Context<NoteEditor>) -> bool {
         self.inputs.fields.iter().any(|input| {
             input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
@@ -810,19 +814,16 @@ impl NoteEditor {
             && self.current(window, cx)
     }
 
-    pub(super) fn outline_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn outline_toggle(&self, frame: &mut details::DetailsFrame, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.settings.outline_sidebar_enabled {
             return None;
         }
         let stamp = self.outline_stamp(cx);
         let mount = self.mount.clone();
-        Some(
+        let label = if self.outline.open { "Hide Outline" } else { "Show Outline" };
+        Some(frame.toolbar(
             toolbar_button("note-outline-toggle")
-                .label(if self.outline.open {
-                    "Hide Outline"
-                } else {
-                    "Show Outline"
-                })
+                .label(label)
                 .disabled(self.pending || self.transition_pending || self.decision.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !mount.matches(&view.mount)
@@ -844,9 +845,9 @@ impl NoteEditor {
                         }
                     }
                     cx.notify();
-                }))
-                .into_any_element(),
-        )
+                })),
+            "outline/toggle", label, cx,
+        ))
     }
 
     fn activate_outline_heading(

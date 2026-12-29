@@ -4642,6 +4642,7 @@ impl NoteEditor {
     fn render_header(
         &mut self,
         mut panel: Stateful<Div>,
+        frame: &mut details::DetailsFrame,
         floating_suffix: u64,
         header_top: Option<Rc<Cell<Option<Pixels>>>>,
         window: &mut Window,
@@ -4656,7 +4657,7 @@ impl NoteEditor {
             };
             let label = if target == note_editor_host::Presentation::Popout { "Pop Out" } else { "Dock" };
             let captured_focus = self.capture_focus(window, cx);
-            toolbar = toolbar.child(
+            toolbar = toolbar.child(frame.toolbar(
                 toolbar_button(SharedString::from(format!("note-editor-presentation-{floating_suffix}-{}", self.presentation_epoch)))
                     .label(label)
                     .disabled(self.pending || self.transition_pending || self.decision.is_some())
@@ -4675,29 +4676,31 @@ impl NoteEditor {
                             Err(error) => { view.message = Some(error); cx.notify(); }
                         }
                     })),
-            );
+                "presentation", label, cx,
+            ));
         }
         if self.decision.is_none() {
-            toolbar = toolbar.child(
+            toolbar = toolbar.child(frame.toolbar(
                 toolbar_button("note-save")
                     .label("Save")
                     .disabled(self.pending)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.save(AfterSave::Stay, window, cx)
                     })),
-            );
+                "save", "Save note", cx,
+            ));
         }
         {
             let receipt = self.mount.clone();
             let epoch = self.presentation_epoch;
             let disabled = self.pending || self.transition_pending || self.decision.is_some();
-            toolbar = toolbar.child(toolbar_button(SharedString::from(format!("note-open-find-{epoch}")))
+            toolbar = toolbar.child(frame.toolbar(toolbar_button(SharedString::from(format!("note-open-find-{epoch}")))
                 .label("Find").disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if receipt.is_current() && receipt.matches(&view.mount) && view.presentation_epoch == epoch {
                         view.open_find(window, cx);
                     }
-                })));
+                })), "find", "Find in note", cx));
 
         }
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
@@ -4708,7 +4711,7 @@ impl NoteEditor {
             let receipt = self.mount.clone();
             toolbar = toolbar.child(
                 div().relative()
-                    .child(toolbar_button(("note-markdown-toolbar", epoch))
+                    .child(frame.toolbar(toolbar_button(("note-markdown-toolbar", epoch))
                         .label("Markdown").disabled(disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if receipt.is_current() && receipt.matches(&view.mount)
@@ -4717,14 +4720,14 @@ impl NoteEditor {
                             {
                                 view.open_markdown_menu(position, MarkdownMenuOrigin::Toolbar, window, cx);
                             }
-                        })))
+                        })), "markdown", "Markdown", cx))
                     .child(canvas(
                         move |bounds, _, _| measured.set(Some(bounds.origin + point(px(0.), bounds.size.height))),
                         |_, _, _, _| {},
                     ).absolute().top_0().left_0().w_full().h_full()),
             );
         }
-        toolbar = toolbar.child(self.render_open_external(cx));
+        toolbar = toolbar.child(frame.external(self.render_open_external(cx), self.external_open_focus.clone(), cx));
         for (label, mode) in [
             ("Edit", NoteViewMode::Edit),
             ("Render", NoteViewMode::Preview),
@@ -4733,7 +4736,7 @@ impl NoteEditor {
             if mode == self.mode || mode == NoteViewMode::Split && !self.settings.can_use_split() {
                 continue;
             }
-            toolbar = toolbar.child(
+            toolbar = toolbar.child(frame.toolbar(
                 toolbar_button(SharedString::from(format!("note-mode-{label}")))
                     .label(label)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -4750,21 +4753,24 @@ impl NoteEditor {
                             cx.notify();
                         }
                     })),
-            );
+                label, label, cx,
+            ));
         }
-        toolbar = toolbar.child(self.render_details_toggle(cx)).child(toolbar_separator(cx));
+        let details_label = if self.details.is_visible() { "Hide Details" } else { "Show Details" };
+        toolbar = toolbar.child(frame.toolbar(self.render_details_toggle(cx), "details", details_label, cx))
+            .child(toolbar_separator(cx));
         for (label, id, description, step) in [
             ("A-", "note-font-decrease", "Decrease note font", FontSizeStep::Decrease),
             ("A+", "note-font-increase", "Increase note font", FontSizeStep::Increase),
         ] {
-            toolbar = toolbar.child(toolbar_button(id).label(label).accessibility_label(description).on_click(
+            toolbar = toolbar.child(frame.toolbar(toolbar_button(id).label(label).accessibility_label(description).on_click(
                 cx.listener(move |view, _, window, cx| {
                     view.change_note_font_size(step, window, cx);
                 }),
-            ));
+            ), id, description, cx));
         }
-        let mut toolbar = self.render_section_controls(toolbar, cx);
-        if let Some(outline) = self.outline_toggle(cx) {
+        let mut toolbar = self.render_section_controls(toolbar, frame, cx);
+        if let Some(outline) = self.outline_toggle(frame, cx) {
             toolbar = toolbar.child(toolbar_separator(cx)).child(outline);
         }
         if let Some(top) = header_top {
@@ -5059,8 +5065,9 @@ impl Render for NoteEditor {
             );
         let header_top = (self.presentation == note_editor_host::Presentation::Docked && self.find.model.is_open())
             .then(|| Rc::new(Cell::new(None)));
-        panel = self.render_header(panel, floating_suffix, header_top.clone(), window, cx);
-        panel = panel.children(self.render_details(header_top, window, cx));
+        let mut frame = self.begin_editor_frame(window, cx);
+        panel = self.render_header(panel, &mut frame, floating_suffix, header_top.clone(), window, cx);
+        panel = panel.children(self.render_details(&mut frame, header_top, cx));
         let mut content = div()
             .flex()
             .flex_1()
@@ -5070,7 +5077,7 @@ impl Render for NoteEditor {
             .w_full()
             .overflow_hidden();
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            content = content.child(self.markdown_source(cx));
+            content = content.child(frame.source(self.markdown_source(cx), self.body.focus_handle(cx), cx));
         }
         if self.mode == NoteViewMode::Split {
             content = content.child(div().w(px(1.0)).flex_shrink_0().bg(cx.theme().border));
@@ -5156,7 +5163,7 @@ impl Render for NoteEditor {
                         });
                     });
                 let text = self.preview_quote_cards(text, render_ready, cx);
-                content = content.child(
+                content = content.child(frame.preview(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
                         .flex_1()
@@ -5165,7 +5172,8 @@ impl Render for NoteEditor {
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
                         .child(self.with_preview_tasks(text, cx)),
-                );
+                    self.preview.read(cx).focus_handle().clone(), cx,
+                ));
             }
         }
         // Reserve a few text lines even when expanded Details needs to scroll.
@@ -5183,7 +5191,8 @@ impl Render for NoteEditor {
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
-        panel.children(self.render_close_decision(window, cx)).children(self.render_markdown_menu())
+        panel.children(self.finish_editor_frame(frame, window, cx))
+            .children(self.render_close_decision(window, cx)).children(self.render_markdown_menu())
     }
 }
 

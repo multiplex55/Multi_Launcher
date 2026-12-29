@@ -105,6 +105,10 @@ impl Aliases {
             .position(|(_, input)| input.focus_handle(cx).is_focused(window))
     }
 
+    pub(super) fn has_active_composition(&self, cx: &App) -> bool {
+        self.fields.iter().any(|(_, input)| input.read(cx).has_active_composition())
+    }
+
     pub(super) fn composing(&self, window: &mut Window, cx: &mut Context<NoteEditor>) -> bool {
         self.fields.iter().any(|(_, input)| {
             input.update(cx, |input, cx| {

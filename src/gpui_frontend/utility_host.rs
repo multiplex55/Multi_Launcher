@@ -1972,7 +1972,7 @@ impl HostedUtility for super::search_replace::SearchReplaceView {
     const PANEL: Option<Panel> = None;
     const KEY: &'static str = "search-replace";
     const TITLE: &'static str = "Search and Replace";
-    const INITIAL: (f32, f32) = (900.0, 620.0);
+    const INITIAL: (f32, f32) = (search_replace::DEFAULT_SIZE.width, search_replace::DEFAULT_SIZE.height);
     const MINIMUM: (f32, f32) = (560.0, 360.0);
     fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.search_replace_view.clone() }
     fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.search_replace_popup.as_ref() }
@@ -2023,14 +2023,15 @@ impl HostedUtility for super::search_replace::SearchReplaceView {
     fn fenced(&self) -> bool { self.admission.is_fenced() }
     fn receipt(&self) -> utility_mount::MountReceipt { self.host_mount.clone() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
-    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
+    fn editor_rehost_ready(&self, cx: &App) -> bool { self.editors_ready(cx) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
     fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
     fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
-    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
-    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
-    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { super::search_replace::SearchReplaceView::focus(self, window, cx); }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_arrival(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_arrival(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_arrival(window, cx); }
     fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
     fn pinned(_: &RootWindow) -> bool { false }
 }

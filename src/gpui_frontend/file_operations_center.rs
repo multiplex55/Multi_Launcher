@@ -292,13 +292,13 @@ impl Draft {
         self.expected_kind = None;
     }
 
-    fn select_downloads(&mut self, entries: Vec<EntrySnapshot>, moving: bool) {
+    fn select_downloads(&mut self, entries: Vec<EntrySnapshot>, moving: bool, suggestion: Option<PathBuf>) {
         self.invalidate();
         self.sources = entries.iter().map(EntrySnapshot::path).collect();
         self.exact_sources = Some(entries);
         self.expected_kind = None;
         self.action = if moving { ActionKind::Move } else { ActionKind::Copy };
-        self.destination = None;
+        self.destination = suggestion;
     }
     fn edit(&mut self, action: ActionKind, verify: bool) {
         if self.action != action || self.verify != verify {
@@ -1695,6 +1695,7 @@ impl RootWindow {
         &mut self,
         sources: Vec<EntrySnapshot>,
         moving: bool,
+        suggestion: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1725,7 +1726,7 @@ impl RootWindow {
         }
         let mount = state.mount;
         view.update(cx, |view, cx| {
-            view.draft.select_downloads(sources, moving);
+            view.draft.select_downloads(sources, moving, suggestion);
             cx.notify();
         });
         if !self.floating_workspace.is_mounted(KEY, mount) {
@@ -2028,16 +2029,28 @@ mod tests {
         let cancel = ScanCancellation::new();
         let entries: Vec<_> = paths.iter().map(|path| inspect_source(path, &cancel).unwrap()).collect();
         draft.destination = Some("old destination".into());
-        draft.select_downloads(entries.clone(), true);
+        draft.select_downloads(entries.clone(), true, None);
         assert_eq!(draft.sources, paths);
         assert_eq!(draft.exact_sources.as_ref(), Some(&entries));
         assert_eq!(draft.action, ActionKind::Move);
         assert!(draft.destination.is_none());
+        let target = tempfile::tempdir().unwrap();
+        for moving in [false, true] {
+            draft.select_downloads(entries.clone(), moving, Some(target.path().to_path_buf()));
+            assert_eq!(draft.destination.as_deref(), Some(target.path()));
+            assert_eq!(draft.action, if moving { ActionKind::Move } else { ActionKind::Copy });
+            assert!(draft.pending.is_none());
+            assert!(draft.review.is_none());
+            assert!(draft.transfer().is_some());
+            assert!(std::fs::read_dir(target.path()).unwrap().next().is_none());
+            assert!(paths.iter().all(|path| path.exists()));
+        }
         let revision = draft.revision;
         std::fs::remove_file(&paths[0]).unwrap();
         std::fs::write(&paths[0], b"replacement").unwrap();
         assert!(multi_launcher::file_transfer::inspect_exact_source_tree(&entries, &cancel).is_err());
-        draft.select_downloads(entries, false);
+        draft.select_downloads(entries, false, None);
+        assert!(draft.destination.is_none());
         assert_eq!(draft.action, ActionKind::Copy);
         assert!(draft.revision > revision);
         draft.select(paths[0].clone());

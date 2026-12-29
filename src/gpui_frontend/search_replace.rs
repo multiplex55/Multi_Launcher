@@ -344,6 +344,7 @@ pub(super) struct SearchReplaceView {
     confirming: bool,
     scope: Scope,
     query: Entity<InputState>,
+    arrival_focus: Option<Option<FocusHandle>>,
     replacement: Entity<InputState>,
     file_filter: Entity<InputState>,
     file_sort: FileSort,
@@ -580,37 +581,7 @@ impl SearchReplaceView {
             cx.new(|cx| TextareaState::new(window, cx)),
             cx.new(|cx| TextareaState::new(window, cx)),
         ];
-        let mut subscriptions = vec![
-            cx.subscribe(&file_filter, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.file_view_revision = view.file_view_revision.wrapping_add(1);
-                    view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&query, |view: &mut Self, _, event: &InputEvent, cx| {
-                if view.open && matches!(event, InputEvent::Change) {
-                    view.invalidate("Search pattern changed. Run Search to refresh.");
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(
-                &replacement,
-                |view: &mut Self, _, event: &InputEvent, cx| {
-                    if view.open && matches!(event, InputEvent::Change) {
-                        view.request_preview(cx);
-                    }
-                },
-            ),
-        ];
-        for input in &filter_inputs {
-            subscriptions.push(cx.subscribe(input, |view: &mut Self, _, event: &InputEvent, cx| {
-                if view.open && matches!(event, InputEvent::Change) {
-                    view.invalidate("Search filters changed. Run Search to refresh.");
-                    cx.notify();
-                }
-            }));
-        }
+        let subscriptions = Self::subscribe_editors(&query, &replacement, &file_filter, &filter_inputs, cx);
         cx.on_release(|view, app| {
             view.retire();
             if let Some(worker) = view.worker.take() {
@@ -642,6 +613,7 @@ impl SearchReplaceView {
             focus: cx.focus_handle(),
             scope: Default::default(),
             query,
+            arrival_focus: None,
             replacement,
             file_filter,
             file_sort: FileSort::default(),
@@ -669,7 +641,104 @@ impl SearchReplaceView {
         self.open && self.host_mount.is_current() && self.popout == popout && self.host.window_id() == id
     }
 
-    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+    fn subscribe_editors(
+        query: &Entity<InputState>, replacement: &Entity<InputState>, file_filter: &Entity<InputState>,
+        filter_inputs: &[Entity<TextareaState>; 4], cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let mut subscriptions = vec![
+            cx.subscribe(file_filter, |view: &mut Self, input, event: &InputEvent, cx| {
+                if input == view.file_filter && matches!(event, InputEvent::Change) {
+                    view.file_view_revision = view.file_view_revision.wrapping_add(1);
+                    view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(
+                replacement,
+                |view: &mut Self, input, event: &InputEvent, cx| {
+                    if view.open && input == view.replacement && matches!(event, InputEvent::Change) {
+                        view.request_preview(cx);
+                    }
+                },
+            ),
+        ];
+        for input in filter_inputs {
+            subscriptions.push(cx.subscribe(input, |view: &mut Self, input, event: &InputEvent, cx| {
+                if view.open && view.filter_inputs.contains(&input) && matches!(event, InputEvent::Change) {
+                    view.invalidate("Search filters changed. Run Search to refresh.");
+                    cx.notify();
+                }
+            }));
+        }
+        subscriptions.push(cx.subscribe(query, |view, input, event: &InputEvent, cx| {
+            if view.open && input == view.query && matches!(event, InputEvent::Change) {
+                view.invalidate("Search pattern changed. Run Search to refresh.");
+                cx.notify();
+            }
+        }));
+        subscriptions
+    }
+
+    pub(super) fn editors_ready(&self, cx: &App) -> bool {
+        [&self.query, &self.replacement, &self.file_filter].iter().all(|input| {
+            let state = input.read(cx);
+            state.preflight_transfer_to(state).is_ok()
+        }) && self.filter_inputs.iter().all(|input| {
+            let state = input.read(cx);
+            state.preflight_transfer_to(state).is_ok()
+        })
+    }
+
+    fn transfer_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        // Kit binds focus observers to a window. Validate every editor before moving
+        // any editing history, then install all subscriptions on the new mount.
+        macro_rules! prepare {
+            ($sources:expr, $state:ty) => {{
+                let mut prepared = Vec::new();
+                for source in $sources {
+                    let value = source.read(cx).value().to_string();
+                    let target = cx.new(|cx| <$state>::new(window, cx).default_value(value));
+                    let old = source.read(cx);
+                    let new = target.read(cx);
+                    let receipt = old.preflight_transfer_to(new)
+                        .and_then(|receipt| old.validate_transfer_to(new, receipt))
+                        .map_err(|error| format!("{error:?}"))?;
+                    prepared.push((source, target, receipt));
+                }
+                prepared
+            }};
+        }
+        let singles = prepare!([&self.query, &self.replacement, &self.file_filter], InputState);
+        let scopes = prepare!(&self.filter_inputs, TextareaState);
+        macro_rules! apply {
+            ($prepared:expr) => {{
+                let mut inputs = Vec::new();
+                for (source, target, receipt) in $prepared {
+                    source.update(cx, |source, cx| target.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
+                    })).map_err(|error| format!("{error:?}"))?;
+                    inputs.push(target);
+                }
+                inputs
+            }};
+        }
+        let [query, replacement, file_filter]: [_; 3] = apply!(singles).try_into()
+            .map_err(|_| "Incomplete Search and Replace fields")?;
+        let filters: [_; 4] = apply!(scopes).try_into()
+            .map_err(|_| "Incomplete Search and Replace filters")?;
+        self._subscriptions = Self::subscribe_editors(&query, &replacement, &file_filter, &filters, cx);
+        self.query = query;
+        self.replacement = replacement;
+        self.file_filter = file_filter;
+        self.filter_inputs = filters;
+        Ok(())
+    }
+
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.transfer_editors(window, cx) {
+            tracing::warn!(%error, "Keeping Search and Replace drafts after a refused editor transfer");
+        }
+        self.arrival_focus = Some(window.focused(cx));
         self.host_mount = self.owner.attach();
         self.mount.generation = self.mount.generation.wrapping_add(1).max(1);
         self.host = host;
@@ -677,6 +746,26 @@ impl SearchReplaceView {
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         cx.notify();
+    }
+
+    pub(super) fn focus_arrival(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout) {
+            return;
+        }
+        let Some(baseline) = self.arrival_focus.take() else {
+            SearchReplaceView::focus(self, window, cx);
+            return;
+        };
+        if self.host_close_blocked() || self.admission.is_fenced()
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || window.focused(cx) != baseline
+            || self.native.is_some_and(|native| !native_window_is_valid(native)
+                || current_foreground_identity() != Some(native.identity))
+        {
+            return;
+        }
+        self.query.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn can_restore_popup(&self, mount: MountIdentity, host: WindowId) -> bool {
@@ -718,6 +807,7 @@ impl SearchReplaceView {
 
     pub(super) fn retire(&mut self) {
         self.owner.retire();
+        self.arrival_focus = None;
         self.open = false;
         if let Some(lease) = self.picker.take() {
             lease.store(false, Ordering::Release);
@@ -733,7 +823,8 @@ impl SearchReplaceView {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open
-            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+            && (self.query.focus_handle(cx).is_focused(window)
+                || self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
     }
 
     fn current(&self, mount: MountIdentity) -> bool {
@@ -1851,11 +1942,59 @@ mod tests {
     }
     #[test]
     fn search_replace_remembers_popup_only_on_fresh_open() {
+        use super::{SearchReplaceView, utility_host::HostedUtility};
         use multi_launcher::settings::RememberedPresentation::{Docked, Popout};
+        assert_eq!(<SearchReplaceView as HostedUtility>::INITIAL, (1120., 820.));
         assert!(super::restore_popup_on_open(false, Some(Popout)));
         assert!(!super::restore_popup_on_open(false, Some(Docked)));
         assert!(!super::restore_popup_on_open(false, None));
         assert!(!super::restore_popup_on_open(true, Some(Popout)));
+    }
+
+    #[test]
+    fn search_replace_host_transfer_checks_composition_in_every_editor() {
+        use super::*;
+        use gpui_kit::EntityInputHandler;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Mutex::new(ReplaceRuntime {
+            worker: None, directory: temp.path().to_owned(), receipts: Vec::new(), error: None, busy: false,
+        }));
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+        });
+        let mount = MountIdentity { generation: 1, session_epoch: 1 };
+        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
+            SearchReplaceView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), runtime, mount, window, cx)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            macro_rules! exercise {
+                ($editors:expr) => {
+                    for editor in $editors {
+                        editor.update(cx, |input, cx| {
+                            input.replace_and_mark_text_in_range(None, "試", None, window, cx);
+                        });
+                        assert!(!view.editors_ready(cx));
+                        editor.update(cx, |input, cx| input.unmark_text(window, cx));
+                        assert!(view.editors_ready(cx));
+                    }
+                };
+            }
+            exercise!([&view.query, &view.replacement, &view.file_filter]);
+            exercise!(&view.filter_inputs);
+            let singles = [view.query.clone(), view.replacement.clone(), view.file_filter.clone()];
+            let scopes = view.filter_inputs.clone();
+            view.transfer_editors(window, cx).unwrap();
+            for (old, new) in singles.iter().zip([&view.query, &view.replacement, &view.file_filter]) {
+                assert_ne!(old.entity_id(), new.entity_id());
+                assert_eq!(old.read(cx).value(), new.read(cx).value());
+            }
+            for (old, new) in scopes.iter().zip(&view.filter_inputs) {
+                assert_ne!(old.entity_id(), new.entity_id());
+                assert_eq!(old.read(cx).value(), new.read(cx).value());
+            }
+        }).unwrap();
     }
 
     #[test]
@@ -1889,10 +2028,16 @@ mod tests {
             directory: directory.clone(), receipts: Vec::new(), error: None, busy: false,
         }));
         let test_runtime = runtime.clone();
-        let handle = app.open_window(size(px(800.), px(650.)), |window, cx| {
-            SearchReplaceView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), runtime, mount, window, cx)
+        let (handle, content) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| SearchReplaceView::new(
+                    WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), runtime, mount, window, cx,
+                ))
+            }).unwrap()
         });
-        handle.update(&mut app, |view, window, cx| {
+        update_kit_window_content(handle, &content, &mut app, |view, window, cx| {
+            view.query.update(cx, |input, cx| input.set_value("needle", window, cx));
+            let original_editor = view.query.entity_id();
             view.scope.recursive = true;
             view.scope.regex = true;
             view.review = Some(review);
@@ -1905,17 +2050,23 @@ mod tests {
             assert!(!view.rehosting);
             view.picker = None;
             let host = window.window_handle();
-            view.replace_mount(host, None, cx);
+            view.replace_mount(host, None, window, cx);
+            assert_ne!(view.query.entity_id(), original_editor);
+            assert_eq!(view.query.read(cx).value().as_str(), "needle");
             assert!(!old.is_current());
             assert!(!view.current(mount));
             assert!(!view.can_restore_popup(mount, host_id));
             assert!(view.scope.recursive && view.scope.regex);
             assert!(view.review.as_ref().unwrap().approved.contains(&id));
             assert!(view.review.as_ref().unwrap().candidate.is_some());
-            view.focus(window, cx);
+            view.focus_arrival(window, cx);
+            assert!(view.query.focus_handle(cx).is_focused(window));
             assert!(view.owns_focus(window, cx));
             let destination = view.host_mount.clone();
-            view.replace_mount(host, None, cx);
+            view.replace_mount(host, None, window, cx);
+            view.replacement.focus_handle(cx).focus(window, cx);
+            view.focus_arrival(window, cx);
+            assert!(view.replacement.focus_handle(cx).is_focused(window));
             assert!(!destination.is_current());
             assert!(view.scope.recursive && view.scope.regex);
             view.begin_apply(mount, cx);
@@ -1948,13 +2099,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             };
-            handle.update(&mut app, |view, _, cx| {
+            update_kit_window_content(handle, &content, &mut app, |view, _, cx| {
                 view.begin_apply(view.mount, cx);
                 view.confirm_operation(view.mount, view.confirmation_revision, cx);
                 view.revision = view.revision.wrapping_add(1); // stale while freezing
             }).unwrap();
             app.run_until_parked();
-            handle.update(&mut app, |view, _, cx| {
+            update_kit_window_content(handle, &content, &mut app, |view, _, cx| {
                 assert!(!view.confirming);
                 assert!(test_runtime.lock().unwrap().receipts.is_empty());
                 view.begin_apply(view.mount, cx);
@@ -1966,7 +2117,7 @@ mod tests {
                 let slot = test_runtime.lock().unwrap();
                 slot.busy || !slot.receipts.is_empty()
             });
-            handle.update(&mut app, |view, _, cx| {
+            update_kit_window_content(handle, &content, &mut app, |view, _, cx| {
                 view.retire(); // the operation and journal survive closing the view
                 cx.notify();
             }).unwrap();
@@ -1982,7 +2133,7 @@ mod tests {
                 slot.receipts[0].clone()
             };
             let id = applied.id().to_owned();
-            handle.update(&mut app, |view, _, cx| {
+            update_kit_window_content(handle, &content, &mut app, |view, _, cx| {
                 let old = view.mount;
                 view.open = true;
                 view.host_mount = view.owner.attach();

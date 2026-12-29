@@ -326,7 +326,9 @@ impl NoteEditor {
 
     pub(super) fn has_folded_sections(&self) -> bool { !self.sections.collapsed.is_empty() }
 
-    pub(super) fn render_section_controls(&self, mut toolbar: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_section_controls(
+        &self, mut toolbar: Div, frame: &mut details::DetailsFrame, cx: &mut Context<Self>,
+    ) -> Div {
         if !self.settings.collapsible_sections_enabled || self.sections.entries.is_empty() { return toolbar; }
         let revision = self.sections.revision;
         toolbar = toolbar.child(toolbar_separator(cx));
@@ -334,14 +336,15 @@ impl NoteEditor {
             ("note-sections-expand", "Expand all", false),
             ("note-sections-collapse", "Collapse all", true),
         ] {
-            toolbar = toolbar.child(toolbar_button(id).label(label).on_click(cx.listener(move |view, _, window, cx| {
+            let button = toolbar_button(id).label(label).on_click(cx.listener(move |view, _, window, cx| {
                 if revision == view.sections.revision && view.body.read(cx).value() == view.preview_source
                     && view.section_action_current(window, cx)
                 {
                     view.sections.set_all(&view.note, collapsed);
                     view.publish_section_change(cx);
                 }
-            })));
+            }));
+            toolbar = toolbar.child(frame.toolbar(button, id, label, cx));
         }
         toolbar
     }

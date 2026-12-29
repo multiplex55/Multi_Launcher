@@ -112,14 +112,21 @@ impl DuplicateFinderReport {
         DuplicateFinderTotals { verified_groups: totals.verified_groups, verified_files: totals.verified_files,
             logical_duplicate_bytes: totals.logical_duplicate_bytes, identity_unverified_matches: totals.identity_unverified_matches }
     }
-    pub fn counts(&self) -> DuplicateFinderCounts {
-        let counts = self.snapshot.counts;
+    fn project_counts(counts: super::model::ScanCounts) -> DuplicateFinderCounts {
         DuplicateFinderCounts { files_seen: counts.files_seen, directories_scanned: counts.directories_scanned,
             inaccessible: counts.inaccessible_entries, reparse_excluded: counts.reparse_entries_excluded,
             cloud_excluded: counts.cloud_placeholders_excluded }
     }
+    pub fn counts(&self) -> DuplicateFinderCounts {
+        Self::project_counts(self.snapshot.counts)
+    }
+    pub fn root_summaries(&self) -> impl Iterator<Item = (&Path, String, DuplicateFinderCounts)> {
+        self.snapshot.roots.iter().map(|root| (
+            root.selected_path.as_path(), format!("{:?}", root.status), Self::project_counts(root.counts),
+        ))
+    }
     pub fn roots(&self) -> impl Iterator<Item = (&Path, String)> {
-        self.snapshot.roots.iter().map(|root| (root.selected_path.as_path(), format!("{:?}", root.status)))
+        self.root_summaries().map(|(path, status, _)| (path, status))
     }
     pub fn diagnostics(&self) -> impl Iterator<Item = (Option<&Path>, &str)> {
         self.snapshot.diagnostics.iter().map(|diagnostic| (diagnostic.path.as_deref(), diagnostic.message.as_str()))
@@ -227,6 +234,26 @@ mod tests {
         let mut rows = Vec::new();
         let truncated = build_result_rows(&snapshot, &mut rows);
         DuplicateFinderReport { snapshot: Arc::new(snapshot), rows, truncated }
+    }
+
+    #[test]
+    fn duplicate_report_root_summaries_keep_mixed_exclusions_separate() {
+        let mut report = fixture_report();
+        let snapshot = Arc::get_mut(&mut report.snapshot).unwrap();
+        let mut second = snapshot.roots[0].clone();
+        snapshot.roots[0].counts.reparse_entries_excluded = 2;
+        second.selected_path = "other".into();
+        second.status = RootScanStatus::Partial;
+        second.counts.inaccessible_entries = 3;
+        second.counts.cloud_placeholders_excluded = 4;
+        snapshot.roots.push(second);
+        let rows = report.root_summaries().collect::<Vec<_>>();
+        assert_eq!(rows[0], (Path::new("root"), "Complete".into(), super::DuplicateFinderCounts {
+            reparse_excluded: 2, ..Default::default()
+        }));
+        assert_eq!(rows[1], (Path::new("other"), "Partial".into(), super::DuplicateFinderCounts {
+            inaccessible: 3, cloud_excluded: 4, ..Default::default()
+        }));
     }
 
     #[test]

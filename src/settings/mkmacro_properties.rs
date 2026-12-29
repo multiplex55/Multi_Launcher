@@ -1,4 +1,4 @@
-//! Transactions for individual MkMacro property disclosures.
+//! Checked transactions for MkMacro property disclosures.
 
 use super::store::{raw_object, raw_value};
 use super::{MkMacroPropertiesPreferences, Settings};
@@ -9,7 +9,10 @@ pub enum Disclosure {
     Sections,
     FocusSteps,
     Identity,
+    Activation,
     Playback,
+    ReusableSignature,
+    Recording,
 }
 
 impl Disclosure {
@@ -18,7 +21,10 @@ impl Disclosure {
             Self::Sections => "master_open",
             Self::FocusSteps => "focus_steps",
             Self::Identity => "identity_open",
+            Self::Activation => "activation_open",
             Self::Playback => "playback_open",
+            Self::ReusableSignature => "reusable_signature_open",
+            Self::Recording => "recording_open",
         }
     }
 
@@ -27,7 +33,10 @@ impl Disclosure {
             Self::Sections => &mut preferences.master_open,
             Self::FocusSteps => &mut preferences.focus_steps,
             Self::Identity => &mut preferences.identity_open,
+            Self::Activation => &mut preferences.activation_open,
             Self::Playback => &mut preferences.playback_open,
+            Self::ReusableSignature => &mut preferences.reusable_signature_open,
+            Self::Recording => &mut preferences.recording_open,
         }
     }
 
@@ -36,7 +45,10 @@ impl Disclosure {
             Self::Sections => preferences.master_open,
             Self::FocusSteps => preferences.focus_steps,
             Self::Identity => preferences.identity_open,
+            Self::Activation => preferences.activation_open,
             Self::Playback => preferences.playback_open,
+            Self::ReusableSignature => preferences.reusable_signature_open,
+            Self::Recording => preferences.recording_open,
         }
     }
 
@@ -71,9 +83,85 @@ impl Disclosure {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum AllSections {
+    Expand,
+    Collapse,
+}
+
+impl AllSections {
+    pub fn persist(
+        self,
+        path: impl AsRef<Path>,
+        expected: &MkMacroPropertiesPreferences,
+    ) -> anyhow::Result<MkMacroPropertiesPreferences> {
+        // Collapse leaves Focus Steps unchanged. Merge that leaf from disk,
+        // but require every field touched by the operation to still match.
+        let fields = [
+            Disclosure::Sections, Disclosure::Identity, Disclosure::Activation,
+            Disclosure::Playback, Disclosure::ReusableSignature, Disclosure::Recording,
+            Disclosure::FocusSteps,
+        ];
+        let fields = &fields[..if matches!(self, Self::Expand) { 7 } else { 6 }];
+        Settings::update_utility_envelope(
+            path,
+            "mkmacro_properties",
+            |settings| {
+                let prefs = &mut settings.mkmacro_properties;
+                if fields.iter().any(|field| field.value(prefs) != field.value(expected)) {
+                    return Ok((false, prefs.clone()));
+                }
+                let before = prefs.clone();
+                match self {
+                    Self::Expand => prefs.expand_all(),
+                    Self::Collapse => prefs.collapse_all(),
+                }
+                Ok((*prefs != before, prefs.clone()))
+            },
+            |existing, settings| {
+                let prefs = &settings.mkmacro_properties;
+                let Some(mut raw) = existing.and_then(|value| raw_object(value).ok()) else {
+                    return raw_value(prefs);
+                };
+                for field in fields {
+                    raw.insert(field.field().into(), raw_value(&field.value(prefs))?);
+                }
+                raw_value(&raw)
+            },
+            |expected, persisted| expected.mkmacro_properties == persisted.mkmacro_properties,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mkmacro_disclosures_bulk_round_trip_is_atomic_and_keeps_unowned_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"future":7,"mkmacro_properties":{"focus_steps":true,"extra":19}}"#).unwrap();
+        let initial = Settings::read_current(&path).unwrap().mkmacro_properties;
+        let open = AllSections::Expand.persist(&path, &initial).unwrap();
+        let mut expected = initial.clone();
+        expected.expand_all();
+        assert_eq!(open, expected);
+        assert_eq!(Settings::read_current(&path).unwrap().mkmacro_properties, open);
+        let edited = Disclosure::Activation.persist(&path, true, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(AllSections::Collapse.persist(&path, &open).unwrap(), edited);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        Disclosure::FocusSteps.persist(&path, false, true).unwrap();
+        let closed = AllSections::Collapse.persist(&path, &edited).unwrap();
+        expected.collapse_all();
+        expected.focus_steps = true;
+        assert_eq!(closed, expected);
+        assert_eq!(Settings::read_current(&path).unwrap().mkmacro_properties, closed);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["future"], 7);
+        assert_eq!(raw["mkmacro_properties"]["extra"], 19);
+    }
 
     #[test]
     fn mkmacro_disclosures_merge_fresh_settings_and_ignore_stale_values() {

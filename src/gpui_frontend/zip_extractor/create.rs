@@ -1,10 +1,60 @@
 //! ZIP Create presentation and retained per-member editor authority.
 use super::*;
 use gpui_kit::base::input::ValidatedInputTransfer;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::archive::{
-    create::{CreateSnapshot, CreationIssueKind, CreationMember, CreationMemberId, CreationPhase},
+    create::{CreateSnapshot, CreationIssue, CreationIssueKind, CreationMember, CreationMemberId, CreationPhase},
     extract::format_bytes,
 };
+
+// Index in validation order, then format only the rows requested by the virtual list.
+fn first_issues(issues: &[CreationIssue]) -> HashMap<CreationMemberId, usize> {
+    let mut first = HashMap::new();
+    for (index, issue) in issues.iter().enumerate() {
+        first.entry(issue.member).or_insert(index);
+        if let Some(related) = issue.related {
+            first.entry(related).or_insert(index);
+        }
+    }
+    first
+}
+
+fn issue_detail(issue: &CreationIssue, id: CreationMemberId) -> String {
+    let label = match issue.kind {
+        CreationIssueKind::UnsafePath => "Unsafe path",
+        CreationIssueKind::Duplicate => "Duplicate path",
+        CreationIssueKind::FileDirectory => "File/folder conflict",
+        CreationIssueKind::FileAncestor => "File blocks a folder",
+        CreationIssueKind::Limit => "Validation limit",
+    };
+    match issue.related {
+        Some(related) => {
+            let other = if issue.member == id { related } else { issue.member };
+            format!("{label} (row {})", other.0)
+        }
+        None => label.to_owned(),
+    }
+}
+
+fn source_caption(kind: EntryKind, source: &std::path::Path, size: u64) -> String {
+    let kind = if kind == EntryKind::Directory { "Folder" } else { "File" };
+    format!("{kind} {} · {}", source.display(), format_bytes(size))
+}
+
+fn inspectable(id: impl Into<ElementId>, text: String, error: Option<Hsla>) -> impl IntoElement {
+    let id = id.into();
+    let label = Label::new(text.clone()).id(id.clone()).truncate().min_w_0().max_w_full()
+        .when_some(error, |label, color| label.text_color(color));
+    div().id(id).min_w_0().max_w_full()
+        .tooltip(move |window, cx| {
+            let full = text.clone();
+            let width = (window.viewport_size().width - px(48.)).clamp(px(1.), px(640.));
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                Label::new(full.clone()).whitespace_normal().max_w(width)
+            }).build(window, cx)
+        })
+        .child(label)
+}
 
 pub(super) struct Draft {
     editors: HashMap<CreationMemberId, MemberEditor>,
@@ -197,18 +247,9 @@ impl ZipExtractorView {
 
     fn render_members(&self, snapshot: &CreateSnapshot, disabled: bool, cx: &Context<Self>) -> AnyElement {
         let members = snapshot.members.clone();
-        let mut issues = HashMap::new();
-        for issue in snapshot.issues.iter() {
-            let label = match issue.kind {
-                CreationIssueKind::UnsafePath => "Unsafe path",
-                CreationIssueKind::Duplicate => "Duplicate path",
-                CreationIssueKind::FileDirectory => "File/folder conflict",
-                CreationIssueKind::FileAncestor => "File blocks a folder",
-                CreationIssueKind::Limit => "Validation limit",
-            };
-            issues.entry(issue.member).or_insert(label);
-            if let Some(related) = issue.related { issues.entry(related).or_insert(label); }
-        }
+        let issues = snapshot.issues.clone();
+        let first = first_issues(&issues);
+        let danger = cx.theme().danger;
         let basis = CreateMount { view: cx.weak_entity(), mount: self.mount.clone(), epoch: self.mode_epoch, revision: snapshot.revision };
         gpui_kit::uniform_list("zip-create-members", members.len(), move |range, window, app| {
             let count = range.len();
@@ -225,16 +266,18 @@ impl ZipExtractorView {
                     let editor = view.create_draft.editor(member, window, cx);
                     let text = editor.input.read(cx).value();
                     let dirty = text != editor.applied;
-                    let source = format!("{} {} · {}", if member.kind == EntryKind::Directory { "Folder" } else { "File" },
-                        member.source_path.display(), format_bytes(member.size));
+                    let source = source_caption(member.kind, &member.source_path, member.size);
+                    let issue = first.get(&id).and_then(|&index| issues.get(index));
                     Some(div().id(("zip-create-row", id.0)).w_full().h(px(62.0)).flex().flex_col().gap_1()
-                        .child(Label::new(source).id(("zip-create-source", id.0)).truncate())
+                        .child(inspectable(("zip-create-source", id.0), source, None))
                         .child(div().flex().items_center().gap_1()
                             .child(div().w(px(260.0)).max_w_full().child(Input::new(&editor.input)
                                 .aria_label(SharedString::from(format!("Archive path for member {}", id.0))).disabled(disabled)))
                             .child(basis.member_button(id, "Apply", disabled || !dirty, Some(text)))
                             .child(basis.member_button(id, "Remove", disabled, None))
-                            .when_some(issues.get(&id), |row, issue| row.child(Label::new(*issue).id(("zip-create-issue", id.0)))))
+                            .when_some(issue, |row, issue| row.child(inspectable(
+                                ("zip-create-issue", id.0), issue_detail(issue, id), Some(danger),
+                            ))))
                         .into_any_element())
                 }).collect()
             }).unwrap_or_else(|_| vacant_rows())
@@ -265,8 +308,8 @@ impl ZipExtractorView {
                 .child(self.control("zip-create-files", "Add files…", busy, cx, |view, window, cx| view.choose(Picker::CreateFiles, window, cx)))
                 .child(self.control("zip-create-folder", "Add folder…", busy, cx, |view, window, cx| view.choose(Picker::CreateFolder, window, cx)))
                 .child(self.control("zip-create-output", "Choose output ZIP…", busy, cx, |view, window, cx| view.choose(Picker::CreateOutput, window, cx)))
-                .when_some(snapshot.output.as_ref(), |row, path| row.child(Label::new(path.display().to_string())
-                    .id("zip-create-output-path").truncate().max_w(px(410.0)))))
+                .when_some(snapshot.output.as_ref(), |row, path| row.child(div().max_w(px(410.0)).min_w_0()
+                    .child(inspectable("zip-create-output-path", path.display().to_string(), None)))))
             .child(div().flex().items_center().flex_wrap().gap_1()
                 .child(Label::new(validation).id("zip-create-layout-status"))
                 .child(self.control("zip-create-validate", "Validate layout", !can_validate, cx, move |view, _, cx| view.start_create_operation(revision, CreateOperation::Validate, cx)))
@@ -306,5 +349,58 @@ impl ZipExtractorView {
             body = body.child(div().flex_shrink_0().child(self.render_members(&snapshot, busy, cx)));
         }
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn create_conflicts_show_the_other_member_and_keep_first_issue_order() {
+        let (a, b, c) = (CreationMemberId(42), CreationMemberId(8), CreationMemberId(115));
+        for (kind, label) in [
+            (CreationIssueKind::Duplicate, "Duplicate path"),
+            (CreationIssueKind::FileDirectory, "File/folder conflict"),
+            (CreationIssueKind::FileAncestor, "File blocks a folder"),
+        ] {
+            let issues = [
+                CreationIssue { member: a, related: Some(b), kind },
+                CreationIssue { member: b, related: Some(c), kind: CreationIssueKind::Duplicate },
+            ];
+            let first = first_issues(&issues);
+            assert_eq!(issue_detail(&issues[first[&a]], a), format!("{label} (row 8)"));
+            assert_eq!(issue_detail(&issues[first[&b]], b), format!("{label} (row 42)"));
+            assert_eq!(issue_detail(&issues[first[&c]], c), "Duplicate path (row 8)");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn create_single_member_errors_have_no_related_row() {
+        let member = CreationMemberId(9);
+        for (kind, expected) in [
+            (CreationIssueKind::UnsafePath, "Unsafe path"),
+            (CreationIssueKind::Limit, "Validation limit"),
+        ] {
+            let issue = CreationIssue { member, related: None, kind };
+            assert_eq!(issue_detail(&issue, member), expected);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn create_full_unicode_paths_survive_display_and_stale_output_actions() {
+        let long_path = format!("資料/{}/東京🗂.zip", "a long path/".repeat(12));
+        let path = PathBuf::from(&long_path);
+        assert_eq!(source_caption(EntryKind::File, &path, 1024), format!("File {long_path} · 1.0 KiB"));
+        assert_eq!(source_caption(EntryKind::Directory, &path, 0), format!("Folder {long_path} · 0 B"));
+        let mut session = ArchiveCreateSession::default();
+        let stale = session.snapshot().revision;
+        session.set_output(stale, path.clone()).unwrap();
+        assert!(session.set_output(stale, PathBuf::from("old.zip")).is_err());
+        assert!(session.edit(stale, CreationMemberId(1), "old".into()).is_err());
+        assert!(session.remove(stale, CreationMemberId(1)).is_err());
+        let current = session.snapshot();
+        assert_ne!(current.revision, stale);
+        assert_eq!(current.output, Some(path));
     }
 }

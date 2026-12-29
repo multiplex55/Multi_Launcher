@@ -239,6 +239,31 @@ fn grip_jump_current(
         && mount.is_some_and(|mount| workspace.is_mounted(key, mount))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EditorScope {
+    QuickNotes,
+    Pad,
+    Reference,
+    Dependencies,
+}
+
+fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
+    let has = |name| context_stack_has_primary(contexts, name);
+    // A child may share the Pad's window. Never fall through to the parent
+    // or Dashboard when the focused child has no available Jump targets.
+    if has("CalculationReference") {
+        Some(EditorScope::Reference)
+    } else if has("CalculationDependencies") {
+        Some(EditorScope::Dependencies)
+    } else if has("CalculationPad") || has("CalculationPadWindow") {
+        Some(EditorScope::Pad)
+    } else if has("QuickNotesPane") || has("QuickNotesWindow") {
+        Some(EditorScope::QuickNotes)
+    } else {
+        None
+    }
+}
+
 pub(super) fn dispatch(
     root: &WeakEntity<RootWindow>,
     contexts: &[KeyContext],
@@ -339,7 +364,8 @@ pub(super) fn dispatch(
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
     let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
         || context_stack_has_primary(contexts, "DashboardSlotRemove");
-    if !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !clipboard && !table && !image && !timer && !dashboard && !dashboard_review {
+    let editor = editor_scope(contexts);
+    if editor.is_none() && !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !clipboard && !table && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
     }
@@ -349,6 +375,9 @@ pub(super) fn dispatch(
     let mut paste_view = None;
     let mut clipboard_view = None;
     let mut table_view = None;
+    let mut quick_notes = None;
+    let mut pad = None;
+    let mut reference = None;
     let handled = root.update(app, |root, cx| {
         if root.root_window.is_some_and(|owner| owner.window_id() == window.window_handle().window_id())
             && root.retire_dashboard_pinned_jump()
@@ -405,6 +434,15 @@ pub(super) fn dispatch(
                 && exact_host(root, root.timer_popup.as_ref(), view.read(cx).host_popout, receipt, window)
             {
                 timer_view = Some(view.clone());
+            }
+            return false;
+        }
+        if let Some(scope) = editor {
+            match scope {
+                EditorScope::Reference => reference = root.reference_view(cx),
+                EditorScope::Pad => pad = root.calculation_pad_view.clone(),
+                EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
+                EditorScope::Dependencies => {}
             }
             return false;
         }
@@ -493,6 +531,15 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
+    if let Some(view) = reference {
+        return view.update(app, |view, cx| view.handle_reference_jump(receipt, window, cx));
+    }
+    if let Some(view) = pad {
+        return view.update(app, |view, cx| view.handle_pad_jump(receipt, window, cx));
+    }
+    if let Some(view) = quick_notes {
+        return view.update(app, |view, cx| view.handle_quick_notes_jump(receipt, window, cx));
+    }
     if let Some(view) = paste_view {
         return view.update(app, |view, cx| view.handle_paste_jump(receipt, window, cx));
     }
@@ -580,6 +627,22 @@ pub(super) fn host_matches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_scope_keeps_pad_children_separate_and_routes_both_hosts() {
+        use super::{editor_scope, EditorScope::*, KeyContext};
+        let route = |names: &[&str]| {
+            let contexts: Vec<_> = names.iter().map(|name| KeyContext::parse(name).unwrap()).collect();
+            editor_scope(&contexts)
+        };
+        assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
+        assert_eq!(route(&["RootWindow", "QuickNotesPane"]), Some(QuickNotes));
+        assert_eq!(route(&["QuickNotesWindow"]), Some(QuickNotes));
+        assert_eq!(route(&["CalculationPadWindow", "CalculationPad"]), Some(Pad));
+        assert_eq!(route(&["CalculationPad", "CalculationReference"]), Some(Reference));
+        assert_eq!(route(&["CalculationReference"]), Some(Reference));
+        assert_eq!(route(&["CalculationPadWindow", "CalculationDependencies"]), Some(Dependencies));
+    }
+
     #[test]
     fn attached_utility_grip_jump_requires_released_capture_and_exact_live_mount() {
         use super::{floating_workspace::{FloatingWorkspace, MountIdentity, PointerKind},

@@ -1,5 +1,8 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
+mod jump;
+use jump::Control as JumpControl;
+use multi_launcher::launcher::jump_mode::TargetKind as JumpKind;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
@@ -439,6 +442,7 @@ struct GestureQuickNotesOpen {
 }
 
 pub(super) struct QuickNotesView {
+    jump: jump::NotesJump,
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
@@ -502,13 +506,16 @@ impl QuickNotesView {
         note_owner: Arc<Mutex<Option<Arc<NotePlugin>>>>,
         reload_error: Arc<Mutex<Option<String>>>,
         notes_wake: Arc<HashWakeSignal>,
+        controller: JumpModeController,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx));
         let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(2, 6));
         let subscriptions = Self::subscribe_editors(&filter, &body, cx);
+        let focus = cx.focus_handle();
         let mut view = Self {
+            jump: jump::NotesJump::new(controller, &focus, window, cx),
             open: true,
             root,
             host: window.window_handle(),
@@ -533,7 +540,7 @@ impl QuickNotesView {
             owner,
             mount,
             gesture_open: None,
-            focus: cx.focus_handle(),
+            focus,
             title_close_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             filter,
@@ -662,7 +669,7 @@ impl QuickNotesView {
         &mut self,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.cancel_preferred_popout();
@@ -676,6 +683,7 @@ impl QuickNotesView {
         self.host = host;
         self.native = native;
         self.focus = cx.focus_handle();
+        self.jump = jump::NotesJump::new(self.jump.core.controller.fresh(), &self.focus, window, cx);
         self.title_close_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         self.host_receipt = None;
@@ -721,6 +729,7 @@ impl QuickNotesView {
 
     pub(super) fn set_hosted_rehosting(&mut self, value: bool) {
         if self.rehosting != value {
+            self.jump.invalidate();
             self.advance_open_projection_generation();
         }
         self.rehosting = value;
@@ -763,6 +772,7 @@ impl QuickNotesView {
         let mount = self.floating_mount_identity();
         let key = self.floating_workspace_key();
         self.open = false;
+        self.jump.invalidate();
         self.owner.retire();
         self.advance_open_projection_generation();
         let root = self.root.clone();
@@ -1539,6 +1549,7 @@ impl QuickNotesView {
     }
 
     pub(super) fn shutdown_host(&mut self, cx: &mut Context<Self>) {
+        self.jump.invalidate();
         self.cancel_preferred_popout();
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(receipt) = self.host_receipt.take() {
@@ -1841,6 +1852,7 @@ impl QuickNotesView {
             && self.draft_target_slug(cx).as_deref() == Some(slug)
     }
     fn reproject(&mut self, cx: &App) {
+        self.jump.invalidate();
         let filter = self.filter.read(cx).value().to_lowercase();
         self.filtered = Arc::new(
             self.rows
@@ -2127,6 +2139,7 @@ impl QuickNotesView {
             return;
         }
         self.open = false;
+        self.jump.invalidate();
         self.advance_open_projection_generation();
         self.owner.retire();
         self.draft = None;
@@ -2297,6 +2310,7 @@ impl QuickNotesView {
             body.set_selected_range_with_direction(end..end, false, cx);
         });
         self.draft = Some(Draft { original, baseline });
+        self.jump.invalidate();
         self.advance_open_projection_generation();
         self.body.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -2770,6 +2784,7 @@ impl QuickNotesView {
                 });
             });
         });
+        self.jump.invalidate();
         self.context_menu = Some(QuickNotesMenu {
             position,
             menu: menu.clone(),
@@ -2853,6 +2868,7 @@ impl QuickNotesView {
                 });
             });
         });
+        self.jump.invalidate();
         self.context_menu = Some(QuickNotesMenu { position, menu: menu.clone(), generation, in_draft: true, _dismiss: dismiss });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -3269,6 +3285,7 @@ impl Drop for QuickNotesView {
 
 impl Render for QuickNotesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (draft, publisher) = self.begin_jump(cx);
         let staged = self.pending_editors.as_ref().filter(|prepared| {
             self.rehosting
                 && self.transition_pending
@@ -3341,19 +3358,21 @@ impl Render for QuickNotesView {
         if self.draft.is_some() {
             panel = panel
                 .child(Label::new("Edit note").id("quick-notes-edit-heading"))
-                .child(self.draft_textarea(&body, cx))
+                .child(self.jump.core.wrap_filling(self.draft_textarea(&body, cx), "edit/body".into(),
+                    "Note text", JumpKind::TextEntry, 0, draft.clone(), cx))
                 .child(
                     div()
                         .flex()
                         .flex_shrink_0()
                         .gap_2()
-                        .child(
+                        .child(self.jump.button(
                             Button::new("quick-notes-save")
                                 .label("Save")
                                 .disabled(self.pending || self.rehosting)
                                 .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-                        )
-                        .child(
+                            JumpControl::Save, &draft, cx,
+                        ))
+                        .child(self.jump.button(
                             Button::new("quick-notes-cancel")
                                 .label("Cancel")
                                 .disabled(self.pending || self.rehosting)
@@ -3366,7 +3385,8 @@ impl Render for QuickNotesView {
                                          cx.notify();
                                      }
                                 })),
-                        )
+                            JumpControl::Cancel, &draft, cx,
+                        ))
                         .child(presentation_action),
                 );
         } else {
@@ -3388,7 +3408,7 @@ impl Render for QuickNotesView {
             self.row_metrics = Some(metrics);
             // Variable-height lists also render overscan rows. Resolve Tab against
             // the visible viewport when pressed, after scrolling has settled.
-            let headers = Rc::new(RefCell::new(std::collections::BTreeMap::<usize, (FocusHandle, Pixels)>::new()));
+            let headers = self.jump.headers.clone();
             let filter_tab_target = headers.clone();
             let filter_scroll = list_scroll.clone();
             let filter_focus = filter.focus_handle(cx);
@@ -3399,40 +3419,45 @@ impl Render for QuickNotesView {
             panel = panel
                 .child(
                     div().flex().flex_wrap().flex_shrink_0().gap_1()
-                        .child(
+                        .child(self.jump.button(
                             Button::new("quick-notes-add")
                                 .label("Add Note")
                                 .small()
                                 .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
-                        )
-                        .child(
+                            JumpControl::Add, &draft, cx,
+                        ))
+                        .child(self.jump.button(
                             Button::new("quick-notes-unused-assets").label("Unused Assets").small()
                                 .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.open_unused_assets(window, cx))),
-                        )
-                        .children(self.note_settings.templates_enabled.then(|| {
+                            JumpControl::Assets, &draft, cx,
+                        ))
+                        .children(self.note_settings.templates_enabled.then(|| self.jump.button(
                             Button::new("quick-notes-templates").label("Templates").small()
                                 .h(browse_button_height)
                                 .disabled(!controls_enabled)
-                                .on_click(cx.listener(|view, _, window, cx| view.open_templates(window, cx)))
-                        }))
-                        .child(
+                                .on_click(cx.listener(|view, _, window, cx| view.open_templates(window, cx))),
+                            JumpControl::Templates, &draft, cx,
+                        )))
+                        .child(self.jump.button(
                             Button::new("quick-notes-close")
                                 .label("Close")
                                 .small()
                                 .h(browse_button_height)
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
-                        )
+                            JumpControl::Close, &draft, cx,
+                        ))
                         .child(presentation_action),
                 )
                 .child(
                     div().flex().flex_col().flex_shrink_0().gap_1()
                         .child(Label::new("Search").line_height(title_line))
-                        .child(Input::new(&filter).small().h(filter_height).w_full().bg(cx.theme().background).aria_label("Search notes"))
+                        .child(self.jump.core.wrap(Input::new(&filter).small().h(filter_height).w_full().bg(cx.theme().background).aria_label("Search notes"),
+                            "search".into(), "Search notes", JumpKind::TextEntry, jump::SEARCH_ORDER, draft.clone(), cx))
                         .capture_key_down(move |event: &KeyDownEvent, window, app| {
                             if !event.is_held && event.keystroke.key == "tab"
                                 && event.keystroke.modifiers == Modifiers::default()
@@ -3549,6 +3574,8 @@ impl Render for QuickNotesView {
                         Label::new(row.metadata(show_backlinks)).text_size(detail_size).line_height(detail_line)
                             .text_color(muted).whitespace_normal(),
                     );
+                let Some(view) = weak.upgrade() else { return Empty.into_any_element(); };
+                let header = view.read(app).jump.row(header, index, draft.clone(), app);
                 browse_row(row_index, header, (!row.preview.is_empty()).then(|| {
                     Label::new(row.preview.clone()).text_size(detail_size).line_height(detail_line)
                         .whitespace_normal().text_color(muted).id(("quick-note-preview", row_index))
@@ -3560,7 +3587,7 @@ impl Render for QuickNotesView {
             .w_full();
             panel = panel.child(div().id("quick-notes-list").flex().flex_col().flex_1().min_h_0().child(list));
         }
-        panel.children(self.render_context_menu())
+        panel.children(publisher).children(self.render_context_menu())
     }
 }
 
@@ -3972,7 +3999,8 @@ impl RootWindow {
             let owner = self.search_catalog.providers.notes_owner();
             let error = self.search_catalog.providers.notes_error.clone();
             let wake = self.search_catalog.providers.notes_wake.clone();
-            cx.new(|cx| QuickNotesView::new(window, cx, root, Some(native), authority, visibility, admission, settings, owner, error, wake))
+            let controller = self.search_jump_mode.fresh();
+            cx.new(|cx| QuickNotesView::new(window, cx, root, Some(native), authority, visibility, admission, settings, owner, error, wake, controller))
         };
         self.quick_notes_view = Some(view.clone());
         view.update(cx, |view, cx| {
@@ -4047,6 +4075,7 @@ impl RootWindow {
             let note_owner = self.search_catalog.providers.notes_owner();
             let reload_error = self.search_catalog.providers.notes_error.clone();
             let notes_wake = self.search_catalog.providers.notes_wake.clone();
+            let controller = self.search_jump_mode.fresh();
             let view = cx.new(|cx| {
                 QuickNotesView::new(
                     window,
@@ -4060,6 +4089,7 @@ impl RootWindow {
                     note_owner,
                     reload_error,
                     notes_wake,
+                    controller,
                 )
             });
             view.update(cx, |view, cx| {
@@ -4684,6 +4714,7 @@ mod tests {
                     note_owner,
                     reload_error,
                     notes_wake,
+                    super::JumpModeController::new(false, Default::default(), Default::default()),
                 )
             });
             Self { view }

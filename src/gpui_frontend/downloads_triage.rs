@@ -2,7 +2,7 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::{
-    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_root, set_profile_reviewed},
+    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_destination, set_profile_root, set_profile_reviewed},
     file_operations::ScanCancellation,
     file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, TransferLeaf, recheck_source_metadata, rename_downloads_entry},
     platform::app_data::AppDataRoot,
@@ -51,8 +51,26 @@ struct ReviewReceipt {
 }
 
 enum DownloadsMutation {
+    Suggestion(PathBuf),
     Rename(EntrySnapshot, TransferLeaf),
     Review(Vec<EntrySnapshot>, bool),
+}
+
+#[derive(Clone, Copy)]
+enum FolderChoice {
+    Root,
+    Suggestion,
+}
+
+fn take_picker_result(
+    active: &mut Option<Arc<AtomicBool>>,
+    lease: &Arc<AtomicBool>,
+    current: bool,
+    result: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if !active.as_ref().is_some_and(|token| Arc::ptr_eq(token, lease)) { return None; }
+    *active = None;
+    result.filter(|_| current && lease.load(Ordering::Acquire))
 }
 
 fn recycle_page_count(count: usize) -> Option<usize> {
@@ -259,6 +277,7 @@ pub(super) struct DownloadsTriageView {
     generation: u64,
     cancellation: Option<ScanCancellation>,
     scan: Option<Arc<Scan>>,
+    suggestion: Option<PathBuf>,
     status: String,
     selected: Option<usize>,
     recycle_selected: BTreeSet<usize>,
@@ -305,6 +324,7 @@ impl DownloadsTriageView {
             generation: 0,
             cancellation: None,
             scan: None,
+            suggestion: None,
             status: String::new(),
             selected: None,
             recycle_selected: BTreeSet::new(),
@@ -611,7 +631,7 @@ impl DownloadsTriageView {
 
     fn transfer_selection(&mut self, receipt: ReviewReceipt, moving: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspect_cancel.is_some() || self.cancellation.is_some() || self.picker.is_some()
-            || self.rename_edit.is_some() || self.recycle_confirmation.is_some()
+            || self.mutation.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some()
             || receipt.entries.is_empty() || !self.review_is_current(&receipt, cx.entity_id())
             || !window.is_window_active() || !inspect_modal_clear(window, cx)
         { return; }
@@ -660,7 +680,8 @@ impl DownloadsTriageView {
                 source.update(cx, |view, cx| { view.inspect_cancel = None; cx.notify(); });
                 if !current { return; }
                 let outcome = result.map_err(|error| error.to_string()).and_then(|()| {
-                    root.open_downloads_transfer(receipt.entries.clone(), moving, window, cx)
+                    let suggestion = source.read(cx).suggestion.clone();
+                    root.open_downloads_transfer(receipt.entries.clone(), moving, suggestion, window, cx)
                 });
                 if let Err(error) = outcome {
                     source.update(cx, |view, cx| { view.inspect_error = Some(error); cx.notify(); });
@@ -762,6 +783,7 @@ impl DownloadsTriageView {
                             scan.rows().len(),
                             scan.skipped().len()
                         );
+                        this.suggestion = scan.suggested_destination().map(std::path::Path::to_path_buf);
                         this.scan = Some(Arc::new(scan));
                         this.now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
                             .and_then(|d| d.as_secs().checked_add(11_644_473_600))
@@ -911,7 +933,7 @@ impl DownloadsTriageView {
     ) {
         let current = match &mutation {
             DownloadsMutation::Rename(entry, _) => self.selected_entries().is_some_and(|entries| entries.as_slice() == std::slice::from_ref(entry)),
-            DownloadsMutation::Review(_, _) => false,
+            DownloadsMutation::Review(_, _) | DownloadsMutation::Suggestion(_) => false,
         };
         if !current { return; }
         self.start_mutation(mutation, window, cx);
@@ -938,10 +960,19 @@ impl DownloadsTriageView {
         self.status = "Updating Downloads…".into();
         let profile = self.profile.clone();
         let write = self.preferences_write.clone();
+        let suggestion = match &mutation {
+            DownloadsMutation::Suggestion(path) => Some(path.clone()),
+            _ => None,
+        };
+        let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let _write = write.lock().map_err(|_| anyhow::anyhow!("Downloads preferences are unavailable."))?;
             match mutation {
+            DownloadsMutation::Suggestion(path) => {
+                set_profile_destination(&profile, &path, &worker_cancel)?;
+                Ok(("Saved destination suggestion.".to_owned(), Vec::new()))
+            }
             DownloadsMutation::Rename(entry, leaf) => {
                 let path = rename_downloads_entry(&entry, &leaf, &worker_cancel)?;
                 Ok((format!("Renamed to {}.", path.display()), Vec::new()))
@@ -957,6 +988,19 @@ impl DownloadsTriageView {
             let result: anyhow::Result<(String, Vec<EntrySnapshot>)> = task.await;
             let _ = weak.update(cx, |view, cx| {
                 view.mutation = None;
+                if let Some(path) = suggestion {
+                    if !view.accepts_generation(generation) {
+                        if view.open { view.refresh(cx); }
+                        return;
+                    }
+                    // This preference does not change source observations or selection.
+                    view.status = match result {
+                        Ok((notice, _)) => { view.suggestion = Some(path); notice }
+                        Err(error) => format!("Could not save destination suggestion: {error:#}"),
+                    };
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((notice, entries)) => {
                         view.mutation_notice = Some(notice);
@@ -1033,8 +1077,10 @@ impl DownloadsTriageView {
         }
     }
 
-    fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open || self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some() {
+    fn choose_folder(&mut self, choice: FolderChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
+            || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some()
+            || !inspect_modal_clear(window, cx) {
             return;
         }
         let Some(native) = checked_active_dialog_owner(window).ok().flatten() else {
@@ -1055,6 +1101,7 @@ impl DownloadsTriageView {
         let Some(permit) = self.admission.admit() else { return; };
         let lease = Arc::new(AtomicBool::new(true));
         self.picker = Some(lease.clone());
+        let generation = self.generation;
         let worker_lease = lease.clone();
         let admission = self.admission.clone();
         let worker_visibility = visibility.clone();
@@ -1074,16 +1121,21 @@ impl DownloadsTriageView {
             let _permit = permit;
             let result = task.await.flatten();
             let Some(view) = weak.upgrade() else { return; };
-            let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
-                if !view.picker.as_ref().is_some_and(|current| Arc::ptr_eq(current, &lease)) {
-                    return;
-                }
-                view.picker = None;
-                if view.open && !view.admission.is_fenced()
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                let current = view.accepts_generation(generation) && !view.admission.is_fenced()
+                    && window.is_window_active() && inspect_modal_clear(window, cx)
+                    && current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(&visibility, revision, Some(native), false)
-                    && let Some(path) = result
-                {
-                    view.refresh_with_root(Some(Some(path)), cx);
+                    && view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.native_window == Some(native)
+                            && root.downloads_triage.as_ref().is_some_and(|v| v.entity_id() == cx.entity_id())
+                    });
+                if let Some(path) = take_picker_result(&mut view.picker, &lease, current, result) {
+                    match choice {
+                        FolderChoice::Root => view.refresh_with_root(Some(Some(path)), cx),
+                        FolderChoice::Suggestion => view.start_mutation(DownloadsMutation::Suggestion(path), window, cx),
+                    }
                 }
                 cx.notify();
             });
@@ -1218,8 +1270,9 @@ impl Render for DownloadsTriageView {
                     .flex_wrap()
                     .gap_2()
                     .child(Button::new("downloads-triage-root").label("Choose root…").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
-                        .on_click(cx.listener(|view, _, window, cx| view.choose_root(window, cx))))
+                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
+                            || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.choose_folder(FolderChoice::Root, window, cx))))
                     .child(Button::new("downloads-triage-windows-root").label("Use Windows Downloads").tab_stop(true)
                         .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_with_root(Some(None), cx))))
@@ -1231,6 +1284,10 @@ impl Render for DownloadsTriageView {
                             .disabled(self.cancellation.is_some() || self.picker.is_some() || self.mutation.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
+                    .child(Button::new("downloads-triage-suggestion").label("Set destination suggestion…").tab_stop(true)
+                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
+                            || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.choose_folder(FolderChoice::Suggestion, window, cx))))
                     .child(
                         Button::new("downloads-triage-cancel")
                             .tab_stop(true)
@@ -1441,6 +1498,10 @@ impl Render for DownloadsTriageView {
             .when_some(root, |pane, path| {
                 pane.child(Label::new(format!("Root: {path}")))
             })
+            .children(self.suggestion.as_ref().map(|path| {
+                Label::new(format!("Suggested destination: {}", path.display()))
+                    .id("downloads-triage-suggested-destination").whitespace_normal()
+            }))
             .when_some(selected, |pane, path| {
                 pane.child(Label::new(format!("Selected: {path}")))
             })
@@ -1562,7 +1623,7 @@ impl RootWindow {
         {
             return;
         }
-        let suggestion = triage.scan.as_ref().and_then(|scan| scan.suggested_destination()).map(std::path::Path::to_path_buf);
+        let suggestion = triage.suggestion.clone();
         let result = self.open_zip_extractor_from_downloads(receipt, suggestion, window, cx);
         if let Err(error) = result {
             view.update(cx, |view, cx| {
@@ -1674,6 +1735,28 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn downloads_folder_picker_rejects_cancelled_replaced_and_stale_results() {
+        use super::*;
+        let lease = Arc::new(AtomicBool::new(true));
+        let replacement = Arc::new(AtomicBool::new(true));
+        let mut active = Some(replacement.clone());
+        let path = Some(PathBuf::from("fixture"));
+        assert!(take_picker_result(&mut active, &lease, true, path.clone()).is_none());
+        assert!(Arc::ptr_eq(active.as_ref().unwrap(), &replacement));
+        assert!(take_picker_result(&mut active, &replacement, false, path.clone()).is_none());
+        assert!(active.is_none());
+        active = Some(lease.clone());
+        assert!(take_picker_result(&mut active, &lease, true, None).is_none());
+        assert!(active.is_none());
+        active = Some(lease.clone());
+        assert_eq!(take_picker_result(&mut active, &lease, true, path.clone()), path);
+        assert!(take_picker_result(&mut active, &lease, true, path.clone()).is_none());
+        lease.store(false, Ordering::Release);
+        active = Some(lease.clone());
+        assert!(take_picker_result(&mut active, &lease, true, path).is_none());
+    }
+
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
 
     #[test]

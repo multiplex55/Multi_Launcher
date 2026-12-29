@@ -11,6 +11,7 @@ use multi_launcher::gui::mkmacro_dialog::recorder_controller::{
 mod annotation;
 mod options;
 mod shortcuts;
+pub(super) use shortcuts::CaptureOrigin;
 pub(super) use shortcuts::{captured_key, primary_down};
 pub(in crate::gpui_frontend::mkmacro) use shortcuts::Shortcuts;
 #[cfg(windows)]
@@ -378,6 +379,19 @@ impl Manager {
         if self.baseline.as_ref().is_none_or(|baseline| baseline.document().as_ref() != document) {
             return Err("The recorder settings changed after directory publication.");
         }
+        self.open_record_shortcut_editor(setting, CaptureOrigin::Options, window, cx)
+    }
+
+    pub(super) fn open_record_shortcut_editor(
+        &mut self,
+        setting: multi_launcher::hotkey::directory::MacroRecorderSetting,
+        origin: CaptureOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.authoring_unblocked(cx) || self.baseline.is_none() {
+            return Err("The macro editor is not ready.");
+        }
         self.ensure_record_options_host(window, cx);
         let receipt = self.recording_controls.options.receipt().ok_or("Record Options is unavailable.")?;
         if !receipt.is_current_open_or_closed(self, window, self.recording_controls.options.open) {
@@ -387,7 +401,7 @@ impl Manager {
             self.set_record_options_open(&receipt, true, window, cx);
         }
         // Enter the same guarded capture flow used by the corresponding row.
-        self.reveal_recorder_shortcut(setting, window, cx)
+        self.reveal_recorder_shortcut(setting, origin, window, cx)
     }
 
     pub(super) fn ensure_record_options_host(

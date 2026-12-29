@@ -6,7 +6,7 @@ pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE,
 use super::*;
 use super::utility_host::ColdUtilityOrigin;
 use gpui_kit::EntityInputHandler;
-use multi_launcher::duplicate_finder::{DuplicateFinder, DuplicateFinderReport, DuplicateFinderRow,
+use multi_launcher::duplicate_finder::{DuplicateFinder, DuplicateFinderCounts, DuplicateFinderReport, DuplicateFinderRow, DuplicateFinderTotals,
     DuplicateFinderSessionError, DuplicateFinderStatus, MAX_ROOTS, MAX_ROOT_PATH_BYTES, encoded_root_path_bytes};
 use multi_launcher::plugin::Plugin;
 
@@ -58,6 +58,39 @@ fn root_status_label(status: &str) -> &str {
         "SkippedEquivalent" => "skipped equivalent root",
         other => other,
     }
+}
+
+fn scan_summary(status: DuplicateFinderStatus, busy: bool, totals: DuplicateFinderTotals) -> String {
+    use DuplicateFinderStatus::*;
+    let heading = match status {
+        Idle => return "Ready. Select folders, then start a scan.".into(),
+        Scanning => return "Scanning…".into(),
+        Complete if totals.verified_groups == 0 && totals.identity_unverified_matches == 0 =>
+            return "Scan complete. No byte-identical groups were found.".into(),
+        Complete => "Scan complete",
+        Partial => "Partial results · some entries or content could not be confirmed",
+        Cancelled => {
+            let next = if busy {
+                "The worker is still draining. Start remains unavailable until it retires."
+            } else {
+                "Start a new scan when ready."
+            };
+            return format!("Cancelled. No results were published for this scan. {next}");
+        }
+        Failed => return "Scan failed.".into(),
+        Closed => return "Duplicate Finder closed.".into(),
+    };
+    format!("{heading} · {} verified groups · {} distinct files · {} logical duplicate bytes (not recoverable disk space) · {} identity-unverified matches",
+        totals.verified_groups, totals.verified_files, totals.logical_duplicate_bytes, totals.identity_unverified_matches)
+}
+
+fn root_summary(path: &std::path::Path, status: &str, counts: DuplicateFinderCounts) -> String {
+    let heading = format!("{} · {}", path.to_str().unwrap_or("<unrepresentable selected root>"), root_status_label(status));
+    if counts.inaccessible == 0 && counts.reparse_excluded == 0 && counts.cloud_excluded == 0 {
+        return heading;
+    }
+    format!("{heading} · {} inaccessible · {} reparse excluded · {} cloud placeholders excluded",
+        counts.inaccessible, counts.reparse_excluded, counts.cloud_excluded)
 }
 
 struct DiagnosticsPresentation {
@@ -486,23 +519,13 @@ impl Render for DuplicateFinderView {
                     }))));
         }
         body = body.child(root_list).child(div().border_t_1().border_color(border));
-        let status = if self.reopening { "Waiting for the previous scan to retire…" } else { match state.status() {
-            DuplicateFinderStatus::Idle => "Ready. Select folders, then start a scan.",
-            DuplicateFinderStatus::Scanning => "Scanning…",
-            DuplicateFinderStatus::Complete => "Scan complete.",
-            DuplicateFinderStatus::Partial => "Partial results; some entries could not be confirmed.",
-            DuplicateFinderStatus::Cancelled => "Scan cancelled.",
-            DuplicateFinderStatus::Failed => "Scan failed.",
-            DuplicateFinderStatus::Closed => "Duplicate Finder closed.",
-        }};
-        let totals = report.totals();
-        if matches!(state.status(), DuplicateFinderStatus::Complete | DuplicateFinderStatus::Partial | DuplicateFinderStatus::Cancelled) {
-            body = body.child(Label::new(format!("{status} · {} verified groups · {} distinct files · {} logical duplicate bytes (not recoverable disk space) · {} identity-unverified matches",
-                totals.verified_groups, totals.verified_files, totals.logical_duplicate_bytes, totals.identity_unverified_matches)));
+        let status = if self.reopening {
+            "Waiting for the previous scan to retire…".to_owned()
         } else {
-            body = body.child(Label::new(status));
-        }
-        if let Some(progress) = state.progress() {
+            scan_summary(state.status(), state.busy(), report.totals())
+        };
+        body = body.child(Label::new(status).whitespace_normal());
+        if state.status() == DuplicateFinderStatus::Scanning && let Some(progress) = state.progress() {
             body = body.child(Label::new(format!("{} · roots {}/{} · {} directories · {} files",
                 progress.stage, progress.roots_completed, progress.roots_total, progress.directories_scanned, progress.files_seen)));
             if let (Some(done), Some(total), Some(bytes)) = (progress.files_completed, progress.files_total, progress.bytes_processed) {
@@ -517,8 +540,8 @@ impl Render for DuplicateFinderView {
         if state.status() != DuplicateFinderStatus::Scanning {
             let mut roots = div().id("dff-report-roots").flex().flex_col().flex_shrink_0()
                 .max_h(px(72.0)).overflow_y_scroll();
-            for (index, (path, status)) in report.roots().enumerate() {
-                roots = roots.child(Label::new(format!("{} · {}", path.display(), root_status_label(&status)))
+            for (index, (path, status, counts)) in report.root_summaries().enumerate() {
+                roots = roots.child(Label::new(root_summary(path, &status, counts)).whitespace_normal()
                     .id(SharedString::from(format!("dff-report-root-{index}"))));
             }
             body = body.child(roots);
@@ -717,6 +740,33 @@ mod tests {
         assert!(!presentation.expanded(false));
         assert!(!presentation.expanded(true));
     }
+    #[test]
+    fn duplicate_scan_summary_distinguishes_draining_retired_and_unverified() {
+        use super::{DuplicateFinderStatus::*, DuplicateFinderTotals, scan_summary};
+        let empty = DuplicateFinderTotals::default();
+        assert!(scan_summary(Cancelled, true, empty).contains("still draining"));
+        assert!(scan_summary(Cancelled, false, empty).contains("Start a new scan"));
+        assert!(scan_summary(Complete, false, empty).contains("No byte-identical groups"));
+        assert!(!scan_summary(Partial, false, empty).contains("No byte-identical groups"));
+        let matches = DuplicateFinderTotals { identity_unverified_matches: 2, ..empty };
+        let summary = scan_summary(Complete, false, matches);
+        assert!(summary.contains("2 identity-unverified matches"));
+        assert!(!summary.contains("No byte-identical groups"));
+        assert!(!scan_summary(Cancelled, true, matches).contains("verified groups"));
+    }
+
+    #[test]
+    fn duplicate_root_summary_omits_empty_exclusions() {
+        use super::{DuplicateFinderCounts, root_summary};
+        let path = std::path::Path::new("folder");
+        assert_eq!(root_summary(path, "Complete", Default::default()), "folder · complete");
+        let counts = DuplicateFinderCounts {
+            inaccessible: 1, reparse_excluded: 2, cloud_excluded: 3, ..Default::default()
+        };
+        assert_eq!(root_summary(path, "Partial", counts),
+            "folder · partial · 1 inaccessible · 2 reparse excluded · 3 cloud placeholders excluded");
+    }
+
     #[test]
     fn report_root_status_labels_match_the_stock_text() {
         assert_eq!(root_status_label("SkippedOverlap"), "skipped overlapping root");

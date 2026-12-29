@@ -145,7 +145,7 @@ pub(super) struct FindOwner {
     basis: Option<EvaluationBasis>,
     pub(super) open: bool,
     pub(super) replace: bool,
-    epoch: u64,
+    pub(super) epoch: u64,
 }
 
 pub(super) struct PreparedInputs {
@@ -596,7 +596,7 @@ impl CalculationPadView {
         cx.notify();
     }
 
-    pub(super) fn find_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn find_panel(&mut self, draft: &jump::Draft, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.find.open {
             return None;
         }
@@ -627,7 +627,7 @@ impl CalculationPadView {
                             .items_center()
                             .gap_2()
                             .child(Label::new("Go to line"))
-                            .child(
+                            .child(self.jump.wrap(JumpRole::Goto,
                                 div()
                                     .w(px(70.))
                                     .child(
@@ -636,24 +636,29 @@ impl CalculationPadView {
                                             .small()
                                             .readonly(pending),
                                     ),
-                            )
-                            .child(
+                                draft, cx,
+                            ))
+                            .child(self.jump.wrap(JumpRole::Go,
                                 Button::new("calculation-pad-goto-submit")
+                                    .track_focus(self.jump.button(JumpRole::Go))
                                     .label("Go")
                                     .h(px(28.0))
                                     .disabled(pending)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.submit_goto(&receipt, false, window, cx);
                                     })),
-                            )
-                            .child(
+                                draft, cx,
+                            ))
+                            .child(self.jump.wrap(JumpRole::Close,
                                 Button::new("calculation-pad-goto-close")
+                                    .track_focus(self.jump.button(JumpRole::Close))
                                     .label("Close")
                                     .h(px(28.0))
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_find(window, cx);
                                     })),
-                            ),
+                                draft, cx,
+                            )),
                     )
                     .children(self.find.goto_error.clone().map(Label::new))
                     .into_any_element(),
@@ -684,28 +689,31 @@ impl CalculationPadView {
         let metrics = appearance::current(cx).metrics;
         let row = || div().flex().flex_wrap().items_center()
             .gap_x(px(6.0)).gap_y(px(4.0));
-        let button = |label, action, height| {
+        let button = |label, action, height, role| {
             let receipt = receipt.clone();
-            Button::new(SharedString::from(format!("pad-find-{action}")))
+            self.jump.wrap(role, Button::new(SharedString::from(format!("pad-find-{action}")))
+                .track_focus(self.jump.button(role))
                 .label(label)
                 .small()
                 .h(px(height))
                 .disabled(pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.find_action(&receipt, action, window, cx)
-                }))
+                })), draft, cx)
         };
         let close_receipt = receipt.clone();
         let query_row = row()
             .child(Label::new("Find").text_size(px(metrics.small_text_size)))
-            .child(
+            .child(self.jump.wrap(JumpRole::Query,
                 div().w(px(150.0)).max_w_full().child(
                     Input::new(&self.find.query).small().h(px(24.0))
                         .aria_label("Find").readonly(pending)
                 ),
-            )
-            .child(
+                draft, cx,
+            ))
+            .child(self.jump.wrap(JumpRole::Case,
                 Checkbox::new("calculation-pad-find-case")
+                    .track_focus(self.jump.button(JumpRole::Case))
                     .accessibility_label("Match case")
                     .checked(self.find.model.case_sensitive)
                     .disabled(pending)
@@ -741,9 +749,10 @@ impl CalculationPadView {
                             )
                             .child(Label::new("Match case").text_size(px(metrics.small_text_size))),
                     ),
-            )
-            .child(button("Previous", 0, 22.0))
-            .child(button("Next", 1, 22.0))
+                draft, cx,
+            ))
+            .child(button("Previous", 0, 22.0, JumpRole::Previous))
+            .child(button("Next", 1, 22.0, JumpRole::Next))
             .child(
                 Label::new(format!(
                     "{}/{}",
@@ -752,15 +761,17 @@ impl CalculationPadView {
                 ))
                 .text_size(px(metrics.small_text_size)),
             )
-            .child(
+            .child(self.jump.wrap(JumpRole::Close,
                 Button::new("pad-find-close")
+                    .track_focus(self.jump.button(JumpRole::Close))
                     .label("Close").small().h(px(22.0)).disabled(pending)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.find_receipt_current(&close_receipt, window, cx) {
                             view.close_find(window, cx);
                         }
                     })),
-            );
+                draft, cx,
+            ));
         let mut panel = layout::inline_card(cx)
             .id("calculation-pad-find")
             .mt(px(3.0))
@@ -774,14 +785,15 @@ impl CalculationPadView {
             panel = panel.child(
                 row()
                     .child(Label::new("Replace").text_size(px(metrics.small_text_size)))
-                    .child(
+                    .child(self.jump.wrap(JumpRole::Replacement,
                         div().w(px(150.0)).max_w_full().child(
                             Input::new(&self.find.replacement).small().h(px(24.0))
                                 .aria_label("Replace").readonly(pending)
                         ),
-                    )
-                    .child(button("Replace", 2, 28.0))
-                    .child(button("Replace all", 3, 28.0)),
+                        draft, cx,
+                    ))
+                    .child(button("Replace", 2, 28.0, JumpRole::Replace))
+                    .child(button("Replace all", 3, 28.0, JumpRole::All)),
             );
         }
         Some(panel.into_any_element())

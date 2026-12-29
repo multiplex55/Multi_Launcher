@@ -1,6 +1,8 @@
 //! Independent Examples & Reference browser. Only the retained Pad edits its session.
 use super::SourceCaret as Anchor;
 use super::*;
+#[path = "calculation_pad_reference_jump.rs"]
+mod jump;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::calculation_pad::{
     CalculationExample, DocumentIncarnation, EXAMPLE_GROUPS,
@@ -200,7 +202,8 @@ impl CalculationPadView {
         let companion = self
             .reference
             .get_or_insert_with(|| {
-                cx.new(|cx| Companion::new(pad, root.downgrade(), incarnation, window, cx))
+                let controller = root.read(cx).search_jump_mode.fresh();
+                cx.new(|cx| Companion::new(pad, root.downgrade(), incarnation, controller, window, cx))
             })
             .clone();
         companion.update(cx, |view, cx| {
@@ -251,6 +254,7 @@ struct Ticket {
 }
 
 pub(in crate::gpui_frontend) struct Companion {
+    jump: jump::ReferenceJump,
     parent: WeakEntity<CalculationPadView>,
     root: WeakEntity<RootWindow>,
     incarnation: DocumentIncarnation,
@@ -314,6 +318,7 @@ impl Companion {
         pad: Entity<CalculationPadView>,
         root: WeakEntity<RootWindow>,
         incarnation: DocumentIncarnation,
+        controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -331,6 +336,7 @@ impl Companion {
             }
         });
         Self {
+            jump: jump::ReferenceJump::new(controller, cx),
             parent: pad.downgrade(),
             root,
             incarnation,
@@ -361,6 +367,7 @@ impl Companion {
         }
     }
     fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.jump.invalidate();
         self.retire_geometry(cx);
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.open = false;
@@ -401,6 +408,7 @@ impl Companion {
         self.identity = checked_native_window(window).ok().flatten();
         self.native = native;
         self.open = true;
+        self.jump.observe(&self.focus, window, cx);
         self.examples = Self::input(false, self.examples.read(cx).value(), window, cx);
         self.api = Self::input(true, self.api.read(cx).value(), window, cx);
         for input in [&self.examples, &self.api] {
@@ -1136,8 +1144,7 @@ impl Render for Companion {
             .p_2()
             .text_size(px(14.))
             .line_height(px(16.))
-            .when(self.native, |body| body.track_focus(&self.focus))
-            .key_context("CalculationReference")
+            .when(self.native, |body| body.track_focus(&self.focus).key_context("CalculationReference"))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         if !self.open || window.window_handle() != self.host {
@@ -1146,6 +1153,7 @@ impl Render for Companion {
         let Some(ticket) = self.ticket(cx) else {
             return body.child(text("reference-wait", "Waiting for Calculation Pad…"));
         };
+        let paint = self.begin_reference_jump(&ticket, window, cx);
         let keyboard = ticket.clone();
         body = body.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
             if pad_close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
@@ -1236,6 +1244,7 @@ impl Render for Companion {
                 );
         }
         BrowserPane {
+            jump: paint.as_ref().map(|paint| (&self.jump, paint)),
             browser: &self.browser,
             examples: &self.examples,
             api: &self.api,
@@ -1243,10 +1252,12 @@ impl Render for Companion {
             can_insert: ticket.anchor.is_some(),
         }
         .render(body, button, cx)
+        .children(paint.map(|draft| self.jump.publish(draft, cx)))
     }
 }
 
 struct BrowserPane<'a> {
+    jump: Option<(&'a jump::ReferenceJump, &'a jump::Draft)>,
     browser: &'a Browser,
     examples: &'a Entity<InputState>,
     api: &'a Entity<InputState>,
@@ -1286,12 +1297,27 @@ impl BrowserPane<'_> {
         button: impl Fn(String, &str, Command) -> Button,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
+        let wrap = |button: Button, role: jump::Target| {
+            if let Some((jump, draft)) = self.jump {
+                jump.button(button, role, draft, cx)
+            } else {
+                button.into_any_element()
+            }
+        };
+        let search = |input: &Entity<InputState>, label: &'static str| {
+            let field = Input::new(input).small().aria_label(label);
+            if let Some((jump, draft)) = self.jump {
+                jump.search(field, self.browser.api, label, draft, cx)
+            } else {
+                field.into_any_element()
+            }
+        };
         let host = || {
-            button(
+            wrap(button(
                 "host".into(),
                 if self.native { "Dock" } else { "Pop Out" },
                 Command::Host,
-            )
+            ), jump::Target::Host)
         };
         let scroll = |handle: &ScrollHandle| {
             div()
@@ -1304,7 +1330,8 @@ impl BrowserPane<'_> {
                 .flex_col()
                 .gap_1()
         };
-        let mut tabs = row().children(mode_buttons(self.browser, &button, cx));
+        let [examples, api] = mode_buttons(self.browser, &button, cx);
+        let mut tabs = row().child(wrap(examples, jump::Target::Examples)).child(wrap(api, jump::Target::Api));
         if self.browser.api {
             tabs = tabs.child(host());
         }
@@ -1321,12 +1348,10 @@ impl BrowserPane<'_> {
                                 .max_w(gpui::relative(0.72))
                                 .min_w(px(80.))
                                 .child(
-                                    Input::new(self.examples)
-                                        .small()
-                                        .aria_label("Search examples"),
+                                    search(self.examples, "Search examples"),
                                 ),
                         )
-                        .child(button("clear".into(), "Clear", Command::Clear)),
+                        .child(wrap(button("clear".into(), "Clear", Command::Clear), jump::Target::Clear)),
                 )
                 .child(row().child(host()))
                 .child(
@@ -1355,10 +1380,10 @@ impl BrowserPane<'_> {
                     let label = format!("{} {}", if collapsed { "▶" } else { "▼" }, group.title);
                     list = list.child(
                         row().child(
-                            button(format!("group-{index}"), &label, Command::Group(index))
+                            wrap(button(format!("group-{index}"), &label, Command::Group(index))
                                 .accessibility_label(group.title)
                                 .ghost()
-                                .px(px(4.)),
+                                .px(px(4.)), jump::Target::Group(index)),
                         ),
                     );
                     if collapsed {
@@ -1386,12 +1411,12 @@ impl BrowserPane<'_> {
                             .rounded(px(4.))
                             .child(
                                 row().child(text(title, example.title)).child(
-                                    button(
+                                    wrap(button(
                                         format!("copy-{index}-{item}"),
                                         "Copy example",
                                         Command::Copy(example.source),
                                     )
-                                    .h(px(22.)),
+                                    .h(px(22.)), jump::Target::Example(index, item)),
                                 ),
                             )
                             .child(code(source, example.source))
@@ -1410,7 +1435,7 @@ impl BrowserPane<'_> {
             if !found {
                 list = list
                     .child(text("examples-empty", "No matching examples."))
-                    .child(button("clear-empty".into(), "Clear search", Command::Clear));
+                    .child(wrap(button("clear-empty".into(), "Clear search", Command::Clear), jump::Target::ClearEmpty));
             }
             return body.child(list);
         }
@@ -1548,12 +1573,10 @@ impl BrowserPane<'_> {
             row()
                 .child(
                     div().flex_1().min_w(px(80.)).child(
-                        Input::new(self.api)
-                            .small()
-                            .aria_label("Search API reference"),
+                        search(self.api, "Search API reference"),
                     ),
                 )
-                .child(button("clear-api".into(), "Clear search", Command::Clear)),
+                .child(wrap(button("clear-api".into(), "Clear search", Command::Clear), jump::Target::ClearApi)),
         );
         let filters = format!(
             "Filters · {} · {}",
@@ -1922,7 +1945,10 @@ impl RootWindow {
                 title,
                 content,
             )
+            // Opening the attached companion focuses the frame before any child input.
+            // Its key context must be on that same focus owner for immediate Jump.
             .track_focus(&focus)
+            .key_context("CalculationReference")
             .when(collapsed, |frame| {
                 frame.on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                     if pad_close_shortcut(&event.keystroke.key, event.keystroke.modifiers)
@@ -2046,6 +2072,7 @@ mod tests {
                         }))
                 };
                 BrowserPane {
+                    jump: None,
                     browser: &self.browser,
                     examples: &self.examples,
                     api: &self.api,

@@ -9,11 +9,41 @@ pub(super) const JUMP_SURFACE: &str = "note-details";
 
 struct DetailsJump {
     scope: scoped_jump::ScopedJump,
+    layout: EditorLayout,
     details: DetailsReceipt,
     mount: utility_mount::MountReceipt,
     view_revision: u64,
     slug: String,
     aliases: Vec<gpui::EntityId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EditorLayout {
+    mode: NoteViewMode,
+    details: bool,
+    split_available: bool,
+    find_open: bool,
+    decision_epoch: u64,
+    outline_open: Option<bool>,
+    sections_revision: Option<u64>,
+}
+
+impl EditorLayout {
+    fn capture(view: &NoteEditor) -> Self {
+        Self {
+            mode: view.mode,
+            details: view.details.is_visible(),
+            split_available: view.settings.can_use_split(),
+            find_open: view.find.model.is_open(),
+            decision_epoch: view.decision_epoch.load(Ordering::Acquire),
+            outline_open: view.settings.outline_sidebar_enabled.then(|| view.outline.is_open()),
+            sections_revision: view.settings.collapsible_sections_enabled.then(|| view.section_projection_revision()),
+        }
+    }
+
+    fn current(self, layout: Self, mount: &utility_mount::MountReceipt, live: &utility_mount::MountReceipt) -> bool {
+        self == layout && mount.matches(live) && mount.is_current()
+    }
 }
 
 impl DetailsJump {
@@ -22,8 +52,7 @@ impl DetailsJump {
             && self.view_revision == view.backlinks.view_revision
             && self.slug == view.note.slug
             && self.aliases.iter().copied().eq(view.aliases.field_ids())
-            && self.mount.matches(&view.mount)
-            && self.mount.is_current()
+            && self.layout.current(EditorLayout::capture(view), &self.mount, &view.mount)
     }
 }
 
@@ -38,6 +67,9 @@ pub(super) enum AliasRole {
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 enum DetailControl {
+    Toolbar(&'static str),
+    Source,
+    Preview,
     Tag(usize, String),
     TagsMore,
     Alias(gpui::EntityId, AliasRole),
@@ -46,8 +78,15 @@ enum DetailControl {
 }
 
 impl DetailControl {
+    fn in_details(&self) -> bool {
+        !matches!(self, Self::Toolbar(_) | Self::Source | Self::Preview)
+    }
+
     fn name(&self) -> String {
         match self {
+            Self::Toolbar(key) => format!("toolbar/{key}"),
+            Self::Source => "editor/source".into(),
+            Self::Preview => "editor/preview".into(),
             Self::Tag(index, _) => format!("tag/{index}"),
             Self::TagsMore => "tags/more".into(),
             Self::Alias(field, role) => format!("alias/{field}/{role:?}"),
@@ -62,7 +101,8 @@ impl DetailControl {
 
     fn kind(&self) -> TargetKind {
         match self {
-            Self::Alias(_, AliasRole::RenameInput | AliasRole::NewInput) => TargetKind::TextEntry,
+            Self::Source | Self::Alias(_, AliasRole::RenameInput | AliasRole::NewInput) => TargetKind::TextEntry,
+            Self::Preview => TargetKind::Selectable,
             _ => TargetKind::Button,
         }
     }
@@ -70,17 +110,37 @@ impl DetailControl {
 
 // Each section appends to one traversal. Keep matching buttons focused across
 // repaints, but never transfer a handle to a different tag, link or alias.
-pub(super) struct DetailsFrame<'a> {
-    jump: Option<&'a DetailsJump>,
+pub(super) struct DetailsFrame {
+    jump: Option<DetailsJump>,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     previous: HashMap<DetailControl, FocusHandle>,
     controls: HashMap<DetailControl, FocusHandle>,
     pub(super) extra_rows_top: Option<Rc<Cell<Option<Pixels>>>>,
 }
 
-impl DetailsFrame<'_> {
+impl DetailsFrame {
     pub(super) fn backlink_scope(&self) -> Option<(&scoped_jump::ScopedJump, Rc<RefCell<JumpGeometryDraft>>, u64)> {
-        Some((&self.jump?.scope, self.draft.clone()?, self.controls.len() as u64))
+        Some((&self.jump.as_ref()?.scope, self.draft.clone()?, self.controls.len() as u64))
+    }
+
+    pub(super) fn toolbar(&mut self, button: Button, key: &'static str, label: &str, cx: &App) -> AnyElement {
+        self.button(button, DetailControl::Toolbar(key), label, cx)
+    }
+
+    pub(super) fn external(&mut self, element: AnyElement, focus: FocusHandle, cx: &App) -> AnyElement {
+        let control = DetailControl::Toolbar("external");
+        self.previous.remove(&control);
+        self.wrap(element, control, "Open externally", focus, cx)
+    }
+
+    pub(super) fn source(&mut self, element: AnyElement, focus: FocusHandle, cx: &App) -> AnyElement {
+        self.previous.remove(&DetailControl::Source);
+        self.wrap(element, DetailControl::Source, "Note Markdown", focus, cx)
+    }
+
+    pub(super) fn preview(&mut self, element: impl IntoElement, focus: FocusHandle, cx: &App) -> AnyElement {
+        self.previous.remove(&DetailControl::Preview);
+        self.wrap(element, DetailControl::Preview, "Note preview", focus, cx)
     }
 
     fn button(&mut self, button: Button, control: DetailControl, label: &str, cx: &App) -> AnyElement {
@@ -109,7 +169,13 @@ impl DetailsFrame<'_> {
         let name = control.name();
         let kind = control.kind();
         let compact = matches!(control, DetailControl::Tag(..) | DetailControl::Link(..));
-        let order = self.controls.len() as u64;
+        // Backlink controls follow Details and have their own variable-length traversal.
+        let order = match control {
+            DetailControl::Source => u64::MAX - 1,
+            DetailControl::Preview => u64::MAX,
+            _ => self.controls.len() as u64,
+        };
+        let editor = matches!(control, DetailControl::Source | DetailControl::Preview);
         self.controls.insert(control, focus);
         let theme = appearance::current(cx);
         // Link-style buttons have no padding and can be shorter than a hint.
@@ -120,9 +186,10 @@ impl DetailsFrame<'_> {
                     .min_h(px(jump_mode::jump_badge_height(theme.metrics)))
                     .min_w(px(jump_mode::jump_badge_width(1, theme.metrics)))
             })
-            .when(kind == TargetKind::TextEntry, |body| body.flex().flex_1().min_w(px(72.)))
+            .when(editor, |body| body.flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)))
+            .when(!editor && kind == TargetKind::TextEntry, |body| body.flex().flex_1().min_w(px(72.)))
             .child(element);
-        let (Some(jump), Some(draft)) = (self.jump, self.draft.clone()) else {
+        let (Some(jump), Some(draft)) = (self.jump.as_ref(), self.draft.clone()) else {
             return body.into_any_element();
         };
         let scope = &jump.scope;
@@ -178,7 +245,9 @@ impl Details {
     }
 
     pub(super) fn control_focused(&self, window: &Window) -> bool {
-        self.controls.values().any(|handle| handle.is_focused(window))
+        self.controls.iter().any(|(control, handle)| {
+            control.in_details() && handle.is_focused(window)
+        })
     }
 
     pub(super) fn is_visible(&self) -> bool {
@@ -375,14 +444,29 @@ fn tag_search_destination_current(
     expected == actual && native_valid && available
 }
 
+fn editor_jump_inputs_clear(composing: impl IntoIterator<Item = bool>) -> bool {
+    !composing.into_iter().any(|active| active)
+}
+
 impl NoteEditor {
+    fn jump_inputs_clear(&self, cx: &App) -> bool {
+        editor_jump_inputs_clear([
+            self.body.read(cx).has_active_composition(),
+            self.find.query.read(cx).has_active_composition(),
+            self.find.replacement.read(cx).has_active_composition(),
+            self.aliases.has_active_composition(cx),
+            self.outline.has_active_composition(cx),
+        ])
+    }
+
     fn details_jump_available(&self, window: &Window, cx: &App) -> bool {
-        self.open && self.details.is_visible() && !self.attached_collapsed
+        self.open && !self.attached_collapsed
             && !self.pending && !self.transition_pending && !self.admission.is_fenced()
             && self.decision.is_none() && self.markdown_menu.is_none()
             && self.host.window_id() == window.window_handle().window_id()
             && window.is_window_active() && !window.has_active_prompt()
             && self.focus.contains_focused(window, cx)
+            && self.jump_inputs_clear(cx)
     }
 
     fn take_details_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<DetailsJump> {
@@ -395,6 +479,7 @@ impl NoteEditor {
         }
         let root = self.root.upgrade()?;
         Some(DetailsJump {
+            layout: EditorLayout::capture(self),
             scope: scoped_jump::ScopedJump::new(JUMP_SURFACE, root.read(cx).search_jump_mode.fresh()),
             details: self.details_receipt(),
             mount: self.mount.clone(),
@@ -408,9 +493,14 @@ impl NoteEditor {
         &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         let Some(issued) = &self.details.jump else { return false };
+        if !self.details_jump_available(window, cx) || !issued.matches(self) {
+            self.details.jump = None;
+            cx.notify();
+            return false;
+        }
         if !issued.scope.controller.should_process_key_down(receipt)
-            || !issued.matches(self) || !self.details_jump_available(window, cx)
-            || !self.details_link_source_current(issued.details, &issued.mount, window, cx)
+            || !self.details_action_current(issued.details, &issued.mount, window, cx)
+            || (self.details.is_visible() && self.body.read(cx).value() != self.preview_source)
             || !scoped_jump::host_matches(
                 self.native, self.host.window_id() == window.window_handle().window_id(),
                 self.presentation == note_editor_host::Presentation::Popout
@@ -472,43 +562,32 @@ impl NoteEditor {
         self.details.attached_height.get().as_f32()
     }
 
-    #[inline(never)]
-    pub(super) fn render_details(
-        &mut self,
-        header_top: Option<Rc<Cell<Option<Pixels>>>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn begin_editor_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> DetailsFrame {
         self.sync_backlink_controls(window, cx);
-        if !self.details.visible {
-            self.details.jump = None;
-            self.details.controls.clear();
-            return None;
-        }
         if self.aliases_visible() {
             self.aliases.sync(&self.note.aliases, window, cx);
         }
         let jump = self.take_details_jump(window, cx);
         let measure_attached = self.presentation == note_editor_host::Presentation::Docked;
-        let mut frame = DetailsFrame {
-            jump: jump.as_ref(),
+        DetailsFrame {
             draft: jump.as_ref().and_then(|jump| jump.scope.begin()),
+            jump,
             previous: std::mem::take(&mut self.details.controls),
             controls: HashMap::new(),
             extra_rows_top: measure_attached.then(|| Rc::new(Cell::new(None))),
-        };
-        let tags = self.render_details_tags(&mut frame, cx);
-        let aliases = self.render_details_aliases(&mut frame, cx);
-        let links = self.render_details_links(&mut frame, cx);
-        let sections = [tags, aliases, links, self.render_backlinks(&frame, cx)];
-        if sections.iter().all(Option::is_none) {
-            return None;
         }
-        if frame.previous.values().any(|handle| handle.is_focused(window)) {
+    }
+
+    pub(super) fn finish_editor_frame(
+        &mut self, frame: DetailsFrame, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if frame.previous.iter().any(|(control, handle)| {
+            control.in_details() && handle.is_focused(window)
+        }) && self.details_pane_is_visible() {
             self.details_focus.focus(window, cx);
         }
         self.details.controls = frame.controls;
-        let extra_rows_top = frame.extra_rows_top;
+        let jump = frame.jump;
         let publisher = jump.as_ref().zip(frame.draft).map(|(jump, draft)| {
             let generation = jump.scope.generation;
             jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
@@ -527,7 +606,27 @@ impl NoteEditor {
             })
         });
         self.details.jump = jump;
+        publisher
+    }
 
+    #[inline(never)]
+    pub(super) fn render_details(
+        &mut self,
+        frame: &mut DetailsFrame,
+        header_top: Option<Rc<Cell<Option<Pixels>>>>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.details.visible {
+            return None;
+        }
+        let tags = self.render_details_tags(frame, cx);
+        let aliases = self.render_details_aliases(frame, cx);
+        let links = self.render_details_links(frame, cx);
+        let sections = [tags, aliases, links, self.render_backlinks(frame, cx)];
+        if sections.iter().all(Option::is_none) {
+            return None;
+        }
+        let extra_rows_top = frame.extra_rows_top.clone();
         let scroll = self.details.scroll.clone();
         let measured_scroll = scroll.clone();
         let attached_height = self.details.attached_height.clone();
@@ -575,7 +674,6 @@ impl NoteEditor {
                         .relative()
                         .gap_2()
                         .children(sections.into_iter().flatten())
-                        .children(publisher)
                         .when_some(extra_rows_top, |this, extra_rows_top| {
                             this.child(canvas(
                                 move |bounds, window, cx| {
@@ -628,7 +726,7 @@ impl NoteEditor {
             && self.current(window, cx)
     }
 
-    pub(super) fn render_details_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_details_toggle(&self, cx: &mut Context<Self>) -> Button {
         let receipt = self.details_receipt();
         let mount = self.mount.clone();
         let label = if self.details.visible {
@@ -673,7 +771,6 @@ impl NoteEditor {
                 });
                 cx.notify();
             }))
-            .into_any_element()
     }
 
     #[inline(never)]
@@ -1033,6 +1130,77 @@ mod tests {
         assert_eq!(attached_details_height(370.0, Some(330.0)), 558.0);
         assert_eq!(attached_details_height(454.0, Some(330.0)), 616.0);
         assert_eq!(attached_details_height(578.0, Some(330.0)), 740.0);
+    }
+
+    #[test]
+    fn note_details_jump_hidden_pane_keeps_editor_targets_separate_from_close_and_links() {
+        use super::{DetailControl, JUMP_SURFACE, TargetKind, scoped_jump};
+        let targets = [
+            DetailControl::Toolbar("presentation"),
+            DetailControl::Toolbar("save"),
+            DetailControl::Toolbar("find"),
+            DetailControl::Toolbar("external"),
+            DetailControl::Toolbar("details"),
+            DetailControl::Toolbar("note-sections-expand"),
+            DetailControl::Toolbar("note-sections-collapse"),
+            DetailControl::Toolbar("outline/toggle"),
+            DetailControl::Source,
+            DetailControl::Preview,
+        ];
+        for target in &targets {
+            assert!(!target.in_details());
+            let id = scoped_jump::target_id(JUMP_SURFACE, 7, target.name());
+            assert_eq!(targets.iter().filter(|candidate| candidate.matches(&id, 7)).count(), 1);
+            assert!(!target.matches(&id, 8));
+            let close = scoped_jump::target_id(super::super::CLOSE_JUMP_SURFACE, 7, target.name());
+            assert!(!target.matches(&close, 7));
+        }
+        assert!(DetailControl::LinksMore.in_details());
+        assert_eq!(DetailControl::Source.kind(), TargetKind::TextEntry);
+        assert_eq!(DetailControl::Preview.kind(), TargetKind::Selectable);
+    }
+
+    #[test]
+    fn note_details_jump_yields_to_composition_in_each_editor_input_family() {
+        use super::editor_jump_inputs_clear;
+        assert!(editor_jump_inputs_clear([false; 5]));
+        for index in 0..5 {
+            let mut composing = [false; 5];
+            composing[index] = true;
+            assert!(!editor_jump_inputs_clear(composing));
+        }
+    }
+
+    #[test]
+    fn note_details_jump_rejects_sibling_editor_remount_mode_and_decision_changes() {
+        use super::{EditorLayout, NoteViewMode, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let sibling = MountOwner::default().attach();
+        let initial = EditorLayout {
+            mode: NoteViewMode::Edit, details: false, split_available: true,
+            find_open: false, decision_epoch: 4,
+            outline_open: Some(false), sections_revision: Some(1),
+        };
+        assert!(initial.current(initial, &mount, &mount));
+        assert!(!initial.current(initial, &mount, &sibling));
+        for changed in [
+            EditorLayout { mode: NoteViewMode::Split, ..initial },
+            EditorLayout { mode: NoteViewMode::Preview, ..initial },
+            EditorLayout { details: true, ..initial },
+            EditorLayout { split_available: false, ..initial },
+            EditorLayout { find_open: true, ..initial },
+            EditorLayout { decision_epoch: 6, ..initial },
+            EditorLayout { outline_open: None, ..initial },
+            EditorLayout { outline_open: Some(true), ..initial },
+            EditorLayout { sections_revision: None, ..initial },
+            EditorLayout { sections_revision: Some(2), ..initial },
+        ] {
+            assert!(!initial.current(changed, &mount, &mount));
+        }
+        let replaced = owner.attach();
+        assert!(!initial.current(initial, &mount, &replaced));
+        assert!(!initial.current(initial, &mount, &mount));
     }
 
     #[test]

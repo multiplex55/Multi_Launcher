@@ -18,6 +18,9 @@ pub(super) mod charts;
 pub(super) mod sensitivity;
 #[path = "calculation_pad_find.rs"]
 mod find;
+#[path = "calculation_pad_jump.rs"]
+mod jump;
+use jump::Role as JumpRole;
 #[path = "calculation_pad_folds.rs"]
 mod folds;
 #[path = "calculation_pad_format.rs"]
@@ -1188,6 +1191,7 @@ pub(super) struct CalculationPadView {
     last_source_result_reveal: Option<(EvaluationBasis, LineId)>,
     documents_scroll: ScrollHandle,
     find: find::FindOwner,
+    jump: jump::PadJump,
     watches: watches::OutputWatches,
     editable_inputs: inputs::EditableInputs,
     format: format::FormatOwner,
@@ -1388,6 +1392,7 @@ impl CalculationPadView {
         visibility: RootVisibility,
         admission: Arc<RestartAdmission>,
         data: multi_launcher::platform::app_data::AppDataRoot,
+        jump_controller: JumpModeController,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
@@ -1503,6 +1508,7 @@ impl CalculationPadView {
             escape_handled_frame: false,
             document_decision_focus: std::array::from_fn(|_| cx.focus_handle()),
             config_focus: cx.focus_handle(),
+            jump: jump::PadJump::new(jump_controller, cx),
             config_menu_serial: 0,
             config_menu: None,
             completion_receipt: None,
@@ -2075,6 +2081,7 @@ impl CalculationPadView {
         self.transition = self.transition.wrapping_add(1).max(1);
         self.transition_guard.store(self.transition, Ordering::Release);
         self.auto_close_delimiter_gate.set(false);
+        self.jump.invalidate();
         self.transition_pending = true;
         self.pending_presentation = None;
         self.message = Some(match target {
@@ -5650,13 +5657,15 @@ impl CalculationPadView {
         policy: Option<CalculationPolicy>,
         calculating: bool,
         blocked: bool,
+        draft: &jump::Draft,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut controls = div().flex().items_center()
             .gap(px(appearance::current(cx).metrics.item_spacing_x));
         if policy == Some(CalculationPolicy::Manual) {
-            controls = controls.child(
+            controls = controls.child(self.jump.wrap(JumpRole::Calculate,
                 Button::new("calculation-pad-calculate").label("Calculate").small().compact()
+                    .track_focus(self.jump.button(JumpRole::Calculate))
                     .disabled(blocked || calculating || basis.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !view.parent_actions_available(window, cx) {
@@ -5671,11 +5680,13 @@ impl CalculationPadView {
                             cx.notify();
                         }
                     })),
-            );
+                draft, cx,
+            ));
         }
         if calculating {
-            controls = controls.child(
+            controls = controls.child(self.jump.wrap(JumpRole::Cancel,
                 Button::new("calculation-pad-cancel").label("Cancel").small().compact()
+                    .track_focus(self.jump.button(JumpRole::Cancel))
                     .disabled(blocked)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !view.parent_actions_available(window, cx) {
@@ -5691,7 +5702,8 @@ impl CalculationPadView {
                             cx.notify();
                         }
                     })),
-            );
+                draft, cx,
+            ));
         }
         controls
     }
@@ -6329,6 +6341,7 @@ impl Render for CalculationPadView {
         let mono_font_size = px(pad_metrics.body_text_size);
         let source_line_height = px(pad_metrics.line_height * (20.0 / 18.0));
         let Some(session) = self.session.as_mut() else {
+            self.jump.invalidate();
             return div().id("calculation-pad-busy").key_context("CalculationPad").track_focus(&self.focus)
                 .capture_action(cx.listener(|_, _: &CalculationPadGoToLine, _, cx| cx.stop_propagation()))
                 .flex().flex_col().gap_2()
@@ -6577,6 +6590,9 @@ impl Render for CalculationPadView {
             .w_full()
             .min_w(px(0.0))
             ;
+        let completion_receipt = self.prepare_completion_receipt(window, cx);
+        self.set_completion_receipt(completion_receipt.clone(), window, cx);
+        let jump_draft = self.begin_pad_jump(window, cx);
         let config_mount = self.mount.clone();
         let config_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let measure_config_bounds = config_bounds.clone();
@@ -6593,7 +6609,7 @@ impl Render for CalculationPadView {
                         .absolute()
                         .inset_0(),
                     )
-                    .child(
+                    .child(self.jump.wrap(JumpRole::Config,
                         Button::new("calculation-pad-config")
                             .label("Config Menu")
                             .small()
@@ -6611,10 +6627,11 @@ impl Render for CalculationPadView {
                                     view.open_config_menu(bounds, window, cx);
                                 }
                             })),
-                    ),
+                        &jump_draft, cx,
+                    )),
             )
             .child(Label::new(name).text_size(px(metrics.body_text_size)))
-            .child(self.render_calculation_controls(basis, policy, calculating, parent_controls_pending, cx))
+            .child(self.render_calculation_controls(basis, policy, calculating, parent_controls_pending, &jump_draft, cx))
             .children(split_saving.then(|| Label::new("Saving pane layout…").text_color(cx.theme().muted_foreground)))
             .children(dirty.then(|| Label::new("Unsaved changes").text_color(cx.theme().warning)));
         panel = panel.child(toolbar);
@@ -6653,15 +6670,13 @@ impl Render for CalculationPadView {
         } else if let Some(receipt) = self.document_transition_receipt() {
             panel = panel.child(self.render_document_decision(receipt, cx));
         }
-        if !document_panel_open && !rename_open && let Some(find) = self.find_panel(cx) {
+        if !document_panel_open && !rename_open && let Some(find) = self.find_panel(&jump_draft, cx) {
             if self.find.is_find_or_replace() {
                 separator_inset = (separator_inset - 11.0).max(0.0);
             }
             panel = panel.child(find);
         }
         panel = panel.children(self.render_rename(cx));
-        let completion_receipt = self.prepare_completion_receipt(window, cx);
-        self.set_completion_receipt(completion_receipt.clone(), window, cx);
         let auto_close_enabled = self.format.auto_close_delimiters.baseline
             .as_ref()
             .is_some_and(|snapshot| snapshot.display.enabled)
@@ -6801,7 +6816,7 @@ impl Render for CalculationPadView {
             .min_w_0()
             .gap_1()
             .child(Label::new("Source").text_size(px(17.0)))
-            .child(div().relative().w_full()
+            .child(self.jump.wrap(JumpRole::Editor, div().relative().w_full()
                 .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     let inside = view.editor.read(cx).input_bounds().contains(&event.position);
                     view.source_caret.dragging = event.button == MouseButton::Left
@@ -6833,7 +6848,7 @@ impl Render for CalculationPadView {
                             view.source_rename_menu(menu, &rename_editor, basis, window, cx)
                         }).unwrap_or_default()
                     }),
-            ).child(self.render_source_frame(cx)))
+            ).child(self.render_source_frame(cx)), &jump_draft, cx))
             .children(completion_list)
             .children(parameter_hint.map(|text| {
                 Label::new(text)
@@ -6902,6 +6917,7 @@ impl Render for CalculationPadView {
         }
         panel = panel.children(self.render_result_menu(window, cx));
         panel = panel.children(self.render_config_menu(window, cx));
+        panel = panel.children(self.jump.publish(jump_draft, cx));
         panel.into_any_element()
     }
 }
@@ -7029,7 +7045,8 @@ impl RootWindow {
             let visibility = self.root_visibility.clone();
             let admission = self.restart_admission.clone();
             let data = self.app_data_root.clone();
-            let view = cx.new(|cx| CalculationPadView::new(window, cx, root, Some(native), visibility, admission, data));
+            let jump = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| CalculationPadView::new(window, cx, root, Some(native), visibility, admission, data, jump));
             self.calculation_pad_view = Some(view.clone());
             view
         });
@@ -7069,8 +7086,9 @@ impl RootWindow {
             let visibility = self.root_visibility.clone();
             let admission = self.restart_admission.clone();
             let data = self.app_data_root.clone();
+            let jump = self.search_jump_mode.fresh();
             let view = cx.new(|cx| {
-                CalculationPadView::new(window, cx, root, native, visibility, admission, data)
+                CalculationPadView::new(window, cx, root, native, visibility, admission, data, jump)
             });
             self.calculation_pad_view = Some(view.clone());
             view

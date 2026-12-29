@@ -198,9 +198,22 @@ pub(in crate::gpui_frontend) fn drain_recorder_shortcuts(
 }
 
 impl Manager {
+    pub(in crate::gpui_frontend::mkmacro) fn record_toggle_capture_waiting(&self) -> bool {
+        self.recording_controls.capture.as_ref().is_some_and(|capture| {
+            capture.phase.waiting_property_toggle()
+        })
+    }
+
+    pub(in crate::gpui_frontend::mkmacro) fn cancel_property_record_toggle(&mut self) {
+        if self.record_toggle_capture_waiting() {
+            self.recording_controls.capture = None;
+        }
+    }
+
     pub(in crate::gpui_frontend::mkmacro) fn reveal_recorder_shortcut(
         &mut self,
         setting: multi_launcher::hotkey::directory::MacroRecorderSetting,
+        origin: CaptureOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -211,9 +224,9 @@ impl Manager {
             MacroRecorderSetting::Marker => Action::Marker,
         };
         let receipt = self.recording_controls.options.receipt().ok_or("Record Options is unavailable.")?;
-        self.edit_recorder_shortcut(&receipt, action, false, window, cx);
+        self.edit_recorder_shortcut(&receipt, action, false, origin, window, cx);
         if !self.recording_controls.capture.as_ref().is_some_and(|capture| {
-            matches!(capture.phase, CapturePhase::Waiting(current) if current == action)
+            matches!(capture.phase, CapturePhase::Waiting(current, source) if current == action && source == origin)
         }) {
             return Err("The recorder shortcut cannot be edited while recording or busy.");
         }
@@ -403,17 +416,27 @@ pub(super) struct Capture {
     _keys: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpui_frontend::mkmacro) enum CaptureOrigin {
+    Options,
+    Properties,
+}
+
 enum CapturePhase {
-    Waiting(Action),
+    Waiting(Action, CaptureOrigin),
     Held { primary: String, vk: Option<u16> },
 }
 
 impl CapturePhase {
+    fn waiting_property_toggle(&self) -> bool {
+        matches!(self, Self::Waiting(Action::Toggle, CaptureOrigin::Properties))
+    }
+
     // GPUI may still pass an intercepted press to the raw key handler.
     // Both deliveries and key repeats must belong to this same capture.
     fn cancel_with_escape(&mut self) -> bool {
         match self {
-            Self::Waiting(_) => {
+            Self::Waiting(..) => {
                 *self = Self::Held {
                     primary: "escape".into(),
                     vk: multi_launcher::mkmacro::virtual_key(&MkKey::Escape),
@@ -623,7 +646,7 @@ impl Manager {
         let Some(capture) = &mut self.recording_controls.capture else {
             return false;
         };
-        let CapturePhase::Waiting(action) = capture.phase else {
+        let CapturePhase::Waiting(action, _) = capture.phase else {
             return false;
         };
         let Some(chord) = captured_key(&key.key, key.modifiers) else {
@@ -643,6 +666,7 @@ impl Manager {
         receipt: &OptionsReceipt,
         action: Action,
         clear: bool,
+        origin: CaptureOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -684,7 +708,7 @@ impl Manager {
                 }
             });
             self.recording_controls.capture = Some(Capture {
-                phase: CapturePhase::Waiting(action),
+                phase: CapturePhase::Waiting(action, origin),
                 _keys: keys,
             });
         }
@@ -704,7 +728,7 @@ impl Manager {
             .capture
             .as_ref()
             .and_then(|capture| match capture.phase {
-                CapturePhase::Waiting(action) => Some(action),
+                CapturePhase::Waiting(action, _) => Some(action),
                 CapturePhase::Held { .. } => None,
             });
         let conflict = self.recorder_shortcut_conflict().map(str::to_owned);
@@ -715,7 +739,7 @@ impl Manager {
                     let receipt = receipt.clone();
                     move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
                         let _ = owner.update(cx, |view, cx| {
-                            view.edit_recorder_shortcut(&receipt, action, clear, window, cx);
+                            view.edit_recorder_shortcut(&receipt, action, clear, CaptureOrigin::Options, window, cx);
                         });
                     }
                 };
@@ -784,6 +808,21 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn recorder_shortcut_property_hide_releases_only_waiting_property_toggle() {
+        let mut phase = Some(CapturePhase::Waiting(Action::Toggle, CaptureOrigin::Properties));
+        phase.take_if(|current| current.waiting_property_toggle());
+        assert!(phase.is_none());
+        let recaptured = phase.insert(CapturePhase::Waiting(Action::Toggle, CaptureOrigin::Properties));
+        assert!(recaptured.cancel_with_escape());
+        assert!(!recaptured.waiting_property_toggle());
+        assert!(recaptured.released_by("escape"));
+        for action in [Action::Toggle, Action::PauseResume, Action::Marker] {
+            assert!(!CapturePhase::Waiting(action, CaptureOrigin::Options).waiting_property_toggle());
+        }
+        assert!(!CapturePhase::Held { primary: "f9".into(), vk: Some(0x78) }.waiting_property_toggle());
+    }
+
+    #[::core::prelude::v1::test]
     fn recorder_shortcut_release_requires_the_captured_primary_including_escape() {
         let capture = CapturePhase::Held {
             primary: "f9".into(),
@@ -792,7 +831,7 @@ mod tests {
         assert!(!capture.released_by("control"));
         assert!(!capture.released_by("k"));
         assert!(capture.released_by("f9"));
-        assert!(!CapturePhase::Waiting(Action::Toggle).released_by("f9"));
+        assert!(!CapturePhase::Waiting(Action::Toggle, CaptureOrigin::Options).released_by("f9"));
         assert!(
             CapturePhase::Held {
                 primary: "escape".into(),
@@ -804,7 +843,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn recorder_shortcut_escape_cancels_once_and_consumes_repeated_manager_dispatch() {
-        let mut capture = CapturePhase::Waiting(Action::PauseResume);
+        let mut capture = CapturePhase::Waiting(Action::PauseResume, CaptureOrigin::Options);
         assert!(capture.cancel_with_escape());
         assert!(capture.cancel_with_escape());
         assert!(!capture.released_by("control"));
@@ -834,7 +873,7 @@ mod tests {
             vk: None,
         };
         assert!(!unmapped.released_on_activation(|_| panic!("no physical key")));
-        assert!(!CapturePhase::Waiting(Action::Marker).released_on_activation(|_| Some(false)));
+        assert!(!CapturePhase::Waiting(Action::Marker, CaptureOrigin::Options).released_on_activation(|_| Some(false)));
     }
 
     #[::core::prelude::v1::test]
