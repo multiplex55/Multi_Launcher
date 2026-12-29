@@ -4,7 +4,7 @@ use gpui_kit::base::{Checkbox, CheckboxState};
 use multi_launcher::plugins::virtual_desktop::VirtualDesktopPluginSettings;
 use multi_launcher::settings::{
     NetUnit, ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
-    ScopedSettingsError, SettingsBooleanSaveToken,
+    ScopedSettingsError,
 };
 use multi_launcher::virtual_desktop::{
     VirtualDesktopBinding, VirtualDesktopService, VirtualDesktopSnapshot,
@@ -32,6 +32,24 @@ fn virtual_save_may_have_changed_rules(kind: Kind, result: &Result<Draft, Scoped
 }
 
 impl RootWindow {
+    fn apply_virtual_network_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
+        match draft {
+            Draft::Virtual(_) => self.reconcile_virtual_desktop_rules(cx),
+            Draft::Network { refresh, unit } => {
+                self.search_catalog.providers.network.configure(
+                    unit,
+                    Some(&serde_json::json!({"refresh_rate": refresh, "unit": unit})),
+                );
+                self.radial_runtime.invalidate_query_configuration();
+                let query = self.query.read(cx).value().to_string();
+                if multi_launcher::plugins::network::is_network_query(&multi_launcher::common::query::split_action_filters(&query).0) {
+                    self.refresh_launcher_results(query, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn refresh_virtual_desktop_launch_after_settings(&mut self, cx: &mut Context<Self>) {
         let query = self.query.read(cx).value().to_string();
         if query.split_whitespace().nth(1).is_some_and(|s| s.eq_ignore_ascii_case("launch"))
@@ -210,7 +228,8 @@ pub(super) struct Section {
     baseline: Option<Draft>,
     draft: Option<Draft>,
     reading: bool,
-    pending: Option<SettingsBooleanSaveToken>,
+    pending: Option<u64>,
+    sync_saved_inputs: bool,
     status: Option<String>,
     inputs: Vec<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
@@ -341,6 +360,7 @@ impl Section {
             draft: None,
             reading: true,
             pending: None,
+            sync_saved_inputs: false,
             status: None,
             inputs,
             subscriptions: Vec::new(),
@@ -713,7 +733,12 @@ impl Section {
 }
 
 impl Render for Section {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Only the input controls need a window. The original popout may have
+        // disappeared while the worker was verifying the canonical snapshot.
+        if std::mem::take(&mut self.sync_saved_inputs) {
+            self.sync_inputs(window, cx);
+        }
         let enabled = !self.busy() && self.mount.is_current() && self.draft.is_some();
         let dirty = self.dirty();
         let section = match self.kind {
@@ -1129,6 +1154,54 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn settings_footer_lost_host_releases_only_its_save_and_keeps_unverified_edits() {
+        let original = Draft::Network { refresh: 1.0, unit: NetUnit::Auto };
+        let edited = Draft::Network { refresh: 2.0, unit: NetUnit::Auto };
+        let mut baseline = Some(original.clone());
+        let mut draft = Some(edited.clone());
+        let mut pending = Some(7);
+        let failed = Err(super::ScopedSettingsError::CommittedUnverified("Host lost".into()));
+        assert!(!super::finish_save_draft(&mut pending, 6, &mut baseline, &mut draft, &failed));
+        assert_eq!(pending, Some(7));
+        assert!(super::finish_save_draft(&mut pending, 7, &mut baseline, &mut draft, &failed));
+        assert_eq!(pending, None);
+        assert_eq!(baseline, Some(original));
+        assert_eq!(draft, Some(edited));
+
+        pending = Some(8);
+        let canonical = Draft::Network { refresh: 2.0, unit: NetUnit::Mb };
+        assert!(super::finish_save_draft(&mut pending, 8, &mut baseline, &mut draft, &Ok(canonical.clone())));
+        assert_eq!(pending, None);
+        assert_eq!(baseline, Some(canonical.clone()));
+        assert_eq!(draft, Some(canonical));
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_footer_virtual_readback_checks_every_changed_rule_and_timeout() {
+        let mut settings = Settings::default();
+        let before = Draft::Virtual(VirtualDesktopPluginSettings {
+            launch_timeout_ms: 1000,
+            auto_switch_rules: Vec::new(),
+        });
+        let mut desired = VirtualDesktopPluginSettings {
+            launch_timeout_ms: 5000,
+            auto_switch_rules: vec![VirtualDesktopRule {
+                executable: "footer-fixture.exe".into(),
+                ..Default::default()
+            }],
+        };
+        normalize_ids(&mut desired.auto_switch_rules);
+        let draft = Draft::Virtual(desired.clone());
+        let pending = changes(&before, &draft);
+        assert_eq!(pending.len(), 2);
+        settings.plugin_settings.insert("virtual_desktop".into(), serde_json::json!(desired));
+        assert_eq!(verified_draft(Kind::Virtual, &settings, &pending), Some(draft));
+        desired.auto_switch_rules.clear();
+        settings.plugin_settings.insert("virtual_desktop".into(), serde_json::json!(desired));
+        assert_eq!(verified_draft(Kind::Virtual, &settings, &pending), None);
+    }
+
+    #[::core::prelude::v1::test]
     fn verified_network_uses_concurrent_sibling_for_editor_and_live_owner() {
         let mut settings = Settings::default();
         settings.plugin_settings.insert(
@@ -1153,6 +1226,24 @@ mod tests {
         );
         assert_eq!(verified_draft(Kind::Network, &settings, &[change]), None);
     }
+}
+
+// Lost-host recovery waits for the section to become idle. Retire the exact
+// request on the entity before the recovered shell can display its controls.
+fn finish_save_draft(
+    pending: &mut Option<u64>,
+    id: u64,
+    baseline: &mut Option<Draft>,
+    draft: &mut Option<Draft>,
+    result: &Result<Draft, ScopedSettingsError>,
+) -> bool {
+    if *pending != Some(id) { return false; }
+    *pending = None;
+    if let Ok(saved) = result {
+        *baseline = Some(saved.clone());
+        *draft = Some(saved.clone());
+    }
+    true
 }
 
 impl Section {
@@ -1252,26 +1343,24 @@ impl Section {
         .detach();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_save(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Vec<Change>, u64, settings_editor::SettingsOperationReceipt)> {
         if self.busy()
             || self.invalid
             || !self.mount.is_current()
             || !self.dirty()
             || window.has_active_dialog(cx)
         {
-            return;
+            return None;
         }
-        let (Some(baseline), Some(draft)) = (&self.baseline, &self.draft) else {
-            return;
-        };
-        let changes = changes(baseline, draft);
+        let changes = changes(self.baseline.as_ref()?, self.draft.as_ref()?);
         if changes.is_empty() {
-            return;
+            return None;
         }
-        let kind = self.kind;
-        let Some(root) = self.root.upgrade() else {
-            return;
-        };
+        let root = self.root.upgrade()?;
         let state = root.read(cx);
         let window_id = window.window_handle().window_id();
         if !state.settings_editor.open
@@ -1284,21 +1373,123 @@ impl Section {
                 .is_some_and(|shell| state.settings_shell_host_current(&shell, window_id, cx))
             || !self.current(state, cx.entity_id())
         {
-            return;
+            return None;
         }
-        let Some(permit) = state.restart_admission.admit() else {
-            return;
-        };
         let attempt = self.attempt.wrapping_add(1).max(1);
-        let Some(receipt) = state.capture_settings_operation(
+        let receipt = state.capture_settings_operation(
             cx.entity_id(),
             self.mount.clone(),
             attempt,
             window_id,
             cx,
-        ) else {
-            return;
-        };
+        )?;
+        Some((changes, attempt, receipt))
+    }
+
+    fn settle_save(
+        &mut self,
+        id: u64,
+        result: Result<Draft, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> Option<Draft> {
+        if !finish_save_draft(&mut self.pending, id, &mut self.baseline, &mut self.draft, &result) {
+            return None;
+        }
+        self.status = Some(match &result {
+            Ok(_) => {
+                self.jump_controls.invalidate();
+                self.sync_saved_inputs = true;
+                format!("{} Settings saved.", self.title())
+            }
+            Err(ScopedSettingsError::CommittedUnverified(_)) => "Settings were written but could not be verified. Cancel Settings and reload before retrying.".into(),
+            Err(error) => format!("Could not save {} Settings: {error}", self.title()),
+        });
+        cx.notify();
+        result.ok()
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.invalid {
+            return Err(match self.kind {
+                Kind::Virtual => "Virtual Desktop launch timeout must be 1000 to 30000 milliseconds.",
+                Kind::Network => "Network refresh rate must be 0.1 to 60 seconds.",
+            }.into());
+        }
+        if !self.dirty() { return Ok(None); }
+        let (changes, attempt, receipt) = self.prepare_save(window, cx).ok_or(WAIT)?;
+        let kind = self.kind;
+        let root = self.root.clone();
+        let path = root.upgrade().ok_or(WAIT)?.read(cx).settings_path.clone();
+        let request = std::rc::Rc::new(std::cell::Cell::new(None));
+        let frozen_request = request.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let checking = receipt.clone();
+        let expected = changes.clone();
+        let canonical = std::rc::Rc::new(std::cell::Cell::new(None));
+        let readback = canonical.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: changes.clone(),
+            readback: Some(Box::new(move |settings| {
+                let draft = verified_draft(kind, settings, &expected)
+                    .ok_or("Virtual Desktop or Network Settings changed after saving.")?;
+                readback.set(Some(draft));
+                Ok(())
+            })),
+            freeze: Box::new(move |token, cx| {
+                frozen_request.set(Some(token.id()));
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.id());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                view.pending == Some(id)
+                    && view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.settings_operation_session_current(&checking, current.entity_id(), &view.mount, view.attempt)
+                            && view.current(root, current.entity_id())
+                    })
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let result = result.and_then(|ack| {
+                    canonical.take().filter(|_| settings_actions::ack_matches(&changes, &ack))
+                        .ok_or_else(|| ScopedSettingsError::CommittedUnverified("Unexpected acknowledgement.".into()))
+                });
+                let invalidate = virtual_save_may_have_changed_rules(kind, &result);
+                let saved = settle.update(cx, |view, cx| {
+                    if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt) {
+                        return None;
+                    }
+                    view.settle_save(request.get()?, result, cx)
+                });
+                let _ = root.update(cx, |root, cx| {
+                    if root.settings_path != path { return; }
+                    if let Some(draft) = saved {
+                        root.apply_virtual_network_draft(draft, cx);
+                    } else if invalidate {
+                        root.invalidate_virtual_desktop_rules(cx);
+                    }
+                });
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((changes, attempt, receipt)) = self.prepare_save(window, cx) else { return; };
+        let kind = self.kind;
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(permit) = state.restart_admission.admit() else { return; };
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) =
@@ -1311,12 +1502,11 @@ impl Section {
                 }
             };
         self.attempt = attempt;
-        self.pending = Some(token.clone());
+        self.pending = Some(token.id());
         self.status = None;
         let weak = cx.entity().downgrade();
         let root = self.root.clone();
         let section = cx.entity_id();
-        let host = window.window_handle();
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             let result = loop {
@@ -1329,7 +1519,7 @@ impl Section {
             // A sparse save can merge a concurrently changed sibling. Read the
             // canonical pair before updating either the editor or live owner.
             let result = match result {
-                Ok(ack) if changes.iter().all(|change| ack.values.iter().any(|(field, value)| *field == change.field && *value == change.desired)) => {
+                Ok(ack) if settings_actions::ack_matches(&changes, &ack) => {
                     match workers.begin_scoped_preferences_read(path.clone()) {
                         Ok(receiver) => {
                             let snapshot = loop {
@@ -1366,29 +1556,20 @@ impl Section {
                 return;
             };
             let mut saved = None;
-            let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+            let _ = entity.update(cx, |view, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
-                    || view.pending.as_ref().is_none_or(|pending| pending.id() != token.id()) { return; }
-                view.pending = None;
+                    || view.pending != Some(token.id()) { return; }
                 let valid = root.upgrade().is_some_and(|root| {
                     let root = root.read(cx);
                     root.settings_operation_session_current(&receipt, cx.entity_id(), &view.mount, view.attempt)
                         && view.current(root, section)
                 });
-                if !valid { return; }
-                match result {
-                    Ok(draft) => {
-                        view.baseline = Some(draft.clone());
-                        view.draft = Some(draft.clone());
-                        view.jump_controls.invalidate();
-                        view.sync_inputs(window, cx);
-                        view.status = Some(format!("{} Settings saved.", view.title()));
-                        saved = Some(draft);
-                    }
-                    Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some("Settings were written but could not be verified. Cancel Settings and reload before retrying.".into()),
-                    Err(error) => view.status = Some(format!("Could not save {} Settings: {error}", view.title())),
+                if !valid {
+                    view.pending = None;
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
+                saved = view.settle_save(token.id(), result, cx);
             });
             if may_have_changed_rules && (uncertain_virtual || (verified_virtual && saved.is_none())) {
                 if let Some(root) = root.upgrade() {
@@ -1397,21 +1578,8 @@ impl Section {
                     });
                 }
             }
-            if let Some(draft) = saved {
-                if matches!(&draft, Draft::Virtual(_)) && let Some(root) = root.upgrade() {
-                    let _ = root.update(cx, |root, cx| root.reconcile_virtual_desktop_rules(cx));
-                }
-                if let (Some(root), Draft::Network { refresh, unit }) = (root.upgrade(), draft) {
-                    let _ = root.update(cx, |root, cx| {
-                        root.search_catalog.providers.network.configure(unit, Some(&serde_json::json!({"refresh_rate": refresh, "unit": unit})));
-                        root.radial_runtime.invalidate_query_configuration();
-                        let query = root.query.read(cx).value().to_string();
-                        if multi_launcher::plugins::network::is_network_query(&multi_launcher::common::query::split_action_filters(&query).0) {
-                            root.refresh_launcher_results(query, cx);
-                        }
-                        cx.notify();
-                    });
-                }
+            if let (Some(draft), Some(root)) = (saved, root.upgrade()) {
+                let _ = root.update(cx, |root, cx| root.apply_virtual_network_draft(draft, cx));
             }
         }).detach();
         cx.notify();

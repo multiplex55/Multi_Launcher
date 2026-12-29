@@ -205,17 +205,16 @@ impl BrowserTabsSettings {
         });
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.mount.is_current() || !self.dirty() || window.has_active_dialog(cx)
-        {
-            return;
+    fn prepare_save(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, Change, u64, settings_editor::SettingsOperationReceipt)> {
+        if self.busy() || !self.mount.is_current() || window.has_active_dialog(cx) {
+            return None;
         }
-        let (Some(baseline), Some(desired)) = (self.baseline, self.draft) else {
-            return;
-        };
-        let Some(root) = self.root.upgrade() else {
-            return;
-        };
+        let (baseline, desired) = self.restart_draft()?;
+        let root = self.root.upgrade()?;
         let state = root.read(cx);
         let window_id = window.window_handle().window_id();
         if !state.settings_editor.open
@@ -231,28 +230,106 @@ impl BrowserTabsSettings {
                 .as_ref()
                 .is_none_or(|view| view.entity_id() != cx.entity_id())
         {
-            return;
+            return None;
         }
-        let Some(permit) = state.restart_admission.admit() else {
-            return;
-        };
         let attempt = self.attempt.wrapping_add(1).max(1);
-        let Some(receipt) = state.capture_settings_operation(
+        let receipt = state.capture_settings_operation(
             cx.entity_id(),
             self.mount.clone(),
             attempt,
             window_id,
             cx,
-        ) else {
-            return;
-        };
-        let workers = state.settings_save_workers.clone();
-        let path = state.settings_path.clone();
+        )?;
         let change = Change {
             field: Field::BrowserTabsRecalculate,
             baseline: Value::Bool(baseline),
             desired: Value::Bool(desired),
         };
+        Some((desired, change, attempt, receipt))
+    }
+
+    fn settle_save(
+        &mut self,
+        desired: bool,
+        result: Result<serde_json::Value, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> Option<serde_json::Value> {
+        self.pending = None;
+        self.status = Some(match &result {
+            Ok(_) => {
+                self.baseline = Some(desired);
+                "Browser Tabs Settings saved.".into()
+            }
+            Err(ScopedSettingsError::CommittedUnverified(_)) => "Browser Tabs Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into(),
+            Err(error) => format!("Could not save Browser Tabs Settings: {error}"),
+        });
+        cx.notify();
+        result.ok()
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if !self.dirty() { return Ok(None); }
+        let (desired, change, attempt, receipt) = self.prepare_save(window, cx).ok_or(WAIT)?;
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let checking = receipt.clone();
+        let root = self.root.clone();
+        let canonical = std::rc::Rc::new(std::cell::Cell::new(None));
+        let readback = canonical.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: vec![change],
+            readback: Some(Box::new(move |settings| {
+                readback.set(Some(verified_browser_settings(settings, desired)?));
+                Ok(())
+            })),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && view.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.settings_operation_session_current(&checking, current.entity_id(), &view.mount, view.attempt)
+                            && root.settings_browser_tabs.as_ref().is_some_and(|owner| owner.entity_id() == current.entity_id())
+                    })
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let settings = settle.update(cx, |view, cx| {
+                    if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt) || view.pending.is_none() {
+                        return None;
+                    }
+                    let result = result.and_then(|ack| {
+                        canonical.take().filter(|_| acknowledgement_matches(desired, &ack))
+                            .ok_or_else(|| ScopedSettingsError::CommittedUnverified("Browser Tabs Settings did not match.".into()))
+                    });
+                    view.settle_save(desired, result, cx)
+                });
+                if let Some(settings) = settings {
+                    let _ = root.update(cx, |root, cx| root.apply_browser_tabs_settings(Some(&settings), cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((desired, change, attempt, receipt)) = self.prepare_save(window, cx) else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(permit) = state.restart_admission.admit() else { return; };
+        let workers = state.settings_save_workers.clone();
+        let path = state.settings_path.clone();
         let (receiver, token) =
             match workers.begin_scoped_preferences_save(path.clone(), vec![change]) {
                 Ok(value) => value,
@@ -291,10 +368,8 @@ impl BrowserTabsSettings {
                                 }
                             };
                             match snapshot {
-                                Ok(settings) if canonical_recalculate_matches(settings.plugin_settings.get("browser_tabs"), desired) => {
-                                    Ok(settings.plugin_settings.get("browser_tabs").cloned())
-                                }
-                                Ok(_) => Err(ScopedSettingsError::CommittedUnverified("Browser Tabs Settings changed after saving.".into())),
+                                Ok(settings) => verified_browser_settings(&settings, desired)
+                                    .map_err(ScopedSettingsError::CommittedUnverified),
                                 Err(error) => Err(ScopedSettingsError::CommittedUnverified(error)),
                             }
                         }
@@ -317,21 +392,12 @@ impl BrowserTabsSettings {
                         && root.settings_browser_tabs.as_ref().is_some_and(|current| current.entity_id() == section)
                 });
                 if !valid { return; }
-                match result {
-                    Ok(settings) => {
-                        view.baseline = Some(desired);
-                        view.status = Some("Browser Tabs Settings saved.".into());
-                        saved = Some(settings);
-                    }
-                    Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some("Browser Tabs Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()),
-                    Err(error) => view.status = Some(format!("Could not save Browser Tabs Settings: {error}")),
-                }
-                cx.notify();
+                saved = view.settle_save(desired, result, cx);
             });
             if let Some(settings) = saved {
                 if let Some(root) = root.upgrade() {
                     let _ = root.update(cx, |root, cx| {
-                        root.apply_browser_tabs_settings(settings.as_ref(), cx);
+                        root.apply_browser_tabs_settings(Some(&settings), cx);
                     });
                 }
             }
@@ -341,9 +407,19 @@ impl BrowserTabsSettings {
 }
 
 fn acknowledgement_matches(expected: bool, actual: &ScopedSettingsAcknowledgement) -> bool {
-    actual.values.iter().any(|(field, value)| {
+    actual.values.len() == 1 && actual.values.iter().any(|(field, value)| {
         *field == Field::BrowserTabsRecalculate && *value == Value::Bool(expected)
     })
+}
+
+fn verified_browser_settings(
+    settings: &multi_launcher::settings::Settings,
+    desired: bool,
+) -> Result<serde_json::Value, String> {
+    settings.plugin_settings.get("browser_tabs")
+        .filter(|value| canonical_recalculate_matches(Some(value), desired))
+        .cloned()
+        .ok_or_else(|| "Browser Tabs Settings changed after saving.".into())
 }
 
 fn canonical_recalculate_matches(settings: Option<&serde_json::Value>, expected: bool) -> bool {
@@ -356,6 +432,25 @@ fn canonical_recalculate_matches(settings: Option<&serde_json::Value>, expected:
 #[cfg(test)]
 mod tests {
     use super::canonical_recalculate_matches;
+
+    #[::core::prelude::v1::test]
+    fn settings_footer_browser_requires_exact_ack_and_retains_concurrent_siblings() {
+        use super::{Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, verified_browser_settings};
+        let mut settings = multi_launcher::settings::Settings::default();
+        settings.plugin_settings.remove("browser_tabs");
+        assert!(verified_browser_settings(&settings, false).is_err());
+        let raw = serde_json::json!({"recalc_each_query": false, "future": "retained"});
+        settings.plugin_settings.insert("browser_tabs".into(), raw.clone());
+        assert_eq!(verified_browser_settings(&settings, false).unwrap(), raw);
+        assert!(verified_browser_settings(&settings, true).is_err());
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(Field::BrowserTabsRecalculate, Value::Bool(false))],
+            persisted: true,
+        };
+        assert!(acknowledgement_matches(false, &ack));
+        ack.values.push((Field::QueryAutocomplete, Value::Bool(false)));
+        assert!(!acknowledgement_matches(false, &ack));
+    }
 
     #[::core::prelude::v1::test]
     fn canonical_recalculate_requires_explicit_boolean() {

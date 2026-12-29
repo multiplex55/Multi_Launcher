@@ -80,6 +80,7 @@ mod settings_virtual_network;
 mod settings_radial;
 mod radial_designer;
 mod settings_file_search;
+mod settings_footer;
 mod settings_search;
 mod settings_hotkey;
 mod settings_navigation;
@@ -3258,6 +3259,7 @@ struct RootWindow {
     layout_preview_pending: Option<layout_preview::Pending>,
     #[cfg(windows)]
     gesture_query_execute: Option<gesture_query::PendingExecution>,
+    settings_footer: settings_footer::FooterState,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
     settings_navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
     settings_hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
@@ -5319,6 +5321,7 @@ fn quick_help_root_scroll_item_index(
 }
 
 const LINKING_GUIDE_FILTER: &str = "todo note cal @note: @todo:";
+const SETTINGS_FOOTER_WAIT: &str = "Wait for Settings to finish saving.";
 const SETTINGS_DIRTY_RESTART_STATUS: &str =
     "Save or Cancel the dirty Settings preference before restarting in egui.";
 const HOTKEY_DRAFT_CLOSE: &str = "Save the edited hotkey or cancel Settings before closing.";
@@ -5382,6 +5385,7 @@ enum RootCloseBlocker {
     BookmarkAuthoring,
     ExternalLaunch,
     BooleanPreferenceSave,
+    SettingsFooterSave,
     SettingsActionsSave,
     SettingsRehost,
     SettingsScreenshotSave,
@@ -10915,6 +10919,7 @@ impl RootWindow {
         if let Some(blocker) = self.result_favorites.restart_blocker() {
             return Err(blocker.to_owned());
         }
+        if self.settings_footer.busy() { return Err(SETTINGS_FOOTER_WAIT.into()); }
         if self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_search::WAIT.to_owned()); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_hotkey::WAIT.to_owned()); }
         if self.omni_reconciliation { return Err("Omni Search save needs reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
@@ -12917,7 +12922,9 @@ impl RootWindow {
             return;
         }
         self.preference_close_failed |= failed;
-        let another_pending = self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some() || view.read(cx).jump_pending()) || self.command_help.pending.is_some();
+        let another_pending = self.settings_footer.busy()
+            || self.settings_search.as_ref().is_some_and(|view| view.read(cx).pending_token().is_some() || view.read(cx).jump_pending())
+            || self.command_help.pending.is_some();
         if another_pending {
             return;
         }
@@ -12958,6 +12965,20 @@ impl RootWindow {
         self.restart_status = Some(PREFERENCE_COMMIT_CLOSE_STATUS.to_owned());
         cx.notify();
         false
+    }
+
+    // Separate checked editors cannot participate in the ordinary sparse write.
+    // Refuse the entire request before any of its fields are committed.
+    fn settings_footer_blocker(&self, cx: &App) -> Option<String> {
+        let dirty = [
+            ("Hotkeys", self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
+            ("Omni Search", self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty())),
+            ("Screenshot", self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty())),
+            ("Radial", self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
+        ];
+        dirty.into_iter().find_map(|(name, changed)| {
+            changed.then(|| format!("Save or revert your changes in {name} first. No settings were saved."))
+        })
     }
 
     fn open_settings_editor(
@@ -13097,6 +13118,11 @@ impl RootWindow {
         if self.settings_restart_dialog_active(window.window_handle().window_id()) {
             return false;
         }
+        if self.settings_footer.busy() {
+            return self.settings_editor.shell_receipt().is_some_and(|shell| {
+                shell.window == window.window_handle().window_id()
+            });
+        }
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx))
             || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).composing(window, cx))
             || self.settings_navigation.as_ref().is_some_and(|view| view.read(cx).filter_composing(window, cx))
@@ -13190,6 +13216,9 @@ impl RootWindow {
                 cx.notify();
                 return;
             }
+            if self.settings_footer.busy() {
+                self.settings_editor.status = Some(SETTINGS_FOOTER_WAIT.into()); cx.notify(); return;
+            }
             if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) {
                 self.settings_editor.status = Some(settings_actions::WAIT.into()); cx.notify(); return;
             }
@@ -13250,6 +13279,9 @@ impl RootWindow {
     ) {
         if !self.settings_editor.open || self.settings_restart_dialog_active(window.window_handle().window_id()) {
             return;
+        }
+        if self.settings_footer.busy() {
+            self.settings_editor.status = Some(SETTINGS_FOOTER_WAIT.into()); cx.notify(); return;
         }
         if self.settings_host.transition_pending() || self.settings_host.recovery_pending() {
             self.settings_editor.status = Some("Wait for Settings to finish changing windows before closing it.".into());
@@ -13361,6 +13393,7 @@ impl RootWindow {
         self.pane_escape_latched = false;
         self.settings_dashboard_handoff = None;
         self.settings_editor.retire();
+        self.settings_footer = Default::default();
         self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
         if let Some(view) = self.settings_navigation.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_search.take() { view.update(cx, |view, _| view.retire()); }
@@ -19458,6 +19491,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsDashboardDraft) => { self.restart_status = Some("Save Dashboard Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsThemeDraft) => { self.restart_status = Some("Save Theme Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsRadialDraft) => { self.restart_status = Some("Save Radial Settings or cancel Settings before closing.".into()); }
+            Some(RootCloseBlocker::SettingsFooterSave) => { self.restart_status = Some(SETTINGS_FOOTER_WAIT.into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsRehost) => { self.restart_status = Some("Wait for the Settings window transition or retirement to finish before quitting.".into()); }
             Some(RootCloseBlocker::LauncherHotkeySave) => { self.restart_status = Some(settings_hotkey::WAIT.to_owned()); }
@@ -20008,6 +20042,7 @@ impl RootWindow {
         if self.settings_host.transition_pending() || self.settings_host.recovery_pending() || !self.settings_host.retiring.is_empty() {
             return Some(RootCloseBlocker::SettingsRehost);
         }
+        if self.settings_footer.busy() { return Some(RootCloseBlocker::SettingsFooterSave); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsOmniSave); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsOmniDraft); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsScreenshotSave); }
@@ -24733,6 +24768,7 @@ pub(crate) fn run_foundation_window(
                     gesture = root.gesture_owner.clone();
                     if let Some(owner) = &gesture { owner.fence(); }
                     root.snippets_search.wake.close();
+                    if let Some(token) = root.settings_footer.pending_token() { token.request_cancel(); }
                     if let Some(token) = root.settings_search.as_ref().and_then(|view| view.read(cx).pending_token()) { token.request_cancel(); }
                     if let Some(view) = &root.settings_search { view.read(cx).request_jump_cancel(); }
                     if let Some(view) = &root.settings_hotkey { view.read(cx).cancel_pending(); }
@@ -25007,6 +25043,7 @@ pub(crate) fn run_foundation_window(
                 layout_preview_pending: None,
                 #[cfg(windows)]
                 gesture_query_execute: None,
+                settings_footer: Default::default(),
                 settings_search: None,
                 settings_navigation: None,
                 settings_hotkey: None,
@@ -26004,6 +26041,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsDashboardDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Dashboard Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsThemeDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Theme Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsRadialDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Radial Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::SettingsFooterSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(SETTINGS_FOOTER_WAIT.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsRehost) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Settings window transition or retirement to finish before closing Multi Launcher.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::LauncherHotkeySave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_hotkey::WAIT.to_owned()); cx.notify(); }); false }

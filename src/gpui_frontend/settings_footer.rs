@@ -1,0 +1,578 @@
+//! One Settings save across retained sections, including collapsed sections.
+use super::*;
+use multi_launcher::settings::{
+    ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+    ScopedSettingsAcknowledgement as Ack, ScopedSettingsError as SaveError,
+    SettingsBooleanSaveToken,
+};
+use std::path::PathBuf;
+
+type Outcome = Result<Ack, SaveError>;
+type Freeze = Box<dyn FnOnce(&SettingsBooleanSaveToken, &mut App)>;
+type Current = Box<dyn Fn(u64, &App) -> bool>;
+type Settle = Box<dyn FnOnce(Outcome, &mut App, Option<PathBuf>)>;
+type Readback = Box<dyn Fn(&multi_launcher::settings::Settings) -> Result<(), String>>;
+
+/// Each owner freezes its own typed plan. Only the sparse changes cross
+/// the worker boundary. All callbacks run on the UI thread outside root.update.
+pub(super) struct Participant {
+    pub changes: Vec<Change>,
+    pub freeze: Freeze,
+    pub current: Current,
+    pub readback: Option<Readback>,
+    pub settle: Settle,
+    pub abort: Box<dyn FnOnce(&mut App)>,
+}
+
+struct FrozenSection {
+    changes: Vec<Change>,
+    current: Current,
+    readback: Option<Readback>,
+    settle: Settle,
+}
+
+#[derive(Default)]
+pub(super) struct FooterState {
+    pending: Option<SettingsBooleanSaveToken>,
+    feedback: std::cell::RefCell<Option<Feedback>>,
+}
+
+struct Feedback {
+    message: String,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl FooterState {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn pending_token(&self) -> Option<SettingsBooleanSaveToken> {
+        self.pending.clone()
+    }
+
+    fn owns(&self, id: u64) -> bool {
+        self.pending.as_ref().is_some_and(|token| token.id() == id)
+    }
+
+    pub(super) fn message(&self) -> Option<String> {
+        self.feedback
+            .borrow()
+            .as_ref()
+            .map(|feedback| feedback.message.clone())
+    }
+
+    pub(super) fn retire_feedback(&self) {
+        self.feedback.take();
+    }
+}
+
+// Observe only section owners while feedback is visible. Focus, scrolling,
+// disclosure and Settings search do not change the draft or dismiss an error.
+fn observe_draft<V: 'static, D: PartialEq + 'static>(
+    subscriptions: &mut Vec<Subscription>,
+    owner: &Option<Entity<V>>,
+    draft: impl Fn(&V, &App) -> D + 'static,
+    cx: &mut Context<RootWindow>,
+) {
+    let Some(owner) = owner else {
+        return;
+    };
+    let before = draft(owner.read(cx), cx);
+    subscriptions.push(cx.observe(owner, move |root, view, cx| {
+        if draft(view.read(cx), cx) != before {
+            root.settings_footer.retire_feedback();
+            cx.notify();
+        }
+    }));
+}
+
+fn publish(root: &RootWindow, message: String, cx: &mut Context<RootWindow>) {
+    let mut watches = Vec::new();
+    macro_rules! watch {
+        ($field:ident, $method:ident, app) => {
+            observe_draft(
+                &mut watches,
+                &root.$field,
+                |view, app| (view.busy(), view.$method(app)),
+                cx,
+            );
+        };
+        ($field:ident, $method:ident) => {
+            observe_draft(
+                &mut watches,
+                &root.$field,
+                |view, _| (view.busy(), view.$method()),
+                cx,
+            );
+        };
+    }
+    watch!(settings_search, restart_draft, app);
+    watch!(settings_actions, restart_draft, app);
+    observe_draft(
+        &mut watches,
+        &root.settings_hotkey,
+        |view, app| {
+            (
+                view.busy(),
+                view.restart_draft(app).filter(|draft| draft.dirty()),
+            )
+        },
+        cx,
+    );
+    watch!(settings_omni, restart_draft);
+    watch!(settings_screenshot, restart_draft);
+    watch!(settings_dashboard, restart_draft);
+    watch!(settings_shell, restart_draft);
+    watch!(settings_mkmacro, restart_draft);
+    watch!(settings_history, restart_draft);
+    watch!(settings_color_picker, restart_draft, app);
+    watch!(settings_browser_tabs, restart_draft);
+    watch!(settings_calculator, restart_draft);
+    watch!(settings_stopwatch, restart_draft, app);
+    watch!(settings_diff, restart_draft);
+    watch!(settings_radial, dirty, app);
+    macro_rules! watch_inputs {
+        ($field:ident) => {
+            observe_draft(
+                &mut watches,
+                &root.$field,
+                |view, app| {
+                    let inputs = view.dirty().then(|| {
+                        view.transfer_controls(app)
+                            .into_iter()
+                            .map(|control| control.input.read(app).value().to_string())
+                            .collect::<Vec<_>>()
+                    });
+                    (view.busy(), inputs)
+                },
+                cx,
+            );
+        };
+    }
+    watch_inputs!(settings_virtual_desktop);
+    watch_inputs!(settings_network);
+    watch_inputs!(settings_file_search);
+    root.settings_footer.feedback.replace(Some(Feedback {
+        message,
+        _subscriptions: watches,
+    }));
+}
+
+fn combined_changes<'a>(
+    sections: impl Iterator<Item = &'a [Change]>,
+) -> Result<Vec<Change>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut changes = Vec::new();
+    for section in sections {
+        for change in section {
+            if !seen.insert(change.field) {
+                return Err(format!(
+                    "Multiple sections attempted to save {:?}. No settings were saved.",
+                    change.field
+                ));
+            }
+            changes.push(change.clone());
+        }
+    }
+    Ok(changes)
+}
+
+fn checked_result(changes: &[Change], result: Outcome) -> Outcome {
+    result.and_then(|ack| {
+        if settings_actions::ack_matches(changes, &ack) {
+            Ok(ack)
+        } else {
+            Err(SaveError::CommittedUnverified(
+                "The saved fields did not match the requested values.".into(),
+            ))
+        }
+    })
+}
+
+fn for_current_editor(result: Outcome, current: bool) -> Outcome {
+    if result.is_ok() && !current {
+        Err(SaveError::CommittedUnverified(
+            "The Settings editor changed during the save.".into(),
+        ))
+    } else {
+        result
+    }
+}
+
+fn section_result(changes: &[Change], result: &Outcome) -> Outcome {
+    match result {
+        Ok(ack) => Ok(Ack {
+            values: ack
+                .values
+                .iter()
+                .filter(|(field, _)| changes.iter().any(|change| change.field == *field))
+                .cloned()
+                .collect(),
+            persisted: ack.persisted,
+        }),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn status(changes: &[Change], result: &Outcome, recovery_error: Option<String>) -> String {
+    match result {
+        Ok(ack) => {
+            let mut message = String::from("Settings saved.");
+            if changes
+                .iter()
+                .any(|change| change.field == Field::DebugLogging)
+            {
+                message.push_str(" Restart to apply debug logging.");
+            }
+            if !ack.persisted
+                && changes
+                    .iter()
+                    .any(|change| change.field == Field::PasteSequencesEscapeCancelEnabled)
+            {
+                message
+                    .push_str(" Escape already matched on disk. Restart to apply it to playback.");
+            }
+            if let Some(error) = recovery_error {
+                message.push_str(&format!(" Calculation Pad recovery failed. {error}"));
+            }
+            message
+        }
+        Err(SaveError::CommittedUnverified(error)) => format!(
+            "Settings may have been written. {error} Close Settings and restart Multi Launcher to check the saved values."
+        ),
+        Err(error) => format!("Could not save Settings. {error}"),
+    }
+}
+
+pub(super) fn save(
+    owner: &WeakEntity<RootWindow>,
+    mount: floating_workspace::MountIdentity,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(root) = owner.upgrade() else {
+        return;
+    };
+    if !window.is_window_active() || window.has_active_dialog(cx) {
+        return;
+    }
+    let state = root.read(cx);
+    let Some(shell) = state.settings_editor.shell_receipt() else {
+        return;
+    };
+    if !state.settings_editor.is_current(mount)
+        || state.settings_editor.showing_theme()
+        || state.settings_transition_busy(cx)
+        || !state.settings_interaction_current(window, cx)
+    {
+        return;
+    }
+    let Some(permit) = state.restart_admission.admit() else {
+        return;
+    };
+    let workers = state.settings_save_workers.clone();
+    let path = state.settings_path.clone();
+    let mut plans = Vec::<Participant>::new();
+    let prepared = (|| {
+        if let Some(message) = root.read(cx).settings_footer_blocker(cx) {
+            return Err(message);
+        }
+        macro_rules! prepare {
+            ($field:ident) => {
+                if let Some(view) = root.read(cx).$field.clone() {
+                    if let Some(plan) =
+                        view.update(cx, |view, cx| view.prepare_footer(window, cx))?
+                    {
+                        plans.push(plan);
+                    }
+                }
+            };
+        }
+        prepare!(settings_search);
+        prepare!(settings_actions);
+        prepare!(settings_dashboard);
+        prepare!(settings_shell);
+        prepare!(settings_mkmacro);
+        prepare!(settings_history);
+        prepare!(settings_color_picker);
+        prepare!(settings_virtual_desktop);
+        prepare!(settings_network);
+        prepare!(settings_browser_tabs);
+        prepare!(settings_calculator);
+        prepare!(settings_stopwatch);
+        prepare!(settings_diff);
+        prepare!(settings_file_search);
+        let changes = combined_changes(plans.iter().map(|plan| plan.changes.as_slice()))?;
+        if changes.is_empty() {
+            return Err("No Settings changes to save.".into());
+        }
+        let controls = root
+            .read(cx)
+            .settings_transfer_controls(cx)
+            .ok_or("Settings controls are not ready. Reopen Settings.")?;
+        let pad = settings_actions::pad_preference_change(&changes)
+            .map(|desired| {
+                calculation_pad::recovery::SettingsPreference::reserve(&root, desired, cx)
+            })
+            .transpose()?;
+        match workers.begin_scoped_preferences_save(path.clone(), changes.clone()) {
+            Ok((receiver, token)) => Ok((changes, controls, pad, receiver, token)),
+            Err(error) => {
+                if let Some(pad) = pad {
+                    pad.cancel(cx);
+                }
+                Err(error)
+            }
+        }
+    })();
+    let (changes, controls, pad, receiver, token) = match prepared {
+        Ok(values) => values,
+        Err(message) => {
+            for plan in plans {
+                (plan.abort)(cx);
+            }
+            root.update(cx, |state, cx| {
+                publish(state, message, cx);
+                cx.notify();
+            });
+            return;
+        }
+    };
+    root.update(cx, |state, cx| {
+        state.settings_footer.pending = Some(token.clone());
+        state.settings_footer.retire_feedback();
+        state.set_settings_transfer_controls_readonly(&controls, true, cx);
+        cx.notify();
+    });
+    let frozen = plans
+        .into_iter()
+        .map(|plan| {
+            (plan.freeze)(&token, cx);
+            FrozenSection {
+                changes: plan.changes,
+                current: plan.current,
+                readback: plan.readback,
+                settle: plan.settle,
+            }
+        })
+        .collect::<Vec<_>>();
+    cx.spawn(async move |cx| {
+        let _permit = permit;
+        let mut result = loop {
+            match receiver.try_recv() {
+                Ok(result) => break checked_result(&changes, result),
+                Err(TryRecvError::Disconnected) => {
+                    break Err(SaveError::CommittedUnverified(
+                        "The Settings writer ended without an acknowledgement.".into(),
+                    ));
+                }
+                Err(TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await
+                }
+            }
+        };
+        workers.acknowledge_boolean_preference_save(token.id());
+        // Some runtime projections need the complete canonical object, including
+        // unchanged siblings. Verify all of them against one read before adoption.
+        if result.is_ok() && frozen.iter().any(|plan| plan.readback.is_some()) {
+            let read = workers.begin_scoped_preferences_read(path.clone());
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    read.and_then(|reader| reader.recv().map_err(|error| error.to_string())?)
+                })
+                .await;
+            let verified = snapshot.and_then(|settings| {
+                frozen
+                    .iter()
+                    .filter_map(|plan| plan.readback.as_ref())
+                    .try_for_each(|verify| verify(&settings))
+            });
+            if let Err(error) = verified {
+                result = Err(SaveError::CommittedUnverified(error));
+            }
+        }
+        // A committed recovery preference still owns its ordered snapshot or
+        // clear if the editing host has retired before the worker replies.
+        let mut recovery_error = None;
+        if let Some(pad) = pad {
+            match &result {
+                Ok(_) => recovery_error = pad.committed(cx).await.err(),
+                Err(SaveError::CommittedUnverified(_)) => pad.unverified(cx).await,
+                Err(_) => cx.update(|app| pad.cancel(app)),
+            }
+        }
+        let dashboard_path = result.as_ref().ok().and_then(|ack| {
+            ack.values
+                .iter()
+                .find_map(|(field, value)| match (field, value) {
+                    (Field::DashboardConfigPath, Value::OptionalText(path)) => Some(path.clone()),
+                    _ => None,
+                })
+        });
+        let resolved = if let Some(path) = dashboard_path {
+            Some(
+                cx.background_executor()
+                    .spawn(async move {
+                        multi_launcher::dashboard::config::DashboardConfig::path_for(
+                            path.as_deref().unwrap_or("dashboard.json"),
+                        )
+                    })
+                    .await,
+            )
+        } else {
+            None
+        };
+        cx.update(|app| {
+            let state = root.read(app);
+            let current = state.settings_footer.owns(token.id())
+                && state.settings_path == path
+                && shell.is_current(&state.settings_editor)
+                && state
+                    .settings_editor
+                    .shell_receipt()
+                    .is_some_and(|actual| actual.matches_exact(&shell))
+                && frozen.iter().all(|plan| (plan.current)(token.id(), app));
+            let result = for_current_editor(result, current);
+            root.update(app, |state, cx| {
+                if state.settings_footer.owns(token.id()) {
+                    state.restore_settings_transfer_controls_readonly(&controls, cx);
+                }
+            });
+            for plan in frozen {
+                (plan.settle)(
+                    section_result(&plan.changes, &result),
+                    app,
+                    resolved.clone(),
+                );
+            }
+            root.update(app, |state, cx| {
+                if !state.settings_footer.owns(token.id()) {
+                    return;
+                }
+                state.settings_footer.pending = None;
+                publish(state, status(&changes, &result, recovery_error), cx);
+                for message in [
+                    &mut state.restart_status,
+                    &mut state.settings_editor.status,
+                    &mut state.settings_editor.restart_status,
+                ] {
+                    if message.as_deref() == Some(SETTINGS_FOOTER_WAIT) {
+                        *message = None;
+                    }
+                }
+                state.finish_deferred_preference_close(
+                    !matches!(result, Ok(_) | Err(SaveError::Cancelled)),
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Ack, Change, Field, SaveError, Value, checked_result, combined_changes, for_current_editor,
+        section_result, status,
+    };
+
+    fn edit(field: Field) -> Change {
+        Change {
+            field,
+            baseline: Value::Bool(false),
+            desired: Value::Bool(true),
+        }
+    }
+
+    #[test]
+    fn settings_footer_feedback_survives_inspection_and_retires_on_local_save() {
+        let state = super::FooterState::default();
+        state.feedback.replace(Some(super::Feedback {
+            message: "Recheck the requested value.".into(),
+            _subscriptions: Vec::new(),
+        }));
+        assert_eq!(
+            state.message().as_deref(),
+            Some("Recheck the requested value.")
+        );
+        assert!(state.message().is_some());
+        state.retire_feedback();
+        state.retire_feedback();
+        assert!(state.message().is_none());
+        assert!(!state.busy());
+    }
+
+    #[test]
+    fn settings_footer_rejects_overlapping_owners_before_dispatch() {
+        let search = [edit(Field::QueryAutocomplete)];
+        let other = [edit(Field::EnableToasts), edit(Field::QueryAutocomplete)];
+        let error = combined_changes([&search[..], &other[..]].into_iter()).unwrap_err();
+        assert!(error.contains("QueryAutocomplete"));
+    }
+
+    #[test]
+    fn settings_footer_projects_only_complete_acknowledgements_to_each_owner() {
+        let search = [edit(Field::QueryAutocomplete)];
+        let actions = [
+            edit(Field::DebugLogging),
+            edit(Field::PasteSequencesEscapeCancelEnabled),
+        ];
+        let combined = combined_changes([&search[..], &actions[..]].into_iter()).unwrap();
+        let ack = Ack {
+            values: combined
+                .iter()
+                .rev()
+                .map(|edit| (edit.field, edit.desired.clone()))
+                .collect(),
+            persisted: false,
+        };
+        let result = checked_result(&combined, Ok(ack.clone()));
+        for changes in [&search[..], &actions[..]] {
+            let subset = section_result(changes, &result).unwrap();
+            assert!(!subset.persisted);
+            assert!(super::settings_actions::ack_matches(changes, &subset));
+        }
+        let message = status(&combined, &result, None);
+        assert!(message.contains("debug logging") && message.contains("playback"));
+        let mut incomplete = ack.clone();
+        incomplete.values.pop();
+        let mut wrong = ack.clone();
+        wrong.values[0].1 = Value::Bool(false);
+        let mut duplicate = ack.clone();
+        duplicate.values[0] = ack.values[1].clone();
+        for broken in [incomplete, wrong, duplicate] {
+            let result = checked_result(&combined, Ok(broken));
+            for changes in [&search[..], &actions[..]] {
+                assert!(matches!(
+                    section_result(changes, &result),
+                    Err(SaveError::CommittedUnverified(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_footer_stale_owner_blocks_all_projections_but_preserves_worker_errors() {
+        let ack = Ack {
+            values: vec![(Field::EnableToasts, Value::Bool(true))],
+            persisted: true,
+        };
+        assert_eq!(for_current_editor(Ok(ack.clone()), true), Ok(ack.clone()));
+        assert!(matches!(
+            for_current_editor(Ok(ack), false),
+            Err(SaveError::CommittedUnverified(_))
+        ));
+        for error in [
+            SaveError::Conflict(Field::EnableToasts),
+            SaveError::Cancelled,
+        ] {
+            assert_eq!(for_current_editor(Err(error.clone()), false), Err(error));
+        }
+    }
+}

@@ -6,7 +6,8 @@ use multi_launcher::file_search::{
     settings::{FileSearchDiagnosticsState, FileSearchExecutableProbe, FileSearchSettings, detect_ripgrep_executable},
 };
 use multi_launcher::settings::{
-    FileSearchConfiguration, ScopedSetting as Field, ScopedSettingChange, ScopedSettingValue as Value, ScopedSettingsError,
+    FileSearchConfiguration, ScopedSetting as Field, ScopedSettingChange, ScopedSettingValue as Value,
+    ScopedSettingsAcknowledgement, ScopedSettingsError,
 };
 use settings_host::{InputControl, InputSlot};
 use std::path::{Path, PathBuf};
@@ -260,12 +261,41 @@ fn run_tool(tool: Tool, config: &FileSearchSettings, pick: impl FnOnce() -> Opti
     }
 }
 
+fn configuration_change(
+    baseline: &FileSearchSettings,
+    desired: &FileSearchSettings,
+    invalid: &HashSet<Control>,
+) -> Result<Option<ScopedSettingChange>, String> {
+    if let Some((_, _, label)) = FORM.iter().find(|(field, _, _)| invalid.contains(field)) {
+        return Err(format!("Correct {label} in File Search before saving Settings."));
+    }
+    Ok((!FileSearchConfiguration::matches(baseline, desired)).then(|| ScopedSettingChange {
+        field: Field::FileSearchConfiguration,
+        baseline: Value::FileSearch(FileSearchConfiguration(Box::new(baseline.clone()))),
+        desired: Value::FileSearch(FileSearchConfiguration(Box::new(desired.clone()))),
+    }))
+}
+
+fn accepted_configuration(
+    desired: &FileSearchSettings,
+    live: &FileSearchSettings,
+    ack: &ScopedSettingsAcknowledgement,
+) -> Option<FileSearchSettings> {
+    let [(Field::FileSearchConfiguration, Value::FileSearch(FileSearchConfiguration(saved)))] =
+        ack.values.as_slice() else { return None; };
+    if !FileSearchConfiguration::matches(desired, saved) { return None; }
+    let mut accepted = desired.clone();
+    accepted.ui_preferences = live.ui_preferences.clone();
+    Some(accepted)
+}
+
 pub(super) struct FileSearchSection {
     root: WeakEntity<RootWindow>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     attempt: u64,
     busy: bool,
+    footer_token: Option<u64>,
     unverified: bool,
     baseline: Option<FileSearchSettings>,
     draft: Option<FileSearchSettings>,
@@ -437,6 +467,101 @@ impl FileSearchSection {
             && root.settings_file_search.as_ref().is_some_and(|entity| entity.entity_id() == section)
     }
 
+    fn settle_save(
+        &mut self,
+        root: &Entity<RootWindow>,
+        config: FileSearchSettings,
+        result: Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(ack) => {
+                if let Some(accepted) = accepted_configuration(&config, &root.read(cx).file_search_settings, &ack) {
+                    self.baseline = Some(config);
+                    self.status = Some("File Search Settings saved.".into());
+                    root.update(cx, |root, cx| {
+                        root.radial_runtime.invalidate_query_configuration();
+                        root.file_search_settings = accepted.clone();
+                        if let Some(search) = root.file_search.clone() {
+                            search.update(cx, |search, cx| search.apply_configuration(accepted, cx));
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            Err(ScopedSettingsError::CommittedUnverified(_)) => {}
+            Err(error) => {
+                self.status = Some(format!("Could not save File Search Settings: {error}"));
+                return;
+            }
+        }
+        root.update(cx, |root, _| root.radial_runtime.invalidate_query_configuration());
+        self.unverified = true;
+        self.status = Some("File Search Settings could not be verified. Cancel Settings and relaunch from the canonical Settings file.".into());
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy || !self.mount.is_current() { return Err(WAIT.into()); }
+        if self.unverified {
+            return Err("File Search Settings could not be verified. Cancel Settings and relaunch before saving.".into());
+        }
+        let (Some(baseline), Some(config)) = (&self.baseline, &self.draft) else { return Ok(None); };
+        let Some(change) = configuration_change(baseline, config, &self.invalid)? else { return Ok(None); };
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_file_search.as_ref().is_none_or(|owner| owner.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path = state.settings_path.clone();
+        let desired = config.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let check_root = root.clone();
+        let check_receipt = receipt.clone();
+        let check_path = path.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: vec![change],
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                // The host freezes the full transfer manifest, including all dynamic list rows.
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.footer_token = Some(token.id());
+                    view.busy = true;
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                view.busy && view.footer_token == Some(id)
+                    && view.current(check_root.read(cx), section, &check_path, &check_receipt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.footer_token.take().is_none() { return; }
+                    view.busy = false;
+                    cx.notify();
+                    if view.current(root.read(cx), section, &path, &receipt) {
+                        view.settle_save(&root, desired, result, cx);
+                    }
+                });
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn action(&mut self, tool: Option<Tool>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.enabled() || window.has_active_dialog(cx) || !window.is_window_active() { return; }
         let Some(root) = self.root.upgrade() else { return; };
@@ -501,15 +626,9 @@ impl FileSearchSection {
                 });
             }).detach();
         } else {
-            if !self.dirty() || !self.invalid.is_empty() { return; }
-            let Some(baseline) = self.baseline.clone() else { return; };
+            let Some(baseline) = &self.baseline else { return; };
+            let Ok(Some(change)) = configuration_change(baseline, &config, &self.invalid) else { return; };
             let workers = state.settings_save_workers.clone();
-            let field = Field::FileSearchConfiguration;
-            let change = ScopedSettingChange {
-                field,
-                baseline: Value::FileSearch(FileSearchConfiguration(Box::new(baseline))),
-                desired: Value::FileSearch(FileSearchConfiguration(Box::new(config.clone()))),
-            };
             let (receiver, token) = match workers.begin_scoped_preferences_save(path.clone(), vec![change]) {
                 Ok(work) => work,
                 Err(error) => { self.status = Some(error); cx.notify(); return; }
@@ -530,28 +649,7 @@ impl FileSearchSection {
                     view.busy = false;
                     cx.notify();
                     if !view.current(root.read(cx), section, &path, &receipt) { return; }
-                    match result {
-                        Ok(ack) if ack.values == [(field, Value::FileSearch(FileSearchConfiguration(Box::new(config.clone()))))] => {
-                            view.baseline = Some(config.clone());
-                            view.status = Some("File Search Settings saved.".into());
-                            root.update(cx, |root, cx| {
-                                let mut accepted = config;
-                                accepted.ui_preferences = root.file_search_settings.ui_preferences.clone();
-                                root.radial_runtime.invalidate_query_configuration();
-                                root.file_search_settings = accepted.clone();
-                                if let Some(search) = root.file_search.clone() {
-                                    search.update(cx, |search, cx| search.apply_configuration(accepted, cx));
-                                }
-                                cx.notify();
-                            });
-                        }
-                        Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
-                            root.update(cx, |root, _| root.radial_runtime.invalidate_query_configuration());
-                            view.unverified = true;
-                            view.status = Some("File Search Settings could not be verified. Cancel Settings and relaunch from the canonical Settings file.".into());
-                        }
-                        Err(error) => view.status = Some(format!("Could not save File Search Settings: {error}")),
-                    }
+                    view.settle_save(&root, config, result, cx);
                 });
             }).detach();
         }
@@ -617,7 +715,7 @@ impl RootWindow {
         let entity = cx.new(|cx| {
             let owner = utility_mount::MountOwner::default();
             let mut view = FileSearchSection {
-                root, mount: owner.attach(), owner, attempt: 1, busy: false, unverified: false,
+                root, mount: owner.attach(), owner, attempt: 1, busy: false, footer_token: None, unverified: false,
                 baseline: None, draft: None, results: ProbeResults::default(), status: None, validating: false,
                 inputs: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
                 subscriptions: Vec::new(), focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -818,6 +916,42 @@ mod tests {
         open_resolved_folder, run_tool,
     };
     use std::{collections::HashSet, path::Path};
+
+    #[test]
+    fn settings_footer_file_search_reports_invalid_collapsed_fields_before_noop() {
+        let baseline = FileSearchSettings::default();
+        let invalid = HashSet::from([Matches, Results]);
+        let error = super::configuration_change(&baseline, &baseline, &invalid).unwrap_err();
+        assert!(error.contains("Max search results"));
+        assert!(super::configuration_change(&baseline, &baseline, &HashSet::new()).unwrap().is_none());
+        let mut edited = baseline.clone();
+        edited.include_hidden_files = !edited.include_hidden_files;
+        assert!(super::configuration_change(&baseline, &edited, &invalid).is_err());
+    }
+
+    #[test]
+    fn settings_footer_file_search_requires_exact_paths_and_preserves_live_window_preferences() {
+        let baseline = FileSearchSettings::default();
+        let mut edited = baseline.clone();
+        edited.global_search_roots = vec!["fixture//nested".into()];
+        edited.preferred_terminal_args = vec!["--path".into(), String::new()];
+        let change = super::configuration_change(&baseline, &edited, &HashSet::new()).unwrap().unwrap();
+        let mut live = baseline;
+        live.ui_preferences.whole_word = !live.ui_preferences.whole_word;
+        let mut ack = super::ScopedSettingsAcknowledgement {
+            values: vec![(change.field, change.desired)],
+            persisted: true,
+        };
+        let accepted = super::accepted_configuration(&edited, &live, &ack).unwrap();
+        assert_eq!(accepted.ui_preferences, live.ui_preferences);
+        assert_eq!(accepted.preferred_terminal_args, edited.preferred_terminal_args);
+        let mut normalized = edited.clone();
+        normalized.global_search_roots = vec!["fixture/nested".into()];
+        ack.values[0].1 = super::Value::FileSearch(FileSearchConfiguration(Box::new(normalized)));
+        assert!(super::accepted_configuration(&edited, &live, &ack).is_none());
+        ack.values.clear();
+        assert!(super::accepted_configuration(&edited, &live, &ack).is_none());
+    }
 
     #[test]
     fn file_search_inputs_use_unique_stable_form_slots() {

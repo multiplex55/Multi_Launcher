@@ -38,6 +38,14 @@ impl Preferences {
         Ok(Self { precision, refresh })
     }
 
+    fn from_text(precision: u32, text: &str) -> Result<Self, String> {
+        text.trim()
+            .parse::<f32>()
+            .ok()
+            .and_then(|value| Self::checked(precision, value).ok())
+            .ok_or_else(|| "Refresh must be a number from 0 to 5 seconds.".into())
+    }
+
     fn changes(self, desired: Self) -> Vec<Change> {
         [
             Change {
@@ -361,6 +369,116 @@ impl StopwatchSettings {
             })
     }
 
+    fn settle_save(
+        &mut self,
+        verified: Result<Preferences, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> Option<Preferences> {
+        self.pending = None;
+        self.clear_wait(cx);
+        let values = match verified {
+            Ok(values) => {
+                self.adopt(values);
+                self.status = Some("Stopwatch Settings saved.".into());
+                Some(values)
+            }
+            Err(ScopedSettingsError::CommittedUnverified(error)) => {
+                self.baseline = None;
+                self.status = Some(format!("Stopwatch save could not be verified. {error} Reopen Settings and restart to reconcile live preferences."));
+                None
+            }
+            Err(error) => {
+                self.status = Some(format!("Could not save Stopwatch Settings: {error}"));
+                None
+            }
+        };
+        let readonly = !self.can_focus();
+        self.input.update(cx, |input, cx| input.set_readonly(readonly, cx));
+        cx.notify();
+        values
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        if self.composing(window, cx) {
+            return Err("Finish editing the Stopwatch refresh value before saving.".into());
+        }
+        let Some(baseline) = self.baseline.filter(|_| self.dirty(cx)) else {
+            return Ok(None);
+        };
+        let desired = Preferences::from_text(self.precision, &self.text(cx))
+            .map_err(|error| format!("Stopwatch Settings. {error}"))?;
+        let changes = baseline.changes(desired);
+        if changes.is_empty() {
+            self.adopt(baseline);
+            self.status = None;
+            cx.notify();
+            return Ok(None);
+        }
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_stopwatch.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let owner = root.clone();
+        // Preserve concurrent edits to untouched leaves in the live configuration.
+        let snapshot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let readback = snapshot.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: changes.clone(),
+            readback: Some(Box::new(move |settings| {
+                readback.set(Some(verified_snapshot(settings, &changes)?));
+                Ok(())
+            })),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = owner.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && state.settings_stopwatch.as_ref().is_some_and(|view| view.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let verified = result.and_then(|_| snapshot.take().ok_or_else(|| {
+                    ScopedSettingsError::CommittedUnverified("Missing Stopwatch snapshot.".into())
+                }));
+                let applied = settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.pending.is_none() {
+                        return None;
+                    }
+                    view.settle_save(verified, cx)
+                });
+                if let Some(values) = applied {
+                    root.update(cx, |root, cx| root.apply_stopwatch_preferences(values.precision, values.refresh, cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(window, cx) || self.composing(window, cx) || !self.dirty(cx) {
             return;
@@ -368,16 +486,10 @@ impl StopwatchSettings {
         let Some(baseline) = self.baseline else {
             return;
         };
-        let desired = match self
-            .text(cx)
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .and_then(|value| Preferences::checked(self.precision, value).ok())
-        {
-            Some(desired) => desired,
-            None => {
-                self.status = Some("Refresh must be a number from 0 to 5 seconds.".into());
+        let desired = match Preferences::from_text(self.precision, &self.text(cx)) {
+            Ok(desired) => desired,
+            Err(error) => {
+                self.status = Some(error);
                 cx.notify();
                 return;
             }
@@ -449,28 +561,7 @@ impl StopwatchSettings {
                     || !view.current(&receipt, &path, cx) {
                     return None;
                 }
-                view.pending = None;
-                view.clear_wait(cx);
-                let values = match verified {
-                    Ok(values) => {
-                        view.adopt(values);
-                        view.status = Some("Stopwatch Settings saved.".into());
-                        Some(values)
-                    }
-                    Err(ScopedSettingsError::CommittedUnverified(error)) => {
-                        view.baseline = None;
-                        view.status = Some(format!("Stopwatch save could not be verified. {error} Reopen Settings and restart to reconcile live preferences."));
-                        None
-                    }
-                    Err(error) => {
-                        view.status = Some(format!("Could not save Stopwatch Settings: {error}"));
-                        None
-                    }
-                };
-                let readonly = !view.can_focus();
-                view.input.update(cx, |input, cx| input.set_readonly(readonly, cx));
-                cx.notify();
-                values
+                view.settle_save(verified, cx)
             }).ok().flatten();
             if let Some(values) = applied {
                 let _ = root.update(cx, |root, cx| root.apply_stopwatch_preferences(values.precision, values.refresh, cx));
@@ -666,6 +757,16 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn settings_footer_stopwatch_validates_hidden_refresh_and_ignores_equivalent_formatting() {
+        let baseline = Preferences::checked(2, 1.).unwrap();
+        for invalid in ["", "6", "NaN", "not a number"] {
+            assert!(Preferences::from_text(4, invalid).is_err());
+        }
+        assert!(baseline.changes(Preferences::from_text(2, " 1.00 ").unwrap()).is_empty());
+        assert_eq!(baseline.changes(Preferences::from_text(4, "0").unwrap()).len(), 2);
+    }
 
     #[::core::prelude::v1::test]
     fn stopwatch_bounds_allow_zero_and_reject_nonfinite_refresh() {

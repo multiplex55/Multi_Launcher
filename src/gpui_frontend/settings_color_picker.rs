@@ -502,6 +502,101 @@ impl ColorPickerSettings {
         cx.notify();
     }
 
+    fn finish_save(
+        &mut self,
+        desired: [u8; 4],
+        result: Result<ScopedSettingsAcknowledgement, SaveFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(ack) if acknowledgement_matches(desired, self.draft, &ack) => {
+                // Stored bytes use the provider's conversion, unlike popup previews.
+                let _ = self.root.update(cx, |root, cx| {
+                    root.apply_color_picker_preview(ColorPreview::Stored(desired), cx);
+                });
+                self.baseline = Some(desired);
+                self.draft = Some(desired);
+                self.status = Some("Color Picker Settings saved.".into());
+            }
+            Ok(_) | Err(SaveFailure::CommittedUnverified) => {
+                self.reconciliation = true;
+                self.status = Some(RECONCILE.into());
+                let _ = self.root.update(cx, |root, cx| {
+                    root.color_picker_reconciliation = true;
+                    cx.notify();
+                });
+            }
+            Err(SaveFailure::Ordinary(error)) => {
+                self.status = Some(format!("Could not save Color Picker Settings: {error}"));
+            }
+        }
+        self.clear_wait(cx);
+        cx.notify();
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.reconciliation {
+            return Err(RECONCILE.into());
+        }
+        if !self.dirty(cx) {
+            return Ok(None);
+        }
+        let (baseline, desired) = self.baseline.zip(self.current_channels(cx)).ok_or(INVALID_CHANNELS)?;
+        if self.draft != Some(desired) || !self.input_enabled() {
+            return Err(INVALID_CHANNELS.into());
+        }
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let section = cx.entity_id();
+        let state = root.read(cx);
+        if state.settings_color_picker.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: vec![ScopedSettingChange {
+                field: ScopedSetting::ColorPickerColor,
+                baseline: ScopedSettingValue::Color(baseline),
+                desired: ScopedSettingValue::Color(desired),
+            }],
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.retire_popup_copy();
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = root.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && view.draft == Some(desired)
+                    && state.settings_color_picker.as_ref().is_some_and(|owner| owner.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                settle.update(cx, |view, cx| {
+                    if view.attempt == attempt && view.pending.take().is_some() {
+                        view.finish_save(desired, result.map_err(classify_save_error), cx);
+                    }
+                });
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.input_enabled() {
             return;
@@ -604,7 +699,6 @@ impl ColorPickerSettings {
             let Some(entity) = weak.upgrade() else {
                 return;
             };
-            let mut reconciliation_required = false;
             let _ = update_kit_window_content(host_window, &entity, cx, |view, _, cx| {
                 if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || view
@@ -633,40 +727,8 @@ impl ColorPickerSettings {
                 if !valid {
                     return;
                 }
-                match result {
-                    Ok(ack) if acknowledgement_matches(desired, view.draft, &ack) => {
-                        // Main Settings reloads the provider from the acknowledged
-                        // bytes. This conversion is deliberately distinct from preview.
-                        if let Some(root) = root.upgrade() {
-                            root.update(cx, |root, cx| {
-                                root.apply_color_picker_preview(ColorPreview::Stored(desired), cx);
-                            });
-                        }
-                        view.baseline = Some(desired);
-                        view.draft = Some(desired);
-                        view.status = Some("Color Picker Settings saved.".into());
-                    }
-                    Ok(_) | Err(SaveFailure::CommittedUnverified) => {
-                        view.reconciliation = true;
-                        view.status = Some(RECONCILE.into());
-                        reconciliation_required = true;
-                    }
-                    Err(SaveFailure::Ordinary(error)) => {
-                        view.status =
-                            Some(format!("Could not save Color Picker Settings: {error}"));
-                    }
-                }
-                view.clear_wait(cx);
-                cx.notify();
+                view.finish_save(desired, result, cx);
             });
-            if reconciliation_required {
-                if let Some(root) = root.upgrade() {
-                    let _ = root.update(cx, |root, cx| {
-                        root.color_picker_reconciliation = true;
-                        cx.notify();
-                    });
-                }
-            }
         })
         .detach();
         cx.notify();

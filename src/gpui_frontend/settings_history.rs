@@ -4,7 +4,7 @@ use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
-    ScopedSettingsError, SettingsBooleanSaveToken,
+    ScopedSettingsAcknowledgement, ScopedSettingsError, SettingsBooleanSaveToken,
 };
 pub(super) const WAIT: &str = "Wait for History Settings to finish.";
 
@@ -299,6 +299,88 @@ impl HistorySettings {
             })
     }
 
+    fn settle_save(
+        &mut self,
+        change: &Change,
+        desired: usize,
+        result: Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending = None;
+        self.clear_wait(cx);
+        match result {
+            Ok(ack) if settings_actions::ack_matches(std::slice::from_ref(change), &ack) => {
+                self.baseline = Some(Snapshot { limit: desired, plugin: Some(desired) });
+                self.status = Some("History Settings saved.".into());
+                let _ = self.root.update(cx, |root, cx| {
+                    root.external_launch_preferences.history_limit = desired;
+                    root.screenshot_history_limit = desired;
+                    cx.notify();
+                });
+            }
+            Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
+                self.status = Some("Could not verify History Settings. Cancel Settings and restart Multi Launcher to reconcile the saved limit.".into());
+            }
+            Err(error) => self.status = Some(format!("Could not save History Settings: {error}")),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        let Some((_, desired)) = self.restart_draft() else { return Ok(None) };
+        let change = self.baseline.and_then(|baseline| baseline.change(desired))
+            .ok_or("History limit must be between 10 and 500.")?;
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_history.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        Ok(Some(settings_footer::Participant {
+            readback: None,
+            changes: vec![change.clone()],
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = root.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && state.settings_history.as_ref().is_some_and(|owner| owner.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                settle.update(cx, |view, cx| {
+                    if view.attempt == attempt && view.pending.is_some() {
+                        view.settle_save(&change, desired, result, cx);
+                    }
+                });
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(window, cx) {
             return;
@@ -352,24 +434,7 @@ impl HistorySettings {
                     || !view.current(&receipt, &path, cx) {
                     return;
                 }
-                view.pending = None;
-                view.clear_wait(cx);
-                match result {
-                    Ok(ack) if settings_actions::ack_matches(std::slice::from_ref(&change), &ack) => {
-                        view.baseline = Some(Snapshot { limit: desired, plugin: Some(desired) });
-                        view.status = Some("History Settings saved.".into());
-                        let _ = view.root.update(cx, |root, cx| {
-                            root.external_launch_preferences.history_limit = desired;
-                            root.screenshot_history_limit = desired;
-                            cx.notify();
-                        });
-                    }
-                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
-                        view.status = Some("Could not verify History Settings. Cancel Settings and restart Multi Launcher to reconcile the saved limit.".into());
-                    }
-                    Err(error) => view.status = Some(format!("Could not save History Settings: {error}")),
-                }
-                cx.notify();
+                view.settle_save(&change, desired, result, cx);
             });
         }).detach();
         cx.notify();

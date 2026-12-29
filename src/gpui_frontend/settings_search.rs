@@ -219,6 +219,43 @@ impl Values {
             static_size: settings.static_size,
         }
     }
+    fn resolve_draft(
+        &self,
+        mut desired: Self,
+        texts: &[String; 14],
+        placement_text_baseline: &[String; 4],
+    ) -> Result<Self, &'static str> {
+        desired.offscreen = resolve_offscreen(&texts[12], &texts[13], self.offscreen)?;
+        desired.fuzzy = resolve_float(&texts[0], self.fuzzy)?;
+        if texts[10] != self.query_scale.to_string() {
+            desired.query_scale = resolve_scale(&texts[10])?;
+        }
+        if texts[11] != self.list_scale.to_string() {
+            desired.list_scale = resolve_scale(&texts[11])?;
+        }
+        desired.usage = resolve_float(&texts[1], self.usage)?;
+        desired.page = resolve_count(&texts[2], self.page, true)?;
+        desired.rows = resolve_count(&texts[8], self.rows, desired.grid)?;
+        desired.plugin_opt_out = resolve_opt_out(&texts[9], &self.plugin_opt_out, desired.grid);
+        desired.columns = resolve_count(&texts[3], self.columns, desired.grid)?;
+        let placement_edited = desired.follow_mouse != self.follow_mouse
+            || desired.static_enabled != self.static_enabled
+            || texts[4..8] != *placement_text_baseline;
+        if placement_edited {
+            if desired.follow_mouse {
+                desired.static_enabled = false;
+                desired.static_position = None;
+                desired.static_size = None;
+            } else {
+                let (x, y) = desired.static_position.unwrap_or((0, 0));
+                let (width, height) = desired.static_size.unwrap_or((400, 220));
+                let parse = |index: usize, fallback: i32| resolve_coordinate(&texts[index], fallback, desired.static_enabled);
+                desired.static_position = Some((parse(4, x)?, parse(5, y)?));
+                desired.static_size = Some((parse(6, width)?, parse(7, height)?));
+            }
+        }
+        Ok(desired)
+    }
     fn changes(&self, next: &Self) -> Vec<Change> {
         let mut changes: Vec<Change> = [
             (
@@ -1114,60 +1151,34 @@ impl SearchSettings {
         .detach();
         cx.notify();
     }
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        footer: bool,
+    ) -> Result<Option<SearchSave>, String> {
         if self.busy() || !self.mount.is_current() {
-            return;
+            return Err(WAIT.into());
         }
-        let (Some(baseline), Some(mut desired)) = (self.baseline.clone(), self.draft.clone())
-        else {
-            return;
+        self.sync_pending_controls(window, cx);
+        if footer && self.jump_dirty(cx) {
+            return Err("Save Jump preferences separately before saving Settings.".into());
+        }
+        let (Some(baseline), Some(draft)) = (self.baseline.clone(), self.draft.clone()) else {
+            return Err("Search and Launcher settings could not be loaded. Reopen Settings.".into());
         };
-        let texts = self.texts(cx);
-        let parsed = (|| {
-            desired.offscreen = resolve_offscreen(&texts[12], &texts[13], baseline.offscreen)?;
-            desired.fuzzy = resolve_float(&texts[0], baseline.fuzzy)?;
-            if texts[10] != baseline.query_scale.to_string() {
-                desired.query_scale = resolve_scale(&texts[10])?;
-            }
-            if texts[11] != baseline.list_scale.to_string() {
-                desired.list_scale = resolve_scale(&texts[11])?;
-            }
-            desired.usage = resolve_float(&texts[1], baseline.usage)?;
-            desired.page = resolve_count(&texts[2], baseline.page, true)?;
-            desired.rows = resolve_count(&texts[8], baseline.rows, desired.grid)?;
-            desired.plugin_opt_out = resolve_opt_out(&texts[9], &baseline.plugin_opt_out, desired.grid);
-            desired.columns = resolve_count(&texts[3], baseline.columns, desired.grid)?;
-            let placement_edited = desired.follow_mouse != baseline.follow_mouse || desired.static_enabled != baseline.static_enabled || texts[4..8] != self.placement_text_baseline;
-            if placement_edited {
-                if desired.follow_mouse {
-                    desired.static_enabled = false;
-                    desired.static_position = None;
-                    desired.static_size = None;
-                } else {
-                    let (x, y) = desired.static_position.unwrap_or((0, 0));
-                    let (width, height) = desired.static_size.unwrap_or((400, 220));
-                    let parse = |index: usize, fallback: i32| resolve_coordinate(&texts[index], fallback, desired.static_enabled);
-                    desired.static_position = Some((parse(4, x)?, parse(5, y)?));
-                    desired.static_size = Some((parse(6, width)?, parse(7, height)?));
-                }
-            }
-            Ok::<(), &'static str>(())
-        })();
-        if let Err(error) = parsed {
-            self.status = Some(error.into());
-            cx.notify();
-            return;
-        }
+        let desired = baseline.resolve_draft(draft, &self.texts(cx), &self.placement_text_baseline)?;
         let changes = baseline.changes(&desired);
         if changes.is_empty() {
-            self.settle_texts(&baseline, window, cx);
-            self.status = Some("No Search and Launcher changes to save.".into());
-            cx.notify();
-            return;
+            if !footer || self.restart_draft(cx).dirty() {
+                self.settle_texts(&baseline, window, cx);
+                self.status = (!footer).then(|| "No Search and Launcher changes to save.".into());
+                cx.notify();
+            }
+            return Ok(None);
         }
-        let Some(root) = self.root.upgrade() else {
-            return;
-        };
+        let unavailable = "Search and Launcher settings are no longer active.";
+        let root = self.root.upgrade().ok_or(unavailable)?;
         let modal = window.has_active_dialog(cx);
         let root_state = root.read(cx);
         if !self.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
@@ -1175,25 +1186,125 @@ impl SearchSettings {
             || !window.is_window_active()
             || !root_state.settings_interaction_current(window, cx)
         {
-            return;
+            return Err(unavailable.into());
         }
-        let Some(permit) = root_state.restart_admission.admit() else {
-            return;
-        };
         let attempt = self.attempt.wrapping_add(1).max(1);
-        let Some(receipt) = root_state.capture_settings_operation(
+        let receipt = root_state.capture_settings_operation(
             cx.entity_id(),
             self.mount.clone(),
             attempt,
             window.window_handle().window_id(),
             cx,
-        ) else {
-            return;
+        ).ok_or(unavailable)?;
+        Ok(Some(SearchSave { desired, changes, receipt, attempt }))
+    }
+
+    fn freeze_save(&mut self, plan: &SearchSave, token: &SettingsBooleanSaveToken, cx: &mut Context<Self>) {
+        self.attempt = plan.attempt;
+        self.pending = Some((token.clone(), plan.changes.clone()));
+        self.status = None;
+        self.readonly(true, cx);
+        cx.notify();
+    }
+
+    fn settle_save(
+        &mut self,
+        plan: &SearchSave,
+        result: &Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.pending = None;
+        self.readonly(false, cx);
+        let accepted = accept_draft_ack(
+            &mut self.baseline,
+            &mut self.draft,
+            &plan.desired,
+            &plan.changes,
+            result,
+        );
+        self.status = Some(match result {
+            Ok(_) if accepted => {
+                self.pending_control_sync = Some(PendingControlSync {
+                    receipt: plan.receipt.clone(),
+                    values: plan.desired.clone(),
+                    kind: ControlSyncKind::Saved,
+                });
+                "Search and Launcher settings saved.".into()
+            }
+            Ok(_) => "Settings acknowledgement did not match the requested values.".into(),
+            Err(error) => format!("Could not save Search and Launcher settings: {error}"),
+        });
+        self.clear_wait(cx);
+        cx.notify();
+        accepted
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        let Some(plan) = self.prepare_save(window, cx, true)? else { return Ok(None); };
+        let plan = std::rc::Rc::new(plan);
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let freezing = plan.clone();
+        let checking = plan.clone();
+        let root = self.root.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: plan.changes.clone(),
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| view.freeze_save(&freezing, token, cx));
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                checking.current(view, current.entity_id(), id)
+                    && view.root.upgrade().is_some_and(|root| {
+                        checking.installed(root.read(cx), current.entity_id(), &view.mount)
+                    })
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let accepted = settle.update(cx, |view, cx| {
+                    if !plan.receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
+                        || view.pending.is_none()
+                    {
+                        return false;
+                    }
+                    view.settle_save(&plan, &result, cx)
+                });
+                if accepted && let Ok(ack) = result {
+                    let _ = root.update(cx, |root, cx| plan.project(root, &settle, &ack, cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
+    pub(super) fn footer_warning(&self) -> Option<&str> {
+        self.status.as_deref().filter(|status| status.starts_with(TOPMOST_WARNING))
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            root.read(cx).settings_footer.retire_feedback();
+        }
+        let plan = match self.prepare_save(window, cx, false) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
         };
-        self.attempt = attempt;
+        let Some(root) = self.root.upgrade() else { return; };
+        let root_state = root.read(cx);
+        let Some(permit) = root_state.restart_admission.admit() else { return; };
         let workers = root_state.settings_save_workers.clone();
         let path = root_state.settings_path.clone();
-        let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
+        let (receiver, token) = match workers.begin_scoped_preferences_save(path, plan.changes.clone()) {
             Ok(value) => value,
             Err(error) => {
                 self.status = Some(error);
@@ -1201,11 +1312,7 @@ impl SearchSettings {
                 return;
             }
         };
-        self.pending = Some((token.clone(), changes.clone()));
-        self.status = None;
-        self.readonly(true, cx);
-        let mount = self.mount.clone();
-        let section = cx.entity_id();
+        self.freeze_save(&plan, &token, cx);
         let root_owner = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -1229,85 +1336,66 @@ impl SearchSettings {
                 return;
             };
             let mut terminal = None;
-            let mut accepted_ack = None;
             let _ = entity.update(cx, |view, cx| {
-                if !save_settlement_is_current(
-                    &receipt,
-                    cx.entity_id(),
-                    &view.mount,
-                    view.attempt,
-                    view.pending.as_ref().map(|(pending, _)| pending.id()),
-                    token.id(),
-                ) {
+                if !plan.current(view, cx.entity_id(), token.id()) {
                     return;
                 }
-                view.pending = None;
-                view.readonly(false, cx);
-                let failed = match &result {
-                    Ok(ack) => !settings_actions::ack_matches(&changes, ack),
-                    Err(ScopedSettingsError::Cancelled) => false,
-                    Err(_) => true,
-                };
-                let accepted = accept_draft_ack(
-                    &mut view.baseline,
-                    &mut view.draft,
-                    &desired,
-                    &changes,
-                    &result,
-                );
-                match result {
-                    Ok(ack) if accepted => {
-                        view.pending_control_sync = Some(PendingControlSync {
-                            receipt: receipt.clone(),
-                            values: desired.clone(),
-                            kind: ControlSyncKind::Saved,
-                        });
-                        accepted_ack = Some(ack.clone());
-                        view.status = Some("Search and Launcher settings saved.".into());
-                    }
-                    Ok(_) => {
-                        view.status = Some(
-                            "Settings acknowledgement did not match the requested values.".into(),
-                        )
-                    }
-                    Err(error) => {
-                        view.status =
-                            Some(format!("Could not save Search and Launcher settings: {error}"))
-                    }
-                }
-                view.clear_wait(cx);
-                terminal = Some((view.root.clone(), failed));
-                cx.notify();
+                terminal = Some(view.settle_save(&plan, &result, cx));
             });
-            if let Some(ack) = accepted_ack {
+            if let Some(accepted) = terminal {
                 let _ = root_owner.update(cx, |root, cx| {
-                    if root.settings_operation_session_current(
-                        &receipt,
-                        section,
-                        &mount,
-                        attempt,
-                    ) && root
-                        .settings_search
-                        .as_ref()
-                        .is_some_and(|current| {
-                            current.entity_id() == section
-                                && current.read(cx).attempt_is_current(attempt)
-                        })
-                    {
-                        apply_root_acknowledgement(root, &changes, &desired, &ack, cx);
+                    if accepted && let Ok(ack) = &result {
+                        plan.project(root, &entity, ack, cx);
                     }
-                });
-            }
-            if let Some((root, failed)) = terminal {
-                let _ = root.update(cx, |root, cx| {
-                    root.finish_deferred_preference_close(failed, cx)
+                    let failed = !accepted && !matches!(result, Err(ScopedSettingsError::Cancelled));
+                    root.finish_deferred_preference_close(failed, cx);
                 });
             }
         })
         .detach();
-        cx.notify();
     }
 }
+
+struct SearchSave {
+    desired: Values,
+    changes: Vec<Change>,
+    receipt: settings_editor::SettingsOperationReceipt,
+    attempt: u64,
+}
+
+impl SearchSave {
+    fn current(&self, view: &SearchSettings, section: EntityId, id: u64) -> bool {
+        save_settlement_is_current(
+            &self.receipt,
+            section,
+            &view.mount,
+            view.attempt,
+            view.pending.as_ref().map(|(pending, _)| pending.id()),
+            id,
+        )
+    }
+
+    fn installed(&self, root: &RootWindow, section: EntityId, mount: &utility_mount::MountReceipt) -> bool {
+        root.settings_operation_session_current(&self.receipt, section, mount, self.attempt)
+            && root.settings_search.as_ref().is_some_and(|current| current.entity_id() == section)
+    }
+
+    fn project(
+        &self,
+        root: &mut RootWindow,
+        entity: &Entity<SearchSettings>,
+        ack: &ScopedSettingsAcknowledgement,
+        cx: &mut Context<RootWindow>,
+    ) {
+        let view = entity.read(cx);
+        if self.installed(root, entity.entity_id(), &view.mount) && view.attempt_is_current(self.attempt) {
+            apply_root_acknowledgement(root, &self.changes, &self.desired, ack, cx);
+        }
+    }
+}
+
+const TOPMOST_WARNING: &str =
+    "Search and Launcher settings saved. Could not apply Always on top to the current launcher";
 
 fn apply_root_acknowledgement(
     root: &mut RootWindow,
@@ -1341,7 +1429,7 @@ fn apply_root_acknowledgement(
             && let Some(view) = &root.settings_search
         {
             view.update(cx, |view, cx| {
-                view.status = Some(format!("Search and Launcher settings saved. Could not apply Always on top to the current launcher: {error}"));
+                view.status = Some(format!("{TOPMOST_WARNING}: {error}"));
                 cx.notify();
             });
         }
@@ -1978,7 +2066,6 @@ impl SearchSettings {
 
     fn render_shared_save(
         &self,
-        explicit_label: bool,
         compact: bool,
         jump: Option<&settings_editor::jump::PanelJump>,
         cx: &Context<Self>,
@@ -1989,12 +2076,10 @@ impl SearchSettings {
             let button = Button::new("settings-search-save")
                     .label(if self.pending.is_some() {
                         "Saving…"
-                    } else if explicit_label && compact {
+                    } else if compact {
                         "Save Search"
-                    } else if explicit_label {
-                        "Save Search and Launcher"
                     } else {
-                        "Save"
+                        "Save Search and Launcher"
                     })
                     .accessibility_label("Save Search and Launcher Settings")
                     .small()
@@ -2054,7 +2139,6 @@ impl RenderOnce for SettingsProjection {
 #[derive(IntoElement)]
 pub(super) struct SharedSettingsSave {
     pub owner: Entity<SearchSettings>,
-    pub explicit_label: bool,
     pub compact: bool,
     pub jump: Option<settings_editor::jump::PanelJump>,
 }
@@ -2063,7 +2147,7 @@ impl RenderOnce for SharedSettingsSave {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |owner, cx| {
             owner.sync_pending_controls(window, cx);
-            owner.render_shared_save(self.explicit_label, self.compact, self.jump.as_ref(), cx).into_any_element()
+            owner.render_shared_save(self.compact, self.jump.as_ref(), cx).into_any_element()
         })
     }
 }
@@ -2707,6 +2791,65 @@ mod tests {
         assert!(super::resolve_coordinate("invalid", 4, true).is_err());
         assert!(!super::displayed_static(true, true));
         assert!(super::displayed_static(false, true));
+    }
+
+    #[test]
+    fn settings_footer_search_prepares_all_ordinary_fields_before_accepting_an_ack() {
+        let before = Values::from_settings(&Settings {
+            follow_mouse: false,
+            static_location_enabled: true,
+            static_pos: Some((-50, 20)),
+            static_size: Some((400, 220)),
+            offscreen_pos: None,
+            ..Settings::default()
+        });
+        let mut draft = before.clone();
+        draft.autocomplete = !draft.autocomplete;
+        let mut texts = before.texts();
+        let placement = std::array::from_fn(|i| texts[i + 4].clone());
+        texts[4] = "not a coordinate".into();
+        assert!(before.resolve_draft(draft.clone(), &texts, &placement).is_err());
+        texts[4] = "-1350".into();
+        texts[12] = "invalid".into();
+        assert!(before.resolve_draft(draft.clone(), &texts, &placement).is_err());
+        texts[12] = "-3400".into();
+        let desired = before.resolve_draft(draft.clone(), &texts, &placement).unwrap();
+        assert_eq!(desired.static_position, Some((-1350, 20)));
+        assert_eq!(desired.offscreen, Some((-3400, 2000)));
+        let changes = before.changes(&desired);
+        assert_eq!(changes.len(), 6);
+        let mut ack = super::ScopedSettingsAcknowledgement {
+            persisted: true,
+            values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+        };
+        let mut baseline = Some(before.clone());
+        let mut retained = Some(draft.clone());
+        let missing = ack.values.pop().unwrap();
+        assert!(!super::accept_draft_ack(&mut baseline, &mut retained, &desired, &changes, &Ok(ack.clone())));
+        assert_eq!(baseline, Some(before));
+        assert_eq!(retained, Some(draft));
+        ack.values.push(missing);
+        assert!(super::accept_draft_ack(&mut baseline, &mut retained, &desired, &changes, &Ok(ack)));
+        assert_eq!(baseline, Some(desired.clone()));
+        assert_eq!(retained, Some(desired));
+    }
+
+    #[test]
+    fn settings_footer_search_preserves_placement_scratch_on_formatting_only_edits() {
+        let before = Values::from_settings(&Settings {
+            fuzzy_weight: 0.1,
+            static_location_enabled: false,
+            static_pos: None,
+            static_size: None,
+            ..Settings::default()
+        });
+        let mut texts = before.texts();
+        texts[4] = "-321".into();
+        let placement = std::array::from_fn(|i| texts[i + 4].clone());
+        texts[0] = "0.10".into();
+        let desired = before.resolve_draft(before.clone(), &texts, &placement).unwrap();
+        assert_eq!(desired, before);
+        assert!(before.changes(&desired).is_empty());
     }
 
     #[test]

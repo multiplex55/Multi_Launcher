@@ -20,6 +20,7 @@ pub(in crate::gpui_frontend) enum Role {
     Field(MainSection, u16, TargetKind),
     Plugins,
     TogglePlugins,
+    Save,
     SearchSave,
     ActionsSave,
     Cancel,
@@ -106,6 +107,7 @@ impl Role {
             }
             Self::Plugins => ("plugins", 3 + Stock::ALL.len() as u64),
             Self::TogglePlugins => ("toggle-plugins", 4 + Stock::ALL.len() as u64),
+            Self::Save => ("save", 99),
             Self::SearchSave => ("search-save", 100),
             Self::ActionsSave => ("actions-save", 101),
             Self::Cancel => ("cancel", 102),
@@ -302,6 +304,7 @@ impl RootWindow {
                     Role::ExpandAll(true),
                     Role::ExpandAll(false),
                     Role::TogglePlugins,
+                    Role::Save,
                     Role::SearchSave,
                     Role::ActionsSave,
                     Role::Cancel,
@@ -535,6 +538,7 @@ mod tests {
             }
         }
         roles.extend([
+            Role::Save,
             Role::SearchSave,
             Role::ActionsSave,
             Role::Cancel,

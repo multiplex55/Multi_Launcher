@@ -156,6 +156,100 @@ impl<P: BooleanPreference> BooleanSettings<P> {
         actual.values.as_slice() == [(P::FIELD, Value::Bool(expected))]
     }
 
+    fn change(baseline: bool, desired: bool) -> Change {
+        Change {
+            field: P::FIELD,
+            baseline: Value::Bool(baseline),
+            desired: Value::Bool(desired),
+        }
+    }
+
+    fn accept_save(
+        &mut self,
+        desired: bool,
+        result: Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut saved = false;
+        match result {
+            Ok(ack) if Self::acknowledgement_matches(desired, &ack) => {
+                self.baseline = Some(desired);
+                self.status = Some(format!("{} saved.", P::TITLE));
+                saved = true;
+            }
+            Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => self.status = Some(format!("{} were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.", P::TITLE)),
+            Err(error) => self.status = Some(format!("Could not save {}: {error}", P::TITLE)),
+        }
+        self.settle_wait(cx);
+        cx.notify();
+        saved
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(P::WAIT.into());
+        }
+        let Some((baseline, desired)) = self.restart_draft() else {
+            return Ok(None);
+        };
+        let root = self.root.upgrade().ok_or(P::WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if !Self::installed(state, section) {
+            return Err(P::WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(P::WAIT)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let owner = root.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: vec![Self::change(baseline, desired)],
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = owner.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && Self::installed(state, section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let saved = settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.pending.take().is_none() {
+                        return false;
+                    }
+                    view.accept_save(desired, result, cx)
+                });
+                if saved {
+                    root.update(cx, |root, cx| {
+                        if Self::installed(root, section) {
+                            P::apply(root, desired, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     pub(super) fn read(
         &mut self,
         path: String,
@@ -339,11 +433,7 @@ impl<P: BooleanPreference> BooleanSettings<P> {
         };
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
-        let change = Change {
-            field: P::FIELD,
-            baseline: Value::Bool(baseline),
-            desired: Value::Bool(desired),
-        };
+        let change = Self::change(baseline, desired);
         let (receiver, token) =
             match workers.begin_scoped_preferences_save(path.clone(), vec![change]) {
                 Ok(value) => value,
@@ -381,17 +471,7 @@ impl<P: BooleanPreference> BooleanSettings<P> {
                         && root.settings_path == path && Self::installed(root, section)
                 });
                 if !valid { return; }
-                match result {
-                    Ok(ack) if Self::acknowledgement_matches(desired, &ack) => {
-                        view.baseline = Some(desired);
-                        view.status = Some(format!("{} saved.", P::TITLE));
-                        saved = true;
-                    }
-                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some(format!("{} were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.", P::TITLE)),
-                    Err(error) => view.status = Some(format!("Could not save {}: {error}", P::TITLE)),
-                }
-                view.settle_wait(cx);
-                cx.notify();
+                saved = view.accept_save(desired, result, cx);
             });
             // Release the section borrow before publishing to Search.
             if saved {
@@ -501,6 +581,26 @@ fn apply_shell_setting(open_in_wezterm: bool) {
 #[cfg(test)]
 mod tests {
     use super::{ShellSettings, apply_shell_setting, Field, ScopedSettingsAcknowledgement, Value};
+
+    #[test]
+    fn settings_footer_boolean_plans_keep_distinct_owners_and_expected_values() {
+        use super::settings_mkmacro::MkMacroSettings;
+        let shell = ShellSettings::change(false, true);
+        let macros = MkMacroSettings::change(true, false);
+        assert_eq!(shell.field, Field::ShellOpenInWezTerm);
+        assert_eq!(macros.field, Field::MkMacroEnabled);
+        assert_eq!(shell.baseline, Value::Bool(false));
+        assert_eq!(macros.baseline, Value::Bool(true));
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(shell.field, shell.desired), (macros.field, macros.desired)],
+            persisted: true,
+        };
+        assert!(!ShellSettings::acknowledgement_matches(true, &ack));
+        assert!(!MkMacroSettings::acknowledgement_matches(false, &ack));
+        ack.values.remove(0);
+        assert!(MkMacroSettings::acknowledgement_matches(false, &ack));
+        assert!(!ShellSettings::acknowledgement_matches(false, &ack));
+    }
 
     #[test]
     fn shell_acknowledgement_requires_the_exact_leaf_and_value() {

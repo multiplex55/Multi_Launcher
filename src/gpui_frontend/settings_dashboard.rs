@@ -94,6 +94,46 @@ fn acknowledgement_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgeme
             .all(|(change, (field, value))| change.field == *field && change.desired == *value)
 }
 
+// An explicit clear and an untouched setting have different runtime effects.
+fn changed_text(changes: &[Change], field: Field) -> Option<Option<String>> {
+    changes.iter().find_map(|change| match &change.desired {
+        Value::OptionalText(value) if change.field == field => Some(value.clone()),
+        _ => None,
+    })
+}
+
+fn reserve_path(
+    root: &RootWindow,
+    changes: &[Change],
+    cx: &App,
+) -> Result<Option<dashboard_editor::PathChange>, String> {
+    if !changes.iter().any(|change| change.field == Field::DashboardConfigPath) {
+        return Ok(None);
+    }
+    root.reserve_dashboard_path_change(cx).map(Some).ok_or_else(||
+        "Close the Dashboard editor and wait for its operations before changing the config path.".into()
+    )
+}
+
+fn apply_acknowledged(
+    root: &mut RootWindow,
+    changes: &[Change],
+    resolved_path: Option<std::path::PathBuf>,
+    cx: &mut Context<RootWindow>,
+) {
+    let (enabled, show, reduce) = merge_acknowledged(root.dashboard_source.visibility(), changes);
+    let location = changed_text(changes, Field::DashboardDefaultLocation)
+        .unwrap_or_else(|| root.dashboard_source.default_location());
+    if let Some(value) = changes.iter().find_map(|change| match (&change.field, &change.desired) {
+        (Field::ShowDashboardDiagnostics, Value::Bool(value)) => Some(*value),
+        _ => None,
+    }) {
+        root.show_dashboard_diagnostics = value;
+        cx.notify();
+    }
+    root.apply_dashboard_preferences(enabled, show, reduce, location, resolved_path, cx);
+}
+
 // Merge only the acknowledged leaves into the live dashboard configuration.
 fn merge_acknowledged(mut live: (bool, bool, bool), changes: &[Change]) -> (bool, bool, bool) {
     for change in changes {
@@ -469,6 +509,99 @@ impl DashboardSettingsView {
         cx.notify();
     }
 
+    fn accept_save(
+        &mut self,
+        desired: [bool; 4],
+        changes: &[Change],
+        result: Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut saved = false;
+        match result {
+            Ok(ack) if acknowledgement_matches(changes, &ack) => {
+                self.baseline = Some(desired);
+                if let Some(path) = changed_text(changes, Field::DashboardConfigPath) {
+                    self.baseline_path = path;
+                }
+                if let Some(location) = changed_text(changes, Field::DashboardDefaultLocation) {
+                    self.baseline_location = location;
+                }
+                self.status = Some("Dashboard Settings saved.".into());
+                saved = true;
+            }
+            Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
+                self.status = Some("Dashboard Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into());
+            }
+            Err(error) => self.status = Some(format!("Could not save Dashboard Settings: {error}")),
+        }
+        let _ = self.root.update(cx, |_, cx| cx.notify());
+        cx.notify();
+        saved
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        let (Some(desired), Some(changes)) = (self.draft, self.restart_draft()) else {
+            return Ok(None);
+        };
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_dashboard.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path_guard = reserve_path(state, &changes, cx)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let owner = root.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: changes.clone(),
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = owner.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && state.settings_dashboard.as_ref().is_some_and(|view| view.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, resolved_path| {
+                // Retain the reservation through both path resolution and watcher replacement.
+                let _path_guard = path_guard;
+                let saved = settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.pending.take().is_none() {
+                        return false;
+                    }
+                    view.accept_save(desired, &changes, result, cx)
+                });
+                if saved {
+                    root.update(cx, |root, cx| apply_acknowledged(root, &changes, resolved_path, cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
             || !self.mount.is_current()
@@ -478,19 +611,9 @@ impl DashboardSettingsView {
         {
             return;
         }
-        let (Some(baseline), Some(desired)) = (self.baseline, self.draft) else {
+        let (Some(desired), Some(changes)) = (self.draft, self.restart_draft()) else {
             return;
         };
-        let mut changes = changes(baseline, desired);
-        let path_change = path_change(&self.baseline_path, &self.path_text);
-        let desired_path = path_change.as_ref().map(|change| change.desired.clone());
-        changes.extend(path_change);
-        let location = location_change(&self.baseline_location, &self.location_text);
-        let desired_location = location.as_ref().map(|change| change.desired.clone());
-        changes.extend(location);
-        if changes.is_empty() {
-            return;
-        }
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -511,15 +634,13 @@ impl DashboardSettingsView {
         {
             return;
         }
-        let path_guard = if desired_path.is_some() {
-            let Some(guard) = state.reserve_dashboard_path_change(cx) else {
-                self.status = Some("Close the Dashboard editor and wait for its operations before changing the config path.".into());
+        let path_guard = match reserve_path(state, &changes, cx) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.status = Some(error);
                 cx.notify();
                 return;
-            };
-            Some(guard)
-        } else {
-            None
+            }
         };
         let Some(permit) = state.restart_admission.admit() else {
             return;
@@ -564,8 +685,7 @@ impl DashboardSettingsView {
             workers.acknowledge_boolean_preference_save(token.id());
             let accepted = result.as_ref().is_ok_and(|ack| acknowledgement_matches(&changes, ack));
             if accepted {
-                let resolved_path = if let Some(Value::OptionalText(path)) = &desired_path {
-                    let path = path.clone();
+                let resolved_path = if let Some(path) = changed_text(&changes, Field::DashboardConfigPath) {
                     Some(cx.background_executor().spawn(async move {
                         multi_launcher::dashboard::config::DashboardConfig::path_for(
                             path.as_deref().unwrap_or("dashboard.json"),
@@ -576,19 +696,7 @@ impl DashboardSettingsView {
                 };
                 let _ = root.update(cx, |root, cx| {
                     if root.settings_path == path {
-                        let (enabled, show, reduce) = merge_acknowledged(root.dashboard_source.visibility(), &changes);
-                        let location = changes.iter().find_map(|change| match (&change.field, &change.desired) {
-                            (Field::DashboardDefaultLocation, Value::OptionalText(location)) => Some(location.clone()),
-                            _ => None,
-                        }).unwrap_or_else(|| root.dashboard_source.default_location());
-                        if let Some(value) = changes.iter().find_map(|change| match (&change.field, &change.desired) {
-                            (Field::ShowDashboardDiagnostics, Value::Bool(value)) => Some(*value),
-                            _ => None,
-                        }) {
-                            root.show_dashboard_diagnostics = value;
-                            cx.notify();
-                        }
-                        root.apply_dashboard_preferences(enabled, show, reduce, location, resolved_path, cx);
+                        apply_acknowledged(root, &changes, resolved_path, cx);
                     }
                 });
             }
@@ -603,24 +711,7 @@ impl DashboardSettingsView {
                         && root.settings_dashboard.as_ref().is_some_and(|current| current.entity_id() == section)
                 });
                 if !valid { return; }
-                match result {
-                    Ok(_) if accepted => {
-                        view.baseline = Some(desired);
-                        if let Some(Value::OptionalText(path)) = desired_path {
-                            view.baseline_path = path;
-                        }
-                        if let Some(Value::OptionalText(location)) = desired_location {
-                            view.baseline_location = location;
-                        }
-                        view.status = Some("Dashboard Settings saved.".into());
-                    }
-                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
-                        view.status = Some("Dashboard Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into());
-                    }
-                    Err(error) => view.status = Some(format!("Could not save Dashboard Settings: {error}")),
-                }
-                let _ = view.root.update(cx, |_, cx| cx.notify());
-                cx.notify();
+                view.accept_save(desired, &changes, result, cx);
             });
         }).detach();
         cx.notify();
@@ -743,6 +834,25 @@ mod tests {
         Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, changes,
         dashboard_diagnostics_available, field_index, location_change, merge_acknowledged, path_change, text_change,
     };
+
+    #[test]
+    fn settings_footer_dashboard_distinguishes_reset_path_from_unchanged_location() {
+        let mut edits = changes([true, false, true, false], [true, true, true, false]);
+        edits.extend(path_change(&Some("old-layout.json".into()), "  "));
+        edits.extend(location_change(&Some("Berlin".into()), "Berlin"));
+        assert_eq!(super::changed_text(&edits, Field::DashboardConfigPath), Some(None));
+        assert_eq!(super::changed_text(&edits, Field::DashboardDefaultLocation), None);
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![
+                (Field::DashboardShowWhenEmpty, Value::Bool(true)),
+                (Field::DashboardConfigPath, Value::OptionalText(None)),
+            ],
+            persisted: true,
+        };
+        assert!(acknowledgement_matches(&edits, &ack));
+        ack.values[1].1 = Value::OptionalText(Some("old-layout.json".into()));
+        assert!(!acknowledgement_matches(&edits, &ack));
+    }
 
     #[test]
     fn dashboard_path_preserves_nonblank_text_and_clears_whitespace() {

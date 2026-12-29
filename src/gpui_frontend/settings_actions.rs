@@ -193,6 +193,39 @@ struct NoteNumberControl {
     _subscription: Subscription,
 }
 impl Values {
+    fn validate_actions(&mut self, baseline: &Self, duration: &str, timer: &str) -> Result<(), &'static str> {
+        for index in 0..CLIPBOARD_LAYOUT_FIELDS.len() {
+            if !same_note_number::<f32>(&baseline.clipboard_layout[index], &self.clipboard_layout[index]) {
+                clipboard_layout_number(index, &self.clipboard_layout[index])?;
+            }
+        }
+        self.timer_refresh = resolve_timer_refresh(timer, baseline.timer_refresh, self.disable_timer_updates)?;
+        self.duration = resolve_duration(duration, baseline.duration, self.toasts)?;
+        Ok(())
+    }
+
+    fn validate_notes(&self, baseline: &Self) -> Result<(), &'static str> {
+        if !same_note_number::<usize>(&baseline.note_more_limit, &self.note_more_limit) {
+            resolve_note_limit(&self.note_more_limit)?;
+        }
+        if !same_note_number::<f32>(&baseline.note_panel_width, &self.note_panel_width)
+            || !same_note_number::<f32>(&baseline.note_panel_height, &self.note_panel_height)
+        {
+            self.note_panel_size()?;
+        }
+        resolve_outline_depth(&baseline.note_outline_depth, &self.note_outline_depth)?;
+        Ok(())
+    }
+
+    fn footer_changes(&mut self, baseline: &Self, duration: &str, timer: &str) -> Result<Vec<Change>, &'static str> {
+        if self.playback_chords() != baseline.playback_chords() {
+            return Err("Use Save Playback Settings for Next or Cancel shortcut changes before saving Settings.");
+        }
+        self.validate_actions(baseline, duration, timer)?;
+        self.validate_notes(baseline)?;
+        Ok(baseline.changes(self))
+    }
+
     fn copy_notes_from(&mut self, source: &Self) {
         self.note_show_details = source.note_show_details;
         self.note_more_limit.clone_from(&source.note_more_limit);
@@ -1701,9 +1734,138 @@ impl ActionsSettings {
         }).detach();
         cx.notify();
     }
+    fn read_outline_depth(&self, desired: &mut Values, window: &Window, cx: &App) {
+        if let Some(control) = self.outline_depth_control.as_ref()
+            .filter(|control| control.window == window.window_handle().window_id())
+        {
+            desired.note_outline_depth = control.input.read(cx).value().to_string();
+        }
+    }
+
+    fn set_pending_inputs(&self, pending: bool, cx: &mut App) {
+        for input in [&self.duration, &self.timer_rate].into_iter()
+            .chain(self.note_number_controls.values().map(|control| &control.input))
+            .chain(self.outline_depth_control.iter().map(|control| &control.input))
+        {
+            input.update(cx, |input, cx| input.set_readonly(pending, cx));
+        }
+        if let Some((_, inputs, _)) = &self.playback_chord_controls {
+            for (index, input) in inputs.iter().enumerate() {
+                let enabled = self.draft.as_ref().is_some_and(|draft| draft.playback_chords()[index].is_some());
+                input.update(cx, |input, cx| input.set_readonly(pending || !enabled, cx));
+            }
+        }
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        self.sync_pending_control(window, cx);
+        let (Some(baseline), Some(mut desired)) = (&self.baseline, self.draft.clone()) else {
+            return Err("Reopen Settings to read Actions and Feedback before saving.".into());
+        };
+        self.read_outline_depth(&mut desired, window, cx);
+        let changes = desired.footer_changes(
+            baseline, self.duration.read(cx).value().as_ref(), self.timer_rate.read(cx).value().as_ref(),
+        )?;
+        if changes.is_empty() {
+            // Canonicalize equivalent input spellings, including disabled timer and toast fields.
+            if self.restart_draft(cx).dirty() {
+                self.duration.update(cx, |input, cx| input.set_value(baseline.duration.to_string(), window, cx));
+                self.timer_rate.update(cx, |input, cx| input.set_value(baseline.timer_refresh.to_string(), window, cx));
+                self.draft = Some(baseline.clone());
+                self.note_number_controls.clear();
+                self.outline_depth_control = None;
+                cx.notify();
+            }
+            return Ok(None);
+        }
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        if root.read(cx).settings_actions.as_ref().is_none_or(|owner| owner.entity_id() != cx.entity_id()) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = root.read(cx).capture_settings_operation(
+            cx.entity_id(), self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let owner = cx.entity();
+        let freeze_owner = owner.clone();
+        let check_owner = owner.clone();
+        let check_root = root.clone();
+        let check_receipt = receipt.clone();
+        let frozen = changes.clone();
+        Ok(Some(settings_footer::Participant {
+            readback: None,
+            changes: changes.clone(),
+            freeze: Box::new(move |token, cx| {
+                freeze_owner.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some((token.clone(), frozen));
+                    view.status = None;
+                    view.status_section = SaveSection::Actions;
+                    view.set_pending_inputs(true, cx);
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |token, cx| {
+                let root = check_root.read(cx);
+                let view = check_owner.read(cx);
+                root.settings_actions.as_ref().is_some_and(|owner| owner.entity_id() == check_owner.entity_id())
+                    && root.settings_operation_session_current(
+                        &check_receipt, check_owner.entity_id(), &view.mount, view.attempt,
+                    )
+                    && view.pending.as_ref().is_some_and(|(pending, _)| pending.id() == token)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let accepted = owner.update(cx, |view, cx| {
+                    if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt) || view.pending.is_none() {
+                        return None;
+                    }
+                    view.pending = None;
+                    view.set_pending_inputs(false, cx);
+                    cx.notify();
+                    match result {
+                        Ok(ack) if ack_matches(&changes, &ack) => {
+                            let current = view.baseline.as_ref()?;
+                            let saved = footer_saved_values(current, desired, &changes);
+                            view.pending_duration_sync = Some((receipt, saved.duration.to_string(),
+                                Some(saved.timer_refresh.to_string())));
+                            view.baseline = Some(saved.clone());
+                            view.draft = Some(saved);
+                            Some(ack)
+                        }
+                        Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => {
+                            view.baseline = None;
+                            view.draft = None;
+                            view.status = Some("Could not verify Settings. Reopen Settings and restart to reconcile live behavior.".into());
+                            None
+                        }
+                        Err(error) => {
+                            view.status = Some(format!("Could not save Settings: {error}"));
+                            None
+                        }
+                    }
+                });
+                if let Some(ack) = accepted {
+                    root.update(cx, |root, cx| apply_live_preferences(root, &changes, &ack, cx));
+                }
+            }),
+            // Pad reservations belong to the transaction and settle independently of this view.
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, section: SaveSection, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.mount.is_current() {
             return;
+        }
+        if let Some(root) = self.root.upgrade() {
+            root.read(cx).settings_footer.retire_feedback();
         }
         if section == SaveSection::Actions && !self.root.upgrade().is_some_and(|root| {
             root.read(cx).settings_editor.section_expanded(settings_editor::MainSection::ActionsFeedback)
@@ -1726,56 +1888,18 @@ impl ActionsSettings {
                 self.playback_chord_controls = None;
             }
         }
-        if section == SaveSection::Actions {
-            for index in 0..CLIPBOARD_LAYOUT_FIELDS.len() {
-                if !same_note_number::<f32>(&baseline.clipboard_layout[index], &desired.clipboard_layout[index])
-                    && let Err(error) = clipboard_layout_number(index, &desired.clipboard_layout[index])
-                {
-                    self.status = Some(error.into());
-                    cx.notify();
-                    return;
-                }
-            }
-            let text = self.duration.read(cx).value().to_string();
-            desired.timer_refresh = match resolve_timer_refresh(
-                self.timer_rate.read(cx).value().as_ref(), baseline.timer_refresh, desired.disable_timer_updates,
-            ) {
-                Ok(rate) => rate,
-                Err(message) => {
-                    self.status = Some(message.into());
-                    cx.notify();
-                    return;
-                }
-            };
-            desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
-                Ok(duration) => duration,
-                Err(message) => {
-                    self.status = Some(message.into());
-                    cx.notify();
-                    return;
-                }
-            };
+        if section == SaveSection::Actions
+            && let Err(error) = desired.validate_actions(
+                &baseline, self.duration.read(cx).value().as_ref(), self.timer_rate.read(cx).value().as_ref(),
+            )
+        {
+            self.status = Some(error.into());
+            cx.notify();
+            return;
         }
         if section == SaveSection::Notes {
-            if !same_note_number::<usize>(&baseline.note_more_limit, &desired.note_more_limit)
-                && let Err(error) = resolve_note_limit(&desired.note_more_limit)
-            {
-                self.status = Some(error.into());
-                cx.notify();
-                return;
-            }
-            if (!same_note_number::<f32>(&baseline.note_panel_width, &desired.note_panel_width)
-                || !same_note_number::<f32>(&baseline.note_panel_height, &desired.note_panel_height))
-                && let Err(error) = desired.note_panel_size()
-            {
-                self.status = Some(error.into());
-                cx.notify();
-                return;
-            }
-            if let Some(control) = self.outline_depth_control.as_ref().filter(|control| control.window == window.window_handle().window_id()) {
-                desired.note_outline_depth = control.input.read(cx).value().to_string();
-            }
-            if let Err(error) = resolve_outline_depth(&baseline.note_outline_depth, &desired.note_outline_depth) {
+            self.read_outline_depth(&mut desired, window, cx);
+            if let Err(error) = desired.validate_notes(&baseline) {
                 self.status = Some(error.into());
                 cx.notify();
                 return;
@@ -1891,13 +2015,7 @@ impl ActionsSettings {
         };
         self.pending = Some((token.clone(), changes.clone()));
         self.status = None;
-        self.duration
-            .update(cx, |input, cx| input.set_readonly(true, cx));
-        self.timer_rate
-            .update(cx, |input, cx| input.set_readonly(true, cx));
-        for control in self.note_number_controls.values() {
-            control.input.update(cx, |input, cx| input.set_readonly(true, cx));
-        }
+        self.set_pending_inputs(true, cx);
         let mount = self.mount.clone();
         let section_id = cx.entity_id();
         let root_owner = self.root.clone();
@@ -1952,13 +2070,7 @@ impl ActionsSettings {
                     return;
                 }
                 view.pending = None;
-                view.duration
-                    .update(cx, |input, cx| input.set_readonly(false, cx));
-                view.timer_rate
-                    .update(cx, |input, cx| input.set_readonly(false, cx));
-                for control in view.note_number_controls.values() {
-                    control.input.update(cx, |input, cx| input.set_readonly(false, cx));
-                }
+                view.set_pending_inputs(false, cx);
                 match &result {
                     Ok(ack) if ack_matches(&changes, &ack) => {
                         if paste_only {
@@ -2039,68 +2151,7 @@ impl ActionsSettings {
                             && current.read(cx).attempt_is_current(attempt)
                     })
                     {
-                        if let Some((seconds, disabled)) = acknowledged_timer_preferences(&changes, &ack) {
-                            root.apply_timer_list_preferences(seconds, disabled, cx);
-                        }
-                        for (field, value) in &ack.values {
-                            if let Value::Float(value) = value {
-                                match field {
-                                    Field::ClipboardModifyWidth => root.clipboard_modify_preferences.dialog_width = *value,
-                                    Field::ClipboardModifyHeight => root.clipboard_modify_preferences.dialog_height = *value,
-                                    Field::ClipboardModifyNavigationWidth => root.clipboard_modify_preferences.navigation_width = *value,
-                                    Field::ClipboardModifySplitRatio => root.clipboard_modify_preferences.source_preview_split_ratio = *value,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
-                            if root.require_confirm_destructive != value {
-                                root.radial_runtime.invalidate_query_configuration();
-                                root.recycle_clean.retire();
-                            }
-                            root.require_confirm_destructive = value;
-                        }
-                        if let Some(enabled) = acknowledged_escape_preference(&changes, &ack) {
-                            root.apply_paste_escape_preference(enabled, cx);
-                        }
-                        if let Some(policy) = acknowledged_note_save_policy(&changes, &ack) {
-                            let catalog = &mut root.search_catalog;
-                            policy.apply(&mut catalog.note_save_on_close, &mut catalog.note_confirm_discard,
-                                &mut catalog.note_always_overwrite);
-                            root.note_editors.apply_save_policy(policy, cx);
-                        }
-                        let mut note_defaults = NoteCreationPreferences::from_catalog(&root.search_catalog);
-                        note_defaults.apply_acknowledgement(&ack);
-                        note_defaults.write_catalog(&mut root.search_catalog);
-                        if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
-                            root.search_catalog.note_images_as_links = *enabled;
-                            root.note_editors.set_images_as_links(*enabled, cx);
-                        }
-                        if let Some(mode) = acknowledged_note_default_view_mode(&ack) {
-                            root.search_catalog.note_settings.default_view_mode = mode;
-                        }
-                        if let Some(open) = acknowledged_note_outline_default_open(&ack) {
-                            root.search_catalog.note_settings.outline_sidebar_default_open = open;
-                        }
-                        if let Some(choice) = acknowledged_note_external_open(&ack) {
-                            root.search_catalog.note_external_open = choice;
-                            root.note_editors.set_external_open(choice, cx);
-                        }
-                        if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
-                            root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
-                        }
-                        if apply_acknowledged_note_features(&mut root.search_catalog.note_settings, &changes, &ack) {
-                            root.refresh_note_feature_preferences(cx);
-                        }
-                        apply_if_acknowledged(
-                            &mut root.external_launch_preferences,
-                            &changes,
-                            &ack,
-                        );
-                        if root.restart_status.as_deref() == Some(WAIT) {
-                            root.restart_status = None;
-                        }
-                        cx.notify();
+                        apply_live_preferences(root, &changes, &ack, cx);
                     }
                 });
             }
@@ -2218,6 +2269,87 @@ impl ActionsSettings {
     }
 }
 
+fn apply_live_preferences(
+    root: &mut RootWindow,
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+    cx: &mut Context<RootWindow>,
+) {
+    if !ack_matches(changes, ack) {
+        return;
+    }
+    if let Some((seconds, disabled)) = acknowledged_timer_preferences(changes, ack) {
+        root.apply_timer_list_preferences(seconds, disabled, cx);
+    }
+    for (field, value) in &ack.values {
+        if let Value::Float(value) = value {
+            match field {
+                Field::ClipboardModifyWidth => root.clipboard_modify_preferences.dialog_width = *value,
+                Field::ClipboardModifyHeight => root.clipboard_modify_preferences.dialog_height = *value,
+                Field::ClipboardModifyNavigationWidth => root.clipboard_modify_preferences.navigation_width = *value,
+                Field::ClipboardModifySplitRatio => root.clipboard_modify_preferences.source_preview_split_ratio = *value,
+                _ => {}
+            }
+        }
+    }
+    if let Some(value) = acknowledged_confirmation_policy(changes, ack) {
+        if root.require_confirm_destructive != value {
+            root.radial_runtime.invalidate_query_configuration();
+            root.recycle_clean.retire();
+        }
+        root.require_confirm_destructive = value;
+    }
+    if let Some(enabled) = acknowledged_escape_preference(changes, ack) {
+        root.apply_paste_escape_preference(enabled, cx);
+    }
+    if let Some(policy) = acknowledged_note_save_policy(changes, ack) {
+        let catalog = &mut root.search_catalog;
+        policy.apply(&mut catalog.note_save_on_close, &mut catalog.note_confirm_discard,
+            &mut catalog.note_always_overwrite);
+        root.note_editors.apply_save_policy(policy, cx);
+    }
+    let mut note_defaults = NoteCreationPreferences::from_catalog(&root.search_catalog);
+    note_defaults.apply_acknowledgement(ack);
+    note_defaults.write_catalog(&mut root.search_catalog);
+    if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
+        root.search_catalog.note_images_as_links = *enabled;
+        root.note_editors.set_images_as_links(*enabled, cx);
+    }
+    if let Some(mode) = acknowledged_note_default_view_mode(ack) {
+        root.search_catalog.note_settings.default_view_mode = mode;
+    }
+    if let Some(open) = acknowledged_note_outline_default_open(ack) {
+        root.search_catalog.note_settings.outline_sidebar_default_open = open;
+    }
+    if let Some(choice) = acknowledged_note_external_open(ack) {
+        root.search_catalog.note_external_open = choice;
+        root.note_editors.set_external_open(choice, cx);
+    }
+    if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, ack) {
+        root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
+    }
+    if apply_acknowledged_note_features(&mut root.search_catalog.note_settings, changes, ack) {
+        root.refresh_note_feature_preferences(cx);
+    }
+    apply_if_acknowledged(
+        &mut root.external_launch_preferences,
+        changes,
+        ack,
+    );
+    if root.restart_status.as_deref() == Some(WAIT) {
+        root.restart_status = None;
+    }
+    cx.notify();
+}
+
+fn footer_saved_values(current: &Values, mut desired: Values, changes: &[Change]) -> Values {
+    // Config Menu can settle an independent Pad edit during an unrelated main save.
+    if pad_preference_change(changes).is_none() {
+        desired.remember_pad_source = current.remember_pad_source;
+    }
+    desired
+}
+
 fn reconcile_pad_preference(baseline: &mut Values, draft: &mut Values, enabled: bool) {
     if baseline.remember_pad_source == draft.remember_pad_source {
         draft.remember_pad_source = enabled;
@@ -2225,7 +2357,7 @@ fn reconcile_pad_preference(baseline: &mut Values, draft: &mut Values, enabled: 
     baseline.remember_pad_source = enabled;
 }
 
-fn pad_preference_change(changes: &[Change]) -> Option<bool> {
+pub(super) fn pad_preference_change(changes: &[Change]) -> Option<bool> {
     changes.iter().find_map(|change| match (&change.field, &change.desired) {
         (Field::CalculationPadRememberSource, Value::Bool(enabled)) => Some(*enabled),
         _ => None,
@@ -3225,6 +3357,89 @@ mod tests {
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement, Settings,
     };
+
+    #[test]
+    fn settings_footer_batches_actions_playback_and_notes_with_one_exact_ack() {
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let baseline = Values::from_settings(&settings);
+        let mut draft = baseline.clone();
+        draft.clear = !draft.clear;
+        draft.paste_escape = !draft.paste_escape;
+        draft.note_aliases = !draft.note_aliases;
+        draft.clipboard_layout[0] = if baseline.clipboard_layout[0] == "820" { "810" } else { "820" }.into();
+        let changes = draft.footer_changes(
+            &baseline, &baseline.duration.to_string(), &baseline.timer_refresh.to_string(),
+        ).unwrap();
+        assert_eq!(changes.len(), 4);
+        for field in [Field::ClearQueryAfterRun, Field::PasteSequencesEscapeCancelEnabled,
+            Field::NoteAliasesEnabled, Field::ClipboardModifyWidth]
+        {
+            assert!(changes.iter().any(|change| change.field == field));
+        }
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: changes.iter().map(|change| (change.field, change.desired.clone())).collect(),
+            persisted: true,
+        };
+        assert!(ack_matches(&changes, &ack));
+        assert_eq!(acknowledged_escape_preference(&changes, &ack), Some(draft.paste_escape));
+        ack.values.pop();
+        assert!(!ack_matches(&changes, &ack));
+        assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
+    }
+
+    #[test]
+    fn settings_footer_rejects_invalid_hidden_fields_and_dirty_shortcuts_before_dispatch() {
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let baseline = Values::from_settings(&settings);
+        let mut draft = baseline.clone();
+        draft.preserve = !draft.preserve;
+        draft.toasts = true;
+        draft.disable_timer_updates = false;
+        let validate = |draft: &mut Values| draft.footer_changes(&baseline, "1.5", "0.5");
+        for invalid in [&mut draft.note_more_limit, &mut draft.note_panel_width,
+            &mut draft.note_outline_depth, &mut draft.clipboard_layout[2]]
+        {
+            *invalid = "invalid".into();
+        }
+        assert!(validate(&mut draft).is_err());
+        draft.clipboard_layout = baseline.clipboard_layout.clone();
+        assert!(validate(&mut draft).is_err());
+        draft.note_more_limit = baseline.note_more_limit.clone();
+        assert!(validate(&mut draft).is_err());
+        draft.note_panel_width = baseline.note_panel_width.clone();
+        assert!(validate(&mut draft).is_err());
+        draft.note_outline_depth = baseline.note_outline_depth.clone();
+        assert!(draft.footer_changes(&baseline, "NaN", "0.5").is_err());
+        assert!(draft.footer_changes(&baseline, "1.5", "0.0").is_err());
+        assert!(validate(&mut draft).is_ok());
+        for chords in [[Some(String::new()), None], [None, Some("F12".into())]] {
+            draft.set_playback_chords(chords);
+            assert!(validate(&mut draft).unwrap_err().contains("Save Playback Settings"));
+        }
+    }
+
+    #[test]
+    fn settings_footer_preserves_independent_pad_adoption_unless_reserved() {
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let baseline = Values::from_settings(&settings);
+        let mut desired = baseline.clone();
+        desired.clear = !desired.clear;
+        let mut current = baseline.clone();
+        current.remember_pad_source = !baseline.remember_pad_source;
+        let changes = baseline.changes(&desired);
+        let saved = super::footer_saved_values(&current, desired.clone(), &changes);
+        assert_eq!(saved.remember_pad_source, current.remember_pad_source);
+        assert_eq!(saved.clear, desired.clear);
+        desired.remember_pad_source = !baseline.remember_pad_source;
+        let changes = baseline.changes(&desired);
+        assert_eq!(super::footer_saved_values(&baseline, desired.clone(), &changes), desired);
+    }
 
     #[test]
     fn actions_compact_reveal_accounts_for_both_scroll_offsets() {

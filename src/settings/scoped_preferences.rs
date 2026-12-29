@@ -3153,6 +3153,40 @@ mod tests {
     }
 
     #[test]
+    fn settings_footer_cross_section_conflict_preserves_every_draft_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let source = r#"{"query_autocomplete":false,"clear_query_after_run":false,"history_limit":65,"plugin_settings":{"history":{"max_entries":60},"mkmacro":{"enabled":true,"future":123456789012345678901}}}"#;
+        let edits = [
+            change(Field::QueryAutocomplete, Value::Bool(false), Value::Bool(true)),
+            change(Field::ClearQueryAfterRun, Value::Bool(false), Value::Bool(true)),
+            change(Field::MkMacroEnabled, Value::Bool(true), Value::Bool(false)),
+            change(
+                Field::HistoryLimit,
+                Value::HistoryLimit { limit: 65, plugin: Some(60) },
+                Value::HistoryLimit { limit: 18, plugin: Some(18) },
+            ),
+        ];
+        let stale = source.replace(":60}", ":61}");
+        std::fs::write(&path, &stale).unwrap();
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(&path, &edits),
+            Err(ScopedSettingsError::Conflict(Field::HistoryLimit))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        std::fs::write(&path, source).unwrap();
+        let ack = Settings::save_scoped_preferences_checked(&path, &edits).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values.len(), edits.len());
+        let cold = Settings::read_current(&path).unwrap();
+        for edit in edits {
+            assert_eq!(edit.field.value(&cold), edit.desired);
+            assert!(ack.values.contains(&(edit.field, edit.desired)));
+        }
+        assert!(std::fs::read_to_string(path).unwrap().contains("123456789012345678901"));
+    }
+
+    #[test]
     fn history_limit_preserves_raw_siblings_and_refuses_either_stale_leaf() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");

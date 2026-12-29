@@ -700,7 +700,7 @@ impl Render for SettingsNativeWindow {
                 ) {
                     return None;
                 }
-                let transitioning = root.settings_host.transition_pending();
+                let transitioning = root.settings_host.transition_pending() || root.settings_footer.busy();
                 let panel = root.settings_editor_panel(mount, metrics, palette, cx)?;
                 let committed = receipt.as_ref().is_some_and(|receipt| {
                     root.settings_host.native_host_current(receipt, current_window)
@@ -2941,7 +2941,8 @@ impl RootWindow {
     }
 
     fn settings_operations_busy(&self, cx: &App) -> bool {
-        self.settings_search.as_ref().is_none_or(|view| view.read(cx).busy())
+        self.settings_footer.busy()
+            || self.settings_search.as_ref().is_none_or(|view| view.read(cx).busy())
             || self.settings_actions.as_ref().is_none_or(|view| view.read(cx).busy())
             || self.settings_hotkey.as_ref().is_none_or(|view| view.read(cx).busy())
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -2954,6 +2955,7 @@ impl RootWindow {
             || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_browser_tabs.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_shell.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_radial.as_ref().is_some_and(|view| view.read(cx).busy())

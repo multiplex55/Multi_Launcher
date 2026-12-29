@@ -753,7 +753,8 @@ impl RootWindow {
         cx: &App,
     ) -> bool {
         let Some(shell) = self.settings_editor.shell_receipt() else { return false; };
-        self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+        !self.settings_footer.busy()
+            && self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
             && match shell.presentation {
                 SettingsPresentation::Attached => {
                     self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
@@ -831,7 +832,7 @@ impl RootWindow {
         // Do not admit new work against the source shell while its controls
         // are being frozen and transferred. Existing receipts continue to
         // use the separate settlement predicates below.
-        if !self.settings_editor.open || self.settings_host.transition_pending() {
+        if !self.settings_editor.open || self.settings_host.transition_pending() || self.settings_footer.busy() {
             return None;
         }
         let shell = self.settings_editor.shell_receipt()?;
@@ -952,7 +953,7 @@ impl RootWindow {
         }
         let transitioning = self.settings_host.transition_pending()
             || self.settings_host.recovery_pending();
-        let busy = transitioning
+        let busy = transitioning || self.settings_footer.busy()
             || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_dashboard.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
@@ -1014,6 +1015,8 @@ impl RootWindow {
             }).flatten();
         Some(SettingsEditorPanel {
             theme_page: self.settings_editor.showing_theme(),
+            footer_pending: self.settings_footer.busy(),
+            footer_status: self.settings_footer.message(),
             jump,
             jump_publisher,
             gestures,
@@ -1185,6 +1188,8 @@ impl RenderOnce for GestureSection {
 #[derive(IntoElement)]
 pub(super) struct SettingsEditorPanel {
     theme_page: bool,
+    footer_pending: bool,
+    footer_status: Option<String>,
     jump: Option<jump::PanelJump>,
     jump_publisher: Option<AnyElement>,
     gestures: Option<GestureSection>,
@@ -1457,6 +1462,10 @@ fn playback_scroll_offset(viewport: Bounds<Pixels>, item: Bounds<Pixels>, max_of
     (viewport.top() - item.top()).clamp(-max_offset, Pixels::ZERO)
 }
 
+fn show_search_feedback(pending: bool, shared: bool, live_warning: bool) -> bool {
+    !pending && (!shared || live_warning)
+}
+
 impl RenderOnce for SettingsEditorPanel {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let reload_root = self.root.clone();
@@ -1533,11 +1542,14 @@ impl RenderOnce for SettingsEditorPanel {
         let compact = px(self.width).min(window.viewport_size().width) < px(600.0);
         let actions_owner = self.actions.as_ref().filter(|_| show_actions_save);
         let actions_save = actions_owner.map(|owner| settings_actions::ActionsSave { owner: owner.clone(), compact, jump: self.jump.clone() });
-        let actions_save_status = actions_owner.map(|owner| settings_actions::ActionsSaveStatus { owner: owner.clone() });
+        let actions_save_status = actions_owner.filter(|_| self.footer_status.is_none() && !self.footer_pending)
+            .map(|owner| settings_actions::ActionsSaveStatus { owner: owner.clone() });
         let search_save = self.search.as_ref().map(|owner| {
-            settings_search::SharedSettingsSave { owner: owner.clone(), explicit_label: show_actions_save, compact, jump: self.jump.clone() }
+            settings_search::SharedSettingsSave { owner: owner.clone(), compact, jump: self.jump.clone() }
         });
-        let search_save_status = self.search.as_ref().map(|owner| {
+        let search_save_status = self.search.as_ref().filter(|owner| {
+            show_search_feedback(self.footer_pending, self.footer_status.is_some(), owner.read(app).footer_warning().is_some())
+        }).map(|owner| {
             settings_search::SharedSettingsSaveStatus { owner: owner.clone() }
         });
         let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
@@ -1927,6 +1939,14 @@ impl RenderOnce for SettingsEditorPanel {
                     .map(|status| Label::new(status).id("settings-save-status")),
             );
         let footer_padding = self.metrics.panel_padding;
+        let save_root = self.root.clone();
+        let save = jump::button(&self.jump, jump::Role::Save, app,
+            Button::new("settings-save")
+                .label(if self.footer_pending { "Saving…" } else { "Save" })
+                .small()
+                .disabled(self.busy)
+                .on_click(move |_, window, app| settings_footer::save(&save_root, mount, window, app)),
+        );
         let resize_clearance = if self.attached { SETTINGS_RESIZE_HANDLE_SIZE } else { 0.0 };
         let footer = div()
             .id("settings-editor-footer")
@@ -1943,18 +1963,24 @@ impl RenderOnce for SettingsEditorPanel {
             .py_1()
             .when_some(search_save_status, |footer, status| footer.child(status))
             .when_some(actions_save_status, |footer, status| footer.child(status))
+            .when_some(self.footer_status, |footer, status| {
+                footer.child(div().id("settings-footer-status").max_h(px(72.)).overflow_y_scroll()
+                    .child(Label::new(status).whitespace_normal()))
+            })
             .child(
                 div().w_full().min_w(px(0.0)).flex().flex_wrap().items_center().gap_2()
+                .child(save)
                 .when_some(search_save, |row, save| row.child(save))
                 .when_some(actions_save, |row, save| row.child(save))
                 .when_some(playback_save, |row, save| row.child(save))
                 .child(
                     Button::new("settings-restart-in-egui")
                         .label("Restart in egui…")
+                        .disabled(self.footer_pending)
                         .small()
                         .on_click(move |_, window, app| {
                             let _ = restart_root.update(app, |root, cx| {
-                                if !root.settings_editor.is_current(mount) || window.has_active_dialog(cx) {
+                                if !root.settings_editor.is_current(mount) || root.settings_footer.busy() || window.has_active_dialog(cx) {
                                     return;
                                 }
                                 let Some(shell) = root.settings_editor.shell_receipt() else { return; };
@@ -2013,6 +2039,14 @@ impl RenderOnce for SettingsEditorPanel {
             .child(scroll_body)
             .child(footer)
             .children(self.jump_publisher)
+            // Retain scroll geometry and focus while excluding other edits,
+            // including sections that were clean when Save was pressed.
+            .when(self.footer_pending, |panel| panel.relative()
+                .capture_key_down(|_: &KeyDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(div().absolute().inset_0().occlude()))
     }
 }
 
@@ -2066,22 +2100,11 @@ impl RenderOnce for AttachedFrame {
                 return None;
             }
             let panel = root.settings_editor_panel(self.mount, self.metrics, self.palette, cx)?;
-            let busy = root.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_diff.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_history.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_mkmacro.as_ref().is_some_and(|view| view.read(cx).busy())
-                || root.settings_host.transition_pending()
-                || root.settings_host.recovery_pending();
             Some(floating_frame(
                 FLOATING_KEY, self.mount, self.fitted, self.workspace_origin, self.collapsed,
                 self.title_capture, self.resize_capture,
                 root.settings_owner_focus_handle.clone(), root.settings_close_focus_handle.clone(),
-                root.settings_resize_focus_handle.clone(), busy, panel, self.palette, self.metrics, window, cx,
+                root.settings_resize_focus_handle.clone(), panel, self.palette, self.metrics, window, cx,
             ))
         }).ok().flatten().unwrap_or_else(|| Empty.into_any_element())
     }
@@ -2099,7 +2122,6 @@ fn floating_frame(
     pane_focus: FocusHandle,
     close_focus: FocusHandle,
     resize_focus: FocusHandle,
-    busy: bool,
     content: SettingsEditorPanel,
     palette: multi_launcher::gui::theme::SemanticPalette,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
@@ -2128,11 +2150,12 @@ fn floating_frame(
         .ghost()
         .w(px(28.0))
         .px_0()
-        .disabled(busy)
+        .disabled(content.busy)
         .track_focus(&close_focus)
         .tab_index(0)
         .on_click(cx.listener(move |root, _, window, cx| {
             if root.settings_editor.is_current(mount)
+                && !root.settings_transition_busy(cx)
                 && root.floating_workspace.is_mounted(key, mount)
             {
                 root.cancel_settings_editor(window, cx, true);
@@ -2142,11 +2165,13 @@ fn floating_frame(
         .label(if collapsed { "▸" } else { "▾" })
         .accessibility_label(if collapsed { "Expand Settings" } else { "Collapse Settings" })
         .small()
+        .disabled(content.busy)
         .ghost()
         .w(px(28.0))
         .px_0()
         .on_click(cx.listener(move |root, _, window, cx| {
             if root.settings_attached_frame_mode(mount)
+                && !root.settings_transition_busy(cx)
                 && root.floating_workspace.is_mounted(key, mount)
             {
                 let currently_collapsed = root.settings_editor.attached_collapsed();
@@ -2415,6 +2440,14 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_footer_suppresses_duplicate_outcomes_without_hiding_live_warnings() {
+        assert!(super::show_search_feedback(false, false, false));
+        assert!(!super::show_search_feedback(false, true, false));
+        assert!(super::show_search_feedback(false, true, true));
+        assert!(!super::show_search_feedback(true, false, false));
+    }
+
     use super::{MainSection, SettingsEditorState, SettingsPresentation, default_size};
     use super::{Bounds, point, px, size};
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};

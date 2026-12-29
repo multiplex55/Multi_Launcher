@@ -205,6 +205,86 @@ impl CalculatorSettings {
         });
     }
 
+    fn accept_save(
+        &mut self,
+        desired: bool,
+        result: Result<ScopedSettingsAcknowledgement, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut saved = false;
+        match result {
+            Ok(ack) if acknowledgement_matches(desired, &ack) => {
+                self.baseline = Some(desired);
+                self.status = Some("Calculator Settings saved.".into());
+                saved = true;
+            }
+            Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => self.status = Some("Calculator Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()),
+            Err(error) => self.status = Some(format!("Could not save Calculator Settings: {error}")),
+        }
+        cx.notify();
+        saved
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        let Some((baseline, desired)) = self.restart_draft() else {
+            return Ok(None);
+        };
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_calculator.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let owner = root.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: vec![change(baseline, desired)],
+            readback: None,
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = owner.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && state.settings_calculator.as_ref().is_some_and(|view| view.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let saved = settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.pending.take().is_none() {
+                        return false;
+                    }
+                    view.accept_save(desired, result, cx)
+                });
+                if saved {
+                    root.update(cx, |root, cx| root.apply_calculator_preview(desired, cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.mount.is_current() || !self.dirty() || window.has_active_dialog(cx)
         {
@@ -248,11 +328,7 @@ impl CalculatorSettings {
         };
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
-        let change = Change {
-            field: Field::CalculatorSaveOnEnter,
-            baseline: Value::Bool(baseline),
-            desired: Value::Bool(desired),
-        };
+        let change = change(baseline, desired);
         let (receiver, token) =
             match workers.begin_scoped_preferences_save(path.clone(), vec![change]) {
                 Ok(value) => value,
@@ -292,16 +368,7 @@ impl CalculatorSettings {
                         && root.settings_calculator.as_ref().is_some_and(|current| current.entity_id() == section)
                 });
                 if !valid { return; }
-                match result {
-                    Ok(ack) if acknowledgement_matches(desired, &ack) => {
-                        view.baseline = Some(desired);
-                        view.status = Some("Calculator Settings saved.".into());
-                        saved = true;
-                    }
-                    Ok(_) | Err(ScopedSettingsError::CommittedUnverified(_)) => view.status = Some("Calculator Settings were written but could not be verified. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()),
-                    Err(error) => view.status = Some(format!("Could not save Calculator Settings: {error}")),
-                }
-                cx.notify();
+                saved = view.accept_save(desired, result, cx);
             });
             if saved {
                 if let Some(root) = root.upgrade() {
@@ -315,10 +382,35 @@ impl CalculatorSettings {
     }
 }
 
+fn change(baseline: bool, desired: bool) -> Change {
+    Change {
+        field: Field::CalculatorSaveOnEnter,
+        baseline: Value::Bool(baseline),
+        desired: Value::Bool(desired),
+    }
+}
+
 fn acknowledgement_matches(expected: bool, actual: &ScopedSettingsAcknowledgement) -> bool {
-    actual.values.iter().any(|(field, value)| {
-        *field == Field::CalculatorSaveOnEnter && *value == Value::Bool(expected)
-    })
+    actual.values.as_slice() == [(Field::CalculatorSaveOnEnter, Value::Bool(expected))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Field, ScopedSettingsAcknowledgement, Value, acknowledgement_matches, change};
+
+    #[test]
+    fn settings_footer_calculator_requires_only_the_requested_leaf() {
+        let edit = change(false, true);
+        assert_eq!(edit.baseline, Value::Bool(false));
+        let mut ack = ScopedSettingsAcknowledgement {
+            values: vec![(edit.field, edit.desired)],
+            persisted: false,
+        };
+        assert!(acknowledgement_matches(true, &ack));
+        assert!(!acknowledgement_matches(false, &ack));
+        ack.values.push((Field::ShellOpenInWezTerm, Value::Bool(true)));
+        assert!(!acknowledgement_matches(true, &ack));
+    }
 }
 
 impl Render for CalculatorSettings {

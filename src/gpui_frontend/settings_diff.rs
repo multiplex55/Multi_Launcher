@@ -328,6 +328,104 @@ impl DiffSettings {
             })
     }
 
+    fn settle_save(
+        &mut self,
+        verified: Result<DiffConfigV1, ScopedSettingsError>,
+        cx: &mut Context<Self>,
+    ) -> Option<DiffConfigV1> {
+        self.pending = None;
+        self.clear_wait(cx);
+        let values = match verified {
+            Ok(values) => {
+                self.adopt(values.clone());
+                self.status = Some("Diff Settings saved.".into());
+                Some(values)
+            }
+            Err(ScopedSettingsError::CommittedUnverified(error)) => {
+                self.baseline = None;
+                self.status = Some(format!("Diff save could not be verified. {error} Reopen Settings and restart to reconcile live preferences."));
+                None
+            }
+            Err(error) => {
+                self.status = Some(format!("Could not save Diff Settings: {error}"));
+                None
+            }
+        };
+
+        cx.notify();
+        values
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Participant>, String> {
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        let Some((baseline, draft)) = self.restart_draft() else {
+            return Ok(None);
+        };
+        let changes = changes(&baseline, &draft);
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let state = root.read(cx);
+        let section = cx.entity_id();
+        if state.settings_diff.as_ref().is_none_or(|view| view.entity_id() != section) {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state.capture_settings_operation(
+            section, self.mount.clone(), attempt, window.window_handle().window_id(), cx,
+        ).ok_or(WAIT)?;
+        let path = state.settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let owner = root.clone();
+        // Preserve concurrent edits to untouched leaves in the live configuration.
+        let snapshot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let readback = snapshot.clone();
+        Ok(Some(settings_footer::Participant {
+            changes: changes.clone(),
+            readback: Some(Box::new(move |settings| {
+                readback.set(Some(verified_snapshot(settings, &changes)?));
+                Ok(())
+            })),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let state = owner.read(cx);
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|token| token.id() == id)
+                    && state.settings_path == path
+                    && state.settings_diff.as_ref().is_some_and(|view| view.entity_id() == section)
+                    && state.settings_operation_session_current(&receipt, section, &view.mount, view.attempt)
+            }),
+            settle: Box::new(move |result, cx, _| {
+                let verified = result.and_then(|_| snapshot.take().ok_or_else(|| {
+                    ScopedSettingsError::CommittedUnverified("Missing Diff snapshot.".into())
+                }));
+                let applied = settle.update(cx, |view, cx| {
+                    if view.attempt != attempt || view.pending.is_none() {
+                        return None;
+                    }
+                    view.settle_save(verified, cx)
+                });
+                if let Some(values) = applied {
+                    root.update(cx, |root, cx| root.apply_diff_preferences(values, cx));
+                }
+            }),
+            abort: Box::new(|_| {}),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(window, cx) {
             return;
@@ -398,27 +496,7 @@ impl DiffSettings {
                     || !view.current(&receipt, &path, cx) {
                     return None;
                 }
-                view.pending = None;
-                view.clear_wait(cx);
-                let values = match verified {
-                    Ok(values) => {
-                        view.adopt(values.clone());
-                        view.status = Some("Diff Settings saved.".into());
-                        Some(values)
-                    }
-                    Err(ScopedSettingsError::CommittedUnverified(error)) => {
-                        view.baseline = None;
-                        view.status = Some(format!("Diff save could not be verified. {error} Reopen Settings and restart to reconcile live preferences."));
-                        None
-                    }
-                    Err(error) => {
-                        view.status = Some(format!("Could not save Diff Settings: {error}"));
-                        None
-                    }
-                };
-
-                cx.notify();
-                values
+                view.settle_save(verified, cx)
             }).ok().flatten();
             if let Some(values) = applied {
                 let _ = root.update(cx, |root, cx| root.apply_diff_preferences(values, cx));
@@ -648,6 +726,25 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn settings_footer_diff_verifies_only_its_fields_in_a_shared_snapshot() {
+        let before = DiffConfigV1::default();
+        let mut draft = before.clone();
+        draft.wrap_text = !before.wrap_text;
+        let edits = changes(&before, &draft);
+        let mut settings = Settings::default();
+        settings.plugin_settings.insert("calculator".into(), serde_json::json!({"save_on_enter":true}));
+        settings.plugin_settings.insert("diff".into(), serde_json::json!({
+            "wrap_text": draft.wrap_text,
+            "pane_split": 0.7,
+        }));
+        let verified = verified_snapshot(&settings, &edits).unwrap();
+        assert_eq!(verified.pane_split, 0.7);
+        assert_eq!(verified.wrap_text, draft.wrap_text);
+        settings.plugin_settings.get_mut("diff").unwrap()["wrap_text"] = before.wrap_text.into();
+        assert!(verified_snapshot(&settings, &edits).is_err());
+    }
 
     #[::core::prelude::v1::test]
     fn diff_controls_have_distinct_ids_and_patch_only_the_selected_flag() {
