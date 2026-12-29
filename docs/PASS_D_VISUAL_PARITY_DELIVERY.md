@@ -47,9 +47,9 @@ Compare ordinary stock and GPUI:
 
 Close the material Settings visual gaps as an early independent layout batch if functional primary work elsewhere is ready; not a global A blocker. Use one shared form row/section primitive where it actually fits repeated stock patterns; avoid introducing generic layout abstraction for one case. Verify known GPUI checkbox focus diagnostic separately; never trade accessibility for checkbox appearance.
 
-## 4. Four-agent visual batches (after relevant functional work)
+## 4. Dynamic visual batches (after relevant functional work)
 
-Freeze or coordinate shared layout primitives/theme changes before dependent packages. One root/host owner at a time; no concurrent write overlap. One native controller with grouped capture list. Other agents inspect references or implement disjoint views after current build input lock released. Coordinator integrates and reviews consolidated visual deltas. Use same candidate for comparable images and same synthetic data; reuse existing captures when appropriate. If exact current matched layout already evidenced, skip and free slot.
+Schedule useful independent visual comparisons and disjoint changes across waves up to effective runtime capacity. Table columns group related work. Freeze or coordinate shared layout primitives/theme changes before dependent packages. One root/host owner at a time; no concurrent write overlap. One native controller with grouped capture list. Other agents inspect references or implement disjoint views after current build input lock released. Coordinator integrates and reviews consolidated visual deltas. Use same candidate for comparable images and same synthetic data; reuse existing captures when appropriate. If exact current matched layout already evidenced, skip and free slot.
 
 | Wave | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|

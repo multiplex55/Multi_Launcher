@@ -141,7 +141,7 @@ Use the [Pass A](PASS_A_FUNCTIONALITY_FIRST.md), [Pass B](PASS_B_BEHAVIORAL_PARI
 
 ## 8. Branch and agent workflow
 
-Continue on `feat/gpui-ui-parity`. The coordinator owns integration, Git, acceptance and shared build/native slots. Use up to four concurrent subagents for independent ownership. Preserve configured models and permissions. Commit coherent checkpoints and push once to the verified GitLab URL using the explicit branch refspec. Verify the remote tip. Preserve local work and record failures without force pushing or rewriting history.
+Continue on `feat/gpui-ui-parity`. The coordinator owns integration, Git, acceptance and shared build/native slots. Dynamically parallelize independent work up to the effective runtime limit under `AGENTS.md`. Preserve configured models and permissions. Commit coherent checkpoints and push once to the verified GitLab URL using the explicit branch refspec. Verify the remote tip. Preserve local work and record failures without force pushing or rewriting history.
 
 ## 9. Persistent planning and evidence
 

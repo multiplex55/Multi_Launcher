@@ -11,11 +11,11 @@ After breadth-first primary coverage, make the GPUI experience function like the
 - Do not drop a baseline workflow simply because the user wants faster migration. Distinguish reduced urgency from removed scope. Rare secondary polish and deferred P4 can stay for D. Existing unsupported stock operations may remain unsupported with correct feedback; a GPUI-only omission is an explicit gap.
 - B-complete for a family: all significant nondeferred existing behavior represented by actual GPUI routes and shared effects, source/tests and relevant risk verification. Meaningful controls/structures exist; C handles grouped native acceptance; D final appearance/low-priority tail. Mark exact exceptions, not complete if missing obligations.
 
-## Four-agent execution method
+## Dynamic execution method
 
-Use A lanes and proven dependencies as owner seeds. The table enumerates B packages; each wave has four candidate slots, not a fixed four-worker conflict guarantee. Coordinator resolves actual file ownership, serializes root registration, shared host/clipboard/settings, shared file proof or test edits; cannot run competing native controllers. Start independent later lane when a slot frees. Do not require all earlier B waves closed where blockers unrelated. Review existing evidence first, mark retained and skip. Batch coherent 5–10 low-risk increments before link where practical. Required native/write checks immediate. Four subagents total, review/verification in freed slots. Preserve existing models and settings.
+Use A lanes and proven dependencies as owner seeds. Wave and slot labels identify packages. Schedule independent comparisons, regression discovery, implementation and reviews across waves up to effective runtime capacity. Coordinator resolves actual file ownership, serializes root registration, shared host/clipboard/settings, shared file proof or test edits; cannot run competing native controllers. Do not require all earlier B waves closed where blockers unrelated. Review existing evidence first, mark retained and skip. Batch coherent 5–10 low-risk increments before link where practical. Required native/write checks immediate. Preserve existing models and settings.
 
-| Wave | Slot 1 | Slot 2 | Slot 3 | Slot 4 |
+| Wave | Package 1 | Package 2 | Package 3 | Package 4 |
 |---|---|---|---|---|
 | B01 daily driver | Settings, Plugin Editor, Theme, Data | Launcher/App/Folder/Bookmark authoring, Omni, action sheet and Jump | Clipboard Modify/Snippets/Notes/Markdown | Calculation Pad/MultiManager/Temp/Timer/ordinary host interactions |
 | B02 frequent tools | File Search/Preview, Favorites, Hash, ZIP/scanners | JSON/XML/Regex and shared editor interactions | Screenshot/Crop/OCR/Color Picker, QR | Dashboard/Editor/widgets, Calendar/Todo |

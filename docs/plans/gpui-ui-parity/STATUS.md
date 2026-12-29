@@ -8,7 +8,7 @@ Pass A, A01.1 Settings. Coordinator owns integration, build and desktop. Pre-Jum
 
 P0.05 still needs cross-window Explorer drag evidence because the controller stopped the drag. P0.12 needs a physical numpad with both Num Lock states. P0.13 needs hardware F2 in the mixed-DPI scenario. P0.18 needs physical gesture press, movement and release because injected events are intentionally ignored. See [blockers](BLOCKERS.md) and the [execution gates](../../PASS_C_NATIVE_INTEGRATION.md).
 
-Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
+The [policy checkpoint](VALIDATION_LOG.md#dynamic-subagent-scheduling) leaves the development pause and first G06 comparison unchanged. After explicit authorization, check effective runtime capacity and follow [dynamic scheduling](../../FUNCTIONALITY_FIRST_POLICY.md#4-concurrency-and-throughput). Keep one heavy Cargo process and one native desktop controller. Use the [stable Windows test applications and disposable fixture policy](EXECUTION_DIRECTIVE.md#stable-windows-test-applications) for the next replay.
 
 ## MUX migration checkpoint
 

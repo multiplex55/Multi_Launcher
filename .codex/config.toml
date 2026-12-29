@@ -19,8 +19,9 @@ for each role. Escalation never authorizes an override. Reserve
 final_escalation_implementer for a distinct, justified independent approach.
 Worker escalation recommendations are advisory.
 Do not exceed configured model/effort ceilings without explicit user authorization.
-Keep at most four concurrent subagents; one heavy Cargo process and one native
-controller. Avoid redundant polling, investigation and reviews. Preserve all
+Scale useful independent work dynamically up to the effective runtime limit
+under AGENTS.md. Keep one heavy Cargo process and one native Windows desktop
+controller at a time. Avoid redundant polling, investigation and reviews. Preserve all
 mandatory verification and checkpoint requirements. Never increase configured reasoning effort
 automatically or use expensive specialists merely because work is lengthy.
 """

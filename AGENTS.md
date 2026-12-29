@@ -112,7 +112,15 @@ independent work when safe; never claim unfinished acceptance is complete.
 
 Maximize accepted, verified work per weekly allowance. For GPUI, optimize
 accepted functionality per elapsed hour and allowance, preserving correctness.
-Use up to four concurrent subagents for independent packages. Batch 5–10
+The coordinator may dynamically dispatch as many useful subagents as the
+effective runtime allows. There is no additional project cap. Aggressively
+parallelize independent GUI comparisons, source investigations, implementation,
+regression discovery and reviews. Assign separate plugin families to different
+agents when useful. Reuse agents where practical and never dispatch just to
+fill capacity. Give each concurrent writer exclusive files and serialize edits
+to overlapping paths and shared contracts. The coordinator alone integrates,
+commits and pushes. Keep at most one heavy Cargo invocation and one native
+Windows desktop controller active at a time. Batch 5–10
 compatible low-risk increments per costly link where practical.
 For Codex, the active profile in `.codex/config.toml` and
 `.codex/agents/*.toml` governs model assignments, reasoning effort, service
@@ -149,7 +157,7 @@ requirements.
 - Never exceed configured model or reasoning ceilings without explicit user
   authorization. When escalation is unjustified or exhausted, preserve partial
   work and evidence, record the blocker and continue independent work.
-- Batch disjoint work within the configured concurrency limit. Reuse useful worker
+- Batch disjoint work within the effective runtime limit. Reuse useful worker
   context, retire completed workers, prefer blocking waits and avoid repeated polling,
   duplicate investigation, large logs and rereading unchanged documents.
 - Evaluate compaction or checkpoint renewal around 100k–150k active context tokens;

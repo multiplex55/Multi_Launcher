@@ -50,11 +50,11 @@ target/fast-dev/multi_launcher_test_fixture.exe --window "GPUI owned witness" 10
 
 For multiple windows repeat --window "TITLE" X Y WIDTH HEIGHT or use additional instances of same EXE. Titles identify owned target, numbers are outer window bounds. Record build source SHA, executable SHA-256, actual Computer Use app ID, data/fixture identity, matching viewport (1516×937 standard launcher where relevant), display DPI and monitor, window titles and actual operations. Measure windows under same conditions; no assumption about DPI. Keep paired screenshots only where they materially prove layout or native scenario. No personal clipboard, secrets, production data, unknown windows/processes, arbitrary system changes. Restore any controlled endpoint/settings, verify side-effect outputs and cleanup. Log bounded attempts; native slot owner coordinates. Never kill pre-existing/unknown PID because binary is locked.
 
-## 3. Independent four-agent campaign
+## 3. Coordinated native campaign
 
-Only one native controller operator at a time. Other independent work may include read-only evidence reconciliation, review, test selector preparation or isolated source correction **outside build-input lock**. All roles share four-agent cap.
+Only one native controller operator at a time. Other independent work may include read-only evidence reconciliation, review, test selector preparation or isolated source correction **outside build-input lock**. Scale independent work dynamically within effective runtime capacity. Table columns group tasks and impose no staffing limits.
 
-| Campaign / order | Slot 1 (exclusive native) | Slot 2 | Slot 3 | Slot 4 |
+| Campaign / order | Exclusive native work | Supporting work A | Supporting work B | Supporting work C |
 |---|---|---|---|---|
 | C01 P0 core | Launcher, Settings, app/folder/bookmark, focus and frontend selection | Evaluate prior P0 receipts + pending physical scenarios | Prepare targeted input/state regression selectors | Review shared routing, draft/persistence boundaries |
 | C02 everyday tools | Clipboard, Notes, MultiManager, Pad, timer/temp | Reconcile fixture data round trips and old evidence | Focused regression selection/check when build slot available | Review host/session/permissions/cleanup |
@@ -63,7 +63,7 @@ Only one native controller operator at a time. Other independent work may includ
 | C05 remaining | Dashboard, organizer, structured tools, system/browser on owned targets | Dynamic providers and unsupported capability checks | Accessibility/performance measurement plan | Integrated review and final gaps |
 | C06 final integration | Reuse stable integrated candidate for both renderers | Scoped regression and existing final acceptance requirements | Evidence and blockers reconciliation | Independent review of integration/changed contracts |
 
-Not a license to open four native applications/controllers simultaneously. Run native scenarios sequentially, reassign freed evidence/review slots to actual gaps; no worker starts Cargo while slot occupied. Do not rerun all rows in every campaign. P4 remains out of ordinary C gate; after D tail implementation, apply these same risk gates and relevant final candidate retest.
+Run native scenarios sequentially under one Windows desktop controller. Reassign agents to remaining evidence and review gaps. No worker starts Cargo while the build slot is occupied. Do not rerun all rows in every campaign. P4 remains out of ordinary C gate; after D tail implementation, apply these same risk gates and relevant final candidate retest.
 
 ## 4. High-value verification scenarios
 

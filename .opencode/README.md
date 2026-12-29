@@ -32,7 +32,7 @@ with the controlling runtime allocation, which requires Planner Sol Low and
 Implementer Luna Max. Those existing model references are preserved; they are
 not silently substituted. Other role allocations match the requested table.
 
-The four-subagent GPUI limit, Git push policy, shared Cargo/native slots, and escalation
+Dynamic subagent scheduling, Git push policy, shared Cargo/native slots, and escalation
 rules are prompt policies, not runtime locks or hooks. OpenCode permissions are
 not Codex sandbox isolation: shell access can bypass edit restrictions, so
 read-only agents deny shell apart from routine Git inspection. Workers deny Git

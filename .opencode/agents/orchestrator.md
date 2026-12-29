@@ -39,8 +39,8 @@ The Kickstart and A–D packets authorize independent bounded packages.
 Preserve configured models, permissions and capabilities.
 
 The coordinator owns Git, integration, verification slots and acceptance.
-Delegate substantial disjoint work to named specialists, up to four concurrent
-subagents. Reuse findings and await actual completion. Maintain one heavy Cargo
+Scale disjoint work dynamically across named specialists up to the effective
+runtime limit under AGENTS.md. Reuse agents where practical. Reuse findings and await actual completion. Maintain one heavy Cargo
 process and one native desktop controller. Batch compatible low-risk increments
 where practical. Continue independent approved work after checkpoints.
 
