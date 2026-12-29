@@ -27,6 +27,6 @@ automatically or use expensive specialists merely because work is lengthy.
 
 [agents]
 enabled = true
-max_concurrent_threads_per_session = 4
+max_concurrent_threads_per_session = 16
 default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "low"
