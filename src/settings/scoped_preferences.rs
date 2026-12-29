@@ -5,6 +5,7 @@ use crate::plugins::color_picker::ColorPickerPlugin;
 use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
 use crate::plugins::note::{NoteExternalOpen, NotePluginSettings};
+use crate::plugins::omni_search::OmniSearchSettings;
 use crate::plugins::screenshot::ScreenshotPluginSettings;
 use crate::settings::{ClipboardModifyPluginSettings, NoteViewMode};
 use std::collections::HashSet;
@@ -386,6 +387,13 @@ pub struct ScopedSettingChange {
 pub struct ScopedSettingsAcknowledgement {
     pub values: Vec<(ScopedSetting, ScopedSettingValue)>,
     pub persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MainPreferencesAcknowledgement {
+    pub scoped: ScopedSettingsAcknowledgement,
+    pub omni: Option<OmniPreferencesSnapshot>,
+    pub screenshot: Option<ScreenshotPreferencesSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1306,6 +1314,19 @@ fn screenshot_snapshot_from_bytes(
     screenshot_snapshot_from_parts(settings, &root)
 }
 
+fn normalized_screenshot(
+    baseline: &ScreenshotPreferencesSnapshot,
+    desired: &ScreenshotPluginSettings,
+) -> ScreenshotPluginSettings {
+    let mut normalized = desired.clone();
+    if normalized.screenshot_dir != baseline.values.screenshot_dir
+        && normalized.screenshot_dir.trim().is_empty()
+    {
+        normalized.screenshot_dir.clear();
+    }
+    normalized
+}
+
 impl Settings {
     /// Read Screenshot's canonical fields and the legacy plugin leaves that
     /// the stock Settings editor projects back into them.
@@ -1349,27 +1370,36 @@ impl Settings {
             return Err(ScreenshotPreferencesError::Cancelled);
         }
         let original = screenshot_optional_source(path)?;
-        let (settings, root, positional, mut slots, fields) =
-            screenshot_root_object(path, original.as_deref())?;
-        let actual = screenshot_snapshot_from_parts(settings.clone(), &root)?;
-
-        let mut normalized = desired.clone();
-        if normalized.screenshot_dir != baseline.values.screenshot_dir
-            && normalized.screenshot_dir.trim().is_empty()
-        {
-            normalized.screenshot_dir.clear();
-        }
-        let changed = screenshot_fields_changed(&baseline.values, &normalized);
-        if changed.is_empty() {
+        let (next, candidate) =
+            Self::screenshot_candidate(path, original.as_deref(), baseline, desired)?;
+        let Some(candidate) = candidate else {
             if screenshot_optional_source(path)? != original {
                 return Err(screenshot_error(
                     "Settings changed while reading Screenshot preferences; reload and retry",
                 ));
             }
             return Ok(ScreenshotPreferencesAcknowledgement {
-                snapshot: actual,
+                snapshot: next,
                 persisted: false,
             });
+        };
+        Self::install_screenshot_candidate(path, original, candidate, next, token)
+    }
+
+    fn screenshot_candidate(
+        path: &Path,
+        original: Option<&[u8]>,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+    ) -> Result<(ScreenshotPreferencesSnapshot, Option<Vec<u8>>), ScreenshotPreferencesError> {
+        let (settings, root, positional, mut slots, fields) =
+            screenshot_root_object(path, original)?;
+        let actual = screenshot_snapshot_from_parts(settings, &root)?;
+
+        let normalized = normalized_screenshot(baseline, desired);
+        let changed = screenshot_fields_changed(&baseline.values, &normalized);
+        if changed.is_empty() {
+            return Ok((actual, None));
         }
         if matches!(baseline.mirror, ScreenshotMirrorShape::Other(_))
             || matches!(actual.mirror, ScreenshotMirrorShape::Other(_))
@@ -1409,13 +1439,16 @@ impl Settings {
 
         let mut root = if positional {
             root
-        } else if original
-            .as_ref()
-            .is_none_or(|bytes| bytes.iter().all(u8::is_ascii_whitespace))
-        {
-            RawSettingsObject::new()
+        } else if original.is_none_or(|bytes| bytes.iter().all(u8::is_ascii_whitespace)) {
+            // A new profile starts with Settings::default(). An existing JSON
+            // object lacking these two fields instead loads None and false.
+            let mut initial = RawSettingsObject::new();
+            for field in [ScreenshotPreference::Directory, ScreenshotPreference::SaveFileOnCopy] {
+                screenshot_set_canonical(&mut initial, &actual.values, field)?;
+            }
+            initial
         } else {
-            let text = std::str::from_utf8(original.as_deref().unwrap_or_default())
+            let text = std::str::from_utf8(original.unwrap_or_default())
                 .map_err(screenshot_error)?;
             super::omni_preferences::unique_object(text)
                 .map_err(|error| screenshot_error(format!("Invalid Settings object: {error}")))?
@@ -1488,6 +1521,16 @@ impl Settings {
             ));
         }
 
+        Ok((next, Some(candidate)))
+    }
+
+    fn install_screenshot_candidate(
+        path: &Path,
+        original: Option<Vec<u8>>,
+        candidate: Vec<u8>,
+        next: ScreenshotPreferencesSnapshot,
+        token: Option<&SettingsBooleanSaveToken>,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
         let claimed = std::cell::Cell::new(false);
         let changed_while_saving = std::cell::Cell::new(false);
         let cancelled = std::cell::Cell::new(false);
@@ -1697,6 +1740,31 @@ impl Settings {
         token: Option<&SettingsBooleanSaveToken>,
         dedicated_mouse: bool,
     ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        Self::save_main_preferences_inner(path, changes, None, None, token, dedicated_mouse)
+            .map(|ack| ack.scoped)
+    }
+
+    pub(crate) fn save_main_preferences_cancellable(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+        screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+        token: &SettingsBooleanSaveToken,
+    ) -> Result<MainPreferencesAcknowledgement, ScopedSettingsError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(ScopedSettingsError::Cancelled);
+        }
+        Self::save_main_preferences_inner(path, changes, omni, screenshot, Some(token), false)
+    }
+
+    fn save_main_preferences_inner(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+        screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+        token: Option<&SettingsBooleanSaveToken>,
+        dedicated_mouse: bool,
+    ) -> Result<MainPreferencesAcknowledgement, ScopedSettingsError> {
         let mut seen = HashSet::new();
         for change in changes {
             if !seen.insert(change.field)
@@ -1751,7 +1819,8 @@ impl Settings {
             ScopedSetting::RadialDefaultMenu, ScopedSetting::RadialDefaultInteraction, ScopedSetting::RadialSubmenuPresentation,
             ScopedSetting::RadialSafetyPolicy, ScopedSetting::RadialGlobalItemInputs, ScopedSetting::RadialDefaultItemInputScope]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
+        let has_snapshots = omni.is_some() || screenshot.is_some();
+        let strict_group = has_snapshots || specialized_field.is_some() || radial_field.is_some() || dedicated_mouse || clipboard_group || color_picker_group || calculator_group || shell_group || browser_group || file_search_group || launcher_field.is_some() || dashboard_field.is_some() || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::CalculationPadRememberSource)
             || timer_field.is_some() || seen.contains(&ScopedSetting::RequireConfirmDestructive)
@@ -1810,7 +1879,34 @@ impl Settings {
                 Err(error) => return Err(ScopedSettingsError::Store(error.to_string())),
             }
         } else { Some(read_exact_bytes(path).map_err(|error| ScopedSettingsError::Store(error.to_string()))?) };
-        let bytes = original.clone().unwrap_or_default();
+        // Both specialized editors validate their raw baselines against the
+        // original source. Only their disjoint edits flow into the sparse patch.
+        let mut staged = None;
+        let screenshot = if let Some((baseline, desired)) = screenshot {
+            let (next, candidate) = Self::screenshot_candidate(
+                path, original.as_deref(), baseline, desired,
+            ).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            if next.values != normalized_screenshot(baseline, desired) {
+                return Err(ScopedSettingsError::Store(
+                    "Screenshot Settings changed since the editor was opened. Reload and retry.".into(),
+                ));
+            }
+            staged = candidate;
+            Some(next)
+        } else {
+            None
+        };
+        let omni = if let Some((baseline, desired)) = omni {
+            let (next, candidate) = Self::omni_candidate(
+                path, original.as_deref(), baseline, desired, staged.as_deref(),
+            ).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            staged = candidate.or(staged);
+            Some(next)
+        } else {
+            None
+        };
+        let snapshot_changed = staged.is_some();
+        let bytes = staged.or_else(|| original.clone()).unwrap_or_default();
         let settings = parse_effective_settings(path, &bytes)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         for field in [ScopedSetting::QueryScale, ScopedSetting::ListScale] {
@@ -1936,11 +2032,13 @@ impl Settings {
             effective_mouse_gesture_settings(&settings)?;
         }
         let mut pending = Vec::new();
+        let mut escape_already_matched = false;
         for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some()) {
             let actual = change.field.value(&settings);
             // A stale macro toggle must not authorize a live change to the Search provider.
             if actual == change.desired && change.desired != change.baseline
                 && change.field.clipboard_key().is_none() && change.field != ScopedSetting::MkMacroEnabled {
+                escape_already_matched |= change.field == ScopedSetting::PasteSequencesEscapeCancelEnabled;
                 continue;
             }
             if actual != change.baseline {
@@ -1948,7 +2046,17 @@ impl Settings {
             }
             if change.desired != change.baseline { pending.push(change); }
         }
-        if pending.is_empty() {
+        // Escape is adopted live only after this request writes the leaf. A
+        // different edit must not lend its persisted receipt to a stale toggle.
+        if escape_already_matched && (snapshot_changed || !pending.is_empty()) {
+            return Err(ScopedSettingsError::Conflict(ScopedSetting::PasteSequencesEscapeCancelEnabled));
+        }
+        let values = changes
+            .iter()
+            .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
+            .map(|change| (change.field, change.desired.clone()))
+            .collect();
+        if pending.is_empty() && !snapshot_changed {
             if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
                 return Err(ScopedSettingsError::Cancelled);
             }
@@ -1956,13 +2064,10 @@ impl Settings {
                 let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => return Err(ScopedSettingsError::Store(error.to_string())) };
                 if now != original { return Err(ScopedSettingsError::Store("Settings changed while reading; reload and retry".into())); }
             }
-            return Ok(ScopedSettingsAcknowledgement {
-                values: changes
-                    .iter()
-                    .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
-                    .map(|change| (change.field, change.desired.clone()))
-                    .collect(),
-                persisted: false,
+            return Ok(MainPreferencesAcknowledgement {
+                scoped: ScopedSettingsAcknowledgement { values, persisted: false },
+                omni,
+                screenshot,
             });
         }
         let raw_source = if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -2219,6 +2324,22 @@ impl Settings {
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         let candidate_settings = parse_effective_settings(path, &candidate)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        // A combined receipt can be projected only if the final candidate still
+        // owns the exact canonical values and mirror bytes from both stages.
+        if let Some(expected) = &omni {
+            let actual = super::omni_preferences::snapshot_from_bytes(path, Some(&candidate))
+                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            if &actual != expected {
+                return Err(ScopedSettingsError::Store("Omni Search Settings verification failed.".into()));
+            }
+        }
+        if let Some(expected) = &screenshot {
+            let actual = screenshot_snapshot_from_bytes(path, Some(&candidate))
+                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            if &actual != expected {
+                return Err(ScopedSettingsError::Store("Screenshot Settings verification failed.".into()));
+            }
+        }
         if radial_field.is_some() && changes.iter().any(|change| change.baseline != change.desired
             && (change.field == ScopedSetting::RadialDefaultMenu
                 || (change.field == ScopedSetting::RadialEnabled && candidate_settings.radial.enabled)))
@@ -2274,7 +2395,14 @@ impl Settings {
                 }
                 claimed.set(true);
                 let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => { *failure.borrow_mut() = Some(ScopedSettingsError::Store(error.to_string())); return false; } };
-                if now != original { *failure.borrow_mut() = Some(ScopedSettingsError::Conflict(strict_conflict_field)); return false; }
+                if now != original {
+                    *failure.borrow_mut() = Some(if has_snapshots {
+                        ScopedSettingsError::Store("Settings changed while saving. Reload and retry.".into())
+                    } else {
+                        ScopedSettingsError::Conflict(strict_conflict_field)
+                    });
+                    return false;
+                }
                 true
             };
             let result = if original.is_some() {
@@ -2318,13 +2446,10 @@ impl Settings {
             if token.is_some_and(|token| !token.begin_irrevocable_commit()) { return Err(ScopedSettingsError::Cancelled); }
             save_json_atomic(path, &root).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         }
-        Ok(ScopedSettingsAcknowledgement {
-            values: changes
-                .iter()
-                .filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field.clipboard_key().is_some())
-                .map(|change| (change.field, change.desired.clone()))
-                .collect(),
-            persisted: true,
+        Ok(MainPreferencesAcknowledgement {
+            scoped: ScopedSettingsAcknowledgement { values, persisted: true },
+            omni,
+            screenshot,
         })
     }
 }
@@ -2333,6 +2458,190 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    fn footer_omni_edit(path: &Path) -> (OmniPreferencesSnapshot, OmniSearchSettings) {
+        let baseline = Settings::omni_preferences_snapshot(path).unwrap();
+        let mut desired = baseline.values.clone();
+        desired.include_notes = !desired.include_notes;
+        (baseline, desired)
+    }
+
+    fn footer_screenshot_edit(path: &Path) -> (ScreenshotPreferencesSnapshot, ScreenshotPluginSettings) {
+        let baseline = Settings::screenshot_preferences_snapshot(path).unwrap();
+        let mut desired = baseline.values.clone();
+        desired.screenshot_dir = "fixture-output".into();
+        (baseline, desired)
+    }
+
+    #[test]
+    fn settings_footer_mixed_snapshots_preserve_raw_siblings_and_return_cold_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = r#"{"query_autocomplete":false,"screenshot_dir":"before","plugin_settings":{"omni_search":{"include_notes":true,"future":123456789012345678901},"screenshot":{"screenshot_dir":"before","opaque":987654321098765432109},"other":{"v":2}}}"#;
+        std::fs::write(&path, source).unwrap();
+        let omni = footer_omni_edit(&path);
+        let mut screenshot = footer_screenshot_edit(&path);
+        screenshot.1.screenshot_dir = "   ".into();
+        let edits = [
+            change(Field::QueryAutocomplete, Value::Bool(false), Value::Bool(true)),
+            change(Field::MkMacroEnabled, Value::Bool(true), Value::Bool(false)),
+        ];
+        let ack = Settings::save_main_preferences_cancellable(
+            &path, &edits, Some(&omni), Some(&screenshot), &SettingsBooleanSaveToken::new(1),
+        ).unwrap();
+        assert!(ack.scoped.persisted);
+        assert_eq!(ack.scoped.values, vec![
+            (Field::QueryAutocomplete, Value::Bool(true)),
+            (Field::MkMacroEnabled, Value::Bool(false)),
+        ]);
+        let cold = Settings::read_current(&path).unwrap();
+        assert!(cold.query_autocomplete);
+        assert!(!cold.mkmacro_enabled_preference().unwrap());
+        assert_eq!(cold.screenshot_dir, None);
+        let next_omni = Settings::omni_preferences_snapshot(&path).unwrap();
+        let next_screenshot = Settings::screenshot_preferences_snapshot(&path).unwrap();
+        assert_eq!(next_omni.values, omni.1);
+        assert_eq!(next_screenshot.values.screenshot_dir, "");
+        assert_eq!(ack.omni.as_ref(), Some(&next_omni));
+        assert_eq!(ack.screenshot.as_ref(), Some(&next_screenshot));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("123456789012345678901"));
+        assert!(raw.contains("987654321098765432109"));
+        assert_eq!(cold.plugin_settings["other"]["v"], 2);
+        assert_eq!(cold.plugin_settings["screenshot"]["screenshot_dir"], "");
+        let unchanged = Settings::save_main_preferences_cancellable(
+            &path, &[], Some(&(next_omni.clone(), next_omni.values)),
+            Some(&(next_screenshot.clone(), next_screenshot.values)), &SettingsBooleanSaveToken::new(2),
+        ).unwrap();
+        assert!(!unchanged.scoped.persisted);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn settings_footer_snapshot_conflicts_and_ambiguous_sources_never_commit_partial_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = r#"{"query_autocomplete":false,"screenshot_auto_save":true,"plugin_settings":{"omni_search":{"include_notes":true},"screenshot":{"screenshot_dir":"old"}}}"#;
+        std::fs::write(&path, source).unwrap();
+        let omni = footer_omni_edit(&path);
+        let screenshot = footer_screenshot_edit(&path);
+        let edits = [change(Field::QueryAutocomplete, Value::Bool(false), Value::Bool(true))];
+        for stale in [
+            source.replace(r#""include_notes":true"#, r#""include_notes":true,"include_apps":true"#),
+            source.replace(r#""include_notes":true"#, r#""include_notes":false,"include_notes":true"#),
+            source.replace(r#""screenshot_dir":"old""#, r#""screenshot_dir":"external""#),
+            source.replace(r#"{"screenshot_dir":"old"}"#, "null"),
+            source.replace(r#""screenshot_auto_save":true"#, r#""screenshot_auto_save":false"#),
+            source.replace(r#""plugin_settings":"#, r#""plugin_settings":{},"plugin_settings":"#),
+            source.replace(r#""query_autocomplete":false"#, r#""query_autocomplete":false,"query_autocomplete":false"#),
+        ] {
+            assert_ne!(stale, source);
+            std::fs::write(&path, &stale).unwrap();
+            assert!(Settings::save_main_preferences_cancellable(
+                &path, &edits, Some(&omni), Some(&screenshot), &SettingsBooleanSaveToken::new(3),
+            ).is_err(), "accepted {stale}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        }
+    }
+
+    #[test]
+    fn settings_footer_snapshot_only_writes_create_missing_store_and_honor_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        for use_omni in [false, true] {
+            let path = dir.path().join(if use_omni { "omni.json" } else { "screenshot.json" });
+            let omni = use_omni.then(|| footer_omni_edit(&path));
+            let screenshot = (!use_omni).then(|| footer_screenshot_edit(&path));
+            let save = |token: &SettingsBooleanSaveToken| Settings::save_main_preferences_cancellable(
+                &path, &[], omni.as_ref(), screenshot.as_ref(), token,
+            );
+            let token = SettingsBooleanSaveToken::new(4);
+            assert!(token.request_cancel());
+            assert_eq!(save(&token), Err(ScopedSettingsError::Cancelled));
+            assert!(!path.exists());
+            let token = SettingsBooleanSaveToken::new(5);
+            let ack = save(&token).unwrap();
+            assert!(!token.request_cancel());
+            assert!(ack.scoped.persisted && ack.scoped.values.is_empty());
+            assert_eq!(ack.omni, use_omni.then(|| Settings::omni_preferences_snapshot(&path).unwrap()));
+            assert_eq!(ack.screenshot, (!use_omni).then(|| Settings::screenshot_preferences_snapshot(&path).unwrap()));
+        }
+    }
+
+    #[test]
+    fn settings_footer_screenshot_first_write_preserves_profile_defaults_only_for_blank_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for source in ["", "  \n\t", "{}"] {
+            std::fs::write(&path, source).unwrap();
+            let baseline = Settings::screenshot_preferences_snapshot(&path).unwrap();
+            let mut desired = baseline.values.clone();
+            desired.screenshot_use_editor = !desired.screenshot_use_editor;
+            let saved = Settings::save_screenshot_preferences_checked(&path, &baseline, &desired).unwrap();
+            assert!(saved.persisted);
+            assert_eq!(saved.snapshot.values, desired);
+            assert_eq!(saved.snapshot, Settings::screenshot_preferences_snapshot(&path).unwrap());
+            let raw: RawSettingsObject = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for key in ["screenshot_dir", "screenshot_save_file"] {
+                assert_eq!(raw.contains_key(key), source != "{}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_footer_already_matched_escape_cannot_borrow_another_edits_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = r#"{"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":false},"query_autocomplete":false}"#;
+        std::fs::write(&path, source).unwrap();
+        let field = Field::PasteSequencesEscapeCancelEnabled;
+        let escape = change(field, Value::Bool(true), Value::Bool(false));
+        let search = change(Field::QueryAutocomplete, Value::Bool(false), Value::Bool(true));
+        let omni = footer_omni_edit(&path);
+        let screenshot = footer_screenshot_edit(&path);
+        for (changes, omni, screenshot) in [
+            (vec![escape.clone(), search.clone()], None, None),
+            (vec![search, escape.clone()], None, None),
+            (vec![escape.clone()], Some(&omni), None),
+            (vec![escape.clone()], None, Some(&screenshot)),
+        ] {
+            assert_eq!(
+                Settings::save_main_preferences_cancellable(
+                    &path, &changes, omni, screenshot, &SettingsBooleanSaveToken::new(7),
+                ),
+                Err(ScopedSettingsError::Conflict(field)),
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        let ack = Settings::save_main_preferences_cancellable(
+            &path, &[escape], None, None, &SettingsBooleanSaveToken::new(8),
+        ).unwrap();
+        assert!(!ack.scoped.persisted);
+        assert_eq!(ack.scoped.values, [(field, Value::Bool(false))]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn settings_footer_mixed_positional_snapshot_retains_legacy_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.query_autocomplete = false;
+        settings.plugin_settings.insert("untouched".into(), serde_json::json!({"other": 33}));
+        std::fs::write(&path, super::super::legacy_positional_settings(&settings)).unwrap();
+        let omni = footer_omni_edit(&path);
+        let screenshot = footer_screenshot_edit(&path);
+        let ack = Settings::save_main_preferences_cancellable(
+            &path, &[change(Field::QueryAutocomplete, Value::Bool(false), Value::Bool(true))],
+            Some(&omni), Some(&screenshot), &SettingsBooleanSaveToken::new(6),
+        ).unwrap();
+        assert!(ack.scoped.persisted);
+        assert!(is_positional_settings(&std::fs::read(&path).unwrap()));
+        let cold = Settings::read_current(&path).unwrap();
+        assert!(cold.query_autocomplete);
+        assert_eq!(cold.plugin_settings["untouched"]["other"], 33);
+        assert_eq!(ack.omni.unwrap(), Settings::omni_preferences_snapshot(&path).unwrap());
+        assert_eq!(ack.screenshot.unwrap(), Settings::screenshot_preferences_snapshot(&path).unwrap());
+    }
 
     #[test]
     fn dashboard_preferences_path_and_diagnostics_preserve_siblings_and_read_back() {

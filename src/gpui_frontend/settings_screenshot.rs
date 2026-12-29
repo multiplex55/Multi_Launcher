@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::plugins::screenshot::ScreenshotPluginSettings;
 use multi_launcher::settings::{
-    ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError,
+    ScopedSettingsError, ScreenshotPreferencesError,
     ScreenshotPreferencesSnapshot, SettingsBooleanSaveToken,
 };
 
@@ -20,6 +20,41 @@ fn classify_save_error(error: ScreenshotPreferencesError) -> SaveFailure {
         ScreenshotPreferencesError::CommittedUnverified(_) => SaveFailure::CommittedUnverified,
         other => SaveFailure::Ordinary(other.to_string()),
     }
+}
+
+fn requested_values(
+    baseline: &ScreenshotPluginSettings,
+    mut draft: ScreenshotPluginSettings,
+    directory: &str,
+) -> ScreenshotPluginSettings {
+    // A changed blank directory means the default location. Preserve untouched
+    // legacy spellings so a checkbox edit cannot rewrite the directory.
+    draft.screenshot_dir = if directory != baseline.screenshot_dir && directory.trim().is_empty() {
+        String::new()
+    } else {
+        directory.to_owned()
+    };
+    draft
+}
+
+fn verified_snapshot(
+    desired: &ScreenshotPluginSettings,
+    snapshot: ScreenshotPreferencesSnapshot,
+) -> Result<ScreenshotPreferencesSnapshot, SaveFailure> {
+    if snapshot.values == *desired {
+        Ok(snapshot)
+    } else {
+        Err(SaveFailure::CommittedUnverified)
+    }
+}
+
+struct ScreenshotSave {
+    baseline: ScreenshotPreferencesSnapshot,
+    desired: ScreenshotPluginSettings,
+    attempt: u64,
+    receipt: settings_editor::SettingsOperationReceipt,
+    path: String,
+    directory: gpui::EntityId,
 }
 
 pub(super) struct ScreenshotSettings {
@@ -335,147 +370,294 @@ impl ScreenshotSettings {
         cx.notify();
     }
 
+    fn prepare_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<ScreenshotSave>, String> {
+        if self.reconciliation {
+            return Err(RECONCILE.into());
+        }
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        let (Some(baseline), Some(draft)) = (self.baseline.clone(), self.draft.clone()) else {
+            return Ok(None);
+        };
+        let directory = self.directory.read(cx).value();
+        let desired = requested_values(&baseline.values, draft, directory.as_str());
+        if desired.screenshot_dir != directory.as_str() {
+            self.directory.update(cx, |input, cx| {
+                input.set_value(desired.screenshot_dir.clone(), window, cx);
+            });
+        }
+        self.draft = Some(desired.clone());
+        if baseline.values == desired {
+            return Ok(None);
+        }
+        let root = self.root.upgrade().ok_or(WAIT)?;
+        let active_dialog = window.has_active_dialog(cx);
+        let state = root.read(cx);
+        if state.restart_admission.is_fenced()
+            || !window.is_window_active()
+            || active_dialog
+            || !state.settings_interaction_current(window, cx)
+            || state
+                .settings_screenshot
+                .as_ref()
+                .is_none_or(|v| v.entity_id() != cx.entity_id())
+        {
+            return Err(WAIT.into());
+        }
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let receipt = state
+            .capture_settings_operation(
+                cx.entity_id(),
+                self.mount.clone(),
+                attempt,
+                window.window_handle().window_id(),
+                cx,
+            )
+            .ok_or(WAIT)?;
+        Ok(Some(ScreenshotSave {
+            baseline,
+            desired,
+            attempt,
+            receipt,
+            path: state.settings_path.clone(),
+            directory: self.directory.entity_id(),
+        }))
+    }
+
+    fn freeze_save(
+        &mut self,
+        attempt: u64,
+        token: &SettingsBooleanSaveToken,
+        cx: &mut Context<Self>,
+    ) {
+        self.attempt = attempt;
+        self.pending = Some(token.clone());
+        self.status = None;
+        cx.notify();
+    }
+
+    fn save_current(
+        &self,
+        plan: &ScreenshotSave,
+        section: gpui::EntityId,
+        id: u64,
+        cx: &App,
+    ) -> bool {
+        self.pending.as_ref().is_some_and(|token| token.id() == id)
+            && self.directory.entity_id() == plan.directory
+            && self.directory.read(cx).value().as_str() == plan.desired.screenshot_dir
+            && self.baseline.as_ref() == Some(&plan.baseline)
+            && self.draft.as_ref() == Some(&plan.desired)
+            && self.root.upgrade().is_some_and(|root| {
+                let state = root.read(cx);
+                state.settings_path == plan.path
+                    && state.settings_operation_session_current(
+                        &plan.receipt,
+                        section,
+                        &self.mount,
+                        self.attempt,
+                    )
+                    && state
+                        .settings_screenshot
+                        .as_ref()
+                        .is_some_and(|v| v.entity_id() == section)
+            })
+    }
+
+    fn settle_save(
+        &mut self,
+        plan: &ScreenshotSave,
+        id: u64,
+        result: Result<ScreenshotPreferencesSnapshot, SaveFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attempt != plan.attempt
+            || self.pending.as_ref().is_none_or(|token| token.id() != id)
+        {
+            return;
+        }
+        self.pending = None;
+        let section = cx.entity_id();
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let state = root.read(cx);
+        if state.settings_path != plan.path
+            || !state.settings_operation_session_current(
+                &plan.receipt,
+                section,
+                &self.mount,
+                self.attempt,
+            )
+            || state
+                .settings_screenshot
+                .as_ref()
+                .is_none_or(|v| v.entity_id() != section)
+        {
+            cx.notify();
+            return;
+        }
+        match result.and_then(|snapshot| verified_snapshot(&plan.desired, snapshot)) {
+            Ok(snapshot) => {
+                self.draft = Some(snapshot.values.clone());
+                self.baseline = Some(snapshot);
+                self.status = Some("Screenshot Settings saved.".into());
+                root.update(cx, |root, cx| {
+                    root.apply_screenshot_preferences(&plan.desired, cx)
+                });
+            }
+            Err(SaveFailure::CommittedUnverified) => {
+                self.reconciliation = true;
+                self.status = Some(RECONCILE.into());
+                root.update(cx, |root, cx| {
+                    root.screenshot_reconciliation = true;
+                    cx.notify();
+                });
+            }
+            Err(SaveFailure::Ordinary(error)) => {
+                self.status = Some(format!("Could not save Screenshot Settings: {error}"));
+            }
+        }
+        self.clear_wait(cx);
+        cx.notify();
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        Option<
+            settings_footer::Specialized<ScreenshotPreferencesSnapshot, ScreenshotPluginSettings>,
+        >,
+        String,
+    > {
+        let Some(plan) = self.prepare_save(window, cx)? else {
+            return Ok(None);
+        };
+        let plan = std::rc::Rc::new(plan);
+        let attempt = plan.attempt;
+        let checking = plan.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        Ok(Some(settings_footer::Specialized {
+            baseline: plan.baseline.clone(),
+            desired: plan.desired.clone(),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| view.freeze_save(attempt, token, cx));
+            }),
+            current: Box::new(move |id, cx| {
+                current
+                    .read(cx)
+                    .save_current(&checking, current.entity_id(), id, cx)
+            }),
+            settle: Box::new(move |id, result, cx| {
+                settle.update(cx, |view, cx| {
+                    view.settle_save(
+                        &plan,
+                        id,
+                        result.map_err(|error| match error {
+                            ScopedSettingsError::CommittedUnverified(_) => {
+                                SaveFailure::CommittedUnverified
+                            }
+                            other => SaveFailure::Ordinary(other.to_string()),
+                        }),
+                        cx,
+                    );
+                });
+            }),
+        }))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.input_enabled() {
             return;
         }
-        let (Some(baseline), Some(mut desired)) = (self.baseline.clone(), self.draft.clone())
-        else {
+        let plan = match self.prepare_save(window, cx) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.status = Some("No Screenshot Settings changes to save.".into());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(root) = self.root.upgrade() else {
             return;
         };
-        desired.screenshot_dir = self.directory.read(cx).value().to_string();
-        if baseline.values == desired {
-            self.status = Some("No Screenshot Settings changes to save.".into());
-            cx.notify();
-            return;
-        }
-        let Some(root_entity) = self.root.upgrade() else {
+        let state = root.read(cx);
+        let Some(permit) = state.restart_admission.admit() else {
             return;
         };
-        let active_dialog = window.has_active_dialog(cx);
-        let root = root_entity.read(cx);
-        let window_id = window.window_handle().window_id();
-        if !root.settings_editor.open
-            || root.restart_admission.is_fenced()
-            || !window.is_window_active()
-            || active_dialog
-            || !root.settings_interaction_current(window, cx)
-            || !root
-                .settings_editor
-                .shell_receipt()
-                .is_some_and(|shell| root.settings_shell_host_current(&shell, window_id, cx))
-            || root
-                .settings_screenshot
-                .as_ref()
-                .is_none_or(|view| view.entity_id() != cx.entity_id())
-        {
-            return;
-        }
-        let Some(permit) = root.restart_admission.admit() else {
-            return;
+        let workers = state.settings_save_workers.clone();
+        let (receiver, token) = match workers.begin_screenshot_preferences_save(
+            plan.path.clone(),
+            plan.baseline.clone(),
+            plan.desired.clone(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+                return;
+            }
         };
-        let attempt = self.attempt.wrapping_add(1).max(1);
-        let visibility_revision = root
-            .root_visibility
-            .request_revision
-            .load(Ordering::Acquire);
-        let Some(receipt) = self.host.operation(
-            cx.entity_id(),
-            self.mount.clone(),
-            attempt,
-            visibility_revision,
-            window_id,
-        ) else {
-            return;
-        };
-        let workers = root.settings_save_workers.clone();
-        let path = root.settings_path.clone();
-        let (receiver, token) =
-            match workers.begin_screenshot_preferences_save(path, baseline, desired.clone()) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.status = Some(error);
-                    cx.notify();
-                    return;
-                }
-            };
-        self.attempt = attempt;
-        self.pending = Some(token.clone());
         self.directory
             .update(cx, |input, cx| input.set_readonly(true, cx));
-        self.status = None;
-        let workers_done = workers.clone();
-        let weak = cx.entity().downgrade();
-        let root = self.root.clone();
-        let section = cx.entity_id();
-        let mount = self.mount.clone();
-        let host_window = window.window_handle();
-        cx.spawn(async move |_, cx| {
+        self.freeze_save(plan.attempt, &token, cx);
+        cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
                 match receiver.try_recv() {
-                    Ok(result) => break result.map_err(classify_save_error),
+                    Ok(result) => {
+                        break result.map(|ack| ack.snapshot).map_err(classify_save_error);
+                    }
                     Err(TryRecvError::Disconnected) => break Err(SaveFailure::CommittedUnverified),
-                    Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await
+                    }
                 }
             };
-            workers_done.acknowledge_boolean_preference_save(token.id());
-            let Some(entity) = weak.upgrade() else { return; };
-            let mut accepted = None;
-            let mut reconciliation_required = false;
-            let _ = update_kit_window_content(host_window, &entity, cx, |view, window, cx| {
-                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
-                    || view.pending.as_ref().is_none_or(|pending| pending.id() != token.id()) { return; }
-                view.pending = None;
-                view.directory.update(cx, |input, cx| input.set_readonly(false, cx));
-                let current_root = root.upgrade();
-                let valid = current_root.as_ref().is_some_and(|root| {
-                    let root = root.read(cx);
-                    root.settings_operation_session_current(&receipt, section, &mount, view.attempt)
-                        && root.settings_operation_visible_current(&receipt, section, &mount, view.attempt, window.window_handle().window_id(), cx)
-                        && root.settings_screenshot.as_ref().is_some_and(|current| current.entity_id() == section)
+            workers.acknowledge_boolean_preference_save(token.id());
+            // Losing a popout must not strand its pending token during rehosting.
+            let _ = weak.update(cx, |view, cx| {
+                if view.attempt != plan.attempt
+                    || view.pending.as_ref().is_none_or(|p| p.id() != token.id())
+                {
+                    return;
+                }
+                view.directory
+                    .update(cx, |input, cx| input.set_readonly(false, cx));
+                let current = view.save_current(&plan, cx.entity_id(), token.id(), cx)
+                    && root.read(cx).settings_operation_visible_current(
+                        &plan.receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                        plan.receipt.shell_receipt().window,
+                        cx,
+                    );
+                let result = result.and_then(|snapshot| {
+                    current
+                        .then_some(snapshot)
+                        .ok_or(SaveFailure::CommittedUnverified)
                 });
-                if valid {
-                    match result {
-                        Ok(ack) if acknowledgement_matches(&desired, &ack) => {
-                            view.baseline = Some(ack.snapshot.clone());
-                            view.draft = Some(desired.clone());
-                            view.status = Some("Screenshot Settings saved.".into());
-                            accepted = Some(ack);
-                        }
-                        Ok(_) => view.status = Some("Screenshot Settings acknowledgement did not match the requested values.".into()),
-                        Err(SaveFailure::CommittedUnverified) => {
-                            view.reconciliation = true;
-                            reconciliation_required = true;
-                            view.status = Some(RECONCILE.into());
-                        }
-                        Err(SaveFailure::Ordinary(error)) => view.status = Some(format!("Could not save Screenshot Settings: {error}")),
-                    }
-                    view.clear_wait(cx);
-                }
-                cx.notify();
+                view.settle_save(&plan, token.id(), result, cx);
             });
-            if reconciliation_required {
-                if let Some(root) = root.upgrade() {
-                    let _ = root.update(cx, |root, cx| {
-                        root.screenshot_reconciliation = true;
-                        cx.notify();
-                    });
-                }
-            }
-            if let Some(ack) = accepted {
-                if let Some(root) = root.upgrade() {
-                    let _ = root.update(cx, |root, cx| {
-                        if root.settings_operation_session_current(&receipt, section, &mount, attempt)
-                            && root.settings_screenshot.as_ref().is_some_and(|current| current.entity_id() == section)
-                        {
-                            root.apply_screenshot_preferences(&ack.snapshot.values, cx);
-                        }
-                    });
-                }
-            }
-        }).detach();
-        cx.notify();
+        })
+        .detach();
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -583,13 +765,6 @@ impl ScreenshotSettings {
         .detach();
         cx.notify();
     }
-}
-
-fn acknowledgement_matches(
-    desired: &ScreenshotPluginSettings,
-    actual: &ScreenshotPreferencesAcknowledgement,
-) -> bool {
-    &actual.snapshot.values == desired
 }
 
 impl Render for ScreenshotSettings {
@@ -770,5 +945,60 @@ impl RootWindow {
         self.screenshot_auto_save = preferences.screenshot_auto_save;
         self.screenshot_save_file = preferences.screenshot_save_file;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SaveFailure, ScreenshotPluginSettings, requested_values, verified_snapshot};
+    use multi_launcher::settings::Settings;
+
+    fn preferences(directory: &str) -> ScreenshotPluginSettings {
+        ScreenshotPluginSettings {
+            screenshot_dir: directory.to_owned(),
+            screenshot_save_file: false,
+            screenshot_auto_save: false,
+            screenshot_use_editor: true,
+        }
+    }
+
+    #[test]
+    fn settings_footer_screenshot_uses_current_directory_and_only_normalizes_changed_blanks() {
+        let baseline = preferences("old");
+        let mut draft = preferences("stale");
+        draft.screenshot_auto_save = true;
+        let edited = requested_values(&baseline, draft.clone(), "new folder ");
+        assert_eq!(edited.screenshot_dir, "new folder ");
+        assert!(edited.screenshot_auto_save);
+        let cleared = requested_values(&baseline, draft.clone(), " \t ");
+        assert!(cleared.screenshot_dir.is_empty());
+        assert!(cleared.screenshot_auto_save);
+        let legacy = preferences(" ");
+        let preserved = requested_values(&legacy, draft, " ");
+        assert_eq!(preserved.screenshot_dir, " ");
+        assert!(preserved.screenshot_auto_save);
+    }
+
+    #[test]
+    fn settings_footer_screenshot_requires_the_entire_verified_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("settings.json");
+        std::fs::write(&path, br#"{"screenshot_dir":null,"screenshot_use_editor":true,"screenshot_save_file":false,"screenshot_auto_save":false}"#).unwrap();
+        let snapshot = Settings::screenshot_preferences_snapshot(&path).unwrap();
+        let expected = preferences("");
+        assert_eq!(
+            verified_snapshot(&expected, snapshot.clone()),
+            Ok(snapshot.clone())
+        );
+        let mut wrong = expected.clone();
+        wrong.screenshot_save_file = true;
+        assert_eq!(
+            verified_snapshot(&wrong, snapshot.clone()),
+            Err(SaveFailure::CommittedUnverified)
+        );
+        assert_eq!(
+            verified_snapshot(&preferences("another"), snapshot),
+            Err(SaveFailure::CommittedUnverified)
+        );
     }
 }

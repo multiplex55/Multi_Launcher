@@ -1727,12 +1727,35 @@ impl SettingsSaveWorkerRegistry {
     /// Register a cancellable multi-field Settings transaction under the same shutdown owner.
     pub fn begin_scoped_preferences_save(&self, settings_path: String, changes: Vec<crate::settings::ScopedSettingChange>)
         -> Result<(Receiver<Result<crate::settings::ScopedSettingsAcknowledgement, crate::settings::ScopedSettingsError>>, SettingsBooleanSaveToken), String> {
+        self.begin_checked_preferences_save(move |token| {
+            Settings::save_scoped_preferences_cancellable(std::path::Path::new(&settings_path), &changes, token)
+        })
+    }
+
+    pub fn begin_main_preferences_save(
+        &self,
+        settings_path: String,
+        changes: Vec<crate::settings::ScopedSettingChange>,
+        omni: Option<(crate::settings::OmniPreferencesSnapshot, crate::plugins::omni_search::OmniSearchSettings)>,
+        screenshot: Option<(crate::settings::ScreenshotPreferencesSnapshot, crate::plugins::screenshot::ScreenshotPluginSettings)>,
+    ) -> Result<(Receiver<Result<crate::settings::MainPreferencesAcknowledgement, crate::settings::ScopedSettingsError>>, SettingsBooleanSaveToken), String> {
+        self.begin_checked_preferences_save(move |token| {
+            Settings::save_main_preferences_cancellable(
+                std::path::Path::new(&settings_path), &changes, omni.as_ref(), screenshot.as_ref(), token,
+            )
+        })
+    }
+
+    fn begin_checked_preferences_save<T: Send + 'static>(
+        &self,
+        save: impl FnOnce(&SettingsBooleanSaveToken) -> Result<T, crate::settings::ScopedSettingsError> + Send + 'static,
+    ) -> Result<(Receiver<Result<T, crate::settings::ScopedSettingsError>>, SettingsBooleanSaveToken), String> {
         let token = self.reserve_preference_token()?;
         let (sender, receiver) = mpsc::channel();
         let registry = self.clone();
         let worker_token = token.clone();
         if let Err(error) = self.spawn(move || {
-            let result = Settings::save_scoped_preferences_cancellable(std::path::Path::new(&settings_path), &changes, &worker_token);
+            let result = save(&worker_token);
             let failure = result.as_ref().err().filter(|error| !matches!(error, crate::settings::ScopedSettingsError::Cancelled)).map(ToString::to_string);
             registry.complete_preference_token(worker_token.id(), failure);
             let _ = sender.send(result);

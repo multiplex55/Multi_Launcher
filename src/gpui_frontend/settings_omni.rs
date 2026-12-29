@@ -1,7 +1,7 @@
 //! Retained Omni Search category preferences.
 use super::*;
 use multi_launcher::plugins::omni_search::OmniSearchSettings;
-use multi_launcher::settings::{OmniPreferencesSnapshot, SettingsBooleanSaveToken};
+use multi_launcher::settings::{OmniPreferencesSnapshot, ScopedSettingsError, SettingsBooleanSaveToken};
 
 fn acknowledgement_matches(
     expected: &OmniSearchSettings,
@@ -27,6 +27,27 @@ fn classify_save_error(error: anyhow::Error) -> SaveFailure {
     } else {
         SaveFailure::Ordinary(error.to_string())
     }
+}
+
+fn footer_failure(error: ScopedSettingsError) -> SaveFailure {
+    match error {
+        ScopedSettingsError::CommittedUnverified(_) => SaveFailure::CommittedUnverified,
+        error => SaveFailure::Ordinary(error.to_string()),
+    }
+}
+
+fn accept_snapshot(
+    baseline: &mut Option<OmniPreferencesSnapshot>,
+    draft: Option<&OmniSearchSettings>,
+    desired: &OmniSearchSettings,
+    result: Result<OmniPreferencesSnapshot, SaveFailure>,
+) -> Result<(), SaveFailure> {
+    let snapshot = result?;
+    if draft != Some(desired) || !acknowledgement_matches(desired, &snapshot) {
+        return Err(SaveFailure::CommittedUnverified);
+    }
+    *baseline = Some(snapshot);
+    Ok(())
 }
 fn clear_omni_wait(status: &mut Option<String>) {
     if status.as_deref() == Some(WAIT) {
@@ -207,21 +228,12 @@ impl SettingsOmni {
         .detach();
         cx.notify();
     }
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.reconciliation || !self.mount.is_current() {
-            return;
-        }
-        let (Some(baseline), Some(desired)) = (self.baseline.clone(), self.draft.clone()) else {
-            return;
-        };
-        if baseline.values == desired {
-            self.status = Some("No changes to save.".into());
-            cx.notify();
-            return;
-        }
-        let Some(root) = self.root.upgrade() else {
-            return;
-        };
+    fn capture_save(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, settings_editor::SettingsOperationReceipt)> {
+        let root = self.root.upgrade()?;
         let has_active_dialog = window.has_active_dialog(cx);
         let state = root.read(cx);
         if !state.omni_membership_enabled()
@@ -238,22 +250,132 @@ impl SettingsOmni {
                 .as_ref()
                 .is_none_or(|view| view.entity_id() != cx.entity_id())
         {
-            return;
+            return None;
         }
-        let Some(permit) = state.restart_admission.admit() else {
-            return;
-        };
         let attempt = self.attempt.wrapping_add(1).max(1);
-        let Some(receipt) = state.capture_settings_operation(
+        let receipt = state.capture_settings_operation(
             cx.entity_id(),
             self.mount.clone(),
             attempt,
             window.window_handle().window_id(),
             cx,
-        ) else {
+        )?;
+        Some((attempt, receipt))
+    }
+
+    fn save_current(
+        &self,
+        receipt: &settings_editor::SettingsOperationReceipt,
+        section: gpui::EntityId,
+        path: &str,
+        cx: &App,
+    ) -> bool {
+        self.root.upgrade().is_some_and(|root| {
+            let state = root.read(cx);
+            state.settings_operation_session_current(receipt, section, &self.mount, self.attempt)
+                && !state.restart_admission.is_fenced()
+                && state.omni_membership_enabled()
+                && state.settings_path == path
+                && state.settings_omni.as_ref().is_some_and(|view| view.entity_id() == section)
+        })
+    }
+
+    fn settle_save(
+        &mut self,
+        desired: OmniSearchSettings,
+        result: Result<OmniPreferencesSnapshot, SaveFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        match accept_snapshot(&mut self.baseline, self.draft.as_ref(), &desired, result) {
+            Ok(()) => {
+                self.status = Some("Omni Search settings saved.".into());
+                let _ = self.root.update(cx, |root, cx| root.apply_omni_categories(desired, cx));
+            }
+            Err(SaveFailure::CommittedUnverified) => {
+                self.reconciliation = true;
+                self.status = Some(RECONCILE.into());
+                let _ = self.root.update(cx, |root, _| root.omni_reconciliation = true);
+            }
+            Err(SaveFailure::Ordinary(error)) => {
+                self.status = Some(format!("Could not save Omni Search settings: {error}"));
+            }
+        }
+        self.clear_wait(cx);
+    }
+
+    pub(super) fn prepare_footer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<settings_footer::Specialized<OmniPreferencesSnapshot, OmniSearchSettings>>, String> {
+        if self.reconciliation {
+            return Err(RECONCILE.into());
+        }
+        if self.busy() || !self.mount.is_current() {
+            return Err(WAIT.into());
+        }
+        if !self.dirty() {
+            return Ok(None);
+        }
+        let baseline = self.baseline.clone().ok_or(WAIT)?;
+        let desired = self.draft.clone().ok_or(WAIT)?;
+        let (attempt, receipt) = self.capture_save(window, cx).ok_or(WAIT)?;
+        let path = self.root.upgrade().ok_or(WAIT)?.read(cx).settings_path.clone();
+        let freeze = cx.entity();
+        let current = freeze.clone();
+        let settle = freeze.clone();
+        let checking = receipt.clone();
+        let expected = desired.clone();
+        Ok(Some(settings_footer::Specialized {
+            baseline,
+            desired: desired.clone(),
+            freeze: Box::new(move |token, cx| {
+                freeze.update(cx, |view, cx| {
+                    view.attempt = attempt;
+                    view.pending = Some(token.clone());
+                    view.status = None;
+                    cx.notify();
+                });
+            }),
+            current: Box::new(move |id, cx| {
+                let view = current.read(cx);
+                view.pending.as_ref().is_some_and(|pending| pending.id() == id)
+                    && view.draft.as_ref() == Some(&expected)
+                    && view.save_current(&checking, current.entity_id(), &path, cx)
+            }),
+            settle: Box::new(move |request, result, cx| {
+                settle.update(cx, |view, cx| {
+                    if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
+                        || view.pending.as_ref().is_none_or(|token| token.id() != request)
+                    {
+                        return;
+                    }
+                    view.pending = None;
+                    view.settle_save(desired, result.map_err(footer_failure), cx);
+                    cx.notify();
+                });
+            }),
+        }))
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.reconciliation || !self.mount.is_current() {
+            return;
+        }
+        let (Some(baseline), Some(desired)) = (self.baseline.clone(), self.draft.clone()) else {
             return;
         };
-        self.attempt = attempt;
+        if baseline.values == desired {
+            self.status = Some("No changes to save.".into());
+            cx.notify();
+            return;
+        }
+        let Some((attempt, receipt)) = self.capture_save(window, cx) else {
+            return;
+        };
+        let Some(root) = self.root.upgrade() else { return; };
+        let state = root.read(cx);
+        let Some(permit) = state.restart_admission.admit() else { return; };
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) =
@@ -265,6 +387,7 @@ impl SettingsOmni {
                     return;
                 }
             };
+        self.attempt = attempt;
         self.pending = Some(token.clone());
         self.status = None;
         cx.spawn(async move |weak, cx| {
@@ -293,48 +416,8 @@ impl SettingsOmni {
                     return;
                 }
                 view.pending = None;
-                let root = view.root.upgrade();
-                let valid = root.as_ref().is_some_and(|root| {
-                    let state = root.read(cx);
-                    state.settings_operation_session_current(
-                        &receipt,
-                        cx.entity_id(),
-                        &view.mount,
-                        view.attempt,
-                    )
-                        && !state.restart_admission.is_fenced()
-                        && state.omni_membership_enabled()
-                        && state.settings_path == path
-                        && state
-                            .settings_omni
-                            .as_ref()
-                            .is_some_and(|current| current.entity_id() == cx.entity_id())
-                });
-                if valid {
-                    match result {
-                        Ok(ack) if acknowledgement_matches(&desired, &ack.snapshot) => {
-                            view.baseline = Some(ack.snapshot);
-                            view.draft = Some(desired.clone());
-                            view.status = Some("Omni Search settings saved.".into());
-                            if let Some(root) = root {
-                                root.update(cx, |root, cx| root.apply_omni_categories(desired, cx));
-                            }
-                        }
-                        Ok(_) | Err(SaveFailure::CommittedUnverified) => {
-                            view.reconciliation = true;
-                            view.status = Some(RECONCILE.into());
-                            if let Some(root) = root {
-                                root.update(cx, |root, _| root.omni_reconciliation = true);
-                            }
-                        }
-                        Err(SaveFailure::Ordinary(error)) => {
-                            view.status =
-                                Some(format!("Could not save Omni Search settings: {error}"));
-                        }
-                    }
-                }
-                if valid {
-                    view.clear_wait(cx);
+                if view.save_current(&receipt, cx.entity_id(), &path, cx) {
+                    view.settle_save(desired, result.map(|ack| ack.snapshot), cx);
                 }
                 cx.notify();
             });
@@ -472,6 +555,39 @@ impl RootWindow {
 mod tests {
     use super::{SaveFailure, WAIT, acknowledgement_matches, classify_save_error, clear_omni_wait};
     use multi_launcher::settings::Settings;
+
+    #[test]
+    fn settings_footer_omni_requires_a_matching_draft_and_preserves_retryable_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = Settings::omni_preferences_snapshot(&path).unwrap();
+        let mut baseline = Some(original.clone());
+        let mut desired = original.values.clone();
+        desired.include_bookmarks = !desired.include_bookmarks;
+        let saved = Settings::save_omni_preferences_checked(&path, &original, &desired).unwrap().snapshot;
+        for (draft, receipt) in [
+            (&desired, original.clone()),
+            (&original.values, saved.clone()),
+        ] {
+            assert_eq!(
+                super::accept_snapshot(&mut baseline, Some(draft), &desired, Ok(receipt)),
+                Err(SaveFailure::CommittedUnverified)
+            );
+            assert_eq!(baseline.as_ref(), Some(&original));
+        }
+        let failure = super::footer_failure(super::ScopedSettingsError::Cancelled);
+        assert!(matches!(
+            super::accept_snapshot(&mut baseline, Some(&desired), &desired, Err(failure)),
+            Err(SaveFailure::Ordinary(_))
+        ));
+        assert_eq!(baseline.as_ref(), Some(&original));
+        assert_eq!(
+            super::footer_failure(super::ScopedSettingsError::CommittedUnverified("readback".into())),
+            SaveFailure::CommittedUnverified
+        );
+        super::accept_snapshot(&mut baseline, Some(&desired), &desired, Ok(saved.clone())).unwrap();
+        assert_eq!(baseline, Some(saved));
+    }
     #[test]
     fn terminal_error_classification_and_wait_clear_are_scoped() {
         let committed = anyhow::Error::new(multi_launcher::settings::OmniCommittedUnverified(

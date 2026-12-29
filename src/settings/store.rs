@@ -2,7 +2,7 @@
 mod scoped_preferences;
 pub use scoped_preferences::{
     JumpPreferences, FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
-    ScopedSettingsError, ScreenshotPreference, ScreenshotPreferencesAcknowledgement,
+    ScopedSettingsError, MainPreferencesAcknowledgement, ScreenshotPreference, ScreenshotPreferencesAcknowledgement,
     ScreenshotPreferencesError, ScreenshotPreferencesSnapshot,
 };
 #[path = "launcher_hotkey.rs"]

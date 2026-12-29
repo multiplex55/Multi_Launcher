@@ -1,7 +1,11 @@
 //! One Settings save across retained sections, including collapsed sections.
 use super::*;
+use multi_launcher::plugins::{
+    omni_search::OmniSearchSettings, screenshot::ScreenshotPluginSettings,
+};
 use multi_launcher::settings::{
-    ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+    MainPreferencesAcknowledgement as MainAck, ScopedSetting as Field,
+    ScopedSettingChange as Change, ScopedSettingValue as Value,
     ScopedSettingsAcknowledgement as Ack, ScopedSettingsError as SaveError,
     SettingsBooleanSaveToken,
 };
@@ -12,6 +16,51 @@ type Freeze = Box<dyn FnOnce(&SettingsBooleanSaveToken, &mut App)>;
 type Current = Box<dyn Fn(u64, &App) -> bool>;
 type Settle = Box<dyn FnOnce(Outcome, &mut App, Option<PathBuf>)>;
 type Readback = Box<dyn Fn(&multi_launcher::settings::Settings) -> Result<(), String>>;
+type SettleSnapshot<S> = Box<dyn FnOnce(u64, Result<S, SaveError>, &mut App)>;
+
+/// These editors retain raw baseline information that cannot be reconstructed
+/// from individual Settings leaves. The worker returns a new snapshot for each.
+pub(super) struct Specialized<S, D> {
+    pub baseline: S,
+    pub desired: D,
+    pub freeze: Freeze,
+    pub current: Current,
+    pub settle: SettleSnapshot<S>,
+}
+
+struct FrozenSnapshot<S, D> {
+    request: u64,
+    desired: D,
+    current: Current,
+    settle: SettleSnapshot<S>,
+}
+
+impl<S: Clone, D: Clone> Specialized<S, D> {
+    fn request(&self) -> (S, D) {
+        (self.baseline.clone(), self.desired.clone())
+    }
+
+    fn frozen(self, token: &SettingsBooleanSaveToken, app: &mut App) -> FrozenSnapshot<S, D> {
+        (self.freeze)(token, app);
+        FrozenSnapshot {
+            request: token.id(),
+            desired: self.desired,
+            current: self.current,
+            settle: self.settle,
+        }
+    }
+}
+
+impl<S, D> FrozenSnapshot<S, D> {
+    fn finish(self, outcome: &Outcome, snapshot: Option<S>, app: &mut App) {
+        let result = match outcome {
+            Ok(_) => snapshot
+                .ok_or_else(|| SaveError::CommittedUnverified("Missing Settings snapshot.".into())),
+            Err(error) => Err(error.clone()),
+        };
+        (self.settle)(self.request, result, app);
+    }
+}
 
 /// Each owner freezes its own typed plan. Only the sparse changes cross
 /// the worker boundary. All callbacks run on the UI thread outside root.update.
@@ -190,6 +239,22 @@ fn checked_result(changes: &[Change], result: Outcome) -> Outcome {
     })
 }
 
+fn checked_main_result(
+    changes: &[Change],
+    omni: Option<&OmniSearchSettings>,
+    screenshot: Option<&ScreenshotPluginSettings>,
+    ack: &MainAck,
+) -> Outcome {
+    if ack.omni.as_ref().map(|s| &s.values) != omni
+        || ack.screenshot.as_ref().map(|s| &s.values) != screenshot
+    {
+        return Err(SaveError::CommittedUnverified(
+            "The Omni Search or Screenshot snapshot did not match the request.".into(),
+        ));
+    }
+    checked_result(changes, Ok(ack.scoped.clone()))
+}
+
 fn for_current_editor(result: Outcome, current: bool) -> Outcome {
     if result.is_ok() && !current {
         Err(SaveError::CommittedUnverified(
@@ -303,8 +368,22 @@ pub(super) fn save(
         prepare!(settings_stopwatch);
         prepare!(settings_diff);
         prepare!(settings_file_search);
+        let omni = root
+            .read(cx)
+            .settings_omni
+            .clone()
+            .map(|view| view.update(cx, |view, cx| view.prepare_footer(window, cx)))
+            .transpose()?
+            .flatten();
+        let screenshot = root
+            .read(cx)
+            .settings_screenshot
+            .clone()
+            .map(|view| view.update(cx, |view, cx| view.prepare_footer(window, cx)))
+            .transpose()?
+            .flatten();
         let changes = combined_changes(plans.iter().map(|plan| plan.changes.as_slice()))?;
-        if changes.is_empty() {
+        if changes.is_empty() && omni.is_none() && screenshot.is_none() {
             return Err("No Settings changes to save.".into());
         }
         let controls = root
@@ -316,8 +395,15 @@ pub(super) fn save(
                 calculation_pad::recovery::SettingsPreference::reserve(&root, desired, cx)
             })
             .transpose()?;
-        match workers.begin_scoped_preferences_save(path.clone(), changes.clone()) {
-            Ok((receiver, token)) => Ok((changes, controls, pad, receiver, token)),
+        match workers.begin_main_preferences_save(
+            path.clone(),
+            changes.clone(),
+            omni.as_ref().map(Specialized::request),
+            screenshot.as_ref().map(Specialized::request),
+        ) {
+            Ok((receiver, token)) => {
+                Ok((changes, controls, pad, receiver, token, omni, screenshot))
+            }
             Err(error) => {
                 if let Some(pad) = pad {
                     pad.cancel(cx);
@@ -326,7 +412,7 @@ pub(super) fn save(
             }
         }
     })();
-    let (changes, controls, pad, receiver, token) = match prepared {
+    let (changes, controls, pad, receiver, token, omni, screenshot) = match prepared {
         Ok(values) => values,
         Err(message) => {
             for plan in plans {
@@ -345,6 +431,8 @@ pub(super) fn save(
         state.set_settings_transfer_controls_readonly(&controls, true, cx);
         cx.notify();
     });
+    let omni = omni.map(|plan| plan.frozen(&token, cx));
+    let screenshot = screenshot.map(|plan| plan.frozen(&token, cx));
     let frozen = plans
         .into_iter()
         .map(|plan| {
@@ -359,9 +447,9 @@ pub(super) fn save(
         .collect::<Vec<_>>();
     cx.spawn(async move |cx| {
         let _permit = permit;
-        let mut result = loop {
+        let receipt = loop {
             match receiver.try_recv() {
-                Ok(result) => break checked_result(&changes, result),
+                Ok(result) => break result,
                 Err(TryRecvError::Disconnected) => {
                     break Err(SaveError::CommittedUnverified(
                         "The Settings writer ended without an acknowledgement.".into(),
@@ -375,6 +463,15 @@ pub(super) fn save(
             }
         };
         workers.acknowledge_boolean_preference_save(token.id());
+        let mut result = match &receipt {
+            Ok(ack) => checked_main_result(
+                &changes,
+                omni.as_ref().map(|plan| &plan.desired),
+                screenshot.as_ref().map(|plan| &plan.desired),
+                ack,
+            ),
+            Err(error) => Err(error.clone()),
+        };
         // Some runtime projections need the complete canonical object, including
         // unchanged siblings. Verify all of them against one read before adoption.
         if result.is_ok() && frozen.iter().any(|plan| plan.readback.is_some()) {
@@ -435,13 +532,28 @@ pub(super) fn save(
                     .settings_editor
                     .shell_receipt()
                     .is_some_and(|actual| actual.matches_exact(&shell))
-                && frozen.iter().all(|plan| (plan.current)(token.id(), app));
+                && frozen.iter().all(|plan| (plan.current)(token.id(), app))
+                && omni
+                    .as_ref()
+                    .is_none_or(|plan| (plan.current)(token.id(), app))
+                && screenshot
+                    .as_ref()
+                    .is_none_or(|plan| (plan.current)(token.id(), app));
             let result = for_current_editor(result, current);
             root.update(app, |state, cx| {
                 if state.settings_footer.owns(token.id()) {
                     state.restore_settings_transfer_controls_readonly(&controls, cx);
                 }
             });
+            let (omni_ack, screenshot_ack) = receipt
+                .map(|ack| (ack.omni, ack.screenshot))
+                .unwrap_or_default();
+            if let Some(plan) = omni {
+                plan.finish(&result, omni_ack, app);
+            }
+            if let Some(plan) = screenshot {
+                plan.finish(&result, screenshot_ack, app);
+            }
             for plan in frozen {
                 (plan.settle)(
                     section_result(&plan.changes, &result),
@@ -488,6 +600,52 @@ mod tests {
             baseline: Value::Bool(false),
             desired: Value::Bool(true),
         }
+    }
+
+    #[test]
+    fn settings_footer_checks_all_requested_snapshots_before_projecting_ordinary_fields() {
+        use multi_launcher::settings::Settings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let omni = Settings::omni_preferences_snapshot(&path).unwrap();
+        let screenshot = Settings::screenshot_preferences_snapshot(&path).unwrap();
+        let changes = [edit(Field::QueryAutocomplete)];
+        let mut ack = super::MainAck {
+            scoped: Ack {
+                values: vec![(Field::QueryAutocomplete, Value::Bool(true))],
+                persisted: true,
+            },
+            omni: Some(omni.clone()),
+            screenshot: Some(screenshot.clone()),
+        };
+        let check = |ack: &super::MainAck| {
+            super::checked_main_result(&changes, Some(&omni.values), Some(&screenshot.values), ack)
+        };
+        assert!(check(&ack).is_ok());
+        assert!(super::checked_main_result(&changes, None, None, &ack).is_err());
+        ack.omni = None;
+        assert!(matches!(
+            check(&ack),
+            Err(SaveError::CommittedUnverified(_))
+        ));
+        ack.omni = Some(omni.clone());
+        ack.screenshot = None;
+        assert!(check(&ack).is_err());
+        ack.screenshot = Some(screenshot.clone());
+        ack.screenshot.as_mut().unwrap().values.screenshot_dir = "different".into();
+        assert!(check(&ack).is_err());
+        ack.screenshot = Some(screenshot.clone());
+        ack.omni.as_mut().unwrap().values.include_apps = !omni.values.include_apps;
+        assert!(check(&ack).is_err());
+        ack.omni = Some(omni.clone());
+        ack.scoped.values.clear();
+        assert!(check(&ack).is_err());
+        assert!(
+            super::checked_main_result(&[], Some(&omni.values), Some(&screenshot.values), &ack)
+                .is_ok()
+        );
     }
 
     #[test]

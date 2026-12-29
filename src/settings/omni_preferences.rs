@@ -182,6 +182,13 @@ fn snapshot(
     })
 }
 
+pub(super) fn snapshot_from_bytes(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> anyhow::Result<OmniPreferencesSnapshot> {
+    snapshot(path, bytes, &parse_root(bytes)?)
+}
+
 impl Settings {
     pub fn omni_preferences_snapshot(
         path: impl AsRef<Path>,
@@ -189,7 +196,7 @@ impl Settings {
         let path = path.as_ref();
         let _transaction = transaction_guard();
         let bytes = source(path)?;
-        snapshot(path, bytes.as_deref(), &parse_root(bytes.as_deref())?)
+        snapshot_from_bytes(path, bytes.as_deref())
     }
 
     pub fn save_omni_preferences_checked(
@@ -225,13 +232,9 @@ impl Settings {
             "Settings save was canceled"
         );
         let bytes = source(path)?;
-        let mut root = parse_root(bytes.as_deref())?;
-        let actual = snapshot(path, bytes.as_deref(), &root)?;
-        anyhow::ensure!(
-            actual == *baseline,
-            "Omni Search settings changed; reload before saving"
-        );
-        if &actual.values == desired {
+        let (next, candidate) =
+            Self::omni_candidate(path, bytes.as_deref(), baseline, desired, None)?;
+        let Some(candidate) = candidate else {
             anyhow::ensure!(
                 !token.is_some_and(SettingsBooleanSaveToken::is_canceled),
                 "Settings save was canceled"
@@ -241,16 +244,37 @@ impl Settings {
                 "Settings changed while checking Omni Search; reload and retry"
             );
             return Ok(OmniPreferencesAcknowledgement {
-                snapshot: actual,
+                snapshot: next,
                 persisted: false,
             });
+        };
+        Self::install_omni_candidate(path, bytes, candidate, next, token)
+    }
+
+    /// Check ownership against the untouched source, even if the main editor
+    /// has already prepared a disjoint Screenshot patch in memory.
+    pub(super) fn omni_candidate(
+        path: &Path,
+        bytes: Option<&[u8]>,
+        baseline: &OmniPreferencesSnapshot,
+        desired: &OmniSearchSettings,
+        prior_candidate: Option<&[u8]>,
+    ) -> anyhow::Result<(OmniPreferencesSnapshot, Option<Vec<u8>>)> {
+        let mut root = parse_root(bytes)?;
+        let actual = snapshot(path, bytes, &root)?;
+        anyhow::ensure!(
+            actual == *baseline,
+            "Omni Search settings changed; reload before saving"
+        );
+        if &actual.values == desired {
+            return Ok((actual, None));
         }
-        if let Some(bytes) = bytes.as_deref() {
+        if let Some(bytes) = bytes {
             if !bytes.iter().all(u8::is_ascii_whitespace) && !matches!(root, Root::Positional(_)) {
                 unique_object(std::str::from_utf8(bytes)?)?;
             }
         }
-        let settings = parse_effective_settings(path, bytes.as_deref().unwrap_or_default())?;
+        let settings = parse_effective_settings(path, bytes.unwrap_or_default())?;
         let mut fields = ordered_fields(&settings)?;
         let position = fields
             .iter()
@@ -271,6 +295,10 @@ impl Settings {
         let serialized = serde_json::to_value(desired)?;
         for key in KEYS {
             omni.insert(key.into(), raw_value(&serialized[key])?);
+        }
+        if let Some(prior) = prior_candidate {
+            root = parse_root(Some(prior))?;
+            plugin_object = plugins(&root, position)?;
         }
         plugin_object.insert("omni_search".into(), raw_value(&omni)?);
         match &mut root {
@@ -296,6 +324,16 @@ impl Settings {
             next.values == *desired,
             "Omni Search Settings verification failed"
         );
+        Ok((next, Some(candidate)))
+    }
+
+    fn install_omni_candidate(
+        path: &Path,
+        bytes: Option<Vec<u8>>,
+        candidate: Vec<u8>,
+        next: OmniPreferencesSnapshot,
+        token: Option<&SettingsBooleanSaveToken>,
+    ) -> anyhow::Result<OmniPreferencesAcknowledgement> {
         let claimed = std::cell::Cell::new(false);
         let changed = std::cell::Cell::new(false);
         let current = || {
@@ -339,7 +377,7 @@ impl Settings {
                 committed == candidate,
                 "Settings changed after installation"
             );
-            let readback = snapshot(path, Some(&committed), &parse_root(Some(&committed))?)?;
+            let readback = snapshot_from_bytes(path, Some(&committed))?;
             anyhow::ensure!(
                 readback == next,
                 "Settings readback differs from the installed receipt"

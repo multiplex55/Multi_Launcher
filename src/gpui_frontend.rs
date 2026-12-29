@@ -12972,8 +12972,6 @@ impl RootWindow {
     fn settings_footer_blocker(&self, cx: &App) -> Option<String> {
         let dirty = [
             ("Hotkeys", self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
-            ("Omni Search", self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty())),
-            ("Screenshot", self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty())),
             ("Radial", self.settings_radial.as_ref().is_some_and(|view| view.read(cx).dirty(cx))),
         ];
         dirty.into_iter().find_map(|(name, changed)| {
