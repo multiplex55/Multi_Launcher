@@ -7,7 +7,7 @@
 use super::screen_draw_capture::{
     DeferredRecovery, Mount, Progress, RecoveryProgress, Session, ToolbarDisposition,
 };
-use super::screen_draw_toolbar::{Effect, EffectHandler, ScreenDrawToolbar};
+use super::screen_draw_toolbar::{Effect, EffectHandler, ScreenDrawToolbar, SessionAction};
 use super::*;
 use multi_launcher::screen_draw::{
     DesktopPoint, ScreenDrawController, ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState,
@@ -435,8 +435,9 @@ impl ScreenDrawHost {
             )
         {
             let exporting = self.owner.borrow().controller.export_in_flight();
+            let runtime = self.owner.borrow().controller.runtime_state();
             view.update(app, |view, cx| {
-                view.present(state, exporting, diagnostic, cx)
+                view.present(state, runtime, exporting, diagnostic, cx)
             });
         }
         progress
@@ -806,12 +807,22 @@ fn effect_handler(
                 let ScreenDrawOwner {
                     controller,
                     session,
+                    settings_path,
                     ..
                 } = &mut *owner;
                 session
                     .as_mut()
                     .ok_or("Screen Draw has already closed.")?
                     .apply_action(generation, (id, expected), action, controller)?;
+                // Only an admitted, successfully dispatched canvas command
+                // can change the defaults used by subsequent captures.
+                if let SessionAction::Live(_, change) = action
+                    && let Some(desired) = change.preferences(controller.settings())
+                {
+                    let merged = persist_idle_preferences(settings_path, controller.settings(), &desired)?;
+                    controller.update_settings(merged.clone());
+                    return Ok(Some(merged));
+                }
                 Ok(None)
             }
             Effect::Start => {
@@ -962,6 +973,7 @@ fn has_idle_preference_changes(
         || baseline.default_color != desired.default_color
         || baseline.default_thickness != desired.default_thickness
         || baseline.default_background != desired.default_background
+        || baseline.custom_background != desired.custom_background
         || baseline.toolbar_orientation != desired.toolbar_orientation
         || baseline.toolbar_position != desired.toolbar_position
 }
@@ -1003,6 +1015,13 @@ fn merge_idle_preference_entry(
         "default_background",
         &baseline.default_background,
         &desired.default_background,
+        &mut changed,
+    )?;
+    patch_if_changed(
+        &mut object,
+        "custom_background",
+        &baseline.custom_background,
+        &desired.custom_background,
         &mut changed,
     )?;
     patch_if_changed(
@@ -1374,6 +1393,45 @@ mod tests {
         assert_eq!(merged["launch_hotkey"], "Alt+Shift+9");
         assert_eq!(merged["emergency_hotkey"], "Ctrl+Shift+F11");
         assert_eq!(merged["future_setting"]["preserve"], true);
+    }
+
+    #[test]
+    fn screen_draw_live_preferences_restore_custom_background_and_refresh_finish_export() {
+        use super::super::screen_draw_toolbar::{LiveAction, reconcile_export_background};
+        use multi_launcher::screen_draw::ExportBackground;
+
+        let mut saved = json!({"future_setting": 17});
+        let original = ScreenDrawSettings::default();
+        let mut selected = ExportBackground::Solid(original.custom_background);
+        let custom = RgbaColor::rgba(9, 42, 100, 255);
+        let ink = RgbaColor::rgba(17, 66, 29, 255);
+        for change in [
+            LiveAction::Tool(ScreenDrawTool::Arrow),
+            LiveAction::Thickness(9.5),
+            LiveAction::Color(ink),
+            LiveAction::Background(CanvasBackground::Solid(custom)),
+            LiveAction::Background(CanvasBackground::White),
+        ] {
+            let baseline = super::decode_screen_draw_settings(saved.clone()).unwrap();
+            let desired = change.preferences(&baseline).unwrap();
+            assert!(has_idle_preference_changes(&baseline, &desired));
+            saved = merge_idle_preference_entry(Some(&saved), &baseline, &desired).unwrap().0;
+            selected = reconcile_export_background(selected, &desired);
+        }
+        let reopened = super::decode_screen_draw_settings(saved.clone()).unwrap();
+        assert_eq!(reopened.default_background, CanvasBackground::White);
+        assert_eq!(reopened.custom_background, custom);
+        assert_eq!(reopened.default_tool, ScreenDrawTool::Arrow);
+        assert_eq!(reopened.default_color, ink);
+        assert_eq!(reopened.default_thickness, 9.5);
+        assert_eq!(selected, ExportBackground::Solid(custom));
+        assert_eq!(saved["future_setting"], 17);
+        let restored = LiveAction::Background(CanvasBackground::Solid(reopened.custom_background))
+            .preferences(&reopened).unwrap();
+        assert_eq!(restored.default_background, CanvasBackground::Solid(custom));
+        assert_eq!(reconcile_export_background(ExportBackground::Transparent, &restored),
+            ExportBackground::Transparent);
+        assert!(LiveAction::Clear.preferences(&restored).is_none());
     }
 
     #[test]

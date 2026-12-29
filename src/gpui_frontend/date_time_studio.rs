@@ -1,6 +1,7 @@
 //! Retained Between mode for the G16 Date & Time Studio.
 use super::*;
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike as _, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::date_arithmetic::{
@@ -104,6 +105,23 @@ struct BetweenSession {
     draft: BetweenDraft,
     result: Result<DateBetweenResult, String>,
     extra: offset_zones::Draft,
+    calendars: [BetweenCalendar; 2],
+    copy_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BetweenCalendar {
+    month: NaiveDate,
+    expanded: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint { Start, End }
+
+impl Endpoint {
+    fn field(self) -> Field {
+        match self { Self::Start => Field::StartDate, Self::End => Field::EndDate }
+    }
 }
 
 impl BetweenSession {
@@ -124,10 +142,21 @@ impl BetweenSession {
             draft,
             result,
             extra: offset_zones::Draft::new(reference),
+            calendars: [BetweenCalendar {
+                month: reference.date().with_day(1).unwrap_or(reference.date()),
+                expanded: false,
+            }; 2],
+            copy_error: None,
         }
     }
 
     fn update(&mut self, draft: BetweenDraft) {
+        for (index, old, new) in [(0, &self.draft.start_date, &draft.start_date), (1, &self.draft.end_date, &draft.end_date)] {
+            if old != new && let Ok(date) = parse_date(new) && let Some(month) = date.with_day(1) {
+                self.calendars[index].month = month;
+            }
+        }
+        self.copy_error = None;
         self.reference_refreshed = false;
         self.result = calculate_between(&draft);
         self.draft = draft;
@@ -143,7 +172,8 @@ impl BetweenSession {
     fn edit(&mut self, field: Field, text: String, authorized: bool) -> Option<String> {
         let hidden =
             !self.draft.include_times && matches!(field, Field::StartTime | Field::EndTime);
-        let accepted = self.draft.field(field);
+        let mut draft = self.draft.clone();
+        let accepted = draft.field(field);
         if *accepted == text {
             return None;
         }
@@ -151,8 +181,40 @@ impl BetweenSession {
             return Some(accepted.clone());
         }
         *accepted = text;
-        self.reference_refreshed = false;
-        self.result = calculate_between(&self.draft);
+        self.update(draft);
+        None
+    }
+
+    fn copy_difference(&mut self, draft: &BetweenDraft, result: &DateBetweenResult,
+        write: impl FnOnce(&str) -> Result<(), String>) {
+        if self.extra.mode != offset_zones::Mode::Between || &self.draft != draft
+            || self.result.as_ref().ok() != Some(result) { return; }
+        let endpoint = |value| match value {
+            DateValue::Date(date) => date.format("%A, %B %-d, %Y").to_string(),
+            DateValue::DateTime(time) => format!("{} {}", time.date().format("%A, %B %-d, %Y"), format_time(time.time())),
+        };
+        let text = format!("Between {} and {}: {}; {} days; {}.",
+            endpoint(result.first), endpoint(result.second), format_signed_duration(result.exact_duration),
+            format_number(result.days), format_calendar_span(result.calendar_span));
+        self.copy_error = write(&text).err();
+    }
+
+    fn pick_date(&mut self, endpoint: Endpoint, expected: BetweenCalendar, source: &str,
+        action: Option<offset_zones::CalendarAction>) -> Option<String> {
+        use offset_zones::CalendarAction;
+        let calendar = &mut self.calendars[endpoint as usize];
+        if self.extra.mode != offset_zones::Mode::Between || *calendar != expected
+            || self.draft.field(endpoint.field()).as_str() != source { return None; }
+        match action {
+            None => calendar.expanded = !calendar.expanded,
+            Some(CalendarAction::Month(month)) if calendar.expanded => calendar.month = month,
+            Some(CalendarAction::Day(date)) if calendar.expanded && date.with_day(1) == Some(calendar.month) => {
+                let text = date.format("%Y-%m-%d").to_string();
+                self.edit(endpoint.field(), text.clone(), true);
+                return Some(text);
+            }
+            _ => {}
+        }
         None
     }
 }
@@ -882,6 +944,52 @@ impl BetweenPresenter {
 }
 
 impl BetweenPresenter {
+    fn between_picker(&self, endpoint: Endpoint, cx: &mut Context<Self>) -> AnyElement {
+        let (id, label, editor) = match endpoint {
+            Endpoint::Start => (START_DATE_ROW, "Start date", &self.start_date),
+            Endpoint::End => (END_DATE_ROW, "End date", &self.end_date),
+        };
+        let Ok(session) = self.session.lock() else { return Empty.into_any_element(); };
+        let calendar = session.calendars[endpoint as usize];
+        let source = match endpoint {
+            Endpoint::Start => session.draft.start_date.clone(),
+            Endpoint::End => session.draft.end_date.clone(),
+        };
+        drop(session);
+        let selected = parse_date(&source).ok();
+        let owner = cx.weak_entity();
+        let receipt = self.mount.clone();
+        let apply = move |action, window: &mut Window, app: &mut App| {
+            let _ = owner.update(app, |view, cx| {
+                if !refresh_current(&receipt, &view.mount, view.current(window, cx)) || view.composing(cx) { return; }
+                let input = match endpoint { Endpoint::Start => &view.start_date, Endpoint::End => &view.end_date };
+                if input.read(cx).value().as_str() != source.as_str() { return; }
+                let value = view.session.lock().ok().and_then(|mut session| {
+                    session.pick_date(endpoint, calendar, &source, action)
+                });
+                if let Some(value) = value {
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
+                cx.notify();
+            });
+        };
+        let toggle = apply.clone();
+        let mut row = div().flex().flex_col().items_start().gap_1()
+            .child(input_row(id, label, editor))
+            .child(Button::new(format!("{id}-toggle")).small().label("Choose date…")
+                .accessibility_label(format!("Choose {label}"))
+                .on_click(move |_, window, app| toggle(None, window, app)));
+        if calendar.expanded {
+            let calendar_id = match endpoint {
+                Endpoint::Start => "between-start-calendar",
+                Endpoint::End => "between-end-calendar",
+            };
+            row = row.child(offset_zones::calendar_grid(calendar_id, label, calendar.month, selected,
+                move |action, window, app| apply(Some(action), window, app)));
+        }
+        row.into_any_element()
+    }
+
     fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.mount.is_current() {
             return Empty.into_any_element();
@@ -897,7 +1005,7 @@ impl BetweenPresenter {
             .map(|session| {
                 (
                     session.draft.include_times,
-                    Some(session.result.clone()),
+                    Some(session.result.clone().map(|result| (result, session.draft.clone(), session.copy_error.clone()))),
                     Some(session.reference),
                     session.reference_refreshed,
                 )
@@ -921,6 +1029,7 @@ impl BetweenPresenter {
                 let _ = owner.update(app, |view, cx| {
                     if view.current(window, cx)
                         && let Ok(mut session) = view.session.lock()
+                        && session.extra.mode == offset_zones::Mode::Between
                         && session.draft.include_times == checked
                     {
                         let mut draft = session.draft.clone();
@@ -958,8 +1067,8 @@ impl BetweenPresenter {
                     .id("date-time-studio-between-description")
                     .text_color(cx.theme().muted_foreground),
             )
-            .child(input_row(START_DATE_ROW, "Start date", &self.start_date))
-            .child(input_row(END_DATE_ROW, "End date", &self.end_date))
+            .child(self.between_picker(Endpoint::Start, cx))
+            .child(self.between_picker(Endpoint::End, cx))
             .child(include_times);
 
         if checked {
@@ -969,7 +1078,9 @@ impl BetweenPresenter {
         }
 
         match result {
-            Some(Ok(result)) => {
+            Some(Ok((result, draft, copy_error))) => {
+                let owner = cx.weak_entity();
+                let receipt = self.mount.clone();
                 body = body
                     .child(
                         Label::new(format_signed_duration(result.exact_duration))
@@ -986,7 +1097,24 @@ impl BetweenPresenter {
                     )
                     .child(
                         Label::new(format_calendar_span(result.calendar_span)).id(CALENDAR_SPAN_ID),
-                    );
+                    )
+                    .child(Button::new("date-studio-copy-between").small().label("Copy difference")
+                        .on_click(move |_, window, app| {
+                            let _ = owner.update(app, |view, cx| {
+                                if !refresh_current(&receipt, &view.mount, view.current(window, cx)) || view.composing(cx)
+                                    || view.start_date.read(cx).value().as_str() != draft.start_date.as_str()
+                                    || view.end_date.read(cx).value().as_str() != draft.end_date.as_str()
+                                    || (draft.include_times && (view.start_time.read(cx).value().as_str() != draft.start_time.as_str()
+                                        || view.end_time.read(cx).value().as_str() != draft.end_time.as_str()))
+                                { return; }
+                                if let Ok(mut session) = view.session.lock() {
+                                    session.copy_difference(&draft, &result,
+                                        |text| ArboardClipboardBackend.write_text(text).map_err(|e| e.to_string()));
+                                }
+                                cx.notify();
+                            });
+                        }))
+                    .when_some(copy_error, |body, error| body.child(Label::new(error).text_color(cx.theme().danger)));
             }
             Some(Err(error)) => {
                 body = body.child(
@@ -1471,6 +1599,78 @@ mod tests {
             session.result.unwrap().exact_duration,
             chrono::Duration::days(3)
         );
+    }
+
+    #[test]
+    fn between_calendars_keep_independent_months_and_repair_only_the_chosen_date() {
+        use super::{Endpoint, offset_zones::{CalendarAction, Mode}};
+        let february = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+        let leap_day = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let reference = february.and_hms_opt(8, 30, 0).unwrap();
+        let mut session = BetweenSession::from_reference(reference);
+        session.update(draft("invalid", "2024-03-05"));
+        let [start, end] = session.calendars;
+        assert_eq!(start.month, february);
+        assert_eq!(end.month, NaiveDate::from_ymd_opt(2024, 3, 1).unwrap());
+        session.pick_date(Endpoint::Start, start, "invalid", None);
+        session.pick_date(Endpoint::End, end, "2024-03-05", None);
+        let [open_start, open_end] = session.calendars;
+        assert!(open_start.expanded && open_end.expanded);
+        let select = Some(CalendarAction::Day(leap_day));
+        assert_eq!(session.pick_date(Endpoint::Start, start, "invalid", select), None);
+        assert_eq!(session.pick_date(Endpoint::Start, open_start, "stale", select), None);
+        assert_eq!(session.pick_date(Endpoint::End, open_end, "2024-03-05", select), None);
+        session.pick_date(Endpoint::End, open_end, "2024-03-05", Some(CalendarAction::Month(february)));
+        assert_eq!(session.calendars[1].month, february);
+        assert_eq!(session.draft.end_date, "2024-03-05");
+        let moved_end = session.calendars[1];
+        session.pick_date(Endpoint::End, open_end, "2024-03-05", Some(CalendarAction::Month(open_end.month)));
+        assert_eq!(session.calendars[1], moved_end);
+        session.extra.mode = Mode::Zones;
+        assert_eq!(session.pick_date(Endpoint::Start, open_start, "invalid", select), None);
+        assert!(session.result.is_err());
+        session.extra.mode = Mode::Between;
+        assert_eq!(session.pick_date(Endpoint::Start, open_start, "invalid", select).as_deref(), Some("2024-02-29"));
+        assert_eq!(session.draft.end_date, "2024-03-05");
+        assert_eq!(session.calendars[1], moved_end);
+        assert_eq!(session.reference, reference);
+        assert_eq!(session.result.unwrap().days, 5.);
+    }
+
+    #[test]
+    fn between_copy_requires_current_valid_result_and_preserves_stock_text() {
+        use super::offset_zones::Mode;
+        let mut session = BetweenSession::from_reference(
+            NaiveDate::from_ymd_opt(2024, 1, 10).unwrap().and_hms_opt(0, 0, 0).unwrap());
+        let mut values = draft("2024-01-10", "2024-01-09");
+        values.include_times = true;
+        values.start_time = "08:30:00".into();
+        values.end_time = "07:00".into();
+        session.update(values.clone());
+        let result = session.result.clone().unwrap();
+        let mut copies = Vec::new();
+        let mut sink = |text: &str| { copies.push(text.to_owned()); Ok(()) };
+        session.copy_difference(&values, &result, &mut sink);
+        session.extra.mode = Mode::Offset;
+        session.copy_difference(&values, &result, &mut sink);
+        session.extra.mode = Mode::Between;
+        let mut stale = values.clone();
+        stale.start_time = "08:30".into();
+        session.copy_difference(&stale, &result, &mut sink);
+        session.update(draft("2024-02-28", "2024-02-29"));
+        let leap = session.draft.clone();
+        session.copy_difference(&leap, &result, &mut sink);
+        let leap_result = session.result.clone().unwrap();
+        session.copy_difference(&leap, &leap_result, |_| Err("busy".into()));
+        assert_eq!(session.copy_error.as_deref(), Some("busy"));
+        session.copy_difference(&leap, &leap_result, &mut sink);
+        assert!(session.copy_error.is_none());
+        session.update(draft("invalid", "2024-02-29"));
+        session.copy_difference(&session.draft.clone(), &leap_result, &mut sink);
+        assert_eq!(copies, [
+            "Between Wednesday, January 10, 2024 08:30 and Tuesday, January 9, 2024 07:00: −1d 01:30:0s; -1.0625 days; Calendar span: −0 complete clipped months, then 1d 01:30:0s.",
+            "Between Wednesday, February 28, 2024 and Thursday, February 29, 2024: 1d 00:00:0s; 1 days; Calendar span: 0 complete clipped months, then 1d 00:00:0s.",
+        ]);
     }
 
     #[test]

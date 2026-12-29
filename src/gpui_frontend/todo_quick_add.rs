@@ -1,4 +1,5 @@
 use super::*;
+use todo_quick_add_list::jump::{self, Jump, Owner as _};
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use gpui_kit::base::input::Escape;
 use gpui_kit::component::ActiveTheme as _;
@@ -82,6 +83,7 @@ pub(super) type Handler = Rc<dyn Fn(Event, &mut Window, &mut Context<TodoQuickAd
 pub(super) struct TodoQuickAdd {
     receipt: Receipt,
     revision: u64,
+    jump: Jump,
     list: Entity<todo_quick_add_list::TodoQuickAddList>,
     text: Entity<InputState>,
     tags: Entity<InputState>,
@@ -104,6 +106,7 @@ impl TodoQuickAdd {
         origin: Origin,
         mount: utility_mount::MountReceipt,
         list: Entity<todo_quick_add_list::TodoQuickAddList>,
+        controller: JumpModeController,
         window: &mut Window,
         cx: &mut Context<Self>,
         handler: Handler,
@@ -117,7 +120,9 @@ impl TodoQuickAdd {
             host: window.window_handle().window_id(),
         };
 
+        let focus = cx.focus_handle();
         let subscriptions = vec![
+            cx.observe(&list, |_, _, cx| cx.notify()),
             Self::subscribe_input(Field::Text, &text, window, cx),
             Self::subscribe_input(Field::Tags, &tags, window, cx),
             Self::subscribe_input(Field::Priority, &priority, window, cx),
@@ -136,7 +141,8 @@ impl TodoQuickAdd {
             submission: None,
             preserve_filter_focus_on_success: false,
             feedback: None,
-            focus: cx.focus_handle(),
+            jump: Jump::new("todo-quick-add", controller, &focus, window, cx),
+            focus,
             resize_focus: cx.focus_handle(),
             handler,
             _subscriptions: subscriptions,
@@ -481,6 +487,20 @@ impl TodoQuickAdd {
     }
 }
 
+impl jump::Owner for TodoQuickAdd {
+    fn jump(&mut self) -> &mut Jump { &mut self.jump }
+
+    fn scope(&self, window: &Window, cx: &App) -> Option<jump::Scope> {
+        let list = self.list.read(cx);
+        let receipt = list.receipt().form.dashboard()?;
+        if self.collapsed || self.pending() || self.priority_drag.borrow().is_some()
+            || !self.receipt_current(&receipt, window)
+            || [&self.text, &self.tags, &self.priority].iter().any(|input| input.read(cx).has_active_composition())
+        { return None; }
+        list.jump_scope(self.revision, &self.jump, window, cx)
+    }
+}
+
 impl Render for TodoQuickAdd {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.receipt.mount.is_current()
@@ -497,11 +517,17 @@ impl Render for TodoQuickAdd {
             && !self.text.read(cx).has_active_composition()
             && !self.tags.read(cx).has_active_composition()
             && !self.priority.read(cx).has_active_composition();
+        let scope = (!dialog_open).then(|| self.scope(window, cx)).flatten();
+        let handles = self.jump.handles.clone();
+        let scroll = self.jump.scroll.clone();
+        let paint = self.jump.begin(scope, cx);
         let theme = cx.theme();
         let ring = theme.ring;
+        let danger = theme.danger;
         let form = cx.weak_entity();
         let persist_receipt = self.receipt.clone();
         let checkbox = Checkbox::new("todo-quick-add-persist-tags")
+            .track_focus(&handles[0]).tab_stop(true)
             .accessibility_label("Persist Tags")
             .checked(self.persist_tags)
             .border_1()
@@ -552,6 +578,7 @@ impl Render for TodoQuickAdd {
 
         let add_receipt = self.receipt.clone();
         let add = Button::new("todo-quick-add-submit")
+            .track_focus(&handles[1])
             .label("Add")
             .small()
             .disabled(!can_add)
@@ -674,6 +701,7 @@ impl Render for TodoQuickAdd {
 
         div()
             .id("todo-quick-add-form")
+            .key_context("TodoQuickAddPane")
             .track_focus(&self.focus)
             .capture_action(cx.listener(|form, _: &Escape, window, cx| {
                 if form.focus.contains_focused(window, cx) {
@@ -687,12 +715,12 @@ impl Render for TodoQuickAdd {
             .size_full()
             .min_h(px(0.0))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .px(px(8.0))
             .py(px(11.0))
             .gap(px(6.0))
-            .when(read_only, |form| form.child(self.list.clone()))
             .when(!read_only, |form| {
-                form.child(checkbox)
+                form.child(paint.control(checkbox, 0, "Persist Tags", true, cx))
                     .child(
                         div()
                             .flex()
@@ -705,13 +733,13 @@ impl Render for TodoQuickAdd {
                                     .flex_shrink_0(),
                             )
                             .child(
-                                Input::new(&self.text)
+                                paint.input(Input::new(&self.text)
                                     .aria_label("New Todo")
                                     .small()
                                     .flex_1()
                                     .min_w(px(80.0))
                                     .max_w(px(230.0))
-                                    .disabled(!current || pending || dialog_open),
+                                    .disabled(!current || pending || dialog_open), "New Todo", &self.text, cx),
                             ),
                     )
                     .child(
@@ -726,13 +754,13 @@ impl Render for TodoQuickAdd {
                                     .flex_shrink_0(),
                             )
                             .child(
-                                Input::new(&self.tags)
+                                paint.input(Input::new(&self.tags)
                                     .aria_label("Tags")
                                     .small()
                                     .flex_1()
                                     .min_w(px(80.0))
                                     .max_w(px(230.0))
-                                    .disabled(!current || pending || dialog_open),
+                                    .disabled(!current || pending || dialog_open), "Tags", &self.tags, cx),
                             ),
                     )
                     .child(
@@ -742,7 +770,7 @@ impl Render for TodoQuickAdd {
                             .gap(px(4.0))
                             .child(Label::new("Priority").text_size(px(13.0)).w(px(64.0)))
                             .child(
-                                div()
+                                paint.input(div()
                                     .relative()
                                     .w(px(40.0))
                                     .h(px(28.0))
@@ -754,23 +782,49 @@ impl Render for TodoQuickAdd {
                                             .h(px(28.0))
                                             .disabled(!current || pending || dialog_open),
                                     )
-                                    .child(priority_pointer_capture),
+                                    .child(priority_pointer_capture), "Priority", &self.priority, cx),
                             )
-                            .child(add),
+                            .child(paint.control(add, 1, "Add", can_add, cx)),
                     )
                     .when_some(self.feedback.clone(), |form, feedback| {
                         form.child(
                             Label::new(feedback)
                                 .text_size(px(12.0))
-                                .text_color(theme.danger),
+                                .text_color(danger),
                         )
                     })
-                    .child(self.list.clone())
             })
+            .child(self.list.update(cx, |list, cx| list.render_management(&paint, window, cx)))
+            .children(paint.publisher)
     }
 }
 
 impl RootWindow {
+    pub(super) fn handle_todo_jump(
+        &mut self, standalone: bool, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let key = if standalone { todo_list::KEY } else { FLOATING_KEY };
+        let allowed = self.todo_membership_enabled()
+            && self.floating_workspace_host_is_current()
+            && self.floating_workspace.focused_window() == Some(key)
+            && self.floating_workspace.active_capture().is_none()
+            && !window.has_active_prompt() && !window.has_active_dialog(cx)
+            && !self.root_menu_or_dialog_open(&window.context_stack())
+            && scoped_jump::host_matches(self.native_window, self.root_window == Some(window.window_handle()),
+                self.root_visibility.visible.load(Ordering::Acquire), window.is_window_active(), receipt);
+        if standalone {
+            let Some(form) = self.todo_list_view.clone() else { return false };
+            let allowed = allowed && self.floating_workspace.is_mounted(key, form.read(cx).jump_mount());
+            form.update(cx, |view, cx| jump::dispatch(view, allowed, receipt, window, cx))
+        } else {
+            let Some(form) = self.todo_quick_add.clone() else { return false };
+            let source = &form.read(cx).receipt;
+            let allowed = allowed && self.floating_workspace.is_mounted(key, identity(&source.mount))
+                && self.dashboard_source.todo_quick_add_slot_current(&source.origin);
+            form.update(cx, |view, cx| jump::dispatch(view, allowed, receipt, window, cx))
+        }
+    }
+
     pub(super) fn open_todo_quick_add(
         &mut self,
         origin: Origin,
@@ -838,7 +892,7 @@ impl RootWindow {
                 todo_quick_add_list::TodoQuickAddList::new(receipt.into(), owner, window, cx, list_handler)
             });
             let view =
-                cx.new(|cx| TodoQuickAdd::new(origin, mount.clone(), list, window, cx, handler));
+                cx.new(|cx| TodoQuickAdd::new(origin, mount.clone(), list, self.search_jump_mode.fresh(), window, cx, handler));
             self.floating_workspace
                 .mount(FLOATING_KEY, identity(&mount));
             self.todo_quick_add = Some(view.clone());

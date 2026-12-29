@@ -5256,6 +5256,10 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "ExplorerTabsPane")
         && !context_stack_has_primary(context_stack, "OcrResultPane")
         && !context_stack_has_primary(context_stack, "TodoListPane")
+        && !context_stack_has_primary(context_stack, "TodoQuickAddPane")
+        && !context_stack_has_primary(context_stack, "DiagramStudioPane")
+        && !context_stack_has_primary(context_stack, "DiagramViewerPane")
+        && !context_stack_has_primary(context_stack, "MarkdownStudioPane")
         && !context_stack_has_primary(context_stack, "ScreenshotPinsPane")
         && !context_stack_has_primary(context_stack, "NoteGraphPane")
         && !context_stack_has_primary(context_stack, "NotificationInboxPane")
@@ -16173,14 +16177,8 @@ impl RootWindow {
             self.present_search_todo(entry, generation, index, search_command_epoch, window, cx);
             return;
         }
-        if let LauncherResultOrigin::Missing { index, epoch } = &result.origin {
-            if index.is_none() { return; }
-            if !self.missing_row_current(&query, &result.action, *index, *epoch) {
-                self.recheck_expired_missing(&query, cx);
-            } else {
-                missing_search::show_action_hint(&mut self.launcher_search_error);
-            }
-            cx.notify();
+        if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) {
+            self.activate_missing_row(&result, &query, origin, source, window, cx);
             return;
         }
         if let LauncherResultOrigin::History(receipt) = &result.origin {
@@ -34497,6 +34495,12 @@ mod tests {
     #[test]
     fn post_dispatch_completion_requires_plain_root_tab_into_search() {
         let root = [KeyContext::parse("RootWindow").expect("valid root key context")];
+        for pane in ["TodoQuickAddPane", "DiagramStudioPane", "DiagramViewerPane", "MarkdownStudioPane"] {
+            let contexts = [root[0].clone(), KeyContext::parse(pane).unwrap()];
+            assert!(!root_tab_traversed_to_search(
+                "tab", Modifiers::default(), true, &contexts, true, false,
+            ), "{pane}");
+        }
         let search = [
             KeyContext::parse("RootWindow").expect("valid root key context"),
             KeyContext::parse("LauncherSearch").expect("valid search key context"),

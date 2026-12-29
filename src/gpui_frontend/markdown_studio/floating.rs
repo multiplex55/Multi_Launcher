@@ -238,8 +238,22 @@ fn build_frame(
         .aria_label("Resize Markdown Studio")
         .track_focus(&resize_focus)
         .tab_index(0)
-        .key_context("FileLockPane")
+        .key_context("MarkdownStudioPane")
         .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default() {
+                window.prevent_default();
+                cx.stop_propagation();
+                if root.floating_workspace.focused_window() == Some(KEY)
+                    && root.floating_workspace_mount_is_current(KEY, mount, cx)
+                    && root.floating_workspace_host_is_current()
+                    && !window.has_active_prompt() && !window.has_active_dialog(cx)
+                {
+                    if let Some(studio) = &root.markdown_studio {
+                        studio.update(cx, |studio, cx| studio.focus_host(window, cx));
+                    }
+                }
+                return;
+            }
             if event.keystroke.modifiers == Modifiers::default()
                 && root.resize_floating_workspace_by_key(
                     KEY,

@@ -72,6 +72,16 @@ impl WorkspaceLoad {
     }
 }
 
+// A matching attempt always releases its busy state, but only its current
+// Search origin may consume the delayed sources and restore plan.
+fn finish_workspace_load<T>(
+    pending: &mut bool, loading: &mut bool, origin_current: bool, result: T,
+) -> Option<T> {
+    *pending = false;
+    *loading = false;
+    origin_current.then_some(result)
+}
+
 enum ReloadOrigin {
     Search,
     Toolbar,
@@ -334,8 +344,12 @@ pub(super) enum WorkspaceOperationKind {
 }
 
 impl WorkspaceOperationKind {
-    fn uses_launcher_focus(self) -> bool {
-        matches!(self, Self::RestoreBindings | Self::CatalogReconnect | Self::SaveBindings | Self::SendAllHome)
+    fn uses_launcher_focus(self, dirty: bool) -> bool {
+        match self {
+            Self::RecaptureAll => false,
+            Self::Reload => !dirty,
+            Self::Save | Self::RestoreBindings | Self::CatalogReconnect | Self::SaveBindings | Self::SendAllHome => true,
+        }
     }
 
     fn requires_clean_workspace(self) -> bool {
@@ -409,6 +423,7 @@ enum Review {
 
 enum WorkspaceSave<'a> {
     Manual(&'a mut Window),
+    Search(&'a mut Window, FocusHandle),
     Automatic,
     Quit,
     Restart {
@@ -1676,6 +1691,22 @@ impl MultiManagerView {
             self.restore_lease = None;
             return;
         }
+        if intent.kind == WorkspaceOperationKind::Reload && intent.origin.launcher_focus().is_some() {
+            // A hidden reload must never discard a draft that became dirty
+            // between Search activation and the initial checked load.
+            self.restore_lease = None;
+            self.operation_lease = None;
+            if self.dirty() || self.capture_slot.is_some() || self.workspace_draft.busy() {
+                self.focus_guard = None;
+                self.activation_guard = None;
+                self.message = Some("Finish the current MultiManager edit or operation first.".into());
+                self.search_feedback(true, cx);
+                return;
+            }
+            self.operation_lease = Some(intent.lease.clone());
+            self.load_workspaces_for(WorkspaceLoad::Reload, Some(intent), cx);
+            return;
+        }
         if !intent.kind.requires_clean_workspace() {
             self.focus_guard = None;
             self.activation_guard = None;
@@ -1686,7 +1717,13 @@ impl MultiManagerView {
                     self.adopt_auto_reconnect(cx);
                     self.start_recapture_queue(window, cx);
                 }
-                WorkspaceOperationKind::Save => self.save(window, cx),
+                WorkspaceOperationKind::Save => {
+                    let Some(focus) = intent.origin.launcher_focus().cloned() else { return; };
+                    if !self.save_workspace(WorkspaceSave::Search(window, focus), cx) {
+                        self.message = Some("Could not save MultiManager workspaces. Finish the current edit or operation first.".into());
+                        self.search_feedback(true, cx);
+                    }
+                }
                 WorkspaceOperationKind::Reload => self.request_reload(ReloadOrigin::Search, window, cx),
                 WorkspaceOperationKind::SaveBindings | WorkspaceOperationKind::SendAllHome => {
                     if self.overlays.is_empty() {
@@ -1895,7 +1932,9 @@ impl MultiManagerView {
                     Ok(_) => view.message = Some("Workspaces changed; reload before reconnecting.".into()),
                     Err(error) => view.message = Some(format!("Could not reconnect: {error:#}")),
                     }
-                    if intent.is_some() { view.search_feedback(failed, cx); }
+                    if intent.as_ref().is_some_and(|request| failed || request.kind != WorkspaceOperationKind::Reload) {
+                        view.search_feedback(failed, cx);
+                    }
                 }
                 view.settle_wait(cx); cx.notify();
             }); });
@@ -1937,20 +1976,28 @@ impl MultiManagerView {
     }
 
     fn load_workspaces(&mut self, reason: WorkspaceLoad, cx: &mut Context<Self>) {
+        self.load_workspaces_for(reason, None, cx);
+    }
+
+    fn load_workspaces_for(&mut self, reason: WorkspaceLoad, search: Option<RestoreIntent>, cx: &mut Context<Self>) {
         if self.pending || !self.mount.is_current() {
             return;
         }
         let Some(load_epoch) = self.workspace_draft.begin_load() else { return; };
         let draft_for_completion = self.workspace_draft.clone();
-        let retained = if matches!(reason, WorkspaceLoad::Open) {
+        let retained = if search.is_some() {
+            Vec::new()
+        } else if matches!(reason, WorkspaceLoad::Open) {
             std::mem::take(&mut self.overlays)
         } else {
             self.overlays.clear();
             Vec::new()
         };
-        self.geometry_binding = None;
-        self.binding_source = None;
-        self.workspace_ready = false;
+        if search.is_none() {
+            self.geometry_binding = None;
+            self.binding_source = None;
+            self.workspace_ready = false;
+        }
         self.pending = true;
         self.loading = true;
         self.attempt = self.attempt.wrapping_add(1);
@@ -1976,13 +2023,30 @@ impl MultiManagerView {
         cx.spawn(async move |weak, cx| {
             let (workspace, bindings, restored) = task.await;
             if !draft_for_completion.finish_load(load_epoch) { return; }
+            let search_reload = search.is_some();
             let delivered = host.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     if !attempt_current(&receipt, &view.mount, attempt, view.attempt) {
                         return;
                     }
-                    view.pending = false;
-                    view.loading = false;
+                    let origin_current = search.as_ref().is_none_or(|intent| {
+                        view.restore_origin_current(intent, window, cx) && !view.dirty()
+                            && !view.editing() && view.review.is_none() && view.capture_slot.is_none()
+                    });
+                    if search_reload { view.operation_lease = None; }
+                    let Some((workspace, bindings, restored)) = finish_workspace_load(
+                        &mut view.pending, &mut view.loading, origin_current, (workspace, bindings, restored),
+                    ) else {
+                        view.focus_guard = None;
+                        view.activation_guard = None;
+                        view.settle_wait(cx);
+                        cx.notify();
+                        return;
+                    };
+                    if search_reload {
+                        view.retire_auto_reconnect();
+                        view.overlays.clear();
+                    }
                     let mut loaded = workspace.is_ok();
                     match workspace {
                         Ok(snapshot) => {
@@ -2059,26 +2123,33 @@ impl MultiManagerView {
                                     None => None,
                                 };
                                 if let Some(message) = reason.success_notice(
-                                    view.current(window, cx), loaded, view.binding_source.is_some(),
+                                    view.host_current(window, cx) && (search_reload || view.open), loaded, view.binding_source.is_some(),
                                     !restore_requested || restored.is_some(),
                                 ) {
                                     let _ = view.root.update(cx, |root, cx| {
                                         root.multi_manager_workspace_notification(message, window, cx);
                                     });
+                                } else if search_reload {
+                                    if view.binding_source.is_none() { view.message = view.binding_error.clone(); }
+                                    view.search_feedback(true, cx);
                                 }
                                 if view.root.upgrade().is_some_and(|root| {
                                     root.read(cx).search_catalog.multi_manager_settings.auto_reconnect_on_load
                                 }) {
-                                    view.start_catalog(None, restored, window, cx);
+                                    view.start_catalog(search, restored, window, cx);
                                 }
                             }
                         }
                     }
                     if !loaded {
-                        if view.restore_intent.as_ref().is_some_and(|intent| intent.origin.launcher_focus().is_some()) {
+                        if search_reload || view.restore_intent.as_ref().is_some_and(|intent| intent.origin.launcher_focus().is_some()) {
                             view.search_feedback(true, cx);
                         }
                         view.revoke_restore();
+                    }
+                    if search_reload && !view.pending {
+                        view.focus_guard = None;
+                        view.activation_guard = None;
                     }
                     if view
                         .restore_intent
@@ -2097,6 +2168,11 @@ impl MultiManagerView {
                         view.pending = false;
                         view.loading = false;
                         view.revoke_restore();
+                        if search_reload {
+                            view.operation_lease = None;
+                            view.focus_guard = None;
+                            view.activation_guard = None;
+                        }
                         view.message = Some(
                             "Workspace load finished after the launcher became unavailable.".into(),
                         );
@@ -2380,18 +2456,27 @@ impl MultiManagerView {
     }
 
     fn save_workspace(&mut self, reason: WorkspaceSave<'_>, cx: &mut Context<Self>) -> bool {
+        let search_focus = match &reason {
+            WorkspaceSave::Search(_, focus) => Some(focus.clone()),
+            _ => None,
+        };
+        let from_search = search_focus.is_some();
         let member_autosave = matches!(&reason, WorkspaceSave::Automatic)
             && self.member_edit.is_some() && self.rename.is_none() && self.hotkey_edit.is_none();
         if self.pending
             || (self.editing() && !member_autosave)
             || self.review.is_some()
-            || !self.dirty()
-            || !self.open
+            || (!from_search && (!self.dirty() || !self.open))
+            || (from_search && (!self.workspace_ready || self.capture_slot.is_some()))
             || !self.mount.is_current()
         {
             return false;
         }
         let (window, continuation) = match reason {
+            WorkspaceSave::Search(window, focus) => {
+                if !self.host_current(window, cx) || !focus.is_focused(window) { return false; }
+                (Some(window), MultiManagerSaveContinuation::Automatic)
+            }
             WorkspaceSave::Manual(window) => {
                 if !self.current(window, cx) {
                     return false;
@@ -2409,7 +2494,9 @@ impl MultiManagerView {
         let Some(permit) = self.admission.admit() else {
             return false;
         };
-        let Some(request) = self.workspace_draft.begin_save() else {
+        let request = if from_search { self.workspace_draft.begin_explicit_save() }
+            else { self.workspace_draft.begin_save() };
+        let Some(request) = request else {
             return false;
         };
         self.overlays.clear();
@@ -2421,9 +2508,9 @@ impl MultiManagerView {
         let lease = Arc::new(AtomicBool::new(true));
         if let Some(window) = window {
             self.operation_lease = Some(lease.clone());
-            self.focus.focus(window, cx);
+            if !from_search { self.focus.focus(window, cx); }
             let blur = lease.clone();
-            self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+            self.focus_guard = Some(cx.on_focus_out(search_focus.as_ref().unwrap_or(&self.focus), window, move |_, _, _, _| {
                 blur.store(false, Ordering::Release)
             }));
             let active = lease.clone();
@@ -2490,6 +2577,7 @@ impl MultiManagerView {
                         view.workspace_draft.finish_save(revision, None)?;
                         let message = format!("Could not save workspaces: {error:#}");
                         view.message = Some(message.clone());
+                        if from_search { view.search_feedback(true, cx); }
                         Err(message)
                     }
                 };
@@ -4364,19 +4452,26 @@ impl RootWindow {
             return;
         }
         if !self.retire_clean_multi_manager_paths(cx) { return; }
-        if self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).busy()) { return; }
+        if self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).busy()) {
+            self.launcher_search_error = Some("Wait for the MultiManager workspaces to finish loading or saving.".into());
+            cx.notify();
+            return;
+        }
+        let dirty = self.multi_manager_workspace_draft.as_ref().is_some_and(|owner| owner.read(cx).dirty());
         if let Some(view) = &self.multi_manager_view {
             let view_state = view.read(cx);
-            if restore_busy(
+            if view_state.editing() || view_state.review.is_some() || view_state.capture_slot.is_some() || restore_busy(
                 view_state.pending,
                 view_state.loading,
                 view_state.restore_lease.is_some(),
             ) {
+                self.launcher_search_error = Some("Finish the current MultiManager edit or operation first.".into());
+                cx.notify();
                 return;
             }
             view.update(cx, |view, _| view.revoke_restore());
         }
-        let launcher_focus = if kind.uses_launcher_focus() {
+        let launcher_focus = if kind.uses_launcher_focus(dirty) {
             let Some(focus) = window.focused(cx) else { return; };
             Some(focus)
         } else {
@@ -4871,6 +4966,27 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
     #[test]
+    fn workspace_reload_delayed_search_result_requires_current_query_and_focus() {
+        for (query, focused, accepted) in [
+            ("mm save", true, false),
+            ("mm reload", false, false),
+            ("mm reload", true, true),
+        ] {
+            let mut pending = true;
+            let mut loading = true;
+            let mut state = ("original draft", "live bindings");
+            let delayed = ("disk draft", "disk bindings");
+            let result = super::finish_workspace_load(
+                &mut pending, &mut loading, query == "mm reload" && focused, delayed,
+            );
+            if let Some(loaded) = result { state = loaded; }
+            assert!(!pending && !loading);
+            assert_eq!(result.is_some(), accepted);
+            assert_eq!(state, if accepted { delayed } else { ("original draft", "live bindings") });
+        }
+    }
+
+    #[test]
     fn workspace_reload_notice_requires_current_complete_explicit_load() {
         use super::WorkspaceLoad::{Open, Reload};
         assert_eq!(Reload.success_notice(true, true, true, true), Some("Reloaded MultiManager workspaces"));
@@ -4966,9 +5082,23 @@ mod tests {
             let action = multi_launcher::multi_manager::commands::search_mm_commands(query).remove(0);
             assert!(current_provider(query, &action, None, None));
             assert_eq!(super::workspace_operation(&action), Some(kind));
-            assert!(kind.uses_launcher_focus());
+            assert!(kind.uses_launcher_focus(false));
         }
-        assert!(!RecaptureAll.uses_launcher_focus());
+        assert!(!RecaptureAll.uses_launcher_focus(false));
+    }
+
+    #[test]
+    fn multi_manager_search_save_and_clean_reload_keep_launcher_focus() {
+        use super::WorkspaceOperationKind::*;
+        for (query, kind) in [("mm save", Save), ("mm reload", Reload)] {
+            let action = multi_launcher::multi_manager::commands::search_mm_commands(query).remove(0);
+            assert!(current_provider(query, &action, None, None));
+            assert_eq!(super::workspace_operation(&action), Some(kind));
+            assert!(kind.uses_launcher_focus(false));
+        }
+        assert!(Save.uses_launcher_focus(true));
+        assert!(!Reload.uses_launcher_focus(true));
+        assert!(!RecaptureAll.uses_launcher_focus(true));
     }
 
     #[test]

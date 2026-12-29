@@ -122,6 +122,10 @@ fn receipt_is_current(
     open && pending && session == expected_session && request == expected_request
 }
 
+fn missing_maintenance_blocks_change(pending: bool, provider: &str) -> bool {
+    pending && matches!(provider, "missing" | "folders" | "favorites" | "bookmarks")
+}
+
 fn editable_membership(name: &str) -> Option<PluginMembershipTarget> {
     PluginMembershipTarget::from_id(name)
 }
@@ -932,6 +936,9 @@ impl PluginEditorView {
             {
                 return Err("Plugin membership changed or another action is pending.".to_owned());
             }
+            if missing_maintenance_blocks_change(root.missing_search.maintenance_pending(), plugin.id()) {
+                return Err("Wait for the saved entry removal to finish.".to_owned());
+            }
             let provider_busy = match plugin {
                 PluginMembershipTarget::Todo => root.todo_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
                     || root.todo_list_view.as_ref().is_some_and(|view| view.read(cx).blocks_membership_change())
@@ -1451,6 +1458,9 @@ impl PluginEditorView {
                 .ok_or_else(|| "Application is closing.".to_owned())?;
             if root.pending_search_save.0.is_some() {
                 return Err("Wait for the plugin Search capability save.".to_owned());
+            }
+            if missing_maintenance_blocks_change(root.missing_search.maintenance_pending(), &name) {
+                return Err("Wait for the saved entry removal to finish.".to_owned());
             }
             let request = PluginCapabilitySaveRequest {
                 provider: name.clone(),
@@ -2294,6 +2304,16 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_maintenance_fences_only_related_providers_until_publication() {
+        use super::{PluginMembershipTarget::*, missing_maintenance_blocks_change};
+        for plugin in [Missing, Folders, Favorites, Bookmarks] {
+            assert!(missing_maintenance_blocks_change(true, plugin.id()));
+            assert!(!missing_maintenance_blocks_change(false, plugin.id()));
+        }
+        assert!(!missing_maintenance_blocks_change(true, Todo.id()));
+    }
+
     #[test]
     fn plugin_editor_filter_preserves_spaces_and_locks_only_for_writes() {
         use super::{PendingKind::*, PluginCapabilityLeaf, filter_locked, matches_filter};

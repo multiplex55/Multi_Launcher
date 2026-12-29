@@ -2,7 +2,7 @@
 //! owns the controller. Only the controller starts capture and native workers,
 //! publishes ExclusiveOwner::ScreenDraw and acknowledges native retirement.
 
-use super::screen_draw_toolbar::SessionAction;
+use super::screen_draw_toolbar::{LiveAction, SessionAction};
 use super::*;
 use multi_launcher::gui::mkmacro_dialog::{
     visual_capture_workflow::ScreenDrawSelector,
@@ -596,12 +596,25 @@ impl Session {
             || self.admission.is_fenced()
             || !self.current_intent()
             || !owners_match(exclusive_owners(), true)
+            || controller.state().generation() != Some(generation)
+            || matches!(action, SessionAction::Live(mode, _) if controller.runtime_state().map(|s| s.mode) != Some(mode))
             || !action.allowed(controller.state(), controller.export_in_flight())
         {
             return Err("The Screen Draw action is no longer available.".into());
         }
         self.sync_toolbar(controller, Some(toolbar))?;
         match action {
+            SessionAction::Live(_, action) => match action {
+                LiveAction::Tool(tool) => controller.set_tool(tool),
+                LiveAction::Color(color) => controller.set_color(color),
+                LiveAction::Thickness(value) => controller.set_thickness(value),
+                LiveAction::Undo => controller.undo(),
+                LiveAction::Redo => controller.redo(),
+                LiveAction::Ghost => controller.enter_ghost(),
+                LiveAction::Clear => controller.request_clear(),
+                LiveAction::Visibility(visible) => controller.set_annotations_visible(visible),
+                LiveAction::Background(background) => controller.set_background(background),
+            },
             SessionAction::Finish => controller.finish(),
             SessionAction::Shortcut(action) => {
                 use multi_launcher::screen_draw::hotkeys::LocalShortcutAction;

@@ -13,6 +13,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use multi_launcher::launcher::jump_mode::TargetKind;
+#[path = "todo_jump.rs"]
+pub(super) mod jump;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RowKey {
@@ -37,6 +40,8 @@ struct PriorityScrub {
 }
 
 struct RowFields {
+    done_focus: FocusHandle,
+    remove_focus: FocusHandle,
     base: TodoEntry,
     priority: Entity<InputState>,
     tags: Entity<InputState>,
@@ -974,6 +979,8 @@ impl TodoQuickAddList {
                 self.rows.insert(
                     key,
                     RowFields {
+                        done_focus: cx.focus_handle().tab_stop(true),
+                        remove_focus: cx.focus_handle().tab_stop(true),
                         base: entry.clone(),
                         priority,
                         tags,
@@ -1581,12 +1588,21 @@ fn tags_from_input(value: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 impl Render for TodoQuickAddList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_management(&jump::Paint { jump: None, draft: None, publisher: None }, window, cx)
+    }
+}
+
+impl TodoQuickAddList {
+    pub(super) fn render_management(&mut self, paint: &jump::Paint<'_>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let latest = self.owner.snapshot();
         if !Arc::ptr_eq(&self.snapshot, &latest) {
             self.snapshot = latest;
             self.clear_review = None;
+            // The parent may have started this frame against the preceding checked snapshot.
+            cx.notify();
         }
         self.sync_rows(window, cx);
 
@@ -1615,6 +1631,7 @@ impl Render for TodoQuickAddList {
         let clear_authority = authority.clone();
         let clear_enabled = !blocked && can_clear && review.is_none();
         let clear = Button::new("todo-quick-add-clear-completed")
+                .when_some(paint.jump, |button, jump| button.track_focus(&jump.handles[2]))
             .label("Clear Completed")
             .small()
             .disabled(blocked || !can_clear || review.is_some())
@@ -1633,12 +1650,13 @@ impl Render for TodoQuickAddList {
             .when_some(self.feedback.clone(), |body, feedback| {
                 body.child(Label::new(feedback).text_color(theme.danger))
             })
-            .child(div().flex().items_center().child(clear));
+            .child(div().flex().items_center().child(paint.control(clear, 2, "Clear Completed", clear_enabled, cx)));
 
         if let Some(review) = review.clone() {
             let confirm_list = list.clone();
             let confirm_review = review.clone();
             let confirm = Button::new("todo-quick-add-clear-confirm")
+                .when_some(paint.jump, |button, jump| button.track_focus(&jump.handles[3]))
                 .label("Confirm")
                 .small()
                 .disabled(blocked)
@@ -1651,6 +1669,7 @@ impl Render for TodoQuickAddList {
             let cancel_list = list.clone();
             let cancel_review = review.clone();
             let cancel = Button::new("todo-quick-add-clear-cancel")
+                .when_some(paint.jump, |button, jump| button.track_focus(&jump.handles[4]))
                 .label("Cancel")
                 .small()
                 .disabled(blocked)
@@ -1665,8 +1684,8 @@ impl Render for TodoQuickAddList {
                     .items_center()
                     .gap(px(4.0))
                     .child(Label::new("Clear completed todos?"))
-                    .child(confirm)
-                    .child(cancel),
+                    .child(paint.control(confirm, 3, "Confirm", !blocked, cx))
+                    .child(paint.control(cancel, 4, "Cancel", !blocked, cx)),
             );
         }
 
@@ -1685,13 +1704,13 @@ impl Render for TodoQuickAddList {
                             .w(px(33.0)),
                     )
                     .child(
-                        Input::new(&self.filter)
+                        paint.input(Input::new(&self.filter)
                             .aria_label("Filter Todos")
                             .small()
                             .min_w(px(72.0))
                             .w(px(240.0))
                             .max_w(px(240.0))
-                            .disabled(blocked),
+                            .disabled(blocked), "Filter", &self.filter, cx),
                     ),
             )
             .child(
@@ -1746,6 +1765,9 @@ impl Render for TodoQuickAddList {
                 "todo-quick-add-done-{}-{}",
                 row_id, key.occurrence
             )))
+            .track_focus(&fields.done_focus)
+            .tab_stop(true)
+            .min_h(px(26.))
             .accessibility_label(format!("Complete {}", entry.text))
             .checked(entry.done)
             .disabled(row_blocked || !writable)
@@ -1801,6 +1823,7 @@ impl Render for TodoQuickAddList {
                 "todo-quick-add-remove-{}-{}",
                 row_id, key.occurrence
             )))
+            .track_focus(&fields.remove_focus)
             .label("Remove")
             .small()
             .disabled(!remove_enabled)
@@ -1872,6 +1895,7 @@ impl Render for TodoQuickAddList {
                     menu
                 });
 
+            let name = |field: &str| format!("row/{index}/{}/{}/{field}", key.occurrence, key.id);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1884,17 +1908,20 @@ impl Render for TodoQuickAddList {
                     .px(px(4.0))
                     .min_h(px(28.0))
                     .min_w(px(340.0))
-                    .child(done)
-                    .child(priority_control)
-                    .child(
+                    .child(paint.wrap(done, name("done"), "Done", TargetKind::Checkbox,
+                        &fields.done_focus, remove_enabled, false, cx))
+                    .child(paint.wrap(priority_control, name("priority"), "Priority", TargetKind::TextEntry,
+                        &fields.priority.focus_handle(cx), remove_enabled, false, cx))
+                    .child(paint.wrap(
                         Input::new(&fields.tags)
                             .aria_label(format!("{} tags", entry.text))
                             .small()
                             .w(px(112.0))
                             .flex_shrink_0()
                             .disabled((row_blocked && !tags_can_coalesce) || !writable),
-                    )
-                    .child(remove.flex_shrink_0()),
+                        name("tags"), "Tags", TargetKind::TextEntry, &fields.tags.focus_handle(cx), remove_enabled, false, cx))
+                    .child(paint.wrap(remove.flex_shrink_0(), name("remove"), "Remove", TargetKind::Button,
+                        &fields.remove_focus, remove_enabled, false, cx)),
             );
         }
 
@@ -1926,7 +1953,7 @@ mod tests {
     use multi_launcher::platform::app_data::AppDataRoot;
     use multi_launcher::plugins::todo::TODO_FILE;
 
-    fn with_standalone_list(
+    pub(super) fn with_standalone_list(
         data: &str,
         run: impl FnOnce(&mut TodoQuickAddList, &mut Window, &mut Context<TodoQuickAddList>, &RefCell<Vec<Event>>),
     ) {

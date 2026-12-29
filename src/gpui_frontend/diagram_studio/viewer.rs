@@ -5,7 +5,7 @@ use utility_mount::{MountOwner, MountReceipt};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ViewerDocument {
+pub(super) enum ViewerDocument {
     Mermaid(RenderKey),
     Visual { document: RenderDocumentIdentity, revision: u64 },
 }
@@ -146,7 +146,7 @@ pub(in crate::gpui_frontend) struct Viewer {
     locked: bool,
 }
 
-fn document_key(studio: &DiagramStudio) -> Option<ViewerDocument> {
+pub(super) fn document_key(studio: &DiagramStudio) -> Option<ViewerDocument> {
     let document = studio.document.as_ref()?;
     if let Some(revision) = document.visual_revision() {
         Some(ViewerDocument::Visual { document: studio.identity.clone(), revision })
@@ -196,101 +196,91 @@ impl DiagramStudio {
         }
     }
 
-    pub(super) fn viewer_button(&self, locked: bool, cx: &mut Context<Self>) -> Button {
-        let mount = self.mount.clone();
-        let document = document_key(self);
-        let current = self.viewer.as_ref().map(Entity::entity_id);
-        Button::new("diagram-open-viewer")
-            .label(if current.is_some() {
-                "Focus viewer"
-            } else {
-                "Open viewer"
-            })
-            .disabled(locked)
-            .on_click(cx.listener(move |studio, _, window, cx| {
-                if !studio.input_owner_current(window, cx)
-                    || window.has_active_prompt()
-                    || !studio.mount.matches(&mount)
+    pub(super) fn open_or_focus_viewer(
+        &mut self, current: Option<gpui::EntityId>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let studio = self;
+        let mount = studio.mount.clone();
+        let document = document_key(studio);
+        if studio.viewer.as_ref().map(Entity::entity_id) != current { return; }
+        if !studio.input_owner_current(window, cx)
+            || window.has_active_prompt()
+            || studio.busy()
+            || studio.pending()
+            || studio.source.read(cx).has_active_composition()
+            || !studio.sync_source(cx)
+            || document_key(studio) != document
+        {
+            return;
+        }
+        let root = studio.root.clone();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let Some(parent) = root.diagram_studio.clone() else {
+                    return;
+                };
+                let studio = parent.read(cx);
+                let source_host_current = studio.mounted(window.window_handle().window_id(), studio.popout)
+                    && window.is_window_active() && !window.has_active_prompt()
+                    && checked_native_window(window).ok().flatten() == studio.native
+                    && studio.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                    && if studio.popout {
+                        root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == studio.host.window_id() && popup.native == studio.native)
+                    } else { root.diagram_input_allowed(FLOATING_KEY, window, cx) };
+                if !source_host_current || !studio.mount.matches(&mount)
                     || studio.busy()
                     || studio.pending()
                     || document_key(studio) != document
+                    || studio.viewer.as_ref().map(Entity::entity_id) != current
                     || studio.source.read(cx).has_active_composition()
-                    || !studio.sync_source(cx)
-                    || document_key(studio) != document
+                    || !source_current(studio, cx)
                 {
                     return;
                 }
-                let root = studio.root.clone();
-                let mount = mount.clone();
-                let document = document.clone();
-                window.defer(cx, move |window, app| {
-                    let _ = root.update(app, |root, cx| {
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let Some(parent) = root.diagram_studio.clone() else {
-                            return;
-                        };
-                        let studio = parent.read(cx);
-                        let source_host_current = studio.mounted(window.window_handle().window_id(), studio.popout)
-                            && window.is_window_active() && !window.has_active_prompt()
-                            && checked_native_window(window).ok().flatten() == studio.native
-                            && studio.native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
-                            && if studio.popout {
-                                root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window.window_id() == studio.host.window_id() && popup.native == studio.native)
-                            } else { root.diagram_input_allowed(FLOATING_KEY, window, cx) };
-                        if !source_host_current || !studio.mount.matches(&mount)
-                            || studio.busy()
-                            || studio.pending()
-                            || document_key(studio) != document
-                            || studio.viewer.as_ref().map(Entity::entity_id) != current
-                            || studio.source.read(cx).has_active_composition()
-                            || !source_current(studio, cx)
-                        {
-                            return;
-                        }
-                        let parent_popout = studio.popout;
-                        let fresh = studio.viewer.is_none();
-                        if fresh && (root.diagram_viewer_view.is_some() || root.diagram_viewer_popup.is_some() || !root.diagram_viewer_retiring.is_empty()) {
-                            return;
-                        }
-                        let child = if let Some(view) = &studio.viewer {
-                            view.clone()
-                        } else {
-                            let Some(child) = parent.update(cx, |studio, cx| {
-                                let child = Viewer::open(studio, VIEWER_KEY, cx)?;
-                                studio.viewer = Some(child.clone());
-                                studio.publish_viewer(cx);
-                                cx.notify();
-                                Some(child)
-                            }) else {
-                                return;
-                            };
-                            root.diagram_viewer_view = Some(child.clone());
-                            child
-                        };
-                        if child.read(cx).popout {
-                            root.reveal_diagram_viewer(window, parent_popout, cx);
-                            return;
-                        }
-                        if let Some(mount) = child.read(cx).mount() {
-                            let remembered = multi_launcher::settings::UtilityToolKey::parse("diagram-viewer").ok()
-                                .is_some_and(|key| root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
-                            if !parent_popout {
-                                root.mount_diagram_frame(VIEWER_KEY, mount);
-                                root.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
-                            } else if !fresh {
-                                root.reveal_docked_diagram_viewer(window, cx);
-                            }
-                            if fresh && (parent_popout || remembered) {
-                                let child = child.clone();
-                                window.defer(cx, move |window, app| { let _ = child.update(app, |view, cx| view.request_rehost(window, cx)); });
-                            }
-                            cx.notify();
-                        }
-                    });
-                });
-            }))
+                let parent_popout = studio.popout;
+                let fresh = studio.viewer.is_none();
+                if fresh && (root.diagram_viewer_view.is_some() || root.diagram_viewer_popup.is_some() || !root.diagram_viewer_retiring.is_empty()) {
+                    return;
+                }
+                let child = if let Some(view) = &studio.viewer {
+                    view.clone()
+                } else {
+                    let Some(child) = parent.update(cx, |studio, cx| {
+                        let child = Viewer::open(studio, VIEWER_KEY, cx)?;
+                        studio.viewer = Some(child.clone());
+                        studio.publish_viewer(cx);
+                        cx.notify();
+                        Some(child)
+                    }) else {
+                        return;
+                    };
+                    root.diagram_viewer_view = Some(child.clone());
+                    child
+                };
+                if child.read(cx).popout {
+                    root.reveal_diagram_viewer(window, parent_popout, cx);
+                    return;
+                }
+                if let Some(mount) = child.read(cx).mount() {
+                    let remembered = multi_launcher::settings::UtilityToolKey::parse("diagram-viewer").ok()
+                        .is_some_and(|key| root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+                    if !parent_popout {
+                        root.mount_diagram_frame(VIEWER_KEY, mount);
+                        root.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
+                    } else if !fresh {
+                        root.reveal_docked_diagram_viewer(window, cx);
+                    }
+                    if fresh && (parent_popout || remembered) {
+                        let child = child.clone();
+                        window.defer(cx, move |window, app| { let _ = child.update(app, |view, cx| view.request_rehost(window, cx)); });
+                    }
+                    cx.notify();
+                }
+            });
+        });
     }
 }
 

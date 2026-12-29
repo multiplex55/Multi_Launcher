@@ -100,6 +100,14 @@ enum ViewAction {
     ShowPreview,
 }
 
+fn history_available(locked: bool, dirty_properties: bool, available: bool) -> bool {
+    available && !locked && !dirty_properties
+}
+
+fn menu_owns_escape(key: &str, popup: bool) -> bool {
+    key == "escape" && popup
+}
+
 impl ViewMode {
     fn is_source(self) -> bool { matches!(self, Self::Source { .. }) }
 
@@ -584,6 +592,19 @@ impl DiagramStudio {
         }
     }
 
+    fn toolbar_current(&self, receipt: &ViewModeReceipt, document: &Option<viewer::ViewerDocument>,
+        window: &mut Window, cx: &mut App) -> bool {
+        receipt.mount.is_current() && self.mount.matches(&receipt.mount)
+            && self.host.window_id() == receipt.host && self.native == receipt.native
+            && self.identity == receipt.identity && self.mode == receipt.mode
+            && document.is_some() && viewer::document_key(self).as_ref() == document.as_ref()
+            && !self.busy() && !self.pending() && !self.inline_label_active()
+            && !self.visual.minimap_active() && !self.visual.connector_tool_active()
+            && !self.editor_camera.structural_capture_active() && !self.source_split_active()
+            && !self.source.read(cx).has_active_composition() && !window.has_active_prompt()
+            && self.input_owner_current(window, cx)
+    }
+
     fn change_view_mode(&mut self, action: ViewAction, receipt: &ViewModeReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.mount.is_current() || !self.mount.matches(&receipt.mount) || self.host.window_id() != receipt.host
             || window.window_handle().window_id() != receipt.host || self.native != receipt.native
@@ -898,6 +919,9 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if menu_owns_escape(&event.keystroke.key, context_stack_has_primary(&window.context_stack(), "PopupMenu")) {
+            return;
+        }
         if self.source_split_active() {
             if event.keystroke.key == "escape" { self.cancel_source_split(window, cx); }
             window.prevent_default();
@@ -1303,18 +1327,93 @@ impl Render for DiagramStudio {
                 }
                 menu
             });
-        let modes = [
-            ("diagram-source-mode", "Source", ViewAction::Source),
-            ("diagram-split-mode", "Split", ViewAction::Split),
-            ("diagram-visual-mode", "Visual", ViewAction::Visual),
-        ];
-        let view_receipt = ViewModeReceipt { mount: self.mount.clone(), host: self.host.window_id(), native: self.native,
+        let receipt = ViewModeReceipt { mount: self.mount.clone(), host: self.host.window_id(), native: self.native,
             identity: self.identity.clone(), mode: self.mode };
+        let editor = cx.weak_entity();
+        let current = self.viewer.as_ref().map(Entity::entity_id);
+        let document = viewer::document_key(self);
+        let edit_document = document.clone();
+        let edit_receipt = receipt.clone();
+        let dirty = self.visual_properties_dirty(cx);
+        let history = [
+            ("Undo", false, self.document.as_ref().is_some_and(DiagramDocumentController::can_undo)),
+            ("Redo", true, self.document.as_ref().is_some_and(DiagramDocumentController::can_redo)),
+        ];
+        let edit_owner = editor.clone();
+        let edit = Button::new("diagram-studio-edit").label("Edit").disabled(locked)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, redo, available) in history {
+                    let owner = edit_owner.clone();
+                    let receipt = edit_receipt.clone();
+                    let document = edit_document.clone();
+                    menu = menu.item(PopupMenuItem::new(label)
+                        .disabled(!history_available(locked, dirty, available))
+                        .on_click(move |_, window, app| {
+                            let owner = owner.clone();
+                            let receipt = receipt.clone();
+                            let document = document.clone();
+                            window.defer(app, move |window, app| {
+                                let _ = owner.update(app, |studio, cx| {
+                                    if !studio.toolbar_current(&receipt, &document, window, cx) { return; }
+                                    let available = studio.document.as_ref().is_some_and(|doc|
+                                        if redo { doc.can_redo() } else { doc.can_undo() });
+                                    if history_available(locked, studio.visual_properties_dirty(cx), available) {
+                                        studio.edit_history(redo, window, cx);
+                                    }
+                                });
+                            });
+                        }));
+                }
+                menu
+            });
+        let viewer_label = if current.is_some() { "Focus viewer" } else { "Open viewer" };
+        let viewer_receipt = receipt.clone();
+        let viewer_document = document.clone();
+        let viewer_button = Button::new("diagram-open-viewer").label(viewer_label).disabled(locked)
+            .on_click(cx.listener(move |studio, _, window, cx| {
+                if studio.toolbar_current(&viewer_receipt, &viewer_document, window, cx) {
+                    studio.open_or_focus_viewer(current, window, cx);
+                }
+            }));
+        let view = Button::new("diagram-studio-view").label("View").disabled(locked)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, action, checked) in [
+                    ("Source", Some(ViewAction::Source), receipt.mode.is_source()),
+                    ("Visual", Some(ViewAction::Visual), receipt.mode == ViewMode::Visual),
+                    ("Split", Some(ViewAction::Split), receipt.mode == ViewMode::Split),
+                    ("Show preview", Some(ViewAction::ShowPreview), false),
+                    (viewer_label, None, false),
+                ] {
+                    if action.is_some() != is_mermaid { continue; }
+                    if matches!(action, Some(ViewAction::ShowPreview)) && !receipt.mode.is_source() { continue; }
+                    let owner = editor.clone();
+                    let receipt = receipt.clone();
+                    let document = document.clone();
+                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, window, app| {
+                        let owner = owner.clone();
+                        let receipt = receipt.clone();
+                        let document = document.clone();
+                        window.defer(app, move |window, app| {
+                            let _ = owner.update(app, |studio, cx| {
+                                if !studio.toolbar_current(&receipt, &document, window, cx) { return; }
+                                match action {
+                                    Some(action) => studio.change_view_mode(action, &receipt, window, cx),
+                                    None => studio.open_or_focus_viewer(current, window, cx),
+                                }
+                            });
+                        });
+                    }));
+                }
+                menu
+            });
         let toolbar = div()
             .flex()
             .flex_wrap()
             .gap_1()
             .child(file)
+            .child(view)
+            .child(edit)
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(viewer_button))
             .child(self.recent_diagrams_toggle(locked, cx))
             .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
             .when_some(self.mermaid_preview_recovery_control(locked, cx), |row, control| row.child(control))
@@ -1331,60 +1430,6 @@ impl Render for DiagramStudio {
                             studio.return_markdown_source(window, cx);
                         })),
                 )
-            })
-            .children(modes.map(|(id, label, action)| {
-                let receipt = view_receipt.clone();
-                let selected = match action {
-                    ViewAction::Source => self.mode.is_source(),
-                    ViewAction::Split => self.mode == ViewMode::Split,
-                    ViewAction::Visual => self.mode == ViewMode::Visual,
-                    ViewAction::ShowPreview => false,
-                };
-                Button::new(id)
-                    .label(label)
-                    .selected(selected)
-                    .disabled(locked || !is_mermaid)
-                    .on_click(cx.listener(move |studio, _, window, cx| {
-                        studio.change_view_mode(action, &receipt, window, cx);
-                    }))
-            }))
-            .when(is_mermaid && self.mode.is_source(), |row| {
-                let receipt = view_receipt.clone();
-                row.child(Button::new("diagram-show-preview").label("Show preview").disabled(locked)
-                    .on_click(cx.listener(move |studio, _, window, cx| {
-                        studio.change_view_mode(ViewAction::ShowPreview, &receipt, window, cx);
-                    })))
-            })
-            .child(
-                Button::new("diagram-studio-undo")
-                    .label("Undo")
-                    .disabled(
-                        locked
-                            || !self
-                                .document
-                                .as_ref()
-                                .is_some_and(DiagramDocumentController::can_undo),
-                    )
-                    .on_click(
-                        cx.listener(|studio, _, window, cx| studio.edit_history(false, window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("diagram-studio-redo")
-                    .label("Redo")
-                    .disabled(
-                        locked
-                            || !self
-                                .document
-                                .as_ref()
-                                .is_some_and(DiagramDocumentController::can_redo),
-                    )
-                    .on_click(
-                        cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
-                    ),
-            )
-            .when(is_mermaid || visual_document.is_some(), |row| {
-                row.child(self.viewer_button(locked, cx))
             })
             .child(
                 Button::new("diagram-studio-presentation")
@@ -1604,6 +1649,17 @@ mod tests {
     use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::{ActivationSource, Command, DialogCommand, parse_command};
+
+    #[::core::prelude::v1::test]
+    fn diagram_menus_reserve_popup_escape_and_block_dirty_or_unavailable_history() {
+        assert!(super::menu_owns_escape("escape", true));
+        assert!(!super::menu_owns_escape("escape", false));
+        assert!(!super::menu_owns_escape("enter", true));
+        assert!(super::history_available(false, false, true));
+        assert!(!super::history_available(true, false, true));
+        assert!(!super::history_available(false, true, true));
+        assert!(!super::history_available(false, false, false));
+    }
 
     #[::core::prelude::v1::test]
     fn mermaid_view_mode_transition_matrix_restores_the_last_preview() {

@@ -12,7 +12,8 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::select::{SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use multi_launcher::screen_draw::{
-    CanvasBackground, DesktopPoint, ExportBackground, ExportDestination, RgbaColor,
+    CanvasBackground, DesktopPoint, ExportBackground, ExportDestination, NativeRuntimeState,
+    RgbaColor, ScreenDrawMode,
     ScreenDrawGeneration, ScreenDrawSettings, ScreenDrawState, ScreenDrawTool, ToolbarOrientation,
 };
 use multi_launcher::screen_draw::hotkeys::{
@@ -79,6 +80,7 @@ pub(super) enum Effect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SessionAction {
+    Live(ScreenDrawMode, LiveAction),
     Finish,
     Resume,
     Shortcut(LocalShortcutAction),
@@ -89,12 +91,72 @@ pub(super) enum SessionAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LiveAction {
+    Tool(ScreenDrawTool),
+    Color(RgbaColor),
+    Thickness(f32),
+    Undo,
+    Redo,
+    Ghost,
+    Clear,
+    Visibility(bool),
+    Background(CanvasBackground),
+}
+
+impl LiveAction {
+    pub(super) fn preferences(self, baseline: &ScreenDrawSettings) -> Option<ScreenDrawSettings> {
+        let mut desired = baseline.clone();
+        match self {
+            Self::Tool(tool) => desired.default_tool = tool,
+            Self::Color(color) => desired.default_color = color,
+            Self::Thickness(value) => desired.default_thickness = value,
+            Self::Background(background) => {
+                desired.default_background = background;
+                if let CanvasBackground::Solid(color) = background {
+                    desired.custom_background = color;
+                }
+            }
+            Self::Undo | Self::Redo | Self::Clear | Self::Ghost | Self::Visibility(_) => return None,
+        }
+        (desired != *baseline).then_some(desired)
+    }
+}
+
+pub(super) fn reconcile_export_background(
+    selected: ExportBackground,
+    settings: &ScreenDrawSettings,
+) -> ExportBackground {
+    match selected {
+        ExportBackground::Solid(_) => ExportBackground::Solid(settings.custom_background),
+        other => other,
+    }
+}
+
+fn live_mode(state: &ScreenDrawState) -> Option<ScreenDrawMode> {
+    match state {
+        ScreenDrawState::Drawing { .. } => Some(ScreenDrawMode::Drawing),
+        ScreenDrawState::Ghost { .. } => Some(ScreenDrawMode::Ghost),
+        ScreenDrawState::Finish { .. } => Some(ScreenDrawMode::Finish),
+        _ => None,
+    }
+}
+
 impl SessionAction {
     pub(super) fn allowed(self, state: &ScreenDrawState, busy: bool) -> bool {
         if busy {
             return false;
         }
         match self {
+            Self::Live(mode, action) => live_mode(state) == Some(mode) && match action {
+                LiveAction::Tool(_) | LiveAction::Color(_) | LiveAction::Ghost =>
+                    mode == ScreenDrawMode::Drawing,
+                LiveAction::Thickness(value) =>
+                    mode == ScreenDrawMode::Drawing && (0.5..=64.).contains(&value),
+                LiveAction::Visibility(_) => true,
+                LiveAction::Undo | LiveAction::Redo | LiveAction::Clear | LiveAction::Background(_) =>
+                    mode != ScreenDrawMode::Finish,
+            },
             Self::Shortcut(_) => matches!(state, ScreenDrawState::Drawing { .. }),
             Self::Finish => matches!(
                 state,
@@ -202,7 +264,17 @@ const BACKGROUNDS: [BackgroundChoice; 4] = [
     BackgroundChoice::Custom,
 ];
 
+struct CanvasEditors {
+    snapshot: NativeRuntimeState,
+    thickness: Entity<SliderState>,
+    color: Entity<ColorPickerState>,
+    background: Entity<ColorPickerState>,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub(super) struct ScreenDrawToolbar {
+    runtime: Option<NativeRuntimeState>,
+    editors: Option<CanvasEditors>,
     export_background: ExportBackground,
     exporting: bool,
     state: ScreenDrawState,
@@ -274,6 +346,7 @@ impl ScreenDrawToolbar {
             window,
             |view, selector, event: &SelectEvent<Vec<ToolChoice>>, window, cx| {
                 if let SelectEvent::Confirm(Some(tool)) = event
+                    && active_generation(&view.state).is_none()
                     && selector.read(cx).selected_value() == Some(tool)
                     && view.settings.default_tool != *tool
                 {
@@ -287,6 +360,7 @@ impl ScreenDrawToolbar {
             window,
             |view, selector, event: &SelectEvent<Vec<BackgroundChoice>>, window, cx| {
                 if let SelectEvent::Confirm(Some(choice)) = event
+                    && active_generation(&view.state).is_none()
                     && selector.read(cx).selected_value() == Some(choice)
                 {
                     let background = match choice {
@@ -310,6 +384,7 @@ impl ScreenDrawToolbar {
             |view, _, event: &SliderEvent, window, cx| {
                 if let SliderEvent::Change(SliderValue::Single(value))
                 | SliderEvent::Release(SliderValue::Single(value)) = event
+                    && active_generation(&view.state).is_none()
                 {
                     let value = value.clamp(0.5, 64.0);
                     if view.settings.default_thickness != value {
@@ -323,7 +398,9 @@ impl ScreenDrawToolbar {
             &color_picker,
             window,
             |view, _, event: &ColorPickerEvent, window, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = event {
+                if let ColorPickerEvent::Change(Some(color)) = event
+                    && active_generation(&view.state).is_none()
+                {
                     let color = from_hsla(*color);
                     if view.settings.default_color != color {
                         view.settings.default_color = color;
@@ -335,6 +412,8 @@ impl ScreenDrawToolbar {
 
         Self {
             state: ScreenDrawState::NoSession,
+            runtime: None,
+            editors: None,
             export_background: ExportBackground::default(),
             exporting: false,
             persisted_settings: settings.clone(),
@@ -360,10 +439,18 @@ impl ScreenDrawToolbar {
     pub(super) fn present(
         &mut self,
         state: ScreenDrawState,
+        runtime: Option<NativeRuntimeState>,
         exporting: bool,
         diagnostic: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.state != state || self.exporting != exporting {
+            self.editors = None;
+        }
+        if self.runtime != runtime {
+            self.runtime = runtime;
+            cx.notify();
+        }
         if self.state != state || diagnostic.is_some() || self.exporting != exporting {
             self.exporting = exporting;
             self.state = state;
@@ -414,6 +501,7 @@ impl ScreenDrawToolbar {
         cx: &mut Context<Self>,
     ) {
         settings.normalize();
+        self.export_background = reconcile_export_background(self.export_background, &settings);
         self.tool_select.update(cx, |selector, cx| {
             selector.set_selected_value(&settings.default_tool, window, cx);
         });
@@ -642,6 +730,171 @@ impl ScreenDrawToolbar {
         self.complete_effect(effect, result, window, cx);
     }
 
+    fn apply_live(
+        &mut self,
+        generation: ScreenDrawGeneration,
+        mode: ScreenDrawMode,
+        change: LiveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = SessionAction::Live(mode, change);
+        if active_generation(&self.state) == Some(generation)
+            && self.runtime.is_some_and(|state| state.mode == mode)
+            && action.allowed(&self.state, self.exporting)
+        {
+            self.lifecycle(Effect::Session(generation, action), window, cx);
+        }
+    }
+
+    fn sync_canvas_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((generation, runtime)) = active_generation(&self.state).zip(self.runtime)
+            .filter(|(_, runtime)| !self.exporting && live_mode(&self.state) == Some(runtime.mode)
+                && runtime.mode != ScreenDrawMode::Finish)
+        else {
+            self.editors = None;
+            return;
+        };
+        let custom = match runtime.background {
+            CanvasBackground::Solid(color) => color,
+            _ => self.settings.custom_background,
+        };
+        if let Some(editors) = &mut self.editors {
+            let previous = std::mem::replace(&mut editors.snapshot, runtime);
+            if previous.thickness != runtime.thickness {
+                editors.thickness.update(cx, |slider, cx| slider.set_value(runtime.thickness, window, cx));
+            }
+            if previous.color != runtime.color {
+                editors.color.update(cx, |picker, cx| picker.set_value(to_hsla(runtime.color), window, cx));
+            }
+            if previous.background != runtime.background {
+                editors.background.update(cx, |picker, cx| picker.set_value(to_hsla(custom), window, cx));
+            }
+            return;
+        }
+
+        // Recreate subscriptions on each session or mode change. A delayed event
+        // from a detached picker must never reach its replacement canvas.
+        let mode = runtime.mode;
+        let thickness = cx.new(|_| SliderState::new().min(0.5).max(64.).step(0.1).default_value(runtime.thickness));
+        let color = cx.new(|cx| ColorPickerState::new(window, cx).default_value(to_hsla(runtime.color)));
+        let background = cx.new(|cx| ColorPickerState::new(window, cx).default_value(to_hsla(custom)));
+        let mut subscriptions = vec![cx.subscribe_in(
+            &thickness, window, move |view, source, event: &SliderEvent, window, cx| {
+                if !view.editors.as_ref().is_some_and(|e| e.thickness.entity_id() == source.entity_id()) {
+                    return;
+                }
+                // Preview the drag locally and persist once per completed gesture.
+                if let SliderEvent::Release(SliderValue::Single(value)) = event {
+                    view.apply_live(generation, mode, LiveAction::Thickness(*value), window, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        )];
+        for (picker, is_background) in [(&color, false), (&background, true)] {
+            subscriptions.push(cx.subscribe_in(
+                picker, window, move |view, source, event: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(value)) = event else { return };
+                    let Some(editors) = &view.editors else { return };
+                    let color = from_hsla(*value);
+                    let change = if is_background && source.entity_id() == editors.background.entity_id() {
+                        LiveAction::Background(CanvasBackground::Solid(color))
+                    } else if !is_background && source.entity_id() == editors.color.entity_id() {
+                        LiveAction::Color(color)
+                    } else {
+                        return;
+                    };
+                    view.apply_live(generation, mode, change, window, cx);
+                },
+            ));
+        }
+        self.editors = Some(CanvasEditors {
+            snapshot: runtime, thickness, color, background, _subscriptions: subscriptions,
+        });
+    }
+
+    fn canvas_controls(
+        &self,
+        generation: ScreenDrawGeneration,
+        runtime: NativeRuntimeState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mode = runtime.mode;
+        let button = |id: &'static str, label: &'static str, change: LiveAction, cx: &mut Context<Self>| {
+            Button::new(id).small().label(label).on_click(cx.listener(move |view, _, window, cx| {
+                view.apply_live(generation, mode, change, window, cx);
+            }))
+        };
+        let column = || div().flex().flex_col().gap_1().flex_shrink_0();
+        let mut controls = column().when(self.settings.toolbar_orientation == ToolbarOrientation::Horizontal,
+            |panel| panel.flex_row().gap_2());
+        if let Some(editors) = &self.editors && mode == ScreenDrawMode::Drawing {
+            let mut tools = column().child(Label::new("Tool").id("screen-draw-live-tool"));
+            for pair in TOOLS.chunks(2) {
+                tools = tools.child(div().flex().gap_1().children(pair.iter().copied().map(|tool| {
+                    let label = tool_label(tool);
+                    button(label, label, LiveAction::Tool(tool), cx)
+                        .selected(tool == runtime.tool).w(px(110.))
+                })));
+            }
+            let mut ink = column().w(px(214.))
+                .child(Label::new(format!("Thickness {:.1}", editors.thickness.read(cx).value().end())).id("screen-draw-live-thickness"))
+                .child(Slider::new(&editors.thickness).accessibility_label("Thickness").w_full())
+                .child(Label::new("Color").id("screen-draw-live-color"));
+            for range in [0..6, 6..9] {
+                ink = ink.child(div().flex().gap_1().children(range.map(|index| {
+                    let color = self.settings.palette[index];
+                    Button::new(("screen-draw-live-palette", index)).ghost().small()
+                        .accessibility_label(format!("Color {}", index + 1))
+                        .selected(runtime.color == color)
+                        .child(div().size(px(18.)).bg(to_hsla(color)).border_1()
+                            .border_color(to_hsla(if runtime.color == color {
+                                RgbaColor::WHITE
+                            } else { RgbaColor::rgba(128, 128, 128, 255) })))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.apply_live(generation, mode, LiveAction::Color(color), window, cx);
+                        }))
+                })));
+            }
+            controls = controls.child(tools).child(ink.child(
+                ColorPicker::new(&editors.color).accessibility_label("Custom ink color").small()
+            ));
+        }
+        let mut history = column();
+        if mode != ScreenDrawMode::Finish {
+            history = history.child(div().flex().gap_1()
+                .child(button("screen-draw-undo", "Undo", LiveAction::Undo, cx))
+                .child(button("screen-draw-redo", "Redo", LiveAction::Redo, cx)));
+        }
+        history = history.child(button("screen-draw-eye", "Show annotations",
+            LiveAction::Visibility(!runtime.annotations_visible), cx).selected(runtime.annotations_visible));
+        if let Some(editors) = &self.editors {
+            let mut backgrounds = column().child(Label::new("Canvas background").id("screen-draw-canvas-heading"));
+            let custom = match runtime.background {
+                CanvasBackground::Solid(color) => color,
+                _ => self.settings.custom_background,
+            };
+            for (id, label, value) in [
+                ("screen-draw-frozen", "Frozen desktop", CanvasBackground::FrozenDesktop),
+                ("screen-draw-white", "Whiteboard", CanvasBackground::White),
+                ("screen-draw-black", "Blackboard", CanvasBackground::Black),
+                ("screen-draw-custom", "Custom", CanvasBackground::Solid(custom)),
+            ] {
+                backgrounds = backgrounds.child(button(id, label, LiveAction::Background(value), cx)
+                    .selected(runtime.background == value));
+            }
+            controls = controls.child(backgrounds.child(
+                ColorPicker::new(&editors.background).accessibility_label("Custom canvas color").small()
+            ));
+            history = history.child(button("screen-draw-clear", "Clear", LiveAction::Clear, cx));
+            if mode == ScreenDrawMode::Drawing {
+                history = history.child(button("screen-draw-ghost", "Ghost", LiveAction::Ghost, cx));
+            }
+        }
+        controls.child(history)
+    }
+
     fn session_controls(
         &self,
         generation: ScreenDrawGeneration,
@@ -656,6 +909,9 @@ impl ScreenDrawToolbar {
             .when(horizontal, |controls| controls.flex_row());
         if self.exporting {
             return controls.child(Label::new("Exporting…").id("screen-draw-exporting"));
+        }
+        if let Some(runtime) = self.runtime.filter(|s| live_mode(&self.state) == Some(s.mode)) {
+            controls = controls.child(self.canvas_controls(generation, runtime, cx));
         }
         let mut actions = vec![
             ("Finish", SessionAction::Finish),
@@ -752,7 +1008,7 @@ impl ScreenDrawToolbar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.default_color == color {
+        if active_generation(&self.state).is_some() || self.settings.default_color == color {
             return;
         }
         self.settings.default_color = color;
@@ -872,7 +1128,8 @@ fn state_label(state: &ScreenDrawState) -> &'static str {
 }
 
 impl Render for ScreenDrawToolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_canvas_editors(window, cx);
         let horizontal = self.settings.toolbar_orientation == ToolbarOrientation::Horizontal;
         let generation = active_generation(&self.state);
         let idle = generation.is_none();
@@ -892,7 +1149,10 @@ impl Render for ScreenDrawToolbar {
             .track_focus(&self.focus)
             .key_context("ScreenDrawToolbar")
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.is_held || window.default_prevented()
+                if event.is_held || window.default_prevented() || view.exporting
+                    || view.editors.as_ref().is_some_and(|e| {
+                        e.color.read(cx).is_open() || e.background.read(cx).is_open()
+                    })
                     || !matches!(view.state, ScreenDrawState::Drawing { .. })
                     || window.has_active_dialog(cx) || window.has_active_prompt()
                     || context_stack_has_primary(&window.context_stack(), "PopupMenu")
@@ -934,6 +1194,9 @@ impl Render for ScreenDrawToolbar {
                                         .small()
                                         .label("↔")
                                         .on_click(cx.listener(|view, _, window, cx| {
+                                            if active_generation(&view.state).is_some() {
+                                                return;
+                                            }
                                             view.settings.toolbar_orientation =
                                                 match view.settings.toolbar_orientation {
                                                     ToolbarOrientation::Vertical => {
@@ -1086,6 +1349,50 @@ mod tests {
         Effect, ForegroundIdentity, NativeWindow, merge_acknowledged_settings, retain_failed_effect,
     };
     use multi_launcher::screen_draw::{DesktopPoint, ScreenDrawSettings, ScreenDrawTool};
+
+    #[test]
+    fn screen_draw_live_controls_follow_mode_and_reject_stale_or_busy_actions() {
+        use super::{CanvasBackground, LiveAction::*, RgbaColor, ScreenDrawMode, ScreenDrawState, SessionAction};
+        let generation = multi_launcher::screen_draw::ScreenDrawController::default()
+            .request_start().unwrap();
+        let drawing = ScreenDrawState::Drawing { generation };
+        let ghost = ScreenDrawState::Ghost { generation };
+        let finish = ScreenDrawState::Finish { generation };
+        for (change, in_ghost, in_finish) in [
+            (Tool(ScreenDrawTool::Pen), false, false),
+            (Color(RgbaColor::WHITE), false, false),
+            (Thickness(0.5), false, false),
+            (Thickness(64.), false, false),
+            (Ghost, false, false),
+            (Undo, true, false),
+            (Redo, true, false),
+            (Clear, true, false),
+            (Background(CanvasBackground::White), true, false),
+            (Visibility(false), true, true),
+        ] {
+            for (mode, state, expected) in [
+                (ScreenDrawMode::Drawing, &drawing, true),
+                (ScreenDrawMode::Ghost, &ghost, in_ghost),
+                (ScreenDrawMode::Finish, &finish, in_finish),
+            ] {
+                let action = SessionAction::Live(mode, change);
+                assert_eq!(action.allowed(state, false), expected, "{action:?}");
+                assert!(!action.allowed(state, true));
+                for stale in [&drawing, &ghost, &finish, &ScreenDrawState::NoSession,
+                    &ScreenDrawState::DisplayChanged { generation },
+                    &ScreenDrawState::SelectingRegion { generation },
+                    &ScreenDrawState::AwaitingNativeTeardown { generation }] {
+                    if stale != state {
+                        assert!(!action.allowed(stale, false));
+                    }
+                }
+            }
+        }
+        for value in [0.4, 64.1, f32::NAN, f32::INFINITY] {
+            assert!(!SessionAction::Live(ScreenDrawMode::Drawing, Thickness(value))
+                .allowed(&drawing, false));
+        }
+    }
 
     #[test]
     fn toolbar_keys_use_the_canvas_shortcut_table_and_exact_modifiers() {

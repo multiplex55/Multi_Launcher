@@ -164,6 +164,10 @@ pub struct FavoriteRowTarget {
 }
 
 impl FavoriteRowTarget {
+    pub(crate) fn unique_label(index: usize, entry: &FavEntry) -> Self {
+        Self { index, original: entry.clone(), matching_positions: vec![index], require_unique_label: true }
+    }
+
     pub fn entry(&self) -> &FavEntry {
         &self.original
     }
@@ -284,6 +288,32 @@ pub fn remove_favorite_row(
     target: FavoriteRowTarget,
 ) -> Result<Vec<FavEntry>, PrefilledFavoriteSaveError> {
     manual_favorite_update(path, ManualFavoriteMutation::Remove(target))
+}
+
+/// Missing maintenance reviews one exact, uniquely named row. Recheck both
+/// its store snapshot and the caller's missing-target condition at publication.
+pub(crate) fn remove_missing_favorite(
+    path: &str,
+    target: &FavoriteRowTarget,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    let observed = std::cell::RefCell::new(Vec::new());
+    update_favs_with_save(path, |rows| {
+        anyhow::ensure!(current() && target.matches_rows(rows)
+            && rows.iter().filter(|entry| entry.label.eq_ignore_ascii_case(&target.entry().label)).count() == 1,
+            "Favorite changed or is ambiguous. Check missing targets again.");
+        observed.replace(rows.clone());
+        rows.remove(target.index);
+        Ok(true)
+    }, |path, rows| {
+        let bytes = serde_json::to_vec_pretty(rows)?;
+        crate::common::atomic_file::save_atomic_if(Path::new(path), &bytes, || {
+            matches!(load_favs_typed_unfenced(Path::new(path)), Ok(LoadState::Loaded(latest)) if latest == *observed.borrow())
+                && current()
+        })?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 pub fn load_favs(path: &str) -> anyhow::Result<Vec<FavEntry>> {
@@ -767,12 +797,7 @@ impl FavPlugin {
             {
                 return None;
             }
-            Some((entry.label.clone(), FavoriteRowTarget {
-                index,
-                original: entry.clone(),
-                matching_positions: vec![index],
-                require_unique_label: true,
-            }))
+            Some((entry.label.clone(), FavoriteRowTarget::unique_label(index, entry)))
         }).collect()
     }
 

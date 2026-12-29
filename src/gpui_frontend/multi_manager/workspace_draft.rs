@@ -53,7 +53,12 @@ impl WorkspaceDraft {
         self.bump();
     }
     pub(super) fn begin_save(&mut self) -> Option<WorkspaceSaveRequest> {
-        if self.busy() || !self.dirty() { return None; }
+        if !self.dirty() { return None; }
+        self.begin_explicit_save()
+    }
+
+    fn begin_explicit_save(&mut self) -> Option<WorkspaceSaveRequest> {
+        if self.busy() { return None; }
         let request = WorkspaceSaveRequest {
             snapshot: self.snapshot.clone()?,
             rows: self.rows.as_ref().clone(),
@@ -276,6 +281,7 @@ impl WorkspaceDraftHandle {
     pub(super) fn loaded(&self, snapshot: CheckedWorkspaceSnapshot) { self.0.borrow_mut().loaded(snapshot); }
     pub(super) fn discard(&self) { self.0.borrow_mut().discard(); }
     pub(super) fn begin_save(&self) -> Option<WorkspaceSaveRequest> { self.0.borrow_mut().begin_save() }
+    pub(super) fn begin_explicit_save(&self) -> Option<WorkspaceSaveRequest> { self.0.borrow_mut().begin_explicit_save() }
     pub(super) fn save_current(&self, revision: u64) -> bool { self.0.borrow().save_current(revision) }
     pub(super) fn finish_save(&self, revision: u64, snapshot: Option<CheckedWorkspaceSnapshot>) -> Option<bool> {
         self.0.borrow_mut().finish_save(revision, snapshot)
@@ -311,6 +317,28 @@ mod tests {
         assert_eq!(draft.rows(), snapshot.workspaces());
         assert_eq!(draft.revision(), 2);
         assert!(!draft.dirty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn multi_manager_explicit_search_save_accepts_clean_but_not_busy_or_stale_sources() {
+        let (_dir, source) = fixture();
+        let mut draft = WorkspaceDraft::new(source.path().to_owned());
+        assert!(draft.begin_explicit_save().is_none());
+        draft.loaded(source.clone());
+        assert!(draft.begin_save().is_none());
+        let load = draft.begin_load().unwrap();
+        assert!(draft.begin_explicit_save().is_none());
+        assert!(draft.finish_load(load));
+        let save = draft.begin_explicit_save().unwrap();
+        assert!(draft.begin_explicit_save().is_none());
+        let revision = save.revision();
+        let committed = save.execute(|| true).unwrap();
+        assert_eq!(draft.finish_save(revision, Some(committed)), Some(true));
+        assert!(!draft.dirty());
+        let stale = draft.begin_explicit_save().unwrap();
+        std::fs::write(source.path(), b"[]").unwrap();
+        assert!(stale.execute(|| true).is_err());
+        assert_eq!(std::fs::read(source.path()).unwrap(), b"[]");
     }
 
     #[::core::prelude::v1::test]

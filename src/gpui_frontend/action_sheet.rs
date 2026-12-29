@@ -798,11 +798,14 @@ impl RootWindow {
             else if bookmark_direct { &empty } else { &self.search_catalog.folder_aliases_lc };
         let bookmark_aliases = if bookmark_direct { live_bookmarks.as_ref().unwrap_or(&empty) }
             else if folder_direct { &empty } else { &self.search_catalog.bookmark_aliases_lc };
+        let missing_custom = matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. });
         let resolver = ActionTargetResolverContext::new(
-            folder_aliases,
-            bookmark_aliases,
+            if missing_custom { &empty } else { folder_aliases },
+            if missing_custom { &empty } else { bookmark_aliases },
             if indexed {
                 &[]
+            } else if missing_custom {
+                &self.search_catalog.canonical_saved
             } else {
                 self.search_catalog.saved_actions()
             },
@@ -814,7 +817,8 @@ impl RootWindow {
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
         context.can_add_favorite = !window_provider && target.target.persistent_ref().is_some();
         let missing_saved = matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. })
-            && saved_row.is_some() && context.can_add_favorite;
+            && saved_row.is_some() && context.can_add_favorite
+            && missing_search::edit_command(action).is_some();
         let pin = if window_provider || missing_saved {
             resolve_result_pin(&mut context, action, history::HISTORY_PINS_FILE)
         } else {
@@ -1880,6 +1884,39 @@ mod tests {
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
         result.origin = LauncherResultOrigin::Provider("foreign".into());
         assert!(!saved_repair_matches(result, Some(&saved), 1, &b));
+    }
+
+    #[test]
+    fn missing_sheet_saved_documents_and_directories_offer_repair_without_execution() {
+        use multi_launcher::universal_actions::{
+            ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext,
+            UniversalActionRegistry,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for leaf in ["gone.txt", "gone-directory"] {
+            let action = Action {
+                label: "Saved".into(), desc: "Missing".into(),
+                action: dir.path().join(leaf).to_string_lossy().into_owned(), args: None,
+            };
+            let mut results = LauncherSearchResults::default();
+            results.actions.push(LauncherSearchResult {
+                action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0), epoch: 2 },
+                display_label: None, hide_description: false,
+            });
+            let canonical = std::slice::from_ref(&action);
+            let saved = saved_row_receipt(&results, 0, canonical, 4).unwrap();
+            let empty = std::collections::HashMap::new();
+            let resolver = ActionTargetResolverContext::new(&empty, &empty, canonical);
+            let target = ActionTargetResolver.resolve(&action, &resolver);
+            let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, "check missing");
+            context.custom_action_row = Some(saved.2.clone());
+            let choices = UniversalActionRegistry.resolve(&target, &context);
+            let result = &results.actions[0];
+            assert!(choices.iter().any(|choice| super::missing_choice_allowed(
+                result, Some(&saved), "check missing", false, &choice.operation,
+            ) == Some(super::CheckedAppAction::Repair)));
+            assert!(!primary_allowed(result, &action, false, &[]));
+        }
     }
 
     #[test]

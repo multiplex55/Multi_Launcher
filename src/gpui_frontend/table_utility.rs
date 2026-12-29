@@ -991,12 +991,12 @@ impl TableUtilityView {
         }
     }
 
-    fn output_controls(
+    fn source_and_output_controls(
         &self,
         snapshot: &TableSessionSnapshot,
         basis: Basis,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let ready = snapshot.can_export() && self.active_picker.is_none() && self.pending_copy.is_none() && self.pending_save.is_none() && !self.saving && self.pending_overwrite.is_none() && self.picker.is_none();
         let mut controls = div().flex().flex_wrap().items_center().gap_2();
         let button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
@@ -1013,7 +1013,8 @@ impl TableUtilityView {
                 element.into_any_element()
             }
         };
-        controls = controls.child(button("table-paste", "Paste Text", true, Action::Paste))
+        let source = div().flex().flex_wrap().items_center().gap_2()
+            .child(button("table-paste", "Paste Text", true, Action::Paste))
             .child(button("table-open-file", "Open File", self.active_picker.is_none() && self.picker.is_none(), Action::OpenFile(false)))
             .child(button("table-open-large", "Open Large File", self.active_picker.is_none() && self.picker.is_none(), Action::OpenFile(true)));
         if self.profile.is_csv() {
@@ -1087,7 +1088,7 @@ impl TableUtilityView {
                 .child(button("table-replace-json", "Replace JSON", true, Action::ConfirmOverwrite(true)))
                 .child(button("table-cancel-json", "Cancel", true, Action::ConfirmOverwrite(false)));
         }
-        controls
+        let output = controls
             .child(button("table-save-json", "Save JSON As", ready && (self.json_shape != TableJsonShape::Objects || objects_available), Action::SaveJson))
             .child(button(
                 "table-copy-json",
@@ -1095,8 +1096,27 @@ impl TableUtilityView {
                 ready && (self.json_shape != TableJsonShape::Objects || objects_available),
                 Action::Copy(TableExportKind::Json(self.json_shape)),
             ))
-            .into_any_element()
+            .into_any_element();
+        (source.into_any_element(), output)
     }
+}
+
+fn scan_preview_row<'a>(ordinal: u64, cells: impl Iterator<Item = &'a str>) -> String {
+    let mut row = format!("Row {}", ordinal.saturating_add(1));
+    for cell in cells.take(5) {
+        row.push_str("    ");
+        row.push_str(&bounded_cell_preview(cell, 128));
+    }
+    row
+}
+
+fn accepted_file_details(snapshot: &TableSessionSnapshot) -> Option<(String, Option<String>)> {
+    let source = snapshot.accepted_source.as_ref()?.file_source()?;
+    Some((
+        format!("{} bytes · {} validated rows · {} columns",
+            source.byte_count(), source.row_count(), source.column_count()),
+        snapshot.source_path.as_ref().map(|path| path.display().to_string()),
+    ))
 }
 
 fn record_file_page_navigation(history: &mut Vec<u64>, current: u64, requested: u64) {
@@ -1380,9 +1400,39 @@ impl TableUtilityView {
     }
 
     #[inline(never)]
+    fn source_panel(&self, e: &Editors, s: &TableSessionSnapshot, cx: &App) -> AnyElement {
+        let panel = div().flex().flex_col().gap_1().w_full().min_w_0()
+            .border_t_1().border_color(cx.theme().border).pt_1();
+        if let Some(progress) = &s.file_scan_progress {
+            let preview = progress.preview().as_ref();
+            return panel.child("Large file source is read-only. Only bounded preview rows and the current result page are retained.")
+                .children(preview.rows().iter().take(3).map(|row| {
+                    let cells = preview.source_columns().iter().map(|&column|
+                        row.cell_for_source_column(preview, column).unwrap_or(""));
+                    div().font_family("Consolas").child(scan_preview_row(row.id().ordinal(), cells))
+                })).into_any_element();
+        }
+        if let Some((totals, path)) = accepted_file_details(s) {
+            return panel.child("Large file source is read-only. The validated source stays on disk and results load one page at a time.")
+                .child(totals)
+                .when_some(path, |panel, path| panel.child(div().font_family("Consolas").child(path)))
+                .into_any_element();
+        }
+        let panel = panel.child("Source (UTF-8; parsing is explicit)");
+        if !s.source_is_editable() {
+            return panel.child(format!("{} bytes retained. Use Paste Text to replace this source.", s.source.len()))
+                .into_any_element();
+        }
+        let locked = s.reading_source || self.admission.is_fenced();
+        let editor = Textarea::new(&e.source).h_full().readonly(locked).aria_label("Source");
+        let editor = if locked { editor.into_any_element() } else { self.jump.wrap_source(editor, cx) };
+        panel.child(div().w_full().min_w_0().h(px(106.)).child(editor)).into_any_element()
+    }
+
+    #[inline(never)]
     fn grid(&self, s: &TableSessionSnapshot, basis: Basis, cx: &mut Context<Self>) -> AnyElement {
         if let Some(source) = s.accepted_source.as_ref().and_then(|source| source.file_source()) {
-            let mut body = div().flex().flex_col().gap_1().child(format!("{} rows · {} columns", source.row_count(), source.column_count()));
+            let mut body = div().flex().flex_col().gap_1();
             let Some(page) = s.file_page.as_ref() else { return body.child("Loading file page…").into_any_element(); };
             let start = page.start_row();
             let next = page.next_row();
@@ -1606,6 +1656,7 @@ impl Render for TableUtilityView {
             Some(EffectiveSortMode::Lexical) => "Sort values lexically",
             None => "Unsorted",
         };
+        let (source_controls, output_controls) = self.source_and_output_controls(&s, basis, cx);
         let mut body = div()
             .flex()
             .flex_col()
@@ -1622,28 +1673,9 @@ impl Render for TableUtilityView {
                 "Table profile · Auto delimiter · lenient rows"
             })
             .child(self.controls(e, &s, basis, cx))
-            .child(self.output_controls(&s, basis, cx))
+            .child(source_controls)
             .child(self.summary(&s, basis, cx))
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(border)
-                    .pt_1()
-                    .child("Source (UTF-8; parsing is explicit)"),
-            )
-            .child(if s.source_is_editable() {
-                div().w(px(280.)).max_w_full().h(px(106.)).child(
-                    self.jump.wrap_source(Textarea::new(&e.source)
-                        .h_full()
-                        .readonly(self.admission.is_fenced())
-                        .aria_label("Source"), cx),
-                )
-            } else {
-                div().child(format!(
-                    "{} bytes retained. Use Paste Text to replace this source.",
-                    s.source.len()
-                ))
-            })
+            .child(self.source_panel(e, &s, cx))
             .child(
                 div()
                     .flex()
@@ -1665,6 +1697,7 @@ impl Render for TableUtilityView {
                     .child(mode),
             )
             .child(self.grid(&s, basis, cx))
+            .child(output_controls)
             .child(
                 div().flex().border_t_1().border_color(border).pt_2().child(
                     self.jump.wrap(Button::new("table-close")
@@ -2500,6 +2533,16 @@ mod tests {
     }
 
     #[test]
+    fn table_scan_preview_bounds_unicode_cells_and_preserves_source_ordinals() {
+        let long = "海".repeat(160);
+        let cells = ["first", "", long.as_str(), "fourth", "fifth", "hidden"];
+        assert_eq!(
+            super::scan_preview_row(42, cells.into_iter()),
+            format!("Row 43    first        {}…    fourth    fifth", "海".repeat(128))
+        );
+    }
+
+    #[test]
     fn table_file_open_and_json_publication() {
         use multi_launcher::table_utility::publication::{save_export_target, SaveOutcome};
         let dir = tempfile::tempdir().unwrap();
@@ -2539,13 +2582,20 @@ Alpha	2
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(save_export_target(Some(&source), &target, json.text.as_bytes(), true).unwrap(), SaveOutcome::Saved);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), json.text);
-        super::request_open_file(&mut session, TableUtilityProfile::Csv, path, true).unwrap();
+        assert_eq!(super::accepted_file_details(&session.snapshot()), None);
+        let expected_rows = if session.parse_options().has_header { 1 } else { 2 };
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        super::request_open_file(&mut session, TableUtilityProfile::Csv, path.clone(), true).unwrap();
         for _ in 0..20 {
             if session.snapshot().accepted_source.as_ref().and_then(|source| source.file_source()).is_some() { break; }
             receiver.recv_timeout(Duration::from_secs(5)).unwrap();
             session.poll();
         }
         assert!(session.snapshot().accepted_source.as_ref().and_then(|source| source.file_source()).is_some());
+        assert_eq!(super::accepted_file_details(&session.snapshot()), Some((
+            format!("{bytes} bytes · {expected_rows} validated rows · 2 columns"),
+            Some(path.canonicalize().unwrap().display().to_string()),
+        )));
         assert!(!session.export_receipt_is_current(&receipt));
         assert!(!copy_basis_current(captured_basis, &session.snapshot(), Some(&replacement), false));
     }

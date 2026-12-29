@@ -55,10 +55,56 @@ impl MissingScanInputs {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MissingRowSource {
     Custom { index: usize },
+    Maintenance(MissingMaintenance),
     Diagnostic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingMaintenance {
+    Folder(super::folders::FolderEntry),
+    Favorite(super::fav::FavoriteRowTarget),
+    Bookmark(super::bookmarks::BookmarkEntry),
+}
+
+impl MissingMaintenance {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Folder(entry) => format!("Folder: {}", entry.path),
+            Self::Favorite(target) => {
+                let entry = target.entry();
+                format!("Favorite: {}\n{}", entry.label, entry.args.as_deref().unwrap_or(&entry.action))
+            }
+            Self::Bookmark(entry) => format!("Bookmark: {}", entry.url),
+        }
+    }
+
+    /// The reviewed record, never the display command, selects the store row.
+    pub fn remove(&self, root: &Path, current: impl Fn() -> bool) -> anyhow::Result<()> {
+        use super::{bookmarks, fav, folders};
+        let store = |name: &str| root.join(name).into_os_string().into_string()
+            .map_err(|_| anyhow::anyhow!("The saved-entry store path is not Unicode."));
+        let still_missing = |path: &str| current()
+            && matches!(inspect_target(path), TargetInspection::Missing) && current();
+        match self {
+            Self::Folder(entry) => {
+                folders::checked_folder_update(&store(FOLDERS_FILE)?, entry,
+                    folders::CheckedFolderMutation::Remove, || still_missing(&entry.path))?;
+            }
+            Self::Favorite(target) => {
+                let entry = target.entry();
+                fav::remove_missing_favorite(&store(FAV_FILE)?, target,
+                    || still_missing(entry.args.as_deref().unwrap_or(&entry.action)))?;
+            }
+            Self::Bookmark(entry) => {
+                bookmarks::checked_bookmark_update(&store(BOOKMARKS_FILE)?, entry,
+                    bookmarks::CheckedBookmarkMutation::Remove, || current() && Url::parse(&entry.url).is_err())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,12 +519,12 @@ fn scan_saved_entries(
                     action: folder.path.clone(),
                     args: None,
                 }));
-                results.push(diagnostic_row(Action {
+                results.push(MissingRow { source: MissingRowSource::Maintenance(MissingMaintenance::Folder(folder.clone())), action: Action {
                     label: format!("Remove missing folder {}", folder.path),
                     desc: "Maintenance".into(),
                     action: format!("folder:remove:{}", folder.path),
                     args: None,
-                }));
+                }});
             }
             TargetInspection::UnknownUnavailable | TargetInspection::NotFilesystem => {
                 uncertain = true;
@@ -490,7 +536,7 @@ fn scan_saved_entries(
     let favorites_path = root.join(FAV_FILE);
     match load_favs_typed(&favorites_path) {
         Ok(LoadState::Loaded(favorites)) => {
-            for favorite in favorites {
+            for (index, favorite) in favorites.iter().enumerate() {
                 if cancelled.load(Ordering::Acquire) {
                     return ScanOutput { rows: Vec::new(), status: MissingStatus::Unavailable };
                 }
@@ -499,12 +545,15 @@ fn scan_saved_entries(
                     continue;
                 }
                 match inspect_target(path) {
-                    TargetInspection::Missing => results.push(diagnostic_row(Action {
+                    TargetInspection::Missing => {
+                        let target = super::fav::FavoriteRowTarget::unique_label(index, favorite);
+                        results.push(MissingRow { source: MissingRowSource::Maintenance(MissingMaintenance::Favorite(target)), action: Action {
                         label: format!("Remove missing fav {}", favorite.label),
                         desc: "Maintenance".into(),
                         action: format!("fav:remove:{}", favorite.label),
                         args: None,
-                    })),
+                        }});
+                    }
                     TargetInspection::UnknownUnavailable => uncertain = true,
                     TargetInspection::Available(_) | TargetInspection::NotFilesystem => {}
                 }
@@ -519,12 +568,12 @@ fn scan_saved_entries(
         Ok(LoadState::Loaded(bookmarks)) => {
             for bookmark in bookmarks {
                 if Url::parse(&bookmark.url).is_err() {
-                    results.push(diagnostic_row(Action {
+                    results.push(MissingRow { source: MissingRowSource::Maintenance(MissingMaintenance::Bookmark(bookmark.clone())), action: Action {
                         label: format!("Remove invalid bookmark {}", bookmark.url),
                         desc: "Maintenance".into(),
                         action: format!("bookmark:remove:{}", bookmark.url),
                         args: None,
-                    }));
+                    }});
                 }
             }
         }
@@ -600,6 +649,66 @@ mod tests {
             desc: "Saved target".into(),
             action: path.to_string_lossy().into_owned(),
             args: Some("--kept exactly".into()),
+        }
+    }
+
+    #[test]
+    fn missing_maintenance_removes_only_reviewed_records_and_rechecks_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("absent-directory");
+        let file = root.join("absent-document.txt");
+        let folders = root.join(FOLDERS_FILE);
+        let favorites = root.join(FAV_FILE);
+        let bookmarks = root.join(BOOKMARKS_FILE);
+        let write = |path: &Path, value: serde_json::Value| std::fs::write(path, value.to_string()).unwrap();
+        let original_folder = serde_json::json!({"label":"Docs", "path":folder, "alias":"Old"});
+        let original_fav = serde_json::json!({"label":"Document", "action":"reader", "args":file});
+        let original_bookmark = serde_json::json!({"url":"not a URL", "alias":"Example"});
+        write(&folders, serde_json::json!([original_folder]));
+        write(&favorites, serde_json::json!([original_fav]));
+        write(&bookmarks, serde_json::json!([original_bookmark]));
+        let scan = scan_saved_entries(root, &[], &AtomicBool::new(false));
+        assert!(matches!(scan.rows[0].source, MissingRowSource::Diagnostic));
+        let targets = scan.rows.iter().filter_map(|row| match &row.source {
+            MissingRowSource::Maintenance(target) => Some(target),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(targets.len(), 3);
+        for (target, path) in targets.iter().zip([&folders, &favorites, &bookmarks]) {
+            let before = std::fs::read(path).unwrap();
+            assert!(target.remove(root, || false).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "restored").unwrap();
+        assert!(targets[0].remove(root, || true).is_err());
+        assert!(targets[1].remove(root, || true).is_err());
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read(&file).unwrap(), b"restored");
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let before = std::fs::read(&favorites).unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert!(targets[1].remove(root, || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        }).is_err());
+        assert_eq!(std::fs::read(&favorites).unwrap(), before);
+        write(&folders, serde_json::json!([original_folder, original_folder]));
+        write(&favorites, serde_json::json!([original_fav, {"label":"DOCUMENT","action":"other"}]));
+        write(&bookmarks, serde_json::json!([{"url":"not a URL", "alias":"Changed"}]));
+        for (target, path) in targets.iter().zip([&folders, &favorites, &bookmarks]) {
+            let before = std::fs::read(path).unwrap();
+            assert!(target.remove(root, || true).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        write(&folders, serde_json::json!([original_folder]));
+        write(&favorites, serde_json::json!([original_fav]));
+        write(&bookmarks, serde_json::json!([original_bookmark]));
+        for (target, path) in targets.iter().zip([&folders, &favorites, &bookmarks]) {
+            target.remove(root, || true).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap(), serde_json::json!([]));
         }
     }
 

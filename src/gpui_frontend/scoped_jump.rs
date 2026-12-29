@@ -242,6 +242,8 @@ fn grip_jump_current(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorScope {
     QuickNotes,
+    TodoList,
+    TodoQuickAdd,
     Calendar,
     CalendarChild,
     Pad,
@@ -253,7 +255,11 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let has = |name| context_stack_has_primary(contexts, name);
     // A child may share the Pad's window. Never fall through to the parent
     // or Dashboard when the focused child has no available Jump targets.
-    if has("CalendarChildPane") {
+    if has("TodoQuickAddPane") {
+        Some(EditorScope::TodoQuickAdd)
+    } else if has("TodoListPane") {
+        Some(EditorScope::TodoList)
+    } else if has("CalendarChildPane") {
         Some(EditorScope::CalendarChild)
     } else if has("CalendarPane") {
         Some(EditorScope::Calendar)
@@ -428,6 +434,9 @@ pub(super) fn dispatch(
         if image {
             return root.handle_note_image_jump(receipt, window, cx);
         }
+        if let Some(scope @ (EditorScope::TodoList | EditorScope::TodoQuickAdd)) = editor {
+            return !popup && root.handle_todo_jump(scope == EditorScope::TodoList, receipt, window, cx);
+        }
         if dashboard || slot_chooser || pinned_chooser || todo_chooser || mode_chooser || results_chooser {
             if let Some(view) = &root.dashboard_editor
                 && exact_host(root, root.dashboard_editor_popup.as_ref(), view.read(cx).popout, receipt, window)
@@ -450,7 +459,7 @@ pub(super) fn dispatch(
                 EditorScope::Pad => pad = root.calculation_pad_view.clone(),
                 EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
                 EditorScope::Calendar | EditorScope::CalendarChild => calendar = root.calendar_view.clone(),
-                EditorScope::Dependencies => {}
+                EditorScope::Dependencies | EditorScope::TodoList | EditorScope::TodoQuickAdd => {}
             }
             return false;
         }
@@ -654,6 +663,8 @@ mod tests {
         assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
         assert_eq!(route(&["RootWindow", "QuickNotesPane"]), Some(QuickNotes));
         assert_eq!(route(&["QuickNotesWindow"]), Some(QuickNotes));
+        assert_eq!(route(&["RootWindow", "TodoListPane", "Input"]), Some(TodoList));
+        assert_eq!(route(&["RootWindow", "TodoQuickAddPane", "Input"]), Some(TodoQuickAdd));
         assert_eq!(route(&["RootWindow", "CalendarPane"]), Some(Calendar));
         assert_eq!(route(&["CalendarPane", "CalendarChildPane"]), Some(CalendarChild));
         assert_eq!(route(&["CalendarChildPane"]), Some(CalendarChild));

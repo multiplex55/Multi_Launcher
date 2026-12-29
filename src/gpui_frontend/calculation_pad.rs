@@ -705,6 +705,22 @@ struct DocumentLoanReceipt {
 }
 
 impl DocumentLoanReceipt {
+    // Successful Close retires this mount before its UI effects run. Only the
+    // exact retired attempt may hand focus back, never a replacement Pad.
+    fn permits_attached_close_return(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        attempt: u64,
+        session_present: bool,
+        open: bool,
+    ) -> bool {
+        !open && self.matches_settled_view(mount, attempt, session_present, false)
+            && self.host.presentation == calculation_pad_host::Presentation::Attached
+            && self.host.host_receipt.is_none()
+            && self.host.mount.matches(mount)
+            && self.host.host_epoch_guard.load(Ordering::Acquire) == self.host.host_epoch
+    }
+
     fn accepts_returned_session(
         &self,
         current_mount: &utility_mount::MountReceipt,
@@ -3061,26 +3077,6 @@ impl CalculationPadView {
                                 }
                             });
                         }
-                        let restore_focus = presentation.lease.load(Ordering::Acquire)
-                            && view.owns_floating_focus(window, cx)
-                            && view.document_focus_effect_is_current(&presentation, window, cx);
-                        if restore_focus && pad_was_focused {
-                            if let Some(root) = view.root.upgrade() {
-                                let _ = root.update(cx, |root, cx| {
-                                    if presentation.host_authority.presentation
-                                        == calculation_pad_host::Presentation::Attached
-                                        && document_root_focus_is_current(
-                                            root,
-                                            presentation.host,
-                                            presentation.host_authority.native,
-                                            presentation.host_authority.visibility_revision,
-                                        )
-                                    {
-                                        root.focus_focused_floating_window(window, cx);
-                                    }
-                                });
-                            }
-                        }
                     } else {
                         view.set_editor_from_session(window, cx);
                         if presentation.needs_name
@@ -3097,6 +3093,36 @@ impl CalculationPadView {
                     cx.notify();
                 },
             );
+            if presentation.close_settled && pad_was_focused
+                && presentation.host_authority.presentation == calculation_pad_host::Presentation::Attached
+                && let Some(root) = root.upgrade()
+            {
+                // Focusing the next floating utility may itself inspect the Pad.
+                // Release the Pad update before asking the root to restore focus.
+                let _ = update_kit_window_content(presentation.host, &root, cx, |root, window, cx| {
+                    let authority = &presentation.host_authority;
+                    if !presentation.lease.load(Ordering::Acquire)
+                        || root.restart_admission.is_fenced()
+                        || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+                        || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                        || window.window_handle().window_id() != authority.host
+                        || checked_native_window(window).ok().flatten() != Some(authority.native)
+                        || !document_root_focus_is_current(root, presentation.host, authority.native, authority.visibility_revision)
+                        || !root.calculation_pad_view.as_ref().is_some_and(|current| {
+                            if current.entity_id() != entity_id { return false; }
+                            let pad = current.read(cx);
+                            pad.presentation == authority.presentation && pad.host.window_id() == authority.host
+                                && pad.native == Some(authority.native) && !pad.transition_pending
+                                && presentation.receipt.permits_attached_close_return(
+                                    &pad.mount, pad.document_revision, pad.session.is_some(), pad.open)
+                                && pad.owns_floating_focus(window, cx)
+                        })
+                    {
+                        return;
+                    }
+                    root.focus_focused_floating_window(window, cx);
+                });
+            }
         }).detach();
         cx.notify();
     }
@@ -7507,6 +7533,26 @@ mod tests {
         assert!(super::gesture_pad_mount_current(&replacement, &replacement));
         owner.retire();
         assert!(!super::gesture_pad_mount_current(&replacement, &replacement));
+    }
+
+    #[::core::prelude::v1::test]
+    fn pad_attached_close_focus_requires_exact_retired_attempt_and_original_host() {
+        let owner = super::utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let mut receipt = DocumentLoanReceipt { mount: mount.clone(), attempt: 7, host: attached_host_authority(&mount) };
+        assert!(!receipt.permits_attached_close_return(&mount, 7, true, true));
+        assert!(!receipt.permits_attached_close_return(&mount, 7, true, false));
+        owner.retire();
+        assert!(receipt.permits_attached_close_return(&mount, 7, true, false));
+        assert!(!receipt.permits_attached_close_return(&mount, 7, true, true));
+        assert!(!receipt.permits_attached_close_return(&mount, 8, true, false));
+        assert!(!receipt.permits_attached_close_return(&mount, 7, false, false));
+        receipt.host.presentation = super::calculation_pad_host::Presentation::Popout;
+        assert!(!receipt.permits_attached_close_return(&mount, 7, true, false));
+        receipt.host.presentation = super::calculation_pad_host::Presentation::Attached;
+        assert!(!receipt.permits_attached_close_return(&owner.attach(), 7, true, false));
+        receipt.host.host_epoch_guard.store(1, std::sync::atomic::Ordering::Release);
+        assert!(!receipt.permits_attached_close_return(&mount, 7, true, false));
     }
 
     fn attached_host_authority(mount: &super::utility_mount::MountReceipt) -> HostAuthorityReceipt {

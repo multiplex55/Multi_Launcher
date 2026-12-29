@@ -1,5 +1,6 @@
 //! Standalone Todos. The Dashboard card and View Todos retain independent input owners.
 use super::*;
+use todo_quick_add_list::jump::{self, Jump, Owner as _};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::todo::CheckedTodoOwner;
@@ -78,6 +79,8 @@ impl Drop for PendingWrite {
 }
 
 pub(super) struct TodoListView {
+    jump: Jump,
+    list_subscription: Option<Subscription>,
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
@@ -105,6 +108,7 @@ impl TodoListView {
     fn new(
         root: WeakEntity<RootWindow>,
         owner: OwnerSlot,
+        controller: JumpModeController,
         persist_tags: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -152,13 +156,16 @@ impl TodoListView {
                 )
             })
             .collect();
+        let focus = cx.focus_handle();
         Self {
+            jump: Jump::new("todo-list", controller, &focus, window, cx),
+            list_subscription: None,
             open: true,
             mount,
             resize_focus: cx.focus_handle(),
             lifetime,
             receipt,
-            focus: cx.focus_handle(),
+            focus,
             root,
             owner,
             text,
@@ -396,6 +403,24 @@ impl TodoListView {
     }
 }
 
+impl jump::Owner for TodoListView {
+    fn jump(&mut self) -> &mut Jump { &mut self.jump }
+
+    fn scope(&self, window: &Window, cx: &App) -> Option<jump::Scope> {
+        let list = self.list.as_ref()?.read(cx);
+        if !self.open || self.pending.is_some() || self.drag.is_some()
+            || !self.receipt.matches(&list.receipt().form.mount)
+            || !list.bound_to(&owner_from(&self.owner).ok()?)
+            || [&self.text, &self.tags, &self.priority].iter().any(|input| input.read(cx).has_active_composition())
+        { return None; }
+        list.jump_scope(self.revision, &self.jump, window, cx)
+    }
+}
+
+impl TodoListView {
+    pub(super) fn jump_mount(&self) -> MountIdentity { self.mount }
+}
+
 impl Render for TodoListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = owner_from(&self.owner);
@@ -408,9 +433,11 @@ impl Render for TodoListView {
                 host: window.window_handle().window_id(),
             };
             let handler = todo_quick_add_list::management_handler(self.root.clone());
-            self.list = Some(cx.new(|cx| {
+            let list = cx.new(|cx| {
                 TodoQuickAddList::new(receipt, owner.clone(), window, cx, handler)
-            }));
+            });
+            self.list_subscription = Some(cx.observe(&list, |_, _, cx| cx.notify()));
+            self.list = Some(list);
         }
         let snapshot = owner.map(|owner| owner.snapshot());
         let status = match &snapshot {
@@ -432,11 +459,16 @@ impl Render for TodoListView {
             || modal
             || !self.open
             || !snapshot.as_ref().is_ok_and(|snapshot| snapshot.actionable);
+        let scope = (!disabled).then(|| self.scope(window, cx)).flatten();
+        let handles = self.jump.handles.clone();
+        let scroll = self.jump.scroll.clone();
+        let paint = self.jump.begin(scope, cx);
         let theme = cx.theme();
         let danger = theme.danger;
         let ring = theme.ring;
         let form = cx.weak_entity();
         let checkbox = Checkbox::new("todo-list-persist-tags")
+            .track_focus(&handles[0]).tab_stop(true)
             .accessibility_label("Persist Tags")
             .checked(self.persist_tags)
             .border_1()
@@ -590,28 +622,32 @@ impl Render for TodoListView {
             .size_full()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .px(px(8.))
             .py(px(6.))
             .gap(px(3.))
             .when_some(status, |form, status| {
                 form.child(Label::new(status).id("todo-list-error").text_color(danger))
             })
-            .child(checkbox)
+            .child(paint.control(checkbox, 0, "Persist Tags", !disabled, cx))
             .child(
-                row("todo-list-text-label", "New Todo").child(field(&self.text, "New Todo", disabled)),
+                row("todo-list-text-label", "New Todo").child(paint.input(field(&self.text, "New Todo", disabled), "New Todo", &self.text, cx)),
             )
-            .child(row("todo-list-tags-label", "Tags").child(field(&self.tags, "Tags", disabled)))
+            .child(row("todo-list-tags-label", "Tags").child(paint.input(field(&self.tags, "Tags", disabled), "Tags", &self.tags, cx)))
             .child(
-                row("todo-list-priority-label", "Priority").child(priority_control).child(
-                    Button::new("todo-list-add")
+                row("todo-list-priority-label", "Priority").child(paint.input(priority_control, "Priority", &self.priority, cx)).child(
+                    paint.control(Button::new("todo-list-add")
+                        .track_focus(&handles[1])
                         .label("Add")
                         .small()
                         .disabled(disabled || self.text.read(cx).value().trim().is_empty())
                         .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
+                        1, "Add", !disabled && !self.text.read(cx).value().trim().is_empty(), cx),
                 ),
             )
             .when_some(self.list.clone().filter(|_| snapshot.as_ref().is_ok_and(|s| s.actionable)),
-                |form, list| form.child(list))
+                |form, list| form.child(list.update(cx, |list, cx| list.render_management(&paint, window, cx))))
+            .children(paint.publisher)
     }
 }
 
@@ -676,7 +712,7 @@ impl RootWindow {
             let persist_tags = existing.is_some_and(|view| view.persist_tags);
             let root = cx.weak_entity();
             let owner = self.todo_owner.clone();
-            let view = cx.new(|cx| TodoListView::new(root, owner, persist_tags, window, cx));
+            let view = cx.new(|cx| TodoListView::new(root, owner, self.search_jump_mode.fresh(), persist_tags, window, cx));
             let mount = view.read(cx).mount;
             self.todo_list_view = Some(view);
             self.floating_workspace.mount(KEY, mount);

@@ -3,8 +3,50 @@ use multi_launcher::date_arithmetic::{
     DateOffsetRequest, DateOffsetUnit, FoldChoice, LocalResolution, NamedTimeZone,
     apply_offset_request, convert_to_time_zones, parse_anchor, resolve_local_datetime, search_time_zones,
 };
-use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
-use chrono::{Datelike as _, Months, Weekday};
+use chrono::{Months, Weekday};
+
+#[derive(Clone, Copy)]
+pub(super) enum CalendarAction { Month(NaiveDate), Day(NaiveDate) }
+
+pub(super) fn calendar_grid(
+    id: &'static str, label: &'static str, month: NaiveDate, selected: Option<NaiveDate>,
+    apply: impl Fn(CalendarAction, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let navigate = |name: &'static str, next: Option<NaiveDate>| {
+        let apply = apply.clone();
+        Button::new(format!("{id}-{name}")).small().label(name)
+            .accessibility_label(format!("{label} {name}")).disabled(next.is_none())
+            .on_click(move |_, window, app| {
+                if let Some(next) = next { apply(CalendarAction::Month(next), window, app); }
+            })
+    };
+    let mut calendar = div().id(id).flex().flex_col().gap_1()
+        .child(div().flex().items_center().flex_wrap().gap_1()
+            .child(navigate("Previous month", month.checked_sub_months(Months::new(1))))
+            .child(Label::new(month.format("%B %Y").to_string()).id(format!("{id}-month")))
+            .child(navigate("Next month", month.checked_add_months(Months::new(1)))));
+    let mut headings = div().flex().gap_1();
+    for weekday in [Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri, Weekday::Sat, Weekday::Sun] {
+        headings = headings.child(Label::new(weekday.to_string()).id(format!("{id}-{weekday}")).w(px(36.)));
+    }
+    calendar = calendar.child(headings);
+    let leading = month.weekday().num_days_from_monday();
+    let mut week = div().flex().gap_1();
+    for _ in 0..leading { week = week.child(div().w(px(36.))); }
+    for day in 1..=31 {
+        let Some(date) = month.with_day(day) else { break; };
+        let apply = apply.clone();
+        week = week.child(Button::new(format!("{id}-day-{day}")).small()
+            .w(px(36.)).label(day.to_string()).accessibility_label(format!("{label} {date}"))
+            .when(selected == Some(date), |button| button.primary())
+            .on_click(move |_, window, app| apply(CalendarAction::Day(date), window, app)));
+        if (leading + day) % 7 == 0 {
+            calendar = calendar.child(week);
+            week = div().flex().gap_1();
+        }
+    }
+    calendar.child(week).into_any_element()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -320,47 +362,28 @@ impl BetweenPresenter {
                 }));
             }));
         if let Some((index, month)) = draft.calendar && index == date_index {
-            let mut calendar = div().flex().flex_col().gap_1();
-            for (label, next) in [
-                ("Previous month", month.checked_sub_months(Months::new(1))),
-                ("Next month", month.checked_add_months(Months::new(1))),
-            ] {
-                if let Some(next) = next {
-                    let owner = cx.weak_entity();
-                    calendar = calendar.child(Button::new(format!("studio-calendar-{label}")).small().label(label)
-                        .on_click(move |_, window, app| {
-                            let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
-                                if draft.calendar == Some((index, month)) { draft.calendar = Some((index, next)); }
-                            }));
-                        }));
-                }
-            }
-            calendar = calendar.child(Label::new(month.format("%B %Y").to_string()));
-            let mut week = div().flex().gap_1();
-            let leading = month.weekday().num_days_from_monday();
-            for _ in 0..leading { week = week.child(div().w(px(28.))); }
-            for day in 1..=31 {
-                let Some(date) = month.with_day(day) else { break; };
-                let owner = cx.weak_entity();
-                week = week.child(Button::new(format!("studio-calendar-day-{day}")).small()
-                    .w(px(28.)).label(day.to_string()).on_click(move |_, window, app| {
-                        let _ = owner.update(app, |view, cx| {
-                            view.extra_change(mode, window, cx, |draft| {
-                                if draft.calendar == Some((index, month)) {
+            let owner = cx.weak_entity();
+            let receipt = self.mount.clone();
+            let source = draft.fields[index].clone();
+            body = body.child(calendar_grid("studio-calendar", labels[index], month, parse_date(&source).ok(),
+                move |action, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if !receipt.is_current() || !receipt.matches(&view.mount) || view.composing(cx) { return; }
+                        let mut changed = false;
+                        view.extra_change(mode, window, cx, |draft| {
+                            if draft.calendar != Some((index, month)) || draft.fields[index] != source { return; }
+                            match action {
+                                CalendarAction::Month(next) => draft.calendar = Some((index, next)),
+                                CalendarAction::Day(date) => {
                                     draft.edit(index, date.to_string(), NaiveDateTime::MIN);
                                     draft.calendar = None;
+                                    changed = true;
                                 }
-                            });
-                            view.sync_extra_inputs(usize::MAX, window, cx);
+                            }
                         });
-                    }));
-                if (leading + day) % 7 == 0 {
-                    calendar = calendar.child(week);
-                    week = div().flex().gap_1();
-                }
-            }
-            calendar = calendar.child(week);
-            body = body.child(calendar);
+                        if changed { view.sync_extra_inputs(usize::MAX, window, cx); }
+                    });
+                }));
         }
         if mode == Mode::Offset {
             let owner = cx.weak_entity();
