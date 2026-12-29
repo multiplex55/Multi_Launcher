@@ -8,6 +8,7 @@ use multi_launcher::settings::{
 };
 use multi_launcher::settings_editor::catalog::{BuiltinPluginEditorControl, PluginEditorControlKind};
 pub(super) mod host;
+mod jump;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::PluginEditor;
@@ -333,6 +334,8 @@ pub(super) struct PluginEditorView {
     membership_review: Option<u64>,
     membership_review_generation: u64,
     exact_reveal: Option<ExactReveal>,
+    jump: Option<jump::Panel>,
+    control_focus: std::collections::HashMap<String, FocusHandle>,
 }
 
 impl PluginEditorView {
@@ -346,6 +349,7 @@ impl PluginEditorView {
     pub(super) fn set_popout(&mut self, value: bool) { self.popout = value; }
     pub(super) fn set_error_from_host(&mut self, value: Option<String>) { self.status = value; }
     pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.jump = None;
         self.rehosting = value;
         if !value {
             self.transition = None;
@@ -437,17 +441,21 @@ impl PluginEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.jump = None;
+        self.control_focus.clear();
         self.mount = mount;
         self.host = host;
         self.native = native;
         self.filter = filter;
-        cx.subscribe(&self.filter, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        cx.subscribe(&self.filter, Self::filter_changed).detach();
         self._focus_subscriptions = vec![
-            cx.on_focus_out(&self.focus, window, |this, _, _, _| {
+            cx.on_focus_out(&self.focus, window, |this, _, _, cx| {
+                this.retire_jump(cx);
                 this.escape_waiting_for_release = false;
             }),
-            cx.observe_window_activation(window, |this, window, _| {
+            cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
+                    this.retire_jump(cx);
                     this.escape_waiting_for_release = false;
                 }
             }),
@@ -456,6 +464,7 @@ impl PluginEditorView {
     }
 
     pub(super) fn shutdown_host(&mut self, cx: &mut Context<Self>) {
+        self.jump = None;
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -468,17 +477,19 @@ impl PluginEditorView {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter plugins"));
-        cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
+        cx.subscribe(&filter, Self::filter_changed)
             .detach();
         let focus = cx.focus_handle();
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
         let subscriptions = vec![
-            cx.on_focus_out(&focus, window, |this, _, _, _| {
+            cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                this.retire_jump(cx);
                 this.escape_waiting_for_release = false
             }),
-            cx.observe_window_activation(window, |this, window, _| {
+            cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
+                    this.retire_jump(cx);
                     this.escape_waiting_for_release = false;
                 }
             }),
@@ -516,6 +527,8 @@ impl PluginEditorView {
             membership_review: None,
             membership_review_generation: 0,
             exact_reveal: None,
+            jump: None,
+            control_focus: Default::default(),
         }
     }
     pub(super) fn show(
@@ -545,6 +558,7 @@ impl PluginEditorView {
         cx: &mut Context<Self>,
     ) {
         self.attached_collapsed = false;
+        self.jump = None;
         self.exact_reveal = Some(ExactReveal {
             target,
             source: (self.session, self.request),
@@ -662,6 +676,7 @@ impl PluginEditorView {
         {
             return;
         }
+        self.jump = None;
         self.attached_collapsed = !self.attached_collapsed;
         if self.attached_collapsed {
             self.attached_title_focus.focus(window, cx);
@@ -724,6 +739,7 @@ impl PluginEditorView {
             }
             Err(_) => return,
         };
+        self.jump = None;
         self.pending = true;
         self.pending_kind = Some(PendingKind::MembershipRead);
         self.membership = None;
@@ -807,6 +823,7 @@ impl PluginEditorView {
                 let Some(host) = host else { return; };
                 self.membership_review_generation = self.membership_review_generation.wrapping_add(1);
                 let review = self.membership_review_generation;
+                self.jump = None;
                 self.membership_review = Some(review);
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let close = weak.clone();
@@ -865,6 +882,7 @@ impl PluginEditorView {
             }
         }));
         self.membership_lease = Some(lease.clone());
+        self.jump = None;
         self.pending = true;
         self.pending_kind = Some(PendingKind::MembershipSave);
         self.request = self.request.wrapping_add(1).max(1);
@@ -1296,6 +1314,7 @@ impl PluginEditorView {
                 CloseDecision::Close => {}
             }
             let owned_focus = self.owns_focus(window, cx);
+            self.jump = None;
             self.open = false;
             self.mount_owner.retire();
             self.session = self.session.wrapping_add(1).max(1);
@@ -1471,6 +1490,7 @@ impl PluginEditorView {
             }
             Err(_) => return,
         };
+        self.jump = None;
         self.pending = true;
         let pending = PendingKind::CapabilitySave(leaf);
         self.pending_kind = Some(pending);
@@ -1642,42 +1662,41 @@ impl PluginEditorView {
     }
 }
 
+type EditorRow = (String, String, Vec<(PluginCapabilityLeaf, bool)>, bool);
+
+fn editor_rows(root: &RootWindow, filter: &str) -> Vec<EditorRow> {
+    editor_providers(root.search_catalog.providers.plugins())
+        .filter(|provider| {
+            provider.name().to_lowercase().contains(filter)
+                || provider.description().to_lowercase().contains(filter)
+        })
+        .map(|provider| {
+            let name = provider.name();
+            let capabilities = editor_capabilities(name).iter().copied()
+                .filter(|&leaf| provider_exposes_capability(provider, leaf))
+                .map(|leaf| (leaf, provider_capability_enabled(
+                    root.enabled_capabilities.as_ref(), name, leaf.id(),
+                )))
+                .collect::<Vec<_>>();
+            let member = root
+                .enabled_plugins
+                .as_ref()
+                .is_none_or(|plugins| plugins.contains(name));
+            (name.to_owned(), provider.description().to_owned(), capabilities, member)
+        })
+        .collect::<Vec<_>>()
+}
+
 impl Render for PluginEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.rehosting {
             return div().size_full().track_focus(&self.focus).into_any_element();
         }
         let query = self.filter.read(cx).value().to_lowercase();
-        let filter = query.trim();
         let session = self.session;
         let rendered_request = self.request;
-        let rows = self
-            .root
-            .upgrade()
-            .map(|root| {
-                let root = root.read(cx);
-                editor_providers(root.search_catalog.providers.plugins())
-                    .filter(|provider| {
-                        provider.name().to_lowercase().contains(filter)
-                            || provider.description().to_lowercase().contains(filter)
-                    })
-                    .map(|provider| {
-                        let name = provider.name();
-                        let capabilities = editor_capabilities(name).iter().copied()
-                            .filter(|&leaf| provider_exposes_capability(provider, leaf))
-                            .map(|leaf| (leaf, provider_capability_enabled(
-                                root.enabled_capabilities.as_ref(), name, leaf.id(),
-                            )))
-                            .collect::<Vec<_>>();
-                        let member = root
-                            .enabled_plugins
-                            .as_ref()
-                            .is_none_or(|plugins| plugins.contains(name));
-                        (name.to_owned(), provider.description().to_owned(), capabilities, member)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let rows = self.root.upgrade().map(|root| editor_rows(root.read(cx), query.trim())).unwrap_or_default();
+        let publisher = self.prepare_jump(&rows, cx);
         if let Some(request) = self.exact_reveal.as_ref()
             && !request.delivered && window.is_window_active()
             && (!query.is_empty() || (!self.pending && (request.needs_snapshot || self.membership.is_some())))
@@ -1698,14 +1717,11 @@ impl Render for PluginEditorView {
                     let rendered_filter = query.clone();
                     let owner = cx.entity().downgrade();
                     let id = SharedString::from(format!("plugin-editor-{}-{name}", leaf.id()));
-                    Checkbox::new(id)
+                    let control = Checkbox::new(id)
                         .checked(enabled)
                         .disabled(!capability_editable(member, self.pending))
                         .accessibility_label(format!("{name} {}", leaf.label()))
                         .self_start()
-                        .when_some(self.exact_reveal.as_ref().filter(|request| {
-                            request.target.name == name && request.target.kind == PluginEditorControlKind::Capability(leaf)
-                        }), |control, request| control.track_focus(&request.focus))
                         .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
                         .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
                         .on_change(move |state, _, window, app| {
@@ -1739,7 +1755,8 @@ impl Render for PluginEditorView {
                                         .child(if enabled { "✓" } else { "" }),
                                 )
                                 .child(Label::new(capability_caption(leaf)).text_size(px(14.0))),
-                        )
+                        );
+                    self.jump_checkbox(control, &name, PluginEditorControlKind::Capability(leaf), cx)
                 }).map(|control| div().min_h(px(32.0)).flex().items_center().child(control))
                     .collect::<Vec<_>>();
                 let plugin = editable_membership(&name);
@@ -1754,16 +1771,13 @@ impl Render for PluginEditorView {
                             .as_ref()
                             .is_none_or(|set| set.contains(plugin.id()))
                     });
-                    Checkbox::new(SharedString::from(format!(
+                    let control = Checkbox::new(SharedString::from(format!(
                         "plugin-editor-enabled-{}",
                         plugin.id()
                     )))
                     .checked(checked)
                     .disabled(self.pending || membership.is_none())
                     .accessibility_label(format!("{} Enabled", plugin.id()))
-                    .when_some(self.exact_reveal.as_ref().filter(|request| {
-                        request.target.name == name && request.target.kind == PluginEditorControlKind::Enabled
-                    }), |control, request| control.track_focus(&request.focus))
                     .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
                     .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
                     .on_change(move |state, _, window, app| {
@@ -1806,7 +1820,8 @@ impl Render for PluginEditorView {
                                     .child(if checked { "✓" } else { "" }),
                             )
                             .child(Label::new(name.clone()).text_size(px(14.0))),
-                    )
+                    );
+                    self.jump_checkbox(control, &name, PluginEditorControlKind::Enabled, cx)
                 });
                 div()
                     .id(SharedString::from(format!("plugin-editor-row-{name}")))
@@ -1859,18 +1874,18 @@ impl Render for PluginEditorView {
                         window.prevent_default();
                     }
                 })).child(
-                Button::new(if self.popout { "plugin-editor-dock" } else { "plugin-editor-popout" })
+                self.jump_presentation(Button::new(if self.popout { "plugin-editor-dock" } else { "plugin-editor-popout" })
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .small().h(px(28.0))
                     .disabled(self.native_pending(cx))
-                    .on_click(cx.listener(|view, _, window, cx| view.native_rehost(window, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.native_rehost(window, cx))), cx),
             ))
             .child(div().w_full().h(px(1.0)).bg(appearance::to_hsla(palette.control_border)))
             .child(Label::new("Plugins:").text_size(px(14.0)))
             .child(div().flex().flex_wrap().items_center().gap_1()
                 .child(Label::new("Filter:").text_size(px(14.0)))
                 .child(div().w(px(280.0)).max_w_full()
-                    .child(Input::new(&self.filter).small().h(px(24.0)).aria_label("Filter plugins"))))
+                    .child(self.jump_wrap(Input::new(&self.filter).small().h(px(24.0)).aria_label("Filter plugins"), "filter", cx))))
             .child(
                 div()
                     .id("plugin-editor-rows")
@@ -1899,6 +1914,7 @@ impl Render for PluginEditorView {
                 .when_some(self.status.clone(), |row, status| {
                     row.child(Label::new(status).min_w_0().whitespace_normal())
                 }))
+            .children(publisher)
             .into_any_element()
     }
 }

@@ -604,7 +604,7 @@ impl RootWindow {
         self.omni_search.retire();
         self.search_catalog.providers.omni.retire_membership();
         self.retire_dashboard_omni_quick_tool();
-        self.calendar_results.retire();
+        self.calendar_results.retire_omni();
         if let Some(view) = &self.calendar_view {
             view.update(cx, |view, _| view.retire_omni_open());
         }
@@ -619,8 +619,7 @@ impl RootWindow {
     pub(super) fn apply_omni_categories(&mut self, categories: OmniSearchSettings, cx: &mut Context<Self>) {
         if self.search_catalog.providers.omni.settings() == categories { return; }
         self.external_launch.retire_omni_categories_before_effect();
-        let had_replacement = self.calendar_results.has_replacement();
-        self.calendar_results.retire();
+        let had_replacement = self.calendar_results.retire_omni();
         if !self.search_catalog.providers.omni.apply_categories(categories) { return; }
         self.ensure_notes_owner(cx);
         let query = self.query.read(cx).value().to_string();

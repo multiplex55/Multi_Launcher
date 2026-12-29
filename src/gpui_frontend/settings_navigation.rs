@@ -30,6 +30,12 @@ pub(super) enum Target {
     HelpHotkey,
     RecordingStopHotkey,
     PasteSequences,
+    PasteNextEnabled,
+    PasteNextHotkey,
+    PasteCancelEnabled,
+    PasteCancelHotkey,
+    PasteEscapeCancel,
+    PasteKeepVisible,
     OmniCategories,
     Autocomplete,
     Exact,
@@ -73,6 +79,7 @@ pub(super) enum Target {
     LauncherIcon,
     LauncherTitle,
     Theme,
+    ThemeField(theme_settings::SearchTarget),
     OffscreenX,
     OffscreenY,
     FollowMouse,
@@ -148,6 +155,9 @@ pub(super) enum Target {
 
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
+        if let Some(field) = theme_settings::SearchTarget::from_id(id) {
+            return Some(Self::ThemeField(field));
+        }
         Some(match id {
             "mouse_gestures.enabled" => Self::Gesture(GestureTarget::Enabled),
             "mouse_gestures.debug_logging" => Self::Gesture(GestureTarget::DebugLogging),
@@ -176,6 +186,12 @@ impl Target {
             ids::HOTKEY_HELP_ENABLED | ids::HOTKEY_HELP_VALUE => Self::HelpHotkey,
             ids::HOTKEY_RECORDING_STOP_ENABLED | ids::HOTKEY_RECORDING_STOP_VALUE => Self::RecordingStopHotkey,
             ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
+            ids::PASTE_NEXT_ENABLED => Self::PasteNextEnabled,
+            ids::PASTE_NEXT_HOTKEY => Self::PasteNextHotkey,
+            ids::PASTE_CANCEL_ENABLED => Self::PasteCancelEnabled,
+            ids::PASTE_CANCEL_HOTKEY => Self::PasteCancelHotkey,
+            ids::PASTE_ESCAPE_CANCEL => Self::PasteEscapeCancel,
+            ids::PASTE_KEEP_VISIBLE => Self::PasteKeepVisible,
             "plugin.omni_search.included_categories" => Self::OmniCategories,
             ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
             ids::SEARCH_MATCH_EXACT => Self::Exact,
@@ -340,9 +356,11 @@ impl Target {
             | Self::NoteBacklinks | Self::NoteAliases | Self::NoteTemplates | Self::NoteDefaultViewMode
             | Self::NoteOutlineSidebar | Self::NoteOutlineDefaultOpen | Self::NoteMaxOutlineDepth | Self::NoteExternalOpen => Some(MainSection::Notes),
             Self::LauncherHotkey | Self::QuitHotkey | Self::HelpHotkey | Self::RecordingStopHotkey => Some(MainSection::Hotkeys),
-            Self::PasteSequences => Some(MainSection::PasteSequences),
+            Self::PasteSequences | Self::PasteNextEnabled | Self::PasteNextHotkey
+            | Self::PasteCancelEnabled | Self::PasteCancelHotkey | Self::PasteEscapeCancel
+            | Self::PasteKeepVisible => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
-            Self::Theme | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle
+            Self::Theme | Self::ThemeField(_) | Self::JumpMode | Self::JumpChord | Self::JumpAlphabet | Self::JumpReset | Self::AlwaysOnTop | Self::LauncherIcon | Self::LauncherTitle
             | Self::OffscreenX | Self::OffscreenY | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight | Self::QueryScale | Self::QueryScaleValue
             | Self::ListScale | Self::ListScaleValue => Some(MainSection::LauncherWindow),
@@ -938,6 +956,7 @@ impl SettingsNavigation {
                         let section = target.main_section()?;
                         if !root.settings_section_present(section) { return None; }
                         let busy = match section {
+                            MainSection::PasteSequences => root.settings_actions.as_ref()?.read(cx).busy(),
                             MainSection::Diff => root.settings_diff.as_ref()?.read(cx).busy(),
                             MainSection::Stopwatch => root.settings_stopwatch.as_ref()?.read(cx).busy(),
                             MainSection::Calculator => root.settings_calculator.as_ref()?.read(cx).busy(),
@@ -1034,6 +1053,12 @@ fn navigate(
         return;
     }
     let target = match target {
+        SearchTarget::Main(Target::ThemeField(field)) => {
+            let Some(theme) = state.settings_theme.clone() else { return; };
+            root_entity.update(app, |root, cx| root.open_settings_theme_section(window, cx));
+            theme.update(app, |view, cx| view.focus_target(field, window, cx));
+            return;
+        }
         SearchTarget::Main(Target::Theme) => {
             root_entity.update(app, |root, cx| root.open_settings_theme_section(window, cx));
             return;
@@ -1471,6 +1496,8 @@ impl NavigationDelivery {
                         .as_ref().and_then(|view| view.read(cx).focused_search_row(self.target, window, cx)),
                     MainSection::Notes => root.settings_actions.as_ref()
                         .and_then(|view| view.read(cx).focused_note_row(window)),
+                    MainSection::PasteSequences => root.settings_actions.as_ref()
+                        .and_then(|view| view.read(cx).focused_playback_row(window)),
                     MainSection::ActionsFeedback => root.settings_actions.as_ref()
                         .and_then(|view| view.read(cx).focused_action_row(window)),
                     _ => None,
@@ -1560,6 +1587,9 @@ impl RootWindow {
 
 
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
+    if let Target::ThemeField(field) = target {
+        return root.settings_theme.as_ref().is_some_and(|view| view.read(cx).can_focus_target(field));
+    }
     if matches!(target, Target::Gesture(_)) {
         return root.gesture_owner.is_some();
     }
@@ -2353,6 +2383,13 @@ mod tests {
             .expect("the stock Theme Settings entry is searchable");
         assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::Theme));
         assert_eq!(Target::Theme.main_section(), Some(MainSection::LauncherWindow));
+        for id in ["theme.mode", "theme.saved_palette", "theme.text_color", "theme.typography_scale"] {
+            let entry = catalog.entries().iter().find(|entry| entry.id.as_str() == id).unwrap();
+            let target = Target::from_id(entry.id.as_str()).unwrap();
+            assert!(matches!(target, Target::ThemeField(_)), "{id}");
+            assert_eq!(target.main_section(), Some(MainSection::LauncherWindow));
+        }
+        assert_eq!(Target::from_id("theme.unknown"), None);
     }
 
     #[test]
@@ -2478,6 +2515,23 @@ mod tests {
     fn paste_playback_settings_uses_the_stock_typed_section() {
         assert_eq!(Target::from_id(ids::SECTION_PASTE_SEQUENCES), Some(Target::PasteSequences));
         assert_eq!(Target::PasteSequences.main_section(), Some(MainSection::PasteSequences));
+    }
+
+    #[test]
+    fn settings_navigation_playback_controls_keep_distinct_stock_targets() {
+        let catalog = SettingsCatalog::default();
+        for (id, target) in [
+            (ids::PASTE_NEXT_ENABLED, Target::PasteNextEnabled),
+            (ids::PASTE_NEXT_HOTKEY, Target::PasteNextHotkey),
+            (ids::PASTE_CANCEL_ENABLED, Target::PasteCancelEnabled),
+            (ids::PASTE_CANCEL_HOTKEY, Target::PasteCancelHotkey),
+            (ids::PASTE_ESCAPE_CANCEL, Target::PasteEscapeCancel),
+            (ids::PASTE_KEEP_VISIBLE, Target::PasteKeepVisible),
+        ] {
+            assert!(catalog.entry(id).is_some());
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::PasteSequences));
+        }
     }
 
     #[test]

@@ -273,6 +273,16 @@ pub(super) fn dispatch(
         });
     }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if context_stack_has_primary(contexts, "PluginEditorPane") {
+        return root.update(app, |root, cx| {
+            let Some(view) = root.plugin_editor.clone() else { return false; };
+            let popout = view.read(cx).popout();
+            let allowed = !dialog && !popup
+                && exact_host(root, root.plugin_editor_popup.as_ref(), popout, receipt, window)
+                && (popout || !root.root_menu_or_dialog_open(contexts));
+            view.update(cx, |view, cx| view.handle_plugin_jump(root, allowed, receipt, window, cx))
+        }).unwrap_or(false);
+    }
     if context_stack_has_primary(contexts, "SettingsEditor") {
         return root.update(app, |root, cx| {
             let Some(shell) = root.settings_editor.shell_receipt() else { return false; };

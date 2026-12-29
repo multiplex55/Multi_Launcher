@@ -162,6 +162,63 @@ mod tests {
         assert!(worker.current(third));
     }
 
+    #[::core::prelude::v1::test]
+    fn shell_editor_keeps_focus_when_form_unmounts_without_stealing_it_back() {
+        use super::*;
+
+        struct Form {
+            editor: FocusHandle,
+            field: FocusHandle,
+            outside: FocusHandle,
+            editing: bool,
+        }
+
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div().size(px(80.)).track_focus(&self.editor)
+                            .children(self.editing.then(|| div().size(px(40.)).track_focus(&self.field))),
+                    )
+                    .child(div().size(px(40.)).track_focus(&self.outside))
+            }
+        }
+
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, form) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Form {
+                    editor: cx.focus_handle(),
+                    field: cx.focus_handle(),
+                    outside: cx.focus_handle(),
+                    editing: true,
+                })
+            }).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let field = form.read(cx).field.clone();
+            let editor = form.read(cx).editor.clone();
+            let outside = form.read(cx).outside.clone();
+            field.focus(window, cx);
+            window.draw(cx).clear(cx);
+            assert!(editor.contains_focused(window, cx));
+            retain_editor_focus(&editor, window, cx);
+            form.update(cx, |form, cx| {
+                form.editing = false;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(editor.is_focused(window));
+            outside.focus(window, cx);
+            retain_editor_focus(&editor, window, cx);
+            assert!(outside.is_focused(window));
+        });
+    }
+
     #[test]
     fn unchanged_display_preserves_original_line_endings() {
         assert_eq!(
@@ -333,6 +390,14 @@ fn local_interaction_current(
     expected == actual && !pending && active && owned
 }
 
+// A focused child can disappear when the form is disabled or replaced.
+// Keep ownership on the stable modal before that render, while focus is ours.
+fn retain_editor_focus(editor: &FocusHandle, window: &mut Window, cx: &mut App) {
+    if editor.contains_focused(window, cx) {
+        editor.focus(window, cx);
+    }
+}
+
 impl Editor {
     fn local_current(&self, revision: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let owned = window.has_active_dialog(cx)
@@ -368,6 +433,7 @@ impl Editor {
         if !self.current(revision, window, cx) || self.editing || self.removing.is_some() {
             return;
         }
+        retain_editor_focus(&self.focus, window, cx);
         self.advance();
         let entry = baseline.as_ref().map(ShellCmdBaseline::entry);
         let name = entry.map_or_else(String::new, |entry| entry.name.clone());
@@ -393,6 +459,7 @@ impl Editor {
         if !self.local_current(revision, window, cx) {
             return;
         }
+        retain_editor_focus(&self.focus, window, cx);
         self.advance();
         self.editing = false;
         self.baseline = None;
@@ -449,6 +516,7 @@ impl Editor {
         if !self.current(revision, window, cx) || self.editing || self.removing.is_some() {
             return;
         }
+        retain_editor_focus(&self.focus, window, cx);
         self.advance();
         self.removing = Some(baseline);
         self.error = None;
@@ -472,6 +540,9 @@ impl Editor {
         } else {
             None
         };
+        // The initial load has no mounted editor. Refresh and Apply can
+        // disable the focused control before the worker replies.
+        retain_editor_focus(&self.focus, window, cx);
         self.advance();
         let lease = self.lease.clone();
         let ticket = lease.issue();
@@ -574,14 +645,9 @@ impl Render for Editor {
                                 }
                             });
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(CheckboxIndicator::new().checked(autocomplete))
-                                .child(Label::new("Suggest in autocomplete")),
-                        ),
+                        .child(settings_editor::checkbox_content(
+                            "Suggest in autocomplete", autocomplete, cx,
+                        )),
                 )
                 .child(
                     Checkbox::new("shell-keep-open")
@@ -596,14 +662,9 @@ impl Render for Editor {
                                 }
                             });
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(CheckboxIndicator::new().checked(keep_open))
-                                .child(Label::new("Keep command prompt open after run")),
-                        ),
+                        .child(settings_editor::checkbox_content(
+                            "Keep command prompt open after run", keep_open, cx,
+                        )),
                 )
                 .child(
                     div()

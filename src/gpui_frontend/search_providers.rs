@@ -174,8 +174,30 @@ impl multi_launcher::plugin::Plugin for CalendarBare {
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["cal"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        if !query.trim().eq_ignore_ascii_case("cal") { return Vec::new(); }
+        use multi_launcher::commands::{CalendarCommand, Command, parse_action};
+        let mut words = query.split_whitespace();
+        if !words.next().is_some_and(|word| word.eq_ignore_ascii_case("cal")) {
+            return Vec::new();
+        }
+        let route = words.next().unwrap_or("default").to_ascii_lowercase();
+        let allowed = match route.as_str() {
+            "default" => query.trim().eq_ignore_ascii_case("cal"),
+            "day" | "week" | "month" | "upcoming" => words.next().is_none(),
+            "find" => words.next().is_some(),
+            _ => false,
+        };
+        if !allowed { return Vec::new(); }
         multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query)
+            .into_iter()
+            .filter(|action| action.args.is_none() && match parse_action(action) {
+                Ok(Command::Calendar(CalendarCommand::Open { view })) => view == route,
+                Ok(Command::Calendar(CalendarCommand::Upcoming)) => route == "upcoming",
+                Ok(Command::Calendar(CalendarCommand::Search { input })) =>
+                    route == "find" && !input.trim().is_empty()
+                        && multi_launcher::plugins::calendar::parse_calendar_search(&input).is_ok(),
+                _ => false,
+            })
+            .collect()
     }
 }
 pub(super) struct TodoViewBare;

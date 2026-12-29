@@ -10,7 +10,7 @@ use multi_launcher::commands::{
 use multi_launcher::history::HistoryEntry;
 use multi_launcher::universal_actions::RootLauncherPolicy;
 
-use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility_mount, window_search};
+use super::{RootWindow, ForegroundIdentity, calendar_view, current_foreground_identity, utility_mount, window_search};
 use crate::gpui_restart::{EffectPermit, RestartAdmission};
 use gpui_kit::component::{
     WindowExt as _,
@@ -1313,7 +1313,7 @@ pub(super) enum RunCommand {
     RecycleClean { delivery: super::recycle_clean::Delivery, guard: OmniGuard },
     BrowserSwitch { delivery: super::browser_tabs::Delivery, guard: OmniGuard },
     Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, membership: Arc<dyn Fn() -> bool + Send + Sync>, gesture: Option<GestureTodoCompletion> },
-    CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
+    CalendarJump { direct: Option<calendar_view::OpenAuthority>, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
     Copy(String),
     WindowSwitch(multi_launcher::window_activation::CheckedWindowSwitch, window_search::WindowInvocation),
     GestureWindowSwitch { checked: multi_launcher::window_activation::CheckedWindowSwitch, delivery: GestureWindowDelivery },
@@ -2011,7 +2011,7 @@ impl ExternalLaunch {
             omni_lease: match &request.command {
                 RunCommand::WindowSwitch(_, invocation) | RunCommand::WindowClose(_, invocation) => invocation.focus_lease().cloned(),
                 RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::GestureWindowSwitch { delivery: GestureWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
-            omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)) && !target.gesture_provider(), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
+            omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)) && !target.gesture_provider(), RunCommand::Todo { .. } | RunCommand::CalendarJump { direct: None, .. } => true, _ => false },
             guard_catalog: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::GestureWindowSwitch { delivery: GestureWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.catalog.clone()), _ => None },
             omni_gate: match &request.command { RunCommand::VirtualDesktop { guard, .. } | RunCommand::SystemSearch { guard, .. } | RunCommand::DashboardSystem { guard, .. } | RunCommand::DashboardLayout { guard, .. } | RunCommand::ProcessKill { guard, .. } | RunCommand::ProcessSwitch { guard, .. } | RunCommand::DashboardWindowSwitch { delivery: DashboardWindowDelivery { guard, .. }, .. } | RunCommand::GestureWindowSwitch { delivery: GestureWindowDelivery { guard, .. }, .. } | RunCommand::DashboardWindowClose { guard, .. } | RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::DashboardTimer { guard, .. } | RunCommand::TimerSearchMutation { guard, .. } | RunCommand::CheckedProviderCopy { guard, .. } | RunCommand::KeysSearch { guard, .. } | RunCommand::MediaSearch { guard, .. } | RunCommand::DashboardMedia { guard, .. } | RunCommand::TaskManagerSearch { guard, .. } | RunCommand::StopwatchSearch { guard, .. } | RunCommand::DashboardClipboardCopy { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::FavoriteAssociation { guard, .. } | RunCommand::DashboardDocument { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard, .. } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::BrowserSwitch { guard, .. } | RunCommand::RecycleClean { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
             query_retire_lease: matches!(&request.command, RunCommand::Omni { target, .. } if target.gesture_provider()) || matches!(&request.command,
@@ -3402,11 +3402,12 @@ fn execute_request(
             let invocation = multi_launcher::commands::CommandInvocation { command, original_action: request.action.clone(), query_override: None, source: request.source };
             Ok(multi_launcher::commands::handlers::checked_todo_done_outcome(&invocation, &request.query))
         }
-        RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day } => {
+        RunCommand::CalendarJump { direct, owner, snapshot, scope, revision, guard, day } => {
             let checked = AtomicBool::new(false); let entered = AtomicBool::new(false);
             let now = chrono::Local::now().naive_local();
             owner.write_state_if_current(snapshot, *day, now, || todo_effect_current(&checked, &entered,
-                || scope.load(Ordering::Acquire) == *revision && guard.current(), || guard.effect_current()))
+                || direct.as_ref().is_none_or(|authority| authority.matches(owner, snapshot))
+                    && scope.load(Ordering::Acquire) == *revision && guard.current(), || guard.effect_current()))
                 .map_err(|error| CommandError::new("calendar", error.to_string()).with_gui_failure_policy())?;
             Ok(multi_launcher::commands::handlers::calendar_jump_outcome(*day, true, None))
         }
@@ -5868,8 +5869,8 @@ impl RootWindow {
         self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard, membership, gesture },
             query, source, None, window, cx);
     }
-    pub(super) fn start_calendar_jump(&mut self, action: Action, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run(action, RunCommand::CalendarJump { owner, snapshot, scope, revision, guard, day }, query, source, None, window, cx);
+    pub(super) fn start_calendar_jump(&mut self, action: Action, direct: Option<calendar_view::OpenAuthority>, owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_run(action, RunCommand::CalendarJump { direct, owner, snapshot, scope, revision, guard, day }, query, source, None, window, cx);
     }
 
     fn start_run(
@@ -6971,7 +6972,8 @@ impl RootWindow {
                     && membership() && guard.current() && scope.load(Ordering::Acquire) == *revision
                     && gesture.current(owner),
             RunCommand::Todo { guard, scope, revision, membership, .. } => membership() && guard.current() && scope.load(Ordering::Acquire) == *revision,
-            RunCommand::CalendarJump { guard, scope, revision, .. } => guard.current() && scope.load(Ordering::Acquire) == *revision,
+            RunCommand::CalendarJump { guard, scope, revision, direct, .. } => guard.current()
+                && direct.as_ref().is_none_or(|authority| authority.current()) && scope.load(Ordering::Acquire) == *revision,
             _ => true,
         };
         let local_focus_owned = self.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx);

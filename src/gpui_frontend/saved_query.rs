@@ -76,22 +76,54 @@ fn supported_first(
 ) -> bool {
     // Some async providers publish provisional rows even on a successful
     // refresh. Only a direct, reproducible provider result can run here.
-    matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "hash_generator")
-        && multi_launcher::plugin::search_filtered_plugins(
-            [
-                &multi_launcher::plugins::hash_generator::HashGeneratorPlugin
-                    as &dyn multi_launcher::plugin::Plugin,
-            ],
-            query,
-            enabled,
-            capabilities,
-        )
-        .first()
-            == Some(&row.action)
-        && matches!(
-            parse_action(&row.action),
-            Ok(Command::HashGenerator(HashGeneratorCommand::Open))
-        )
+    use multi_launcher::commands::{JsonUtilityCommand, JsonUtilityIntent, XmlToolkitCommand};
+    let LauncherResultOrigin::Provider(name) = &row.origin else {
+        return false;
+    };
+    let action = &row.action;
+    if action.args.is_some() {
+        return false;
+    }
+    let exact = |token: &str| query.trim().eq_ignore_ascii_case(token);
+    match (name.as_str(), parse_action(action)) {
+        ("hash_generator", Ok(Command::HashGenerator(HashGeneratorCommand::Open))) => {
+            exact("hash")
+                && multi_launcher::plugin::search_filtered_plugins(
+                    [
+                        &multi_launcher::plugins::hash_generator::HashGeneratorPlugin
+                            as &dyn multi_launcher::plugin::Plugin,
+                    ],
+                    query,
+                    enabled,
+                    capabilities,
+                )
+                .first()
+                    == Some(action)
+        }
+        ("activity", Ok(Command::Dialog(DialogCommand::Activity))) => {
+            exact("activity") && activity::provider_is_current(query, action, enabled, capabilities)
+        }
+        ("regex_tester", Ok(Command::Dialog(DialogCommand::RegexTester))) => {
+            exact("regex")
+                && regex_tester::provider_is_current(query, action, enabled, capabilities)
+        }
+        ("xml_toolkit", Ok(Command::XmlToolkit(XmlToolkitCommand::Open))) => {
+            exact("xml") && xml_utility::provider_is_current(query, action, enabled, capabilities)
+        }
+        (
+            "json_utility",
+            Ok(Command::JsonUtility(JsonUtilityCommand::Open {
+                intent: JsonUtilityIntent::General,
+            })),
+        ) => {
+            exact("json") && json_utility::provider_is_current(query, action, enabled, capabilities)
+        }
+        ("convert_panel", Ok(Command::Dialog(DialogCommand::Convert))) => {
+            (exact("conv") || exact("convert"))
+                && convert_panel::current_row(query, action, enabled, capabilities)
+        }
+        _ => false,
+    }
 }
 
 impl RootWindow {
@@ -332,6 +364,65 @@ mod tests {
         assert!(!supported_first("other", &row, None, None));
         row.action.args = Some("stale".into());
         assert!(!supported_first("hash", &row, None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_query_openers_require_exact_enabled_provider_rows() {
+        use multi_launcher::{plugin::Plugin, plugins};
+        let cases: [(&str, &dyn Plugin); 7] = [
+            ("hash", &plugins::hash_generator::HashGeneratorPlugin),
+            ("activity", &plugins::activity::ActivityPlugin),
+            ("regex", &plugins::regex_tester::RegexTesterPlugin),
+            ("xml", &plugins::xml_toolkit::XmlToolkitPlugin),
+            ("json", &plugins::json_utility::JsonUtilityPlugin),
+            ("conv", &plugins::convert_panel::ConvertPanelPlugin),
+            ("convert", &plugins::convert_panel::ConvertPanelPlugin),
+        ];
+        for (query, plugin) in cases {
+            let name = plugin.name().to_owned();
+            let mut row = LauncherSearchResult {
+                action: plugin.search(query).remove(0),
+                origin: LauncherResultOrigin::Provider(name.clone()),
+                display_label: None,
+                hide_description: false,
+            };
+            let enabled = HashSet::from([name.clone()]);
+            assert!(
+                supported_first(query, &row, Some(&enabled), None),
+                "{query}"
+            );
+            assert!(
+                !supported_first(query, &row, Some(&HashSet::new()), None),
+                "{query}"
+            );
+            assert!(
+                !supported_first(query, &row, None, Some(&HashMap::from([(name, vec![])]))),
+                "{query}"
+            );
+            assert!(!supported_first(
+                &format!("{query} other"),
+                &row,
+                None,
+                None
+            ));
+            let mut forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            assert!(!supported_first(query, &forged, None, None));
+            row.action.label.push('!');
+            assert!(!supported_first(query, &row, None, None));
+        }
+        for query in ["json format", "json minify"] {
+            let action = plugins::json_utility::JsonUtilityPlugin
+                .search(query)
+                .remove(0);
+            let row = LauncherSearchResult {
+                action,
+                origin: LauncherResultOrigin::Provider("json_utility".into()),
+                ..hash_row()
+            };
+            assert!(!supported_first(query, &row, None, None));
+            assert!(!supported_first("json", &row, None, None));
+        }
     }
 
     #[::core::prelude::v1::test]

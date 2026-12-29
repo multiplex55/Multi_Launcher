@@ -45,6 +45,18 @@ pub(super) struct OpenAuthority {
 }
 
 impl OpenAuthority {
+    pub(super) fn capture(root: &RootWindow) -> Option<Self> {
+        let slot = root.calendar_owner.clone();
+        let owner = slot.try_lock().ok()?.as_ref()?.as_ref().ok()?.clone();
+        let snapshot = owner.snapshot();
+        let authority = Self { slot, owner, snapshot };
+        authority.current().then_some(authority)
+    }
+
+    pub(super) fn source(&self) -> (Arc<CheckedCalendarOwner>, Arc<CheckedCalendarSnapshot>) {
+        (self.owner.clone(), self.snapshot.clone())
+    }
+
     pub(super) fn current(&self) -> bool {
         // The checked write holds the owner operation gate. Shutdown can hold
         // the slot while waiting for that gate, so contention revokes admission.
@@ -110,6 +122,15 @@ pub(super) fn current_provider(
         )
         .iter()
         .any(|(name, row)| name == "calendar" && row == action)
+}
+
+fn requested_view_toast(action: &Action) -> Option<String> {
+    use multi_launcher::commands::CalendarCommand;
+    match parse_action(action) {
+        Ok(Command::Calendar(CalendarCommand::Open { view })) if view != "default" =>
+            Some(format!("Opened calendar ({view} view)")),
+        _ => None,
+    }
 }
 
 fn bare_open_row_current(
@@ -287,7 +308,7 @@ enum DetailsAction {
 }
 #[derive(Clone)]
 enum OpenRoute {
-    Search { action: Action, origin: LauncherResultOrigin },
+    Search { action: Action, origin: LauncherResultOrigin, generation: u64 },
     Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
     GestureDirect(Arc<super::gesture_query::GestureCalendarOpenReceipt>),
     Dashboard(dashboard::CalendarOpenOrigin),
@@ -307,7 +328,8 @@ impl OpenRoute {
             Self::GestureDirect(receipt) => receipt.root_current(root, cx),
             Self::Dashboard(origin) => origin.current(root, cx),
             Self::Pinned(origin) => origin.calendar_detached_current(root),
-            Self::Search { action, origin } => root.launcher_results.query == query
+            Self::Search { action, origin, generation } => root.launcher_results.query == query
+                && (*generation == root.launcher_results.generation || matches!(origin, LauncherResultOrigin::Omni(_)))
                 && root.launcher_results.actions.iter().any(|r| &r.action == action && &r.origin == origin)
                 && match origin {
                     LauncherResultOrigin::Provider(name) if name == "calendar" =>
@@ -759,7 +781,7 @@ impl CalendarView {
     fn arm_open(&mut self, receipt: OpenReceipt, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_open();
         self.open_query = Some(receipt.query.clone());
-        if let OpenRoute::Search { action, origin } = &receipt.route {
+        if let OpenRoute::Search { action, origin, .. } = &receipt.route {
             self.open_action = Some(action.clone());
             self.open_omni = matches!(origin, LauncherResultOrigin::Omni(_));
         }
@@ -966,8 +988,9 @@ impl CalendarView {
         {
             return;
         }
-        if let OpenRoute::Search { action, origin } = &receipt.route
+        if let OpenRoute::Search { action, origin, generation } = &receipt.route
             && (root.launcher_results.query != receipt.query
+            || (*generation != root.launcher_results.generation && matches!(origin, LauncherResultOrigin::Provider(_)))
             || !root
                 .launcher_results
                 .actions
@@ -1073,6 +1096,11 @@ impl CalendarView {
             OpenRoute::GestureDirect(source) => Some(source.clone()),
             _ => None,
         };
+        let requested_view = match &receipt.route {
+            OpenRoute::Search { action, origin: LauncherResultOrigin::Provider(name), .. }
+                if name == "calendar" => requested_view_toast(action),
+            _ => None,
+        };
         self.opening_worker = Some(lease.clone());
         self.busy = true;
         self.feedback = None;
@@ -1136,6 +1164,17 @@ impl CalendarView {
                         same_mount && view.current(window, cx) && completion_lease.load(Ordering::Acquire)
                             && json_utility::native_host_current(&completion_visibility, revision, Some(native), popout)
                     };
+                    if result.is_ok() && terminal_current && let Some(message) = requested_view
+                        && let Some(root) = view.root.upgrade()
+                    {
+                        root.update(cx, |root, cx| {
+                            static NEXT: AtomicU64 = AtomicU64::new(1);
+                            if root.external_launch_preferences.enable_toasts {
+                                root.external_notification(NEXT.fetch_add(1, Ordering::Relaxed) | (1 << 62),
+                                    0, message, false, root.external_launch_preferences.toast_duration, window, cx);
+                            }
+                        });
+                    }
                     if feedback_current {
                         if let Err(error) = result
                         {
@@ -1523,11 +1562,7 @@ impl RootWindow {
             || !bare_open_row_current(&self.launcher_results, query, row, generation,
                 self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
         { return None; }
-        let slot = self.calendar_owner.clone();
-        let owner = slot.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
-        let snapshot = owner.snapshot();
-        let authority = OpenAuthority { slot, owner, snapshot };
-        authority.current().then_some(authority)
+        OpenAuthority::capture(self)
     }
     pub(super) fn sync_calendar_mount(&mut self, cx: &mut Context<Self>) -> Option<MountIdentity> {
         let view = self.calendar_view.as_ref()?.read(cx);
@@ -2189,7 +2224,8 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mount_calendar_view(query, OpenRoute::Search { action, origin }, source, window, cx);
+        let generation = self.launcher_results.generation;
+        self.mount_calendar_view(query, OpenRoute::Search { action, origin, generation }, source, window, cx);
     }
 
     pub(super) fn open_gesture_calendar(
@@ -2547,6 +2583,61 @@ mod tests {
         let mut changed = action.clone();
         changed.label.push('!');
         assert!(!current_provider("cal", &changed, None, None));
+    }
+
+    #[test]
+    fn calendar_direct_find_and_upcoming_without_omni() {
+        use multi_launcher::commands::{Command, QueryPolicy, ResultsPolicy, parse_action};
+        let enabled = HashSet::from(["calendar".to_owned()]);
+        let events = [event("Weekly fixture", time(10, 9, 0), time(10, 10, 0), false, None)];
+        for query in ["cal find Weekly fixture", "cal upcoming"] {
+            let action = super::search_providers::CalendarBare.search(query).pop().unwrap();
+            assert!(current_provider(query, &action, Some(&enabled), None));
+            let Command::Calendar(command) = parse_action(&action).unwrap() else { panic!() };
+            let outcome = super::calendar_results::query_outcome(command, &events, time(9, 9, 0)).unwrap();
+            assert_eq!(outcome.query, QueryPolicy::Set(query.into()));
+            let ResultsPolicy::Replace(rows) = outcome.results else { panic!() };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "calendar:jump:2026-12-10");
+            assert!(!current_provider(query, &rows[0], Some(&enabled), None));
+        }
+    }
+
+    #[test]
+    fn calendar_direct_stock_routes_match_exact_actions() {
+        let enabled = HashSet::from(["calendar".to_owned()]);
+        let disabled = std::collections::HashMap::from([("calendar".to_owned(), Vec::new())]);
+        for query in ["cal", "CaL day", "cal week", "cal month", "cal upcoming", "cal find Weekly fixture"] {
+            let mut action = multi_launcher::plugins::calendar::CalendarPlugin.search(query).pop().unwrap();
+            assert!(current_provider(query, &action, Some(&enabled), None), "{query}");
+            assert!(!current_provider(query, &action, Some(&enabled), Some(&disabled)));
+            action.label.push('!');
+            assert!(!current_provider(query, &action, Some(&enabled), None));
+        }
+    }
+
+    #[test]
+    fn calendar_direct_excludes_mutating_and_incomplete_commands() {
+        for query in ["cal add tomorrow 10:00 meeting", "cal snooze 5m x", "cal jump today",
+            "cal day x", "cal upcoming later", "cal default", "cal finder", "cal find  ",
+            "cal find after:nonsense", "calweek", "calendar", "cal open"] {
+            assert!(super::search_providers::CalendarBare.search(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn calendar_direct_view_routes_preserve_bare_gesture_boundary() {
+        use super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+        for view in ["day", "week", "month"] {
+            let query = format!("cal {view}");
+            let action = super::search_providers::CalendarBare.search(&query).pop().unwrap();
+            assert_eq!(super::requested_view_toast(&action), Some(format!("Opened calendar ({view} view)")));
+            let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("calendar".into()),
+                display_label: None, hide_description: false };
+            let results = LauncherSearchResults { generation: 3, query: query.clone(),
+                actions: vec![row.clone()], ..Default::default() };
+            assert!(!super::bare_open_row_current(&results, &query, &row, 3, None, None));
+        }
     }
 
     #[test]

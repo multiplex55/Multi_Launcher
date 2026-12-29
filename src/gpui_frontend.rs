@@ -16432,9 +16432,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "calendar") {
-            if self.calendar_direct_current(&query, &result.action) {
-                self.open_calendar_view(query, result.action.clone(), result.origin.clone(), None, window, cx);
-            }
+            self.activate_direct_calendar(generation, index, result, query, window, cx);
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "mouse_gestures") {

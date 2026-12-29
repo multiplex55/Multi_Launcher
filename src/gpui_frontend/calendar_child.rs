@@ -146,6 +146,16 @@ impl CalendarChild {
     }
 }
 
+// An attached frame raises on the bubbling mouse-down, after the field has
+// taken focus. Focusing the frame first would make the editor reselect Title.
+fn focus_child_frame(frame: &FocusHandle, window: &mut Window, cx: &mut App) -> bool {
+    if !frame.is_focused(window) && frame.contains_focused(window, cx) {
+        return false;
+    }
+    frame.focus(window, cx);
+    true
+}
+
 impl HostedUtility for CalendarChild {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::CalendarChild;
     const PANEL: Option<Panel> = None;
@@ -239,7 +249,7 @@ impl HostedUtility for CalendarChild {
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
+        if !focus_child_frame(&self.focus, window, cx) { return; }
         if let Some(parent) = self.parent.upgrade() { parent.update(cx, |parent, cx| parent.focus_child_content(window, cx)); }
     }
     fn shutdown(&mut self, cx: &mut Context<Self>) { self.open = false; self.owner.retire(); cx.notify(); }
@@ -408,6 +418,55 @@ impl Render for CalendarChild {
 mod tests {
     use super::{Kind, transfer_allowed};
     use super::super::utility_mount::MountOwner;
+
+    #[::core::prelude::v1::test]
+    fn calendar_child_raise_preserves_the_clicked_field_and_enters_from_outside() {
+        use super::*;
+
+        struct Form {
+            frame: FocusHandle,
+            title: FocusHandle,
+            count: FocusHandle,
+            outside: FocusHandle,
+        }
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+                    .child(div().size(px(100.)).track_focus(&self.frame)
+                        .child(div().size(px(40.)).track_focus(&self.title))
+                        .child(div().size(px(40.)).track_focus(&self.count)))
+                    .child(div().size(px(40.)).track_focus(&self.outside))
+            }
+        }
+
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, form) = app.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Form {
+                    frame: cx.focus_handle(),
+                    title: cx.focus_handle(),
+                    count: cx.focus_handle(),
+                    outside: cx.focus_handle(),
+                })
+            }).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let frame = form.read(cx).frame.clone();
+            let title = form.read(cx).title.clone();
+            let count = form.read(cx).count.clone();
+            let outside = form.read(cx).outside.clone();
+            outside.focus(window, cx);
+            assert!(focus_child_frame(&frame, window, cx));
+            assert!(frame.is_focused(window));
+            title.focus(window, cx);
+            count.focus(window, cx);
+            assert!(!focus_child_frame(&frame, window, cx));
+            assert!(count.is_focused(window));
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn transfer_requires_exact_kind_and_idle_child() {

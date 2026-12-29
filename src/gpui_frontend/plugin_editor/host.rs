@@ -277,6 +277,7 @@ impl PluginEditorView {
             prepared: None,
             accepted_revision: None,
         });
+        self.jump = None;
         self.rehosting = true;
         let root = self.root.clone();
         let editor = cx.entity_id();

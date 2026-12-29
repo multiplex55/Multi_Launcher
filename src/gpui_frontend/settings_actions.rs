@@ -654,6 +654,7 @@ pub(super) struct ActionsSettings {
     outline_depth_control: Option<OutlineDepthControl>,
     note_number_controls: std::collections::HashMap<usize, NoteNumberControl>,
     note_rows: MeasuredRows,
+    playback_rows: MeasuredRows,
     action_rows: MeasuredRows,
     scroll: ScrollHandle,
     baseline: Option<Values>,
@@ -759,6 +760,7 @@ impl ActionsSettings {
             outline_depth_control: None,
             note_number_controls: Default::default(),
             note_rows: Default::default(),
+            playback_rows: Default::default(),
             action_rows: Default::default(),
             scroll: ScrollHandle::new(),
             baseline: None,
@@ -1110,6 +1112,8 @@ impl ActionsSettings {
             return false;
         };
         match target {
+            PasteNextEnabled | PasteNextHotkey | PasteCancelEnabled | PasteCancelHotkey
+            | PasteEscapeCancel | PasteKeepVisible => true,
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | CalculationPadRememberSource | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts
             | NoteBacklinks | NoteAliases | NoteTemplates => true,
             NoteSaveOnClose | NoteConfirmDiscard | NoteAlwaysOverwrite | NoteShowDetails
@@ -1170,6 +1174,12 @@ impl ActionsSettings {
         })
     }
 
+    pub(super) fn focused_playback_row(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        self.playback_rows.borrow().iter().find_map(|(host, focus, bounds)| {
+            (*host == window.window_handle().window_id() && focus.is_focused(window)).then_some(*bounds)
+        })
+    }
+
     pub(super) fn focused_action_row(&self, window: &Window) -> Option<Bounds<Pixels>> {
         let row = self.action_rows.borrow().iter().find_map(|(host, focus, bounds)| {
             (*host == window.window_handle().window_id() && focus.is_focused(window)).then_some(*bounds)
@@ -1213,7 +1223,17 @@ impl ActionsSettings {
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
             ErrorToasts => (7 + duration_row, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
-            PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
+            PasteSequences | PasteEscapeCancel => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
+            PasteKeepVisible => (0, self.checkbox_focus.get(&Field::PasteSequencesKeepDialogVisible).cloned()),
+            PasteNextEnabled | PasteNextHotkey | PasteCancelEnabled | PasteCancelHotkey => {
+                let index = usize::from(matches!(target, PasteCancelEnabled | PasteCancelHotkey));
+                let Some((host, inputs, _)) = &self.playback_chord_controls else { return false; };
+                let enabled = self.draft.as_ref().is_some_and(|draft| draft.playback_chords()[index].is_some());
+                let Some(input) = playback_focus_input(target, enabled, *host == window.window_handle().window_id()) else {
+                    return false;
+                };
+                (0, Some(if input { inputs[index].focus_handle(cx) } else { self.playback_enable_focus[index].clone() }))
+            }
             NoteSaveOnClose => (0, self.checkbox_focus.get(&Field::NoteSaveOnClose).cloned()),
             NoteShowDetails => (0, self.checkbox_focus.get(&Field::NoteShowDetails).cloned()),
             NoteMoreLimit | NotePanelWidth | NotePanelHeight => {
@@ -1271,7 +1291,7 @@ impl ActionsSettings {
         let Some(focus) = focus else {
             return false;
         };
-        if target != PasteSequences && target.main_section() != Some(settings_editor::MainSection::Notes)
+        if target.main_section() == Some(settings_editor::MainSection::ActionsFeedback)
             && !self.action_rows.borrow().iter().any(|(host, handle, _)| {
                 *host == window.window_handle().window_id() && *handle == focus
             })
@@ -2974,18 +2994,25 @@ fn playback_shortcut_control(
             .child(settings_editor::checkbox_content(label, enabled, cx));
     let chord = Input::new(&input).aria_label(if index == 0 { "Next shortcut chord" } else { "Cancel shortcut chord" })
         .tab_index(0).readonly(busy || !enabled);
-    div().flex().items_center().gap_2()
+    ActionsSettings::measure_row(view.playback_rows.clone(), view.playback_enable_focus[index].clone(), div())
+        .flex().items_center().gap_2()
         .child(match toggle_slot {
             Some(slot) => jump::field(jump, MainSection::PasteSequences, slot, TargetKind::Checkbox,
                 view.playback_enable_focus[index].clone(), toggle, cx),
             None => toggle.into_any_element(),
         })
         // Keep the same flexible column when Jump wraps an enabled input.
-        .child(div().flex_1().min_w_0().child(match input_slot {
+        .child(ActionsSettings::measure_row(view.playback_rows.clone(), input.focus_handle(cx), div())
+            .flex_1().min_w_0().child(match input_slot {
             Some(slot) => jump::field(jump, MainSection::PasteSequences, slot, TargetKind::TextEntry,
                 input.focus_handle(cx), chord, cx),
             None => chord.into_any_element(),
         }))
+}
+
+fn playback_focus_input(target: settings_navigation::Target, enabled: bool, current_host: bool) -> Option<bool> {
+    use settings_navigation::Target::*;
+    current_host.then_some(enabled && matches!(target, PasteNextHotkey | PasteCancelHotkey))
 }
 
 impl ActionsSettings {
@@ -2994,22 +3021,15 @@ impl ActionsSettings {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         use multi_launcher::hotkey::directory::PasteSetting;
-        let index = match setting {
-            PasteSetting::Next => 0,
-            PasteSetting::Cancel => 1,
+        let target = match setting {
+            PasteSetting::Next => settings_navigation::Target::PasteNextHotkey,
+            PasteSetting::Cancel => settings_navigation::Target::PasteCancelHotkey,
             PasteSetting::Start => return,
         };
         if self.busy() || !window.is_window_active() || window.has_active_dialog(cx) {
             return;
         }
-        if let Some((host, inputs, _)) = &self.playback_chord_controls
-            && *host == window.window_handle().window_id()
-            && self.draft.as_ref().is_some_and(|draft| draft.playback_chords()[index].is_some())
-        {
-            inputs[index].focus_handle(cx).focus(window, cx);
-        } else {
-            self.playback_enable_focus[index].focus(window, cx);
-        }
+        self.focus_control(target, window, cx);
     }
 }
 
@@ -3073,6 +3093,7 @@ fn section_checkbox(
         })
         .child(div().flex().items_center().gap_2()
             .when(is_note_field(field), |row| view.measure_note_row(focus.clone(), row))
+            .when(is_playback_field(field), |row| ActionsSettings::measure_row(view.playback_rows.clone(), focus.clone(), row))
             .child(CheckboxIndicator::new().checked(checked)
                 .size(px(18.0)).rounded(px(3.0)).border_1()
                 .border_color(appearance::to_hsla(palette.control_border))
@@ -3087,6 +3108,7 @@ impl RenderOnce for PastePlaybackSettings {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
             let mut panel = div().id("settings-paste-playback").flex().flex_col().gap_2();
+            view.playback_rows = Default::default();
             let [next_input, cancel_input] = view.chord_inputs(window, cx);
             let (Some(draft), Some(baseline)) = (&view.draft, &view.baseline) else {
                 return panel.child(Label::new(view.status.clone().unwrap_or_else(|| "Reading Playback Settings…".into())));
@@ -3877,6 +3899,18 @@ mod tests {
         assert!(!super::escape_ack_requires_restart(&changes, &ack));
         ack.values[0].1 = Value::Bool(baseline.paste_escape);
         assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
+    }
+
+    #[test]
+    fn paste_playback_settings_focus_respects_the_requested_control_and_current_host() {
+        use super::{playback_focus_input, settings_navigation::Target::*};
+        for (toggle, chord) in [(PasteNextEnabled, PasteNextHotkey), (PasteCancelEnabled, PasteCancelHotkey)] {
+            assert_eq!(playback_focus_input(toggle, true, true), Some(false));
+            assert_eq!(playback_focus_input(chord, false, true), Some(false));
+            assert_eq!(playback_focus_input(chord, true, true), Some(true));
+            assert_eq!(playback_focus_input(chord, true, false), None);
+            assert_eq!(playback_focus_input(toggle, false, false), None);
+        }
     }
 
     #[test]

@@ -10,7 +10,29 @@ type Source = (
     u64,
 );
 
+struct DirectQuery {
+    query: String,
+    generation: u64,
+    index: usize,
+    row: LauncherSearchResult,
+    authority: calendar_view::OpenAuthority,
+}
+
+impl DirectQuery {
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.authority.current()
+            && !root.plugin_membership_uncertain
+            && !root.plugin_editor.as_ref().is_some_and(|editor| editor.read(cx).pending)
+            && root.query.read(cx).value().as_str() == self.query
+            && root.launcher_results.resolve_result(self.generation, self.index, &self.query)
+                .as_ref() == Some(&self.row)
+            && matches!(&self.row.origin, LauncherResultOrigin::Provider(name) if name == "calendar")
+            && root.calendar_direct_current(&self.query, &self.row.action)
+    }
+}
+
 enum QueryOrigin {
+    Direct(DirectQuery),
     Search,
     Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
     Dashboard(dashboard::PinnedResultOrigin),
@@ -19,6 +41,8 @@ enum QueryOrigin {
 impl QueryOrigin {
     fn current(&self, root: &RootWindow, window: &mut Window, cx: &mut App) -> bool {
         match self {
+            Self::Direct(direct) => !window.has_active_prompt()
+                && !root.external_launch.operation_pending() && direct.current(root, cx),
             Self::Search => true,
             Self::Gesture(receipt) => receipt.presentation_current(root, window, cx),
             Self::Dashboard(origin) => {
@@ -31,10 +55,32 @@ impl QueryOrigin {
 
     fn projection(&self, root: &RootWindow, query: &str) -> Option<Arc<omni_search::Projection>> {
         match self {
+            Self::Direct(_) => None,
             Self::Search | Self::Gesture(_) => root.search_catalog.providers.omni.projection(query),
             Self::Dashboard(origin) => origin.calendar_query(root).map(|(projection, _)| projection),
         }
     }
+}
+
+pub(super) fn query_outcome(
+    command: CalendarCommand,
+    events: &[multi_launcher::plugins::calendar::CalendarEvent],
+    now: chrono::NaiveDateTime,
+) -> Option<multi_launcher::commands::CommandOutcome> {
+    use multi_launcher::commands::handlers::{calendar_search_outcome, calendar_upcoming_outcome};
+    match command {
+        CalendarCommand::Search { input } => Some(calendar_search_outcome(events, &input, true)),
+        CalendarCommand::Upcoming => Some(calendar_upcoming_outcome(events, now)),
+        _ => None,
+    }
+}
+
+fn jump_enabled(direct: bool, calendar_enabled: bool, omni_enabled: bool, omni_calendar: bool) -> bool {
+    if direct { calendar_enabled } else { omni_enabled && omni_calendar }
+}
+
+fn publication_current(expected: u64, generation: u64, owner_current: bool, host_current: bool) -> bool {
+    expected == generation && owner_current && host_current
 }
 
 fn exact_row(actions: &[Action], expected: &Action, index: usize) -> bool {
@@ -69,12 +115,15 @@ fn visible_toasts(
         .collect()
 }
 struct Pending {
+    direct: bool,
     serial: u64,
     lease: Arc<AtomicBool>,
     _focus: Subscription,
     _activation: Subscription,
 }
 struct Replacement {
+    direct: Option<calendar_view::OpenAuthority>,
+    generation: u64,
     serial: u64,
     query: String,
     actions: Vec<Action>,
@@ -126,6 +175,16 @@ impl Owner {
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn retire_omni(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|p| p.direct)
+            || self.replacement.as_ref().is_some_and(|r| r.direct.is_some())
+        {
+            return false;
+        }
+        let had_replacement = self.has_replacement();
+        self.retire();
+        had_replacement
+    }
     pub fn retire(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.lease.store(false, Ordering::Release);
@@ -150,12 +209,14 @@ impl Owner {
     fn begin(
         &mut self,
         lease: Arc<AtomicBool>,
+        direct: bool,
         focus: Subscription,
         activation: Subscription,
     ) -> u64 {
         self.retire();
         self.next = self.next.wrapping_add(1).max(1);
         self.pending = Some(Pending {
+            direct,
             serial: self.next,
             lease,
             _focus: focus,
@@ -168,8 +229,9 @@ impl Owner {
             .as_ref()
             .is_some_and(|pending| pending.serial == serial && Arc::ptr_eq(&pending.lease, lease))
     }
-    pub fn receipt(
+    fn receipt(
         &self,
+        generation: u64,
         query: &str,
         action: &Action,
         serial: u64,
@@ -182,12 +244,9 @@ impl Owner {
             && exact_row(&r.actions, action, index)
             && r.authority.load(Ordering::Acquire)
             && current_foreground_identity() == Some(r.native.identity)
-            && json_utility::native_host_current(
-                &r.visibility,
-                r.visible_revision,
-                Some(r.native),
-                false,
-            )
+            && publication_current(r.generation, generation,
+                r.direct.as_ref().is_none_or(|authority| authority.matches(owner, snapshot)),
+                json_utility::native_host_current(&r.visibility, r.visible_revision, Some(r.native), false))
             && scope.load(Ordering::Acquire) == *revision
             && snapshot.actionable
             && Arc::ptr_eq(&owner.snapshot(), snapshot))
@@ -196,7 +255,8 @@ impl Owner {
     pub fn invalidate_source(&mut self) -> bool {
         let stale = self.replacement.as_ref().is_some_and(|r| {
             let (owner, snapshot, scope, revision) = &r.source;
-            !r.authority.load(Ordering::Acquire)
+            r.direct.as_ref().is_some_and(|authority| !authority.matches(owner, snapshot))
+                || !r.authority.load(Ordering::Acquire)
                 || !json_utility::native_host_current(
                     &r.visibility,
                     r.visible_revision,
@@ -215,6 +275,39 @@ impl Owner {
 }
 
 impl RootWindow {
+    pub(super) fn activate_direct_calendar(
+        &mut self, generation: u64, index: usize, result: LauncherSearchResult,
+        query: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.launcher_results.resolve_result(generation, index, &query).as_ref() != Some(&result)
+            || !matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "calendar")
+            || !self.calendar_direct_current(&query, &result.action)
+        {
+            return;
+        }
+        match parse_action(&result.action) {
+            Ok(Command::Calendar(CalendarCommand::Open { .. })) =>
+                self.open_calendar_view(query, result.action, result.origin, None, window, cx),
+            Ok(Command::Calendar(command @ (CalendarCommand::Search { .. } | CalendarCommand::Upcoming))) => {
+                let Some(authority) = calendar_view::OpenAuthority::capture(self) else { return; };
+                let Some(native) = self.native_window else { return; };
+                let (owner, snapshot) = authority.source();
+                let action = result.action.clone();
+                let origin = QueryOrigin::Direct(DirectQuery {
+                    query: query.clone(), generation, index, row: result, authority,
+                });
+                // Direct results follow the launcher visibility and focus lease independently
+                // of any Omni catalog or category revision.
+                let scope = self.root_visibility.request_revision.clone();
+                let revision = scope.load(Ordering::Acquire);
+                self.start_calendar_query_from(action, command, owner, snapshot,
+                    scope, revision, Arc::new(AtomicBool::new(true)),
+                    query, native, origin, window, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn start_calendar_query(
         &mut self,
         action: Action,
@@ -267,7 +360,11 @@ impl RootWindow {
         query: String, native: NativeWindow, origin: QueryOrigin,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if !self.omni_search_enabled()
+        let direct = match &origin {
+            QueryOrigin::Direct(request) => Some(request.authority.clone()),
+            _ => None,
+        };
+        if (direct.is_none() && !self.omni_search_enabled())
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
@@ -281,7 +378,7 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
-        let lease = Arc::new(AtomicBool::new(true));
+        let lease = if direct.is_some() { catalog.clone() } else { Arc::new(AtomicBool::new(true)) };
         let blur = lease.clone();
         let focus_guard = cx.on_blur(&focus, window, move |root, _, _| {
             blur.store(false, Ordering::Release);
@@ -296,7 +393,7 @@ impl RootWindow {
         });
         let serial = self
             .calendar_results
-            .begin(lease.clone(), focus_guard, activation);
+            .begin(lease.clone(), direct.is_some(), focus_guard, activation);
         let generation = self.launcher_results.generation;
         let visibility = self.root_visibility.clone();
         let receipt_visibility = visibility.clone();
@@ -305,6 +402,7 @@ impl RootWindow {
         let source = (owner.clone(), snapshot.clone(), scope.clone(), revision);
         let worker_lease = lease.clone();
         let worker_catalog = catalog.clone();
+        let worker_direct = direct.clone();
         let worker_gesture = match &origin {
             QueryOrigin::Gesture(receipt) => Some(receipt.clone()),
             _ => None,
@@ -314,6 +412,7 @@ impl RootWindow {
             let current = || {
                 worker_lease.load(Ordering::Acquire)
                     && worker_gesture.as_ref().is_none_or(|receipt| receipt.identity_current())
+                    && worker_direct.as_ref().is_none_or(|authority| authority.current())
                     && worker_catalog.load(Ordering::Acquire)
                     && scope.load(Ordering::Acquire) == revision
                     && !admission.is_fenced()
@@ -328,22 +427,7 @@ impl RootWindow {
             if !current() || !owner.snapshot_is_current(&snapshot) {
                 return None;
             }
-            let outcome = match command {
-                CalendarCommand::Search { input } => {
-                    multi_launcher::commands::handlers::calendar_search_outcome(
-                        &snapshot.events,
-                        &input,
-                        true,
-                    )
-                }
-                CalendarCommand::Upcoming => {
-                    multi_launcher::commands::handlers::calendar_upcoming_outcome(
-                        &snapshot.events,
-                        chrono::Local::now().naive_local(),
-                    )
-                }
-                _ => return None,
-            };
+            let outcome = query_outcome(command, &snapshot.events, chrono::Local::now().naive_local())?;
             if !owner.snapshot_is_current(&snapshot) || !current() {
                 return None;
             }
@@ -386,7 +470,7 @@ impl RootWindow {
                         || !catalog.load(Ordering::Acquire)
                         || source.2.load(Ordering::Acquire) != source.3
                         || !Arc::ptr_eq(&source.0.snapshot(), &source.1)
-                        || !root.omni_search_enabled()
+                        || (direct.is_none() && (!root.omni_search_enabled()
                         || !root
                             .search_catalog
                             .providers
@@ -400,7 +484,7 @@ impl RootWindow {
                                     || !Arc::ptr_eq(&snapshot, &source.1)
                                     || !Arc::ptr_eq(&scope, &source.2)
                                     || revision != source.3
-                            })
+                            })))
                     {
                         return;
                     }
@@ -458,6 +542,8 @@ impl RootWindow {
                     // The replacement still owns the activation and source checks.
                     drop(pending._focus);
                     root.calendar_results.replacement = Some(Replacement {
+                        direct,
+                        generation: root.launcher_results.generation,
                         serial,
                         query: next.clone(),
                         actions,
@@ -509,7 +595,14 @@ impl RootWindow {
         let LauncherResultOrigin::CalendarJump { serial, index } = &result.origin else {
             return;
         };
-        if !self.omni_search_enabled()
+        let direct = self.calendar_results.replacement.as_ref().and_then(|r| r.direct.clone());
+        let enabled = jump_enabled(direct.is_some(),
+            !self.plugin_membership_uncertain && self.calendar_membership_enabled()
+                && !self.plugin_editor.as_ref().is_some_and(|editor| editor.read(cx).pending)
+                && multi_launcher::settings::provider_search_capability_enabled(
+                    self.enabled_capabilities.as_ref(), "calendar"),
+            self.omni_search_enabled(), self.search_catalog.providers.omni.settings().include_calendar);
+        if !enabled || window.has_active_prompt()
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
@@ -518,7 +611,7 @@ impl RootWindow {
         }
         let Some(((owner, snapshot, scope, revision), authority)) =
             self.calendar_results
-                .receipt(&query, &result.action, *serial, *index)
+                .receipt(self.launcher_results.generation, &query, &result.action, *serial, *index)
         else {
             return;
         };
@@ -553,6 +646,7 @@ impl RootWindow {
         };
         self.start_calendar_jump(
             result.action.clone(),
+            direct,
             owner,
             snapshot,
             scope,
@@ -571,6 +665,42 @@ impl RootWindow {
 mod tests {
     use super::{Owner, exact_row, visible_toasts};
     use multi_launcher::actions::Action;
+    #[test]
+    fn calendar_direct_does_not_bypass_omni_policy() {
+        use super::jump_enabled;
+        assert!(jump_enabled(true, true, false, false));
+        assert!(!jump_enabled(true, false, true, true));
+        assert!(jump_enabled(false, false, true, true));
+        assert!(!jump_enabled(false, true, false, true));
+        assert!(!jump_enabled(false, true, true, false));
+    }
+
+    #[test]
+    fn calendar_direct_stale_owner_generation_or_visibility_rejects_jump() {
+        use super::publication_current;
+        assert!(publication_current(7, 7, true, true));
+        assert!(!publication_current(7, 8, true, true));
+        assert!(!publication_current(7, 7, false, true));
+        assert!(!publication_current(7, 7, true, false));
+    }
+
+    #[test]
+    fn calendar_direct_replacement_preserves_exact_jump_once() {
+        let mut owner = Owner::default();
+        let row = Action { label: "Weekly fixture".into(), desc: "Calendar".into(),
+            action: "calendar:jump:2026-12-30".into(), args: None };
+        let query = "cal find Weekly fixture";
+        owner.marker = Some((query.into(), 7));
+        assert!(!owner.accept_change(query, 6));
+        assert!(owner.accept_change(query, 7));
+        assert!(!owner.accept_change(query, 7));
+        let mut stale = row.clone();
+        stale.action = "calendar:jump:2026-12-31".into();
+        assert!(exact_row(std::slice::from_ref(&row), &row, 0));
+        assert!(!exact_row(std::slice::from_ref(&row), &stale, 0));
+        assert!(!exact_row(std::slice::from_ref(&row), &row, 1));
+    }
+
     #[test]
     fn replacement_change_marker_is_exact_and_one_shot() {
         let mut owner = Owner::default();

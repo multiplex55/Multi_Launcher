@@ -11,8 +11,8 @@ use multi_launcher::settings::{
 
 pub(super) const WAIT: &str = "Wait for Theme Settings to finish.";
 
-#[derive(Clone, Copy)]
-enum ColorField {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ColorField {
     Window,
     Panel,
     Text,
@@ -29,6 +29,69 @@ enum ColorField {
     Error,
     Success,
     Accent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SearchTarget {
+    Mode,
+    SavedPalette,
+    TextSize,
+    Color(ColorField),
+}
+
+impl SearchTarget {
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        use ColorField::*;
+        Some(match id {
+            "theme.mode" => Self::Mode,
+            "theme.saved_palette" => Self::SavedPalette,
+            "theme.typography_scale" => Self::TextSize,
+            "theme.window_background" => Self::Color(Window),
+            "theme.panel_background" => Self::Color(Panel),
+            "theme.text_color" => Self::Color(Text),
+            "theme.hyperlink_color" => Self::Color(Link),
+            "theme.widget.inactive_fill" => Self::Color(Control),
+            "theme.widget.inactive_stroke" => Self::Color(Border),
+            "theme.widget.hovered_fill" => Self::Color(Hover),
+            "theme.widget.hovered_stroke" => Self::Color(HoverBorder),
+            "theme.widget.active_fill" => Self::Color(Active),
+            "theme.widget.active_stroke" => Self::Color(ActiveBorder),
+            "theme.selection_background" => Self::Color(Selection),
+            "theme.selection_stroke" => Self::Color(SelectionBorder),
+            "theme.status.warning" => Self::Color(Warning),
+            "theme.status.error" => Self::Color(Error),
+            "theme.status.success" => Self::Color(Success),
+            // The GPUI Accent button edits the override itself.
+            "theme.accent" | "theme.accent.color" => Self::Color(Accent),
+            _ => return None,
+        })
+    }
+
+    fn available(self, current: bool, busy: bool, draft: Option<&ThemeSettings>) -> bool {
+        current
+            && !busy
+            && draft
+                .is_some_and(|draft| self != Self::SavedPalette || !draft.named_presets.is_empty())
+    }
+}
+
+// Search focuses a button, never its activation handler. In particular,
+// choosing a field would replace an unfinished edit in the shared hex input.
+struct SearchFocus {
+    handle: FocusHandle,
+    target: Option<SearchTarget>,
+    reveal: Option<WindowId>,
+    scroll: ScrollHandle,
+}
+
+impl SearchFocus {
+    fn button(&self, target: SearchTarget, button: Button) -> Button {
+        if self.target == Some(target) {
+            button.track_focus(&self.handle)
+        } else {
+            button
+        }
+    }
 }
 
 impl ColorField {
@@ -175,6 +238,7 @@ pub(super) struct ThemeSettingsEditor {
     hex: Entity<InputState>,
     name: Entity<InputState>,
     focus: FocusHandle,
+    search: SearchFocus,
     revision: u64,
     painted_inputs: (String, String),
     _subscriptions: Vec<Subscription>,
@@ -206,6 +270,12 @@ impl ThemeSettingsEditor {
             hex,
             name,
             focus: cx.focus_handle(),
+            search: SearchFocus {
+                handle: cx.focus_handle(),
+                target: None,
+                reveal: None,
+                scroll: ScrollHandle::new(),
+            },
             revision: 0,
             painted_inputs: (String::new(), String::new()),
             _subscriptions: subscriptions,
@@ -258,6 +328,25 @@ impl ThemeSettingsEditor {
     pub(super) fn can_focus(&self) -> bool {
         self.mount.is_current()
     }
+    pub(super) fn can_focus_target(&self, target: SearchTarget) -> bool {
+        target.available(self.mount.is_current(), self.busy, self.draft.as_ref())
+    }
+    pub(super) fn focus_target(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_focus_target(target) || window.has_active_prompt() || !self.current(window, cx)
+        {
+            return false;
+        }
+        self.search.target = Some(target);
+        self.search.reveal = Some(window.window_handle().window_id());
+        self.search.handle.focus(window, cx);
+        cx.notify();
+        true
+    }
     pub(super) fn editor_focus(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -267,6 +356,7 @@ impl ThemeSettingsEditor {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
+            || self.search.handle.is_focused(window)
             || self.hex.focus_handle(cx).is_focused(window)
             || self.name.focus_handle(cx).is_focused(window)
     }
@@ -311,6 +401,8 @@ impl ThemeSettingsEditor {
         self.hex = controls[0].input.clone();
         self.name = controls[1].input.clone();
         self._subscriptions = Self::subscribe_inputs(&self.hex, &self.name, cx);
+        self.search.reveal = None;
+        self.search.scroll = ScrollHandle::new();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -552,7 +644,7 @@ impl ThemeSettingsEditor {
 }
 
 impl Render for ThemeSettingsEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inputs = (
             self.hex.read(cx).value().to_string(),
             self.name.read(cx).value().to_string(),
@@ -563,6 +655,18 @@ impl Render for ThemeSettingsEditor {
         }
         let revision = self.revision;
         let enabled = self.mount.is_current() && !self.busy && self.draft.is_some();
+        let reveal = self.search.reveal.take() == Some(window.window_handle().window_id())
+            && self.search.handle.is_focused(window)
+            && enabled;
+        // Record the actual row while composing it. Saved and curated palette
+        // counts vary, and GPUI resolves the scroll request at prepaint.
+        let mut rows = Vec::new();
+        let mut push = |target: Option<SearchTarget>, row: AnyElement| {
+            if reveal && target.is_some() && target == self.search.target {
+                self.search.scroll.scroll_to_item(rows.len());
+            }
+            rows.push(row);
+        };
         let mut panel = div()
             .id("theme-settings")
             .flex()
@@ -571,6 +675,7 @@ impl Render for ThemeSettingsEditor {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.search.scroll)
             .p_2();
         let mut footer = div()
             .flex()
@@ -578,7 +683,8 @@ impl Render for ThemeSettingsEditor {
             .items_center()
             .gap_2()
             .flex_shrink_0();
-        panel = panel.child(
+        push(
+            None,
             Button::new("theme-settings-reload")
                 .label("Reload saved theme")
                 .disabled(self.busy)
@@ -587,7 +693,8 @@ impl Render for ThemeSettingsEditor {
                         return;
                     }
                     view.reload(window, cx);
-                })),
+                }))
+                .into_any_element(),
         );
         if let Some(draft) = &self.draft {
             let mode = draft.mode;
@@ -616,6 +723,9 @@ impl Render for ThemeSettingsEditor {
             {
                 modes = modes.child(
                     Button::new(("theme-mode", index))
+                        .when(mode == option, |button| {
+                            self.search.button(SearchTarget::Mode, button)
+                        })
                         .label(format!(
                             "{}{}",
                             if mode == option { "✓ " } else { "" },
@@ -680,6 +790,9 @@ impl Render for ThemeSettingsEditor {
             {
                 sizes = sizes.child(
                     Button::new(("theme-scale", index))
+                        .when(index == 0, |button| {
+                            self.search.button(SearchTarget::TextSize, button)
+                        })
                         .label(label)
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -702,11 +815,14 @@ impl Render for ThemeSettingsEditor {
                         })),
                 );
             }
-            panel = panel
-                .child(modes)
-                .child(densities)
-                .child(sizes)
-                .child(Label::new("Saved palettes"));
+            push(Some(SearchTarget::Mode), modes.into_any_element());
+            push(None, densities.into_any_element());
+            push(Some(SearchTarget::TextSize), sizes.into_any_element());
+            push(None, Label::new("Saved palettes").into_any_element());
+            let saved_index = names
+                .iter()
+                .position(|name| mode == ThemeMode::Custom && active.as_ref() == Some(name))
+                .unwrap_or(0);
             for (index, name) in names.into_iter().enumerate() {
                 let label = format!(
                     "{}{}",
@@ -717,8 +833,12 @@ impl Render for ThemeSettingsEditor {
                     },
                     name
                 );
-                panel = panel.child(
+                push(
+                    (index == saved_index).then_some(SearchTarget::SavedPalette),
                     Button::new(("theme-saved-palette", index))
+                        .when(index == saved_index, |button| {
+                            self.search.button(SearchTarget::SavedPalette, button)
+                        })
                         .label(label)
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -734,13 +854,15 @@ impl Render for ThemeSettingsEditor {
                                         draft.named_preset_typography_scale(&name);
                                 }
                             });
-                        })),
+                        }))
+                        .into_any_element(),
                 );
             }
-            panel = panel.child(Label::new("Curated palettes"));
+            push(None, Label::new("Curated palettes").into_any_element());
             for (index, family) in PaletteFamily::ALL.into_iter().enumerate() {
                 let selected = self.family == family;
-                panel = panel.child(
+                push(
+                    None,
                     Button::new(("theme-family", index))
                         .label(format!(
                             "{}{}",
@@ -754,7 +876,8 @@ impl Render for ThemeSettingsEditor {
                             }
                             view.family = family;
                             cx.notify();
-                        })),
+                        }))
+                        .into_any_element(),
                 );
             }
             for (index, preset) in curated_presets()
@@ -763,7 +886,8 @@ impl Render for ThemeSettingsEditor {
                 .enumerate()
             {
                 let id = preset.id;
-                panel = panel.child(
+                push(
+                    None,
                     Button::new(("theme-curated", index))
                         .label(preset.label)
                         .disabled(!enabled)
@@ -778,13 +902,17 @@ impl Render for ThemeSettingsEditor {
                                 .draft
                                 .as_ref()
                                 .and_then(|d| d.preferences.active_preset.clone());
-                        })),
+                        }))
+                        .into_any_element(),
                 );
             }
-            panel = panel.child(Label::new("Edit palette colors"));
+            push(None, Label::new("Edit palette colors").into_any_element());
             for (index, field) in ColorField::ALL.into_iter().enumerate() {
-                panel = panel.child(
-                    Button::new(("theme-color-field", index))
+                let target = SearchTarget::Color(field);
+                push(
+                    Some(target),
+                    self.search
+                        .button(target, Button::new(("theme-color-field", index)))
                         .label(field.label())
                         .disabled(!enabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -792,10 +920,12 @@ impl Render for ThemeSettingsEditor {
                                 return;
                             }
                             view.choose_field(field, window, cx)
-                        })),
+                        }))
+                        .into_any_element(),
                 );
             }
             panel = panel
+                .children(rows)
                 .child(Label::new(format!(
                     "{} (hexadecimal RGBA)",
                     self.field.label()
@@ -901,6 +1031,8 @@ impl Render for ThemeSettingsEditor {
                             view.save(true, window, cx);
                         })),
                 );
+        } else {
+            panel = panel.children(rows);
         }
         div()
             .flex()
@@ -936,6 +1068,69 @@ impl RootWindow {
 mod tests {
     use super::*;
     use multi_launcher::settings::Settings;
+
+    #[::core::prelude::v1::test]
+    fn theme_search_destinations_cover_the_stock_palette_without_crossing_sections() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let colors = [
+            "theme.window_background",
+            "theme.panel_background",
+            "theme.text_color",
+            "theme.hyperlink_color",
+            "theme.widget.inactive_fill",
+            "theme.widget.inactive_stroke",
+            "theme.widget.hovered_fill",
+            "theme.widget.hovered_stroke",
+            "theme.widget.active_fill",
+            "theme.widget.active_stroke",
+            "theme.selection_background",
+            "theme.selection_stroke",
+            "theme.status.warning",
+            "theme.status.error",
+            "theme.status.success",
+            "theme.accent.color",
+        ];
+        assert_eq!(colors.len(), ColorField::ALL.len());
+        for (id, field) in colors.into_iter().zip(ColorField::ALL) {
+            assert!(catalog.entry(id).is_some(), "{id}");
+            assert_eq!(SearchTarget::from_id(id), Some(SearchTarget::Color(field)));
+        }
+        for (id, target) in [
+            ("theme.mode", SearchTarget::Mode),
+            ("theme.typography_scale", SearchTarget::TextSize),
+            ("theme.saved_palette", SearchTarget::SavedPalette),
+            ("theme.accent", SearchTarget::Color(ColorField::Accent)),
+        ] {
+            assert!(catalog.entry(id).is_some());
+            assert_eq!(SearchTarget::from_id(id), Some(target));
+        }
+        assert_eq!(SearchTarget::from_id("theme.widget.other"), None);
+        assert_eq!(SearchTarget::from_id("mouse.coordinate_space"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn theme_search_requires_a_live_ready_control_without_selecting_a_palette() {
+        let mut draft = ThemeSettings::default();
+        draft.named_presets.clear();
+        assert!(!SearchTarget::SavedPalette.available(true, false, Some(&draft)));
+        assert!(SearchTarget::Color(ColorField::Text).available(true, false, Some(&draft)));
+        draft
+            .named_presets
+            .insert("Test".into(), ColorScheme::light());
+        let original = draft.clone();
+        for target in [
+            SearchTarget::Mode,
+            SearchTarget::TextSize,
+            SearchTarget::SavedPalette,
+            SearchTarget::Color(ColorField::Accent),
+        ] {
+            assert!(!target.available(false, false, Some(&draft)));
+            assert!(!target.available(true, true, Some(&draft)));
+            assert!(!target.available(true, false, None));
+            assert!(target.available(true, false, Some(&draft)));
+        }
+        assert_eq!(draft, original);
+    }
 
     #[::core::prelude::v1::test]
     fn painted_actions_reject_pending_and_superseded_drafts() {

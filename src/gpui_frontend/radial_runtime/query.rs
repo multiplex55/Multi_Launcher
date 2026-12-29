@@ -298,7 +298,8 @@ fn publication_allowed(
         "tempfile" => tempfile_search::publication_allows(query, action, false, enabled, caps),
         "timer" => timer_view::current_provider(query, action, enabled, caps),
         "todo" => todo_view::current_provider(query, action, enabled, caps),
-        "calendar" => root.calendar_direct_current(query, action),
+        "calendar" => query.trim().eq_ignore_ascii_case("cal")
+            && root.calendar_direct_current(query, action),
         "mouse_gestures" => gesture_editor::current_provider(query, action, enabled, caps),
         "favorites" => frontend::favorite_search::is_launchable(action)
             || frontend::is_supported_launcher_search_action(action),
