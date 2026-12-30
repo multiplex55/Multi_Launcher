@@ -3278,6 +3278,7 @@ struct RootWindow {
     action_sheet: Option<action_sheet::Sheet>,
     action_sheet_serial: u64,
     context_favorite_popup: Option<ContextFavoritePopup>,
+    context_timer_review: Option<ContextFavoriteReceipt>,
     context_favorite_serial: u64,
     result_favorites: ResultFavorites,
     panel_stack: Vec<Panel>,
@@ -3715,6 +3716,7 @@ struct ContextFavoriteReceipt {
     visibility_revision: u64,
     previous_focus: Option<FocusHandle>,
     initiating_focus: Option<FocusHandle>,
+    timer_watch: Option<action_sheet::SheetTimerWatch>,
 }
 struct ContextFavoritePopup {
     receipt: ContextFavoriteReceipt,
@@ -13807,7 +13809,13 @@ impl RootWindow {
         self.clipboard_modify_startup.projection = None;
         self.clipboard_modify_startup.published = None;
         self.search_catalog.providers.take_clipboard_modify_projection();
-        self.retire_context_favorite();
+        // Clock refreshes can republish the same Show row while its context
+        // menu is open. The menu revalidates the unique occurrence on render.
+        let retain_timer_context = self.context_favorite_popup.as_ref().map(|popup| &popup.receipt)
+            .or(self.context_timer_review.as_ref()).is_some_and(|receipt|
+                receipt.invocation.history_query == query
+                    && receipt.timer_watch.as_ref().is_some_and(|target| target.membership_current(self)));
+        if !retain_timer_context { self.retire_context_favorite(); }
         self.retire_search_jump_mode();
         self.calculator_search.pending = None;
         self.calculator_search.retire_history();
@@ -14682,6 +14690,7 @@ impl RootWindow {
 
     fn retire_context_favorite(&mut self) {
         self.context_favorite_popup = None;
+        self.context_timer_review = None;
         self.context_favorite_serial = self.context_favorite_serial.wrapping_add(1);
     }
 
@@ -14719,11 +14728,17 @@ impl RootWindow {
             && !competing_popup
             && !context_stack_has_primary(&contexts, "AlertDialog")
             && !context_stack_has_primary(&contexts, "Dialog")
-            && receipt.matches(
-                &self.launcher_results,
-                self.query.read(cx).value().as_str(),
-                self.root_visibility.request_revision.load(Ordering::Acquire),
-            )
+            && {
+                let query = self.query.read(cx).value();
+                let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+                receipt.matches(&self.launcher_results, query.as_str(), revision)
+                    || (receipt.visibility_revision == revision
+                        && receipt.invocation.surface == ActionSurface::ContextMenu
+                        && receipt.invocation.source == ActivationSource::Click
+                        && receipt.invocation.history_query == query.as_str()
+                        && receipt.timer_watch.as_ref().is_some_and(|target|
+                            target.published_position(self, query.as_str(), receipt.generation, receipt.row, cx).is_some()))
+            }
     }
 
     fn open_context_favorite(
@@ -14758,6 +14773,7 @@ impl RootWindow {
             .or_else(|| window.focused(cx).filter(|focus| self.focus_handle.contains(focus, window)));
         self.retire_context_favorite();
         cx.notify();
+        let timer_watch = action_sheet::SheetTimerWatch::capture(self, &result, &query, generation, row, cx);
         let receipt = ContextFavoriteReceipt {
             serial: self.context_favorite_serial,
             generation,
@@ -14773,6 +14789,7 @@ impl RootWindow {
             visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
             previous_focus,
             initiating_focus,
+            timer_watch,
         };
         if !self.context_favorite_is_live(&receipt, window, cx) {
             return;
@@ -14807,12 +14824,16 @@ impl RootWindow {
         let mut context = ActionResolutionContext::new(surface, &receipt.invocation.history_query);
         context.custom_action_row = saved.as_ref().map(|target| target.row.clone());
         context.can_add_favorite = target.target.persistent_ref().is_some();
+        if let Some(timer_watch) = &receipt.timer_watch {
+            timer_watch.set_resolution_state(&mut context);
+        }
         let pin = action_sheet::resolve_pin_capability(&mut context, &receipt.result);
         let choices: Vec<_> = UniversalActionRegistry.resolve(&target, &context).into_iter().filter_map(|item| {
-            if !item.is_available() { return None; }
             let presentation = item.effective_presentation(surface);
             if !presentation.visible { return None; }
-            let choice = match &item.operation {
+            let choice = if let Some(choice) = self.context_timer_choice(&item, &receipt) { choice } else {
+                if !item.is_available() { return None; }
+                match &item.operation {
                 UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { .. }) =>
                     context_authoring::tempfile_choice(&item, |path| self.context_tempfile_publication(&receipt, path, cx))?,
                 UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action: candidate }) if candidate == action => context_authoring::Choice::Favorite(candidate.clone()),
@@ -14823,6 +14844,7 @@ impl RootWindow {
                 operation => context_authoring::app_choice(operation, saved.as_ref())
                     .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))
                     .or_else(|| self.context_editor_choice(&item, &receipt, cx))?,
+                }
             };
             if association.is_some() && matches!(choice, context_authoring::Choice::FolderRepair) {
                 return None;
@@ -14859,15 +14881,17 @@ impl RootWindow {
                 }
                 let selected = Rc::new(RefCell::new(None));
                 let clicked = selected.clone();
+                let timer_menu = receipt.timer_watch.is_some();
                 let menu = PopupMenu::build(window, cx, move |menu, _, _| {
                     let mut previous_group = None;
                     choices.iter().fold(menu, |mut menu, (label, group, choice)| {
-                        if saved.is_some() && previous_group.is_some_and(|previous| previous != *group) {
+                        if (saved.is_some() || timer_menu) && previous_group.is_some_and(|previous| previous != *group) {
                             menu = menu.separator();
                         }
                         previous_group = Some(*group);
                         let clicked = clicked.clone(); let choice = choice.clone();
-                        menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, _| {
+                        let disabled = matches!(&choice, context_authoring::Choice::TimerWatch(timer) if !timer.available());
+                        menu.item(PopupMenuItem::new(label.clone()).disabled(disabled).on_click(move |_, _, _| {
                             *clicked.borrow_mut() = Some(choice.clone());
                         }))
                     })
@@ -14896,6 +14920,10 @@ impl RootWindow {
                                 {
                                     return;
                                 }
+                                if choice.is_some() && !matches!(&choice, Some(context_authoring::Choice::TimerWatch(_)))
+                                    && !receipt.matches(&this.launcher_results, this.query.read(cx).value().as_str(),
+                                        this.root_visibility.request_revision.load(Ordering::Acquire))
+                                { return; }
                                 if let Some(context_authoring::Choice::Favorite(action)) = choice.as_ref() {
                                     this.open_result_favorites(action.clone(), receipt.previous_focus, window, cx);
                                     return;
@@ -14909,6 +14937,10 @@ impl RootWindow {
                                     if root.context_favorite_serial != receipt.serial || !root.context_favorite_is_live(&receipt, window, cx)
                                         || !focus.is_focused(window) || window.has_active_dialog(cx)
                                         || !root.external_owner_is_current(Some(&focus), window, cx) { return; }
+                                    if !matches!(&choice, context_authoring::Choice::TimerWatch(_))
+                                        && !receipt.matches(&root.launcher_results, root.query.read(cx).value().as_str(),
+                                            root.root_visibility.request_revision.load(Ordering::Acquire))
+                                    { return; }
                                     let query = &receipt.invocation.history_query;
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
@@ -14926,6 +14958,8 @@ impl RootWindow {
                                             root.start_context_app_action(receipt, target, true, focus, window, cx),
                                         choice @ (context_authoring::Choice::EditNote { .. } | context_authoring::Choice::EditTodo(_)) =>
                                             root.open_context_editor(receipt, choice, window, cx),
+                                        context_authoring::Choice::TimerWatch(choice) =>
+                                            root.open_context_timer(receipt, choice, window, cx),
                                         context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
                                         context_authoring::Choice::Pin { expected, remove } => {
                                             root.write_result_pin(action.clone(), query.clone(), expected, remove, window, cx);
@@ -25697,6 +25731,7 @@ pub(crate) fn run_foundation_window(
                 action_sheet: None,
                 action_sheet_serial: 0,
                 context_favorite_popup: None,
+                context_timer_review: None,
                 context_favorite_serial: 0,
                 result_favorites: ResultFavorites::new(saved_pinned_panels.contains(&Panel::FavDialog)),
                 panel_stack: Vec::new(),
@@ -34246,6 +34281,7 @@ mod tests {
                 visibility_revision: 4,
                 previous_focus: None,
                 initiating_focus: None,
+                timer_watch: None,
             };
             assert!(receipt.matches(&results, "hash", 4));
             assert_eq!(results.selected, Some(0));

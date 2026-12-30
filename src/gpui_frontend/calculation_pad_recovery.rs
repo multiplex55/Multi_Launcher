@@ -821,6 +821,51 @@ mod tests {
         assert_eq!(owner.writer().load().unwrap().unwrap().source, "live draft");
         owner.drain(Some(&session)).finish(true).unwrap();
     }
+
+    #[test]
+    fn conflict_reload_preserves_recovery_until_discard_is_accepted() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut owner = Owner::new(&data);
+        owner.accept_preference(true);
+        let mut session = CalculationPadSession::new(&data);
+        session.replace_source("1").unwrap();
+        session.save_as("Original").unwrap();
+        let id = session.current_id().unwrap();
+        let mut writer = CalculationPadSession::new(&data);
+        writer.request_open(id).unwrap();
+        writer.replace_source("3").unwrap();
+        writer.save().unwrap();
+        session.replace_source("2").unwrap();
+        assert!(session.save().is_err());
+        owner.drain(Some(&session)).finish(false).unwrap();
+
+        let mut reload = owner.document_loan(&session, &DocumentCommand::Open(id)).unwrap();
+        assert!(!reload.before(&mut session, || true).unwrap());
+        session.request_open(id).unwrap();
+        reload.after(&session).unwrap();
+        assert_eq!(session.pending_transition(), Some(PendingTransition::Open(id)));
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "2");
+
+        let discard = DocumentCommand::Resolve(TransitionDecision::Discard);
+        let mut revoked = owner.document_loan(&session, &discard).unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert!(revoked.before(&mut session, || {
+            let count = checks.get();
+            checks.set(count + 1);
+            count == 0
+        }).is_err());
+        assert_eq!(session.source(), Some("2"));
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "2");
+
+        let mut accepted = owner.document_loan(&session, &discard).unwrap();
+        assert!(!accepted.before(&mut session, || true).unwrap());
+        session.resolve_pending(TransitionDecision::Discard).unwrap();
+        accepted.after(&session).unwrap();
+        assert_eq!(session.source(), Some("3"));
+        assert_eq!(owner.writer().load().unwrap().unwrap().source, "3");
+        owner.drain(Some(&session)).finish(true).unwrap();
+    }
 }
 
 const PREFERENCE: multi_launcher::settings::SettingsBooleanPreference =

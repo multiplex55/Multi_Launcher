@@ -13,6 +13,14 @@ pub(super) enum Menu {
     Edit,
     View,
     Templates,
+    GraphDirection,
+    GraphSelection,
+    GraphShape,
+    GraphGroup,
+    GraphFrom,
+    GraphTo,
+    ColorPreset,
+    Export,
 }
 
 impl Menu {
@@ -22,6 +30,14 @@ impl Menu {
             Self::View => 1,
             Self::Edit => 2,
             Self::Templates => 3,
+            Self::GraphDirection => 4,
+            Self::GraphSelection => 5,
+            Self::GraphShape => 6,
+            Self::GraphGroup => 7,
+            Self::GraphFrom => 8,
+            Self::GraphTo => 9,
+            Self::ColorPreset => 10,
+            Self::Export => 11,
         }
     }
 
@@ -31,6 +47,14 @@ impl Menu {
             Self::Edit => "edit",
             Self::View => "view",
             Self::Templates => "templates",
+            Self::GraphDirection => "diagram-mermaid-direction",
+            Self::GraphSelection => "diagram-mermaid-select-element",
+            Self::GraphShape => "diagram-mermaid-node-shape",
+            Self::GraphGroup => "diagram-mermaid-node-group",
+            Self::GraphFrom => "diagram-mermaid-edge-from",
+            Self::GraphTo => "diagram-mermaid-edge-to",
+            Self::ColorPreset => "diagram-mermaid-color-preset",
+            Self::Export => "export-image",
         }
     }
 
@@ -40,6 +64,14 @@ impl Menu {
             Self::Edit => "Edit",
             Self::View => "View",
             Self::Templates => "Templates",
+            Self::GraphDirection => "Direction",
+            Self::GraphSelection => "Selection",
+            Self::GraphShape => "Shape",
+            Self::GraphGroup => "Group",
+            Self::GraphFrom => "From",
+            Self::GraphTo => "To",
+            Self::ColorPreset => "Color preset",
+            Self::Export => "Export image",
         }
     }
 }
@@ -49,17 +81,25 @@ struct Trigger {
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-#[derive(Clone, Copy)]
-enum Command {
+#[derive(Clone)]
+pub(super) enum Command {
     New(NewKind),
     File(FileAction),
     History(bool),
     View(ViewAction),
     Viewer(Option<gpui::EntityId>),
     Template(Choice),
+    Graph(mermaid_graph::GraphChoice, mermaid_graph::GraphReceipt, Option<Rc<()>>),
+    Color {
+        receipt: Rc<source_colors::ColorReceipt>,
+        expected: Option<multi_launcher::diagram::MermaidTheme>,
+        theme: Option<multi_launcher::diagram::MermaidTheme>,
+    },
+    Export(visual_export::Choice, visual_export::ExportReceipt),
 }
 
-enum Item {
+#[derive(Clone)]
+pub(super) enum Item {
     Action {
         label: String,
         command: Command,
@@ -71,7 +111,7 @@ enum Item {
 }
 
 impl Item {
-    fn action(label: impl Into<String>, command: Command, enabled: bool, checked: bool) -> Self {
+    pub(super) fn action(label: impl Into<String>, command: Command, enabled: bool, checked: bool) -> Self {
         Self::Action {
             label: label.into(),
             command,
@@ -122,7 +162,7 @@ impl Open {
 }
 
 pub(super) struct PopupState {
-    triggers: [Trigger; 4],
+    triggers: [Trigger; 12],
     serial: u64,
     open: Option<Open>,
 }
@@ -210,6 +250,39 @@ impl DiagramStudio {
             !locked,
             cx,
         )
+    }
+
+    pub(super) fn diagram_picker_button(
+        &self,
+        menu: Menu,
+        label: String,
+        items: Vec<Item>,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let trigger = &self.popup_jump.triggers[menu.index()];
+        let bounds = trigger.bounds.clone();
+        let order = match menu {
+            Menu::GraphDirection => 10,
+            Menu::GraphSelection => 11,
+            Menu::GraphShape | Menu::GraphFrom => 110,
+            Menu::GraphGroup | Menu::GraphTo => 111,
+            Menu::ColorPreset => 120,
+            Menu::Export => 20,
+            _ => unreachable!(),
+        };
+        let button = self.jump.bind_focus(
+            Button::new(menu.name()).label(label.clone()).disabled(locked)
+                .on_click(cx.listener(move |studio, _, window, cx| {
+                    studio.open_diagram_items(menu, items.clone(), None, window, cx);
+                })),
+            menu.name(), &trigger.focus, !locked, cx,
+        );
+        let surface = div().relative()
+            .child(canvas(move |rect, _, _| bounds.set(Some(rect)), |_, _, _, _| {})
+                .absolute().inset_0())
+            .child(button);
+        self.jump.wrap(surface, menu.name(), &label, order, !locked, cx)
     }
 
     fn diagram_popup_items(
@@ -326,6 +399,7 @@ impl DiagramStudio {
                 }
                 template = Some(receipt);
             }
+            _ => return None,
         }
         Some((items, template))
     }
@@ -350,6 +424,14 @@ impl DiagramStudio {
     }
 
     fn open_diagram_popup(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((items, template)) = self.diagram_popup_items(menu, cx) else { return; };
+        self.open_diagram_items(menu, items, template, window, cx);
+    }
+
+    fn open_diagram_items(
+        &mut self, menu: Menu, items: Vec<Item>, template: Option<MenuReceipt>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         if self
             .popup_jump
             .open
@@ -370,9 +452,6 @@ impl DiagramStudio {
             return;
         }
         let Some(scope) = self.jump_scope(cx) else {
-            return;
-        };
-        let Some((items, template)) = self.diagram_popup_items(menu, cx) else {
             return;
         };
         let Some(root) = self.root.upgrade() else {
@@ -513,6 +592,15 @@ impl DiagramStudio {
                                     if let Some(receipt) = template.as_ref() {
                                         studio.apply_template_choice(receipt, choice, window, cx);
                                     }
+                                }
+                                Command::Graph(choice, receipt, token) => {
+                                    studio.apply_graph_choice(choice, &receipt, token.as_ref(), window, cx);
+                                }
+                                Command::Color { receipt, expected, theme } => {
+                                    studio.apply_color_preset(&receipt, expected, theme, window, cx);
+                                }
+                                Command::Export(choice, receipt) => {
+                                    studio.apply_export_choice(choice, &receipt, window, cx);
                                 }
                             }
                         });
@@ -782,12 +870,12 @@ impl DiagramStudio {
             .open
             .as_ref()
             .and_then(|open| open.rows.get(index))
-            .and_then(|row| match row.item {
+            .and_then(|row| match &row.item {
                 Item::Action {
                     command,
                     enabled: true,
                     ..
-                } => Some(command),
+                } => Some(command.clone()),
                 _ => None,
             });
         if command.is_some() {
@@ -942,6 +1030,22 @@ mod tests {
             "PopupMenu",
             "CalculationPadConfig"
         ])));
+    }
+
+    #[::core::prelude::v1::test]
+    fn studio_picker_scopes_have_distinct_trigger_and_option_targets() {
+        let menus = [
+            Menu::File, Menu::View, Menu::Edit, Menu::Templates,
+            Menu::GraphDirection, Menu::GraphSelection, Menu::GraphShape, Menu::GraphGroup,
+            Menu::GraphFrom, Menu::GraphTo, Menu::ColorPreset, Menu::Export,
+        ];
+        let mut names = std::collections::HashSet::new();
+        for (index, menu) in menus.into_iter().enumerate() {
+            assert_eq!(menu.index(), index);
+            assert!(names.insert(menu.name()));
+            assert_ne!(format!("popup/{}/0", menu.name()), format!("popup/{}/1", menu.name()));
+        }
+        assert_ne!(Menu::GraphFrom.name(), Menu::GraphTo.name());
     }
 
     #[::core::prelude::v1::test]

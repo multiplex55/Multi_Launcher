@@ -209,32 +209,16 @@ impl DiagramStudio {
         let receipt = Rc::new(ColorReceipt {
             mount, identity, editor, token, revision, native: self.native, host: self.host.window_id(),
         });
-        let owner = cx.weak_entity();
-        let preset_receipt = receipt.clone();
         let preset = draft.style.theme;
         let preset_label = THEMES.iter().find(|(theme, _)| *theme == preset).map_or("No preset", |(_, label)| *label);
-        body = body.child(Button::new("diagram-mermaid-color-preset").label(preset_label).disabled(actions_locked)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (theme, label) in THEMES {
-                    let owner = owner.clone();
-                    let receipt = preset_receipt.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(theme == preset).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let receipt = receipt.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if receipt.current(studio, window, cx)
-                                    && let Some(draft) = studio.mermaid_colors.draft.as_mut().filter(|draft| draft.style.theme == preset)
-                                {
-                                    draft.style.theme = theme;
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }));
-                }
-                menu
-            }))
+        let items = THEMES.into_iter().map(|(theme, label)| {
+            super::popup_jump::Item::action(label, super::popup_jump::Command::Color {
+                receipt: receipt.clone(), expected: preset, theme,
+            }, true, theme == preset)
+        }).collect();
+        body = body.child(self.diagram_picker_button(
+            super::popup_jump::Menu::ColorPreset, preset_label.to_owned(), items, actions_locked, cx,
+        ))
             .child(Label::new("Hex colors use #RGB or #RRGGBB. Blank inherits. Palettes allow up to eight comma-separated colors."));
         for (index, input) in draft.inputs.iter().enumerate() {
             body = body.child(div().id(("diagram-color-field", index)).flex().items_center().gap_1()
@@ -251,6 +235,17 @@ impl DiagramStudio {
                 .on_click(cx.listener(move |studio, _, window, cx| studio.apply_mermaid_colors(&reset_receipt, true, window, cx)))));
         panel = panel.child(body);
         panel
+    }
+
+    pub(super) fn apply_color_preset(&mut self, receipt: &ColorReceipt, expected: Option<MermaidTheme>,
+        theme: Option<MermaidTheme>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if receipt.current(self, window, cx)
+            && let Some(draft) = self.mermaid_colors.draft.as_mut().filter(|draft| draft.style.theme == expected)
+        {
+            draft.style.theme = theme;
+            cx.notify();
+        }
     }
 
     fn apply_mermaid_colors(&mut self, receipt: &ColorReceipt, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,7 +283,7 @@ impl DiagramStudio {
     }
 }
 
-struct ColorReceipt {
+pub(super) struct ColorReceipt {
     mount: utility_mount::MountReceipt,
     identity: RenderDocumentIdentity,
     editor: Entity<TextareaState>,
@@ -315,7 +310,18 @@ impl ColorReceipt {
 
 #[cfg(test)]
 mod tests {
-    use super::{MermaidColorField, MermaidStyle, MermaidTheme, apply_mermaid_color_field, color_selection_after_edit, edit_mermaid_style, mermaid_source_style};
+    use super::{MermaidColorField, MermaidStyle, MermaidTheme, THEMES, apply_mermaid_color_field, color_selection_after_edit, edit_mermaid_style, mermaid_source_style};
+
+    #[::core::prelude::v1::test]
+    fn color_preset_choices_have_unique_values_and_keep_the_default() {
+        assert_eq!(THEMES.len(), 5);
+        assert_eq!(THEMES[0], (None, "No preset (keep colors)"));
+        for (index, (theme, label)) in THEMES.iter().enumerate() {
+            assert!(!label.is_empty());
+            assert!(!THEMES[..index].iter().any(|(earlier, _)| earlier == theme));
+        }
+        assert!(THEMES.iter().any(|(theme, _)| *theme == Some(MermaidTheme::Dark)));
+    }
     use multi_launcher::diagram::DiagramDocumentController;
 
     #[test]

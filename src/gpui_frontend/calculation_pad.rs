@@ -85,7 +85,7 @@ struct PreparedPresentation {
     transfer_state: bool,
     focus: FocusHandle,
     resize_focus: FocusHandle,
-    document_decision_focus: [FocusHandle; 4],
+    document_decision_focus: [FocusHandle; 5],
     result_context_focus: FocusHandle,
     result_focus: HashMap<LineId, FocusHandle>,
     format_focus: [FocusHandle; 11],
@@ -295,9 +295,11 @@ enum DocumentSurface {
     Decision,
     SaveAs,
     Chooser,
+    Conflict,
 }
 
-const DOCUMENT_HOST_FOCUS_INDEX: usize = 3;
+const DOCUMENT_SAVE_AS_FOCUS_INDEX: usize = 3;
+const DOCUMENT_HOST_FOCUS_INDEX: usize = 4;
 
 fn document_surface(panel: DocumentPanel, pending: Option<calculation_pad::PendingTransition>) -> DocumentSurface {
     match panel {
@@ -305,6 +307,19 @@ fn document_surface(panel: DocumentPanel, pending: Option<calculation_pad::Pendi
         DocumentPanel::Chooser => DocumentSurface::Chooser,
         DocumentPanel::Closed if pending.is_some() => DocumentSurface::Decision,
         DocumentPanel::Closed => DocumentSurface::Source,
+    }
+}
+
+fn document_surface_with_conflict(
+    panel: DocumentPanel,
+    pending: Option<calculation_pad::PendingTransition>,
+    conflict: Option<calculation_pad::DocumentId>,
+) -> DocumentSurface {
+    let surface = document_surface(panel, pending);
+    if surface == DocumentSurface::Source && conflict.is_some() {
+        DocumentSurface::Conflict
+    } else {
+        surface
     }
 }
 
@@ -802,6 +817,27 @@ struct DocumentLoanResult {
     recovery_warning: Option<String>,
 }
 
+fn document_conflict_for_current(
+    result: &Result<(), calculation_pad::SessionError>,
+    current: Option<calculation_pad::DocumentId>,
+) -> Option<calculation_pad::DocumentId> {
+    match result {
+        Err(calculation_pad::SessionError::Store(calculation_pad::PadStoreError::DiskConflict(id)))
+            if Some(*id) == current => Some(*id),
+        _ => None,
+    }
+}
+
+fn retained_document_conflict(
+    result: &Result<(), calculation_pad::SessionError>,
+    current: Option<calculation_pad::DocumentId>,
+    previous: Option<calculation_pad::DocumentId>,
+) -> Option<calculation_pad::DocumentId> {
+    document_conflict_for_current(result, current).or_else(|| {
+        (result.is_err() && previous == current).then_some(previous).flatten()
+    })
+}
+
 struct DocumentPresentationReceipt {
     receipt: DocumentLoanReceipt,
     host: AnyWindowHandle,
@@ -824,6 +860,7 @@ struct DocumentPanelReceipt {
     basis: Option<EvaluationBasis>,
     options: Option<DocumentOptions>,
     pending: Option<calculation_pad::PendingTransition>,
+    conflict: Option<calculation_pad::DocumentId>,
 }
 
 fn document_root_focus_is_current(
@@ -1348,8 +1385,9 @@ pub(super) struct CalculationPadView {
     document_usage_expanded: bool,
     document_panel: DocumentPanel,
     document_panel_revision: u64,
+    document_conflict: Option<calculation_pad::DocumentId>,
     escape_handled_frame: bool,
-    document_decision_focus: [FocusHandle; 4],
+    document_decision_focus: [FocusHandle; 5],
     document_hide_focus: FocusHandle,
     config_focus: FocusHandle,
     config_menu_serial: u64,
@@ -1663,6 +1701,7 @@ impl CalculationPadView {
             document_usage_expanded: false,
             document_panel: DocumentPanel::Closed,
             document_panel_revision: 0,
+            document_conflict: None,
             escape_handled_frame: false,
             document_decision_focus: std::array::from_fn(|_| cx.focus_handle()),
             document_hide_focus: cx.focus_handle(),
@@ -2090,7 +2129,7 @@ impl CalculationPadView {
         } else {
             let pending = self.session.as_ref().and_then(|session| session.pending_transition());
             let surface = if self.session.is_some() {
-                document_surface(self.document_panel, pending)
+                document_surface_with_conflict(self.document_panel, pending, self.document_conflict)
             } else {
                 DocumentSurface::Source
             };
@@ -2099,6 +2138,7 @@ impl CalculationPadView {
             }
             match surface {
                 DocumentSurface::Decision => self.document_decision_focus[2].focus(window, cx),
+                DocumentSurface::Conflict => self.document_decision_focus[2].focus(window, cx),
                 DocumentSurface::Chooser => self.document_hide_focus.focus(window, cx),
                 DocumentSurface::SaveAs => self.save_name.focus_handle(cx).focus(window, cx),
                 DocumentSurface::Source => self.editor.focus_handle(cx).focus(window, cx),
@@ -2126,7 +2166,8 @@ impl CalculationPadView {
         cx: &App,
     ) -> calculation_pad_host::FocusTarget {
         if self.document_panel == DocumentPanel::Closed
-            && self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+            && (self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+                || self.document_conflict.is_some())
         {
             calculation_pad_host::FocusTarget::DocumentDecision(
                 self.document_decision_focus.iter().position(|focus| focus.is_focused(window)).unwrap_or(2),
@@ -2215,7 +2256,8 @@ impl CalculationPadView {
             calculation_pad_host::FocusTarget::SaveAs => Some(self.save_name.focus_handle(cx)),
             calculation_pad_host::FocusTarget::DocumentDecision(index)
                 if self.document_panel == DocumentPanel::Closed
-                    && self.session.as_ref().is_some_and(|session| session.pending_transition().is_some()) =>
+                    && (self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+                        || self.document_conflict.is_some()) =>
             {
                 self.document_decision_focus.get(index).cloned()
             }
@@ -2805,6 +2847,7 @@ impl CalculationPadView {
 
     fn attached_collapse_disabled(&self) -> bool {
         self.document_panel != DocumentPanel::Closed
+            || self.document_conflict.is_some()
             || self.format.document_usage.loading
             || self.format.document_usage.busy
             || self.format.source_display.loading
@@ -2937,6 +2980,7 @@ impl CalculationPadView {
         self.floating_mount_is_current(mount)
             && self.config_menu.is_none()
             && (self.rename.is_open() || self.split.drag.is_some() || self.document_panel != DocumentPanel::Closed
+                || self.document_conflict.is_some()
                 || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
                 || self.result_context.is_some()
                 || self.find.is_open())
@@ -2975,6 +3019,13 @@ impl CalculationPadView {
             recovery_warning,
         } = loan;
         let save_as_completed = save_as_accepted;
+        let conflict = retained_document_conflict(&result, session.current_id(), self.document_conflict)
+            .or_else(|| {
+                (result.is_ok()
+                    && session.pending_transition() == Some(calculation_pad::PendingTransition::Close)
+                    && self.document_conflict == session.current_id())
+                    .then_some(self.document_conflict).flatten()
+            });
         let needs_name = matches!(&result, Err(calculation_pad::SessionError::SaveAsRequired));
         let partial_save = save_transition
             && was_dirty
@@ -3014,6 +3065,7 @@ impl CalculationPadView {
             session.advance_automatic();
         }
         self.document_lease = None;
+        self.document_conflict = conflict;
         self.document_focus_guard = None;
         self.document_active_guard = None;
         if let Some(documents) = documents {
@@ -3097,7 +3149,13 @@ impl CalculationPadView {
     }
 
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recovery.busy() || self.rename.is_open() || self.pending_copy || self.split.saving() || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
+        if document_surface_with_conflict(self.document_panel, expected_pending, self.document_conflict) == DocumentSurface::Conflict
+            && !matches!(&command, DocumentCommand::Close)
+            && !matches!(&command, DocumentCommand::Open(id) if Some(*id) == self.document_conflict)
+        {
+            return;
+        }
+        if self.document_commands_busy() || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || self.document_panel != DocumentPanel::Closed
                 && matches!(command, DocumentCommand::New | DocumentCommand::Save | DocumentCommand::Close)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
@@ -3115,7 +3173,7 @@ impl CalculationPadView {
         // The decision and document panels replace the source editor. Keep a
         // rendered focus owner throughout the loan, including a pending Close.
         let use_host_focus = document_loan_uses_host_focus(
-            &command, document_surface(self.document_panel, expected_pending),
+            &command, document_surface_with_conflict(self.document_panel, expected_pending, self.document_conflict),
         );
         let loan_focus = if use_host_focus { self.focus.clone() } else { self.editor.focus_handle(cx) };
         loan_focus.focus(window, cx);
@@ -3320,7 +3378,7 @@ impl CalculationPadView {
                             && loan_focus.is_focused(window)
                         {
                             let pending = view.session.as_ref().and_then(|s| s.pending_transition());
-                            if document_surface(view.document_panel, pending) != DocumentSurface::Source {
+                            if document_surface_with_conflict(view.document_panel, pending, view.document_conflict) != DocumentSurface::Source {
                                 view.focus_content(window, cx);
                             } else if returning_from_document || use_host_focus {
                                 view.editor.focus_handle(cx).focus(window, cx);
@@ -3363,6 +3421,13 @@ impl CalculationPadView {
             }
         }).detach();
         cx.notify();
+    }
+
+    fn document_commands_busy(&self) -> bool {
+        self.recovery.busy() || self.rename.is_open() || self.pending_copy || self.split.saving()
+            || self.format.busy || self.format.document_usage.busy || self.format.parameter_hints.busy
+            || self.format.completion.loading || self.format.completion.busy
+            || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open
@@ -3696,7 +3761,10 @@ impl CalculationPadView {
     }
 
     fn document_panel_receipt(&self) -> Option<DocumentPanelReceipt> {
-        if self.document_panel == DocumentPanel::Closed {
+        if self.document_panel == DocumentPanel::Closed
+            && (self.document_conflict.is_none()
+                || self.session.as_ref()?.pending_transition().is_some())
+        {
             return None;
         }
         Some(DocumentPanelReceipt {
@@ -3709,6 +3777,7 @@ impl CalculationPadView {
             basis: self.session.as_ref().and_then(|session| session.evaluation_basis()),
             options: self.session.as_ref().and_then(|session| session.document_options()),
             pending: self.session.as_ref().and_then(|session| session.pending_transition()),
+            conflict: self.document_conflict,
         })
     }
 
@@ -3724,6 +3793,7 @@ impl CalculationPadView {
             basis: self.session.as_ref().and_then(|session| session.evaluation_basis()),
             options: self.session.as_ref().and_then(|session| session.document_options()),
             pending: Some(pending),
+            conflict: self.document_conflict,
         })
     }
 
@@ -3743,6 +3813,7 @@ impl CalculationPadView {
                 == receipt.options
             && self.session.as_ref().and_then(|session| session.pending_transition())
                 == receipt.pending
+            && self.document_conflict == receipt.conflict
             && self.mount.is_current()
             && receipt.mount.is_current()
             && receipt.mount.matches(&self.mount)
@@ -3818,9 +3889,35 @@ impl CalculationPadView {
                     view.focus_content(window, cx);
                 });
             });
+        } else if document_surface_with_conflict(
+            self.document_panel,
+            self.session.as_ref().and_then(|session| session.pending_transition()),
+            self.document_conflict,
+        ) == DocumentSurface::Conflict {
+            self.focus_content(window, cx);
         } else {
             self.request_body_reveal(BodySection::Source, window, cx);
         }
+        cx.notify();
+        true
+    }
+
+    fn dismiss_document_conflict(
+        &mut self,
+        receipt: &DocumentPanelReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if receipt.panel != DocumentPanel::Closed || receipt.pending.is_some()
+            || receipt.conflict.is_none() || self.document_lease.is_some()
+            || !self.document_panel_receipt_is_current(receipt, window, cx)
+        {
+            return false;
+        }
+        self.document_conflict = None;
+        self.message = None;
+        self.document_panel_revision = self.document_panel_revision.wrapping_add(1).max(1);
+        self.focus_content(window, cx);
         cx.notify();
         true
     }
@@ -3838,6 +3935,12 @@ impl CalculationPadView {
                 return false;
             };
             return self.dismiss_document_panel(&receipt, window, cx);
+        }
+        if self.document_conflict.is_some()
+            && self.session.as_ref().is_some_and(|session| session.pending_transition().is_none())
+        {
+            let Some(receipt) = self.document_panel_receipt() else { return false; };
+            return self.dismiss_document_conflict(&receipt, window, cx);
         }
         let Some(session) = self.session.as_ref() else {
             return false;
@@ -3865,6 +3968,7 @@ impl CalculationPadView {
 
     fn parent_actions_available(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         !self.recovery.busy() && !self.rename.is_open() && self.document_panel == DocumentPanel::Closed
+            && self.document_conflict.is_none()
             && self.session.as_ref().is_some_and(|session| session.pending_transition().is_none())
             && self.config_menu.is_none()
             && self.result_menu.is_none()
@@ -6353,6 +6457,7 @@ impl CalculationPadView {
         &self,
         receipt: DocumentPanelReceipt,
         controls_pending: bool,
+        jump_draft: &jump::Draft,
         cx: &mut Context<Self>,
     ) -> Div {
         let width = match receipt.panel {
@@ -6387,9 +6492,11 @@ impl CalculationPadView {
                                 .child(Label::new("Saved Calculation Pads")),
                         )
                         .child(
-                            Button::new("pad-doc-refresh")
+                            self.jump.wrap(JumpRole::DocumentsRefresh, Button::new("pad-doc-refresh")
                                 .label("Refresh")
                                 .small()
+                                .track_focus(self.jump.button(JumpRole::DocumentsRefresh))
+                                .tab_stop(true)
                                 .disabled(controls_pending || self.format.busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if view.document_panel_receipt_is_current(
@@ -6407,10 +6514,10 @@ impl CalculationPadView {
                                             cx,
                                         );
                                     }
-                                })),
+                                })), jump_draft, cx),
                         )
                         .child(
-                            Button::new("pad-doc-hide")
+                            self.jump.wrap(JumpRole::DocumentsHide, Button::new("pad-doc-hide")
                                 .label("Hide")
                                 .track_focus(&self.document_hide_focus)
                                 .tab_stop(true)
@@ -6418,7 +6525,7 @@ impl CalculationPadView {
                                 .disabled(self.transition_pending || self.document_lease.is_some())
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.dismiss_document_panel(&hide_receipt, window, cx);
-                                })),
+                                })), jump_draft, cx),
                         ),
                 );
                 if self.documents.is_empty() {
@@ -6434,12 +6541,13 @@ impl CalculationPadView {
                         .max_h(px(160.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.documents_scroll);
-                    for document in &self.documents {
+                    for (index, document) in self.documents.iter().enumerate() {
                         let id = document.id;
                         let open_receipt = receipt.clone();
                         rows = rows.child(
-                            saved_document_button(document)
+                            self.jump.document_item(saved_document_button(document)
                                 .disabled(controls_pending || self.format.busy)
+                                .tab_stop(true)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if view.document_panel_receipt_is_current(
                                         &open_receipt,
@@ -6456,7 +6564,7 @@ impl CalculationPadView {
                                             cx,
                                         );
                                     }
-                                })),
+                                })), document, index, !controls_pending && !self.format.busy, jump_draft, cx),
                         );
                     }
                     panel = panel.child(rows);
@@ -6482,18 +6590,20 @@ impl CalculationPadView {
                                 .flex_1()
                                 .min_w(px(120.0))
                                 .child(
-                                    Input::new(&self.save_name)
+                                    self.jump.wrap(JumpRole::SaveName, Input::new(&self.save_name)
                                         .aria_label("Document name")
                                         .readonly(
                                             self.format.busy
                                                 || self.transition_pending
                                                 || self.document_lease.is_some(),
-                                        ),
+                                        ), jump_draft, cx),
                                 ),
                         )
                         .child(
-                            Button::new("pad-save-copy")
+                            self.jump.wrap(JumpRole::SaveCopy, Button::new("pad-save-copy")
                                 .label("Save Copy")
+                                .track_focus(self.jump.button(JumpRole::SaveCopy))
+                                .tab_stop(true)
                                 .disabled(
                                     self.format.busy
                                         || self.transition_pending
@@ -6516,15 +6626,17 @@ impl CalculationPadView {
                                             cx,
                                         );
                                     }
-                                })),
+                                })), jump_draft, cx),
                         )
                         .child(
-                            Button::new("pad-save-copy-cancel")
+                            self.jump.wrap(JumpRole::SaveCancel, Button::new("pad-save-copy-cancel")
                                 .label("Cancel")
+                                .track_focus(self.jump.button(JumpRole::SaveCancel))
+                                .tab_stop(true)
                                 .disabled(self.transition_pending || self.document_lease.is_some())
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.dismiss_document_panel(&cancel_receipt, window, cx);
-                                })),
+                                })), jump_draft, cx),
                         ),
                 );
             }
@@ -6537,6 +6649,7 @@ impl CalculationPadView {
     fn render_document_decision(
         &self,
         receipt: DocumentPanelReceipt,
+        jump_draft: &jump::Draft,
         cx: &mut Context<Self>,
     ) -> Div {
         let description = match receipt.pending {
@@ -6547,13 +6660,13 @@ impl CalculationPadView {
         };
         let metrics = appearance::current(cx).metrics;
         let mut actions = div().flex().flex_wrap().gap(px(metrics.item_spacing_x));
-        for (index, (key, label, choice)) in [
-            ("pad-decision-save", "Save", calculation_pad::TransitionDecision::Save),
-            ("pad-decision-discard", "Discard", calculation_pad::TransitionDecision::Discard),
-            ("pad-decision-cancel", "Keep Editing", calculation_pad::TransitionDecision::Cancel),
-        ].into_iter().enumerate() {
+        for (index, key, label, choice, role) in [
+            (0, "pad-decision-save", "Save", calculation_pad::TransitionDecision::Save, JumpRole::DecisionSave),
+            (1, "pad-decision-discard", "Discard", calculation_pad::TransitionDecision::Discard, JumpRole::DecisionDiscard),
+            (2, "pad-decision-cancel", "Keep Editing", calculation_pad::TransitionDecision::Cancel, JumpRole::DecisionKeep),
+        ] {
             let action_receipt = receipt.clone();
-            actions = actions.child(Button::new(key).label(label).small().h(px(28.0))
+            actions = actions.child(self.jump.wrap(role, Button::new(key).label(label).small().h(px(28.0))
                 .debug_selector(|| key.to_owned())
                 .track_focus(&self.document_decision_focus[index])
                 .tab_stop(true)
@@ -6570,7 +6683,24 @@ impl CalculationPadView {
                             cx,
                         );
                     }
-                })));
+                })), jump_draft, cx));
+            if index == 0 && receipt.conflict.is_some() {
+                let conflict_receipt = receipt.clone();
+                actions = actions.child(self.jump.wrap(JumpRole::DecisionSaveAs,
+                    Button::new("pad-decision-save-as").label("Save As…").small().h(px(28.0))
+                        .track_focus(&self.document_decision_focus[DOCUMENT_SAVE_AS_FOCUS_INDEX])
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if conflict_receipt.conflict.is_some()
+                                && conflict_receipt.pending.is_some()
+                                && view.document_panel_receipt_is_current(&conflict_receipt, window, cx)
+                            {
+                                view.set_document_panel(DocumentPanel::SaveAs);
+                                view.focus_content(window, cx);
+                                cx.notify();
+                            }
+                        })), jump_draft, cx));
+            }
         }
         let target = match self.presentation {
             calculation_pad_host::Presentation::Attached => calculation_pad_host::Presentation::Popout,
@@ -6578,7 +6708,7 @@ impl CalculationPadView {
         };
         let host_label = if target == calculation_pad_host::Presentation::Popout { "Pop Out" } else { "Dock" };
         let host_receipt = receipt.clone();
-        let host_button = Button::new("pad-decision-change-window").label(host_label).small().h(px(28.0))
+        let host_button = self.jump.wrap(JumpRole::DecisionHost, Button::new("pad-decision-change-window").label(host_label).small().h(px(28.0))
             .debug_selector(|| "pad-decision-change-window".to_owned())
             .track_focus(&self.document_decision_focus[DOCUMENT_HOST_FOCUS_INDEX])
             .tab_stop(true)
@@ -6589,7 +6719,7 @@ impl CalculationPadView {
                 {
                     view.request_transition(target, window, cx);
                 }
-            }));
+            })), jump_draft, cx);
         layout::inline_card(cx)
             .self_start().max_w_full().flex_shrink_0()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(Label::new("Unsaved changes").id("pad-decision-title")
@@ -6598,6 +6728,53 @@ impl CalculationPadView {
                 .text_size(px(metrics.body_text_size)))
             .child(actions)
             .child(host_button)
+    }
+
+    fn render_document_conflict(
+        &self,
+        receipt: DocumentPanelReceipt,
+        jump_draft: &jump::Draft,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(id) = receipt.conflict else { return div(); };
+        let metrics = appearance::current(cx).metrics;
+        let mut actions = div().flex().flex_wrap().gap(px(metrics.item_spacing_x));
+        for (index, key, label, role) in [
+            (0, "pad-conflict-reload", "Reload saved version…", JumpRole::ConflictReload),
+            (DOCUMENT_SAVE_AS_FOCUS_INDEX, "pad-conflict-save-as", "Save As…", JumpRole::ConflictSaveAs),
+            (2, "pad-conflict-keep", "Keep Editing", JumpRole::ConflictKeep),
+        ] {
+            let action = receipt.clone();
+            actions = actions.child(self.jump.wrap(role,
+                Button::new(key).label(label).small().h(px(28.0))
+                    .debug_selector(|| key.to_owned())
+                    .track_focus(&self.document_decision_focus[index])
+                    .tab_stop(true)
+                    .disabled(self.document_lease.is_some() || self.document_commands_busy() || self.transition_pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if action.conflict != Some(id) || action.pending.is_some()
+                            || !view.document_panel_receipt_is_current(&action, window, cx)
+                            || view.document_lease.is_some()
+                        {
+                            return;
+                        }
+                        match index {
+                            0 => view.document_command(DocumentCommand::Open(id), action.basis, None, action.document_revision, window, cx),
+                            DOCUMENT_SAVE_AS_FOCUS_INDEX => {
+                                let name = view.session.as_ref().and_then(|session| session.current_name()).unwrap_or_default().to_owned();
+                                view.save_name.update(cx, |input, cx| input.set_value(name, window, cx));
+                                view.set_document_panel(DocumentPanel::SaveAs);
+                                view.focus_content(window, cx);
+                                cx.notify();
+                            }
+                            _ => { view.dismiss_document_conflict(&action, window, cx); }
+                        }
+                    })), jump_draft, cx));
+        }
+        layout::inline_card(cx).self_start().max_w_full().flex_shrink_0()
+            .child(Label::new("The saved version changed on disk.").text_size(px(metrics.body_text_size)))
+            .child(Label::new("Save As keeps this draft.").text_size(px(metrics.body_text_size)))
+            .child(actions)
     }
 
     fn render_document_usage(
@@ -7255,21 +7432,24 @@ impl Render for CalculationPadView {
             ;
         // A document decision owns the body. Keep the tools' retained inputs,
         // but remove their controls from hit testing, tab order and accessibility.
-        let surface = document_surface(self.document_panel, pending);
+        let surface = document_surface_with_conflict(self.document_panel, pending, self.document_conflict);
         if surface != DocumentSurface::Source {
-            self.jump.invalidate();
             self.set_completion_receipt(None, window, cx);
             self.body_reveal = None;
+            let jump_draft = self.begin_pad_jump(window, cx);
             let content = match surface {
                 DocumentSurface::Decision => self.document_transition_receipt()
-                    .map(|receipt| self.render_document_decision(receipt, cx)),
+                    .map(|receipt| self.render_document_decision(receipt, &jump_draft, cx)),
                 DocumentSurface::SaveAs | DocumentSurface::Chooser => self.document_panel_receipt()
-                    .map(|receipt| self.render_documents(receipt, controls_pending || self.document_lease.is_some(), cx)),
+                    .map(|receipt| self.render_documents(receipt, controls_pending || self.document_lease.is_some(), &jump_draft, cx)),
+                DocumentSurface::Conflict => self.document_panel_receipt()
+                    .map(|receipt| self.render_document_conflict(receipt, &jump_draft, cx)),
                 DocumentSurface::Source => None,
             };
             return panel.flex_shrink_0()
                 .child(content.unwrap_or_else(|| div().child("Waiting for the Calculation Pad window…")))
                 .children(self.message.clone().map(|message| Label::new(message).id("pad-document-message")))
+                .children(self.jump.publish(jump_draft, jump::PublisherSurface::Pad, cx))
                 .into_any_element();
         }
         let completion_receipt = self.prepare_completion_receipt(window, cx);
@@ -8430,6 +8610,49 @@ mod tests {
     }
 
     #[test]
+    fn conflict_reload_requires_a_current_basis_and_explicit_discard() {
+        use super::{document_surface_with_conflict, retained_document_conflict, DocumentPanel as Panel, DocumentSurface as Surface};
+        use calculation_pad::{PadStoreError, SessionError, TransitionDecision, TransitionOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let data = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&data);
+        session.replace_source("1").unwrap();
+        session.save_as("Original").unwrap();
+        let id = session.current_id().unwrap();
+        let mut writer = CalculationPadSession::new(&data);
+        writer.request_open(id).unwrap();
+        writer.replace_source("3").unwrap();
+        writer.save().unwrap();
+        session.replace_source("2").unwrap();
+        let failed_save = session.save();
+        let conflict = retained_document_conflict(&failed_save, session.current_id(), None);
+        assert_eq!(conflict, Some(id));
+        assert_eq!(document_surface_with_conflict(Panel::Closed, None, conflict), Surface::Conflict);
+        assert_eq!(document_surface_with_conflict(Panel::SaveAs, None, conflict), Surface::SaveAs);
+        let failed_copy = Err(SessionError::Store(PadStoreError::NameAlreadyExists("Original".into())));
+        assert_eq!(retained_document_conflict(&failed_copy, Some(id), conflict), conflict);
+        assert_eq!(retained_document_conflict(&failed_copy, None, conflict), None);
+        assert_eq!(retained_document_conflict(&Ok(()), Some(id), conflict), None);
+        let basis = session.evaluation_basis();
+        assert!(document_receipt_current(Some(&session), basis, None, 7, 7));
+        assert!(!document_receipt_current(Some(&session), basis, None, 8, 7));
+        session.replace_source("22").unwrap();
+        assert!(!document_receipt_current(Some(&session), basis, None, 7, 7));
+        session.replace_source("2").unwrap();
+        let basis = session.evaluation_basis();
+        assert_eq!(session.request_open(id).unwrap(), TransitionOutcome::DecisionRequired);
+        let pending = session.pending_transition();
+        assert_eq!(document_surface_with_conflict(Panel::Closed, pending, conflict), Surface::Decision);
+        assert!(!document_receipt_current(Some(&session), basis, None, 7, 7));
+        session.resolve_pending(TransitionDecision::Cancel).unwrap();
+        assert_eq!(session.source(), Some("2"));
+        session.request_open(id).unwrap();
+        session.resolve_pending(TransitionDecision::Discard).unwrap();
+        assert_eq!(session.source(), Some("3"));
+        assert_eq!(session.current_id(), Some(id));
+    }
+
+    #[test]
     fn pad_document_decision_keep_editing_retires_receipts_even_if_close_repeats() {
         use super::{DocumentPanel as Panel, DocumentSurface as Surface, document_surface};
         use calculation_pad::TransitionDecision;
@@ -8538,6 +8761,7 @@ mod tests {
                     let session = view.session.as_mut().unwrap();
                     session.replace_source("255").unwrap();
                     session.request_close().unwrap();
+                    assert!(view.document_jump_available_for_test(cx));
                     view
                 });
                 cx.new(|_| Host(pad))

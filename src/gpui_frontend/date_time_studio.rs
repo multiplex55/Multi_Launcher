@@ -11,6 +11,7 @@ use multi_launcher::date_arithmetic::{
 mod jump;
 mod offset_zones;
 mod schedule;
+mod unit_chooser;
 pub(super) use schedule::ScheduleReceipt;
 
 const DESCRIPTION: &str = "Compare two calendar dates or local date-times. The calendar span uses clipped complete months plus an exact remainder.";
@@ -641,6 +642,8 @@ impl RootWindow {
 
 pub(super) struct BetweenPresenter {
     jump: jump::Jump,
+    unit_chooser: Option<unit_chooser::Chooser>,
+    unit_popup_focus: FocusHandle,
     root: WeakEntity<RootWindow>,
     pub(super) host: WindowId,
     focus: FocusHandle,
@@ -829,6 +832,8 @@ impl BetweenPresenter {
         Self {
             root,
             host: window.window_handle().window_id(),
+            unit_chooser: None,
+            unit_popup_focus: cx.focus_handle(),
             jump: jump::Jump::new(controller, &focus, window, cx),
             focus,
             resize_focus: cx.focus_handle(),
@@ -1208,7 +1213,8 @@ impl BetweenPresenter {
 
 impl Render for BetweenPresenter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.jump.begin((self.mount.is_current() && !self.rehosting).then(|| self.session.lock().ok().map(|session|session.clone())).flatten());
+        self.retire_stale_unit_chooser();
+        self.jump.begin((self.mount.is_current() && !self.rehosting && self.unit_chooser.is_none()).then(|| self.session.lock().ok().map(|session|session.clone())).flatten());
         let presentation = self.jump.button("presentation",
             Button::new("date-studio-popout").small().label(if self.popout { "Dock" } else { "Pop Out" })
                 .disabled(self.rehosting).on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))), cx);

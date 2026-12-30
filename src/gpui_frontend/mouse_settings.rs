@@ -10,6 +10,7 @@ use utility_host::HostedUtility;
 use utility_mount::{MountOwner, MountReceipt, UtilityPopup};
 use floating_workspace::PointerKind;
 mod jump;
+mod choices;
 
 pub(super) const KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MouseSettings;
@@ -713,46 +714,11 @@ impl Render for Panel {
         match self.section {
             Group::Coordinates => {
                 body = body
-                    .child(self.choice(
-                        jump::Control::Space,
-                        "Coordinate space",
-                        format!("{:?}", self.draft.draft.space),
-                        |p| {
-                            p.space = match p.space {
-                                CoordinateSpace::Desktop => CoordinateSpace::Monitor,
-                                CoordinateSpace::Monitor => CoordinateSpace::ForegroundClient,
-                                CoordinateSpace::ForegroundClient => CoordinateSpace::Desktop,
-                            };
-                        },
-                        cx,
-                    ))
-                    .child(self.choice(
-                        jump::Control::HudDetail,
-                        "HUD detail",
-                        format!("{:?}", self.draft.draft.hud_detail),
-                        |p| {
-                            p.hud_detail = match p.hud_detail {
-                                HudDetail::Compact => HudDetail::Detailed,
-                                HudDetail::Detailed => HudDetail::Compact,
-                            };
-                        },
-                        cx,
-                    ));
+                    .child(self.choice_row(choices::ChoiceGroup::Space, cx))
+                    .child(self.choice_row(choices::ChoiceGroup::HudDetail, cx));
             }
             Group::Click => {
-                body = body.child(self.choice(
-                    jump::Control::ClickStyle,
-                    "Style",
-                    format!("{:?}", self.draft.draft.click.style),
-                    |p| {
-                        p.click.style = match p.click.style {
-                            ClickEffectStyle::Ripple => ClickEffectStyle::Circle,
-                            ClickEffectStyle::Circle => ClickEffectStyle::Flash,
-                            ClickEffectStyle::Flash => ClickEffectStyle::Ripple,
-                        };
-                    },
-                    cx,
-                ));
+                body = body.child(self.choice_row(choices::ChoiceGroup::ClickStyle, cx));
             }
             Group::Crosshair => {
                 body = body
@@ -784,18 +750,7 @@ impl Render for Panel {
             }
             Group::Magnifier => {
                 body = body
-                    .child(self.choice(
-                        jump::Control::ZoomMode,
-                        "Destination",
-                        format!("{:?}", self.draft.draft.zoom.mode),
-                        |p| {
-                            p.zoom.mode = match p.zoom.mode {
-                                ZoomMode::Centered => ZoomMode::Offset,
-                                ZoomMode::Offset => ZoomMode::Centered,
-                            };
-                        },
-                        cx,
-                    ))
+                    .child(self.choice_row(choices::ChoiceGroup::ZoomMode, cx))
                     .child(self.bool_choice(
                         jump::Control::ZoomOutline,
                         "Outline",

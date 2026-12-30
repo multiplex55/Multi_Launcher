@@ -5,6 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
+    Presentation,
     OpenA,
     PasteA,
     OpenB,
@@ -17,15 +18,35 @@ pub(super) enum Control {
     EndA,
     EndB,
     Zoom,
+    Fit,
 }
 use Control::*;
-const ALL: [Control; 12] = [
-    OpenA, PasteA, OpenB, PasteB, A, B, Wipe, Difference, Fraction, EndA, EndB, Zoom,
+const ALL: [Control; 14] = [
+    Presentation,
+    OpenA,
+    PasteA,
+    OpenB,
+    PasteB,
+    A,
+    B,
+    Wipe,
+    Difference,
+    Fraction,
+    EndA,
+    EndB,
+    Zoom,
+    Fit,
 ];
+pub(super) const CONTROL_COUNT: usize = ALL.len();
+
+pub(super) fn presentation_label(popout: bool) -> &'static str {
+    if popout { "Dock" } else { "Pop Out" }
+}
 
 impl Control {
-    fn metadata(self) -> (&'static str, &'static str) {
+    fn metadata(self, popout: bool) -> (&'static str, &'static str) {
         match self {
+            Presentation => ("host/presentation", presentation_label(popout)),
             OpenA => ("input/open-a", "Open image A"),
             PasteA => ("input/paste-a", "Paste image A"),
             OpenB => ("input/open-b", "Open image B"),
@@ -38,10 +59,15 @@ impl Control {
             EndA => ("view/wipe-a-end", "Show A at the wipe endpoint"),
             EndB => ("view/wipe-b-end", "Show B at the wipe endpoint"),
             Zoom => ("view/zoom", "Zoom the aligned image canvas"),
+            Fit => ("view/fit", "Fit"),
         }
     }
-    fn visible(self, mode: Mode) -> bool {
-        mode == Mode::Wipe || !matches!(self, Fraction | EndA | EndB)
+    fn eligible(self, scope: Scope) -> bool {
+        match self {
+            Presentation => scope.rehost_ready,
+            Fraction | EndA | EndB => scope.mode == Mode::Wipe,
+            _ => true,
+        }
     }
     fn kind(self) -> TargetKind {
         if matches!(self, Fraction | Zoom) {
@@ -57,6 +83,7 @@ struct Scope {
     owner: u64,
     mount: u64,
     popout: bool,
+    rehost_ready: bool,
     visibility: u64,
     mode: Mode,
     revisions: [u64; 2],
@@ -72,16 +99,16 @@ pub(super) struct Panel {
 }
 
 pub(super) struct Paint<'a> {
-    handles: &'a [FocusHandle; 12],
+    handles: &'a [FocusHandle; CONTROL_COUNT],
     panel: Option<&'a Panel>,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
 }
 impl Paint<'_> {
     fn wrap(&self, control: Control, element: impl IntoElement, cx: &App) -> AnyElement {
-        let Some(panel) = self.panel.filter(|panel| control.visible(panel.scope.mode)) else {
+        let Some(panel) = self.panel.filter(|panel| control.eligible(panel.scope)) else {
             return element.into_any_element();
         };
-        let (name, label) = control.metadata();
+        let (name, label) = control.metadata(panel.scope.popout);
         panel.core.wrap(
             element,
             name.into(),
@@ -129,6 +156,7 @@ impl CompareView {
             owner: self.mount.owner_identity(),
             mount: self.mount.generation(),
             popout: self.popout,
+            rehost_ready: self.rehost_ready(snapshot),
             visibility: root
                 .read(cx)
                 .root_visibility
@@ -235,6 +263,7 @@ impl CompareView {
         let Some(panel) = &mut self.jump else {
             return false;
         };
+        let scope = panel.scope;
         let core = &mut panel.core;
         let frame = core.frame.borrow();
         let retired = core.controller.reconcile_frame(frame.as_ref());
@@ -253,7 +282,7 @@ impl CompareView {
             && let Some(control) = ALL
                 .iter()
                 .copied()
-                .find(|c| c.visible(self.mode) && core.id(c.metadata().0) == id)
+                .find(|c| c.eligible(scope) && core.id(c.metadata(scope.popout).0) == id)
         {
             self.controls[control as usize].focus(window, cx);
         }
@@ -291,6 +320,7 @@ mod tests {
             owner: 1,
             mount: 2,
             popout: false,
+            rehost_ready: true,
             visibility: 3,
             mode: Mode::Wipe,
             revisions: [4, 5],
@@ -318,10 +348,29 @@ mod tests {
                     ..scope
                 }
         );
-        for c in ALL {
-            assert!(c.visible(Mode::Wipe));
+        let loading = Scope {
+            rehost_ready: false,
+            ..scope
+        };
+        assert!(scope != loading);
+        assert!(!Presentation.eligible(loading));
+        assert!(Fit.eligible(loading));
+        assert_eq!(
+            Presentation.metadata(false),
+            ("host/presentation", "Pop Out")
+        );
+        assert_eq!(Presentation.metadata(true), ("host/presentation", "Dock"));
+        assert_eq!(Fit.metadata(false), ("view/fit", "Fit"));
+        let mut names = std::collections::HashSet::new();
+        for (index, c) in ALL.into_iter().enumerate() {
+            assert_eq!(c as usize, index);
+            assert!(names.insert(c.metadata(scope.popout).0));
+            assert!(c.eligible(scope));
             assert_eq!(
-                c.visible(Mode::Difference),
+                c.eligible(Scope {
+                    mode: Mode::Difference,
+                    ..scope
+                }),
                 !matches!(c, Fraction | EndA | EndB)
             );
             assert_eq!(c.kind() == TargetKind::Slider, matches!(c, Fraction | Zoom));

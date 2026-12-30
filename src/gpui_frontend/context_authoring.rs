@@ -151,6 +151,7 @@ pub(super) enum Choice {
     AppRepair(SavedTarget),
     EditNote { slug: String },
     EditTodo(TodoEditTarget),
+    TimerWatch(TimerWatchChoice),
     Favorite(Action),
     Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
     RecomputePins,
@@ -160,6 +161,19 @@ pub(super) enum Choice {
     FolderRepair,
     BookmarkAlias,
     BookmarkRemove,
+}
+
+/// Only checked Timer and Stopwatch operations can be stored in this wrapper.
+#[derive(Clone, Debug)]
+pub(super) struct TimerWatchChoice(multi_launcher::universal_actions::UniversalAction);
+
+impl PartialEq for TimerWatchChoice {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl Eq for TimerWatchChoice {}
+
+impl TimerWatchChoice {
+    pub(super) fn available(&self) -> bool { self.0.is_available() }
 }
 
 /// A context-menu edit is bound to the checked Todo publication that supplied
@@ -199,6 +213,12 @@ enum EditorOperation {
     Todo(usize),
 }
 
+fn timer_review_focus_allowed<T: PartialEq>(
+    current: Option<&T>, dialog: Option<&T>, previous: Option<&T>, query: &T,
+) -> bool {
+    current.is_none_or(|focus| Some(focus) == dialog || Some(focus) == previous || focus == query)
+}
+
 fn editor_operation(item: &multi_launcher::universal_actions::UniversalAction, action: &Action)
     -> Option<EditorOperation>
 {
@@ -224,6 +244,134 @@ fn editor_operation(item: &multi_launcher::universal_actions::UniversalAction, a
 }
 
 impl RootWindow {
+    pub(super) fn context_timer_choice(&self, item: &multi_launcher::universal_actions::UniversalAction,
+        receipt: &ContextFavoriteReceipt) -> Option<Choice>
+    {
+        receipt.timer_watch.as_ref()?.context_recognizes(item)
+            .then(|| Choice::TimerWatch(TimerWatchChoice(item.clone())))
+    }
+
+    pub(super) fn open_context_timer(&mut self, receipt: ContextFavoriteReceipt, choice: TimerWatchChoice,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if !choice.available() { return; }
+        let Some(target) = receipt.timer_watch.clone() else { return; };
+        if target.operation(&choice.0).is_none() { return; }
+        if self.require_confirm_destructive
+            && choice.0.safety == multi_launcher::universal_actions::ActionSafety::Destructive
+        {
+            self.context_timer_review = Some(receipt.clone());
+            let root = cx.weak_entity();
+            let label = choice.0.presentation.label.clone();
+            let approved = Rc::new(std::cell::Cell::new(false));
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let root = root.clone();
+                let close_root = root.clone();
+                let receipt = receipt.clone();
+                let close_serial = receipt.serial;
+                let choice = choice.clone();
+                let approved = approved.clone();
+                let close_approved = approved.clone();
+                alert.title(Label::new("Confirm destructive action"))
+                    .description(Label::new(format!("{label}? This action cannot be undone.")))
+                    .confirm().ok_text("Confirm").cancel_text("Cancel").close_button(true).keyboard(true)
+                    .on_close(move |_, _, app| {
+                        if !close_approved.get() {
+                            let _ = close_root.update(app, |root, _| {
+                                if root.context_favorite_serial == close_serial {
+                                    root.retire_context_favorite();
+                                }
+                            });
+                        }
+                    })
+                    .on_ok(move |_, window, app| {
+                        let current = root.update(app, |root, cx| {
+                            root.context_timer_review_current(&receipt, window, cx)
+                        }).unwrap_or(false);
+                        if !current || approved.replace(true) { return true; }
+                        let dialog_focus = window.focused(app);
+                        let root = root.clone();
+                        let receipt = receipt.clone();
+                        let choice = choice.clone();
+                        // The next frame begins after dialog dismissal. Restore
+                        // search focus there and recheck after it has rendered.
+                        window.on_next_frame(move |window, app| {
+                            let _ = root.update(app, |root, cx| {
+                                root.complete_context_timer_review(receipt, choice, dialog_focus, window, cx)
+                            });
+                        });
+                        true
+                    })
+            });
+        } else {
+            self.dispatch_context_timer(receipt, choice, window, cx);
+        }
+    }
+
+    fn context_timer_review_current(&self, receipt: &ContextFavoriteReceipt, window: &Window, cx: &App) -> bool {
+        let Some(review) = &self.context_timer_review else { return false; };
+        if self.context_favorite_serial != receipt.serial || review.serial != receipt.serial
+            || review.host != receipt.host || review.native != receipt.native
+            || self.native_window != receipt.native || window.window_handle().window_id() != receipt.host
+            || !window.is_window_active() || window.has_active_prompt() || self.restart_admission.is_fenced()
+            || !self.root_visibility.visible.load(Ordering::Acquire) || !self.root_visibility.active.load(Ordering::Acquire)
+            || self.root_visibility.request_revision.load(Ordering::Acquire) != receipt.visibility_revision
+            || self.file_menu_open || self.settings_menu_open || self.help_menu_open || self.action_sheet.is_some()
+            || self.dashboard_body_owned(cx) || self.pending_search_save.blocks_result(&receipt.result)
+            || self.query.read(cx).value().as_str() != receipt.invocation.history_query
+        { return false; }
+        #[cfg(windows)]
+        if !self.native_window.is_some_and(|native|
+            self.root_visibility.is_current_visible_revision(receipt.visibility_revision, native)) { return false; }
+        receipt.timer_watch.as_ref().is_some_and(|target| target.published_position(
+            self, &receipt.invocation.history_query, receipt.generation, receipt.row, cx).is_some())
+    }
+
+    fn complete_context_timer_review(&mut self, receipt: ContextFavoriteReceipt, choice: TimerWatchChoice,
+        dialog_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>)
+    {
+        if self.context_timer_review.as_ref().is_none_or(|review| review.serial != receipt.serial) { return; }
+        let current = self.context_timer_review_current(&receipt, window, cx)
+            && !window.has_active_dialog(cx) && !window.has_active_prompt();
+        let query_focus = self.query.focus_handle(cx);
+        let focused = window.focused(cx);
+        let focus_owned = timer_review_focus_allowed(focused.as_ref(), dialog_focus.as_ref(),
+            receipt.previous_focus.as_ref(), &query_focus);
+        if !current || !focus_owned {
+            self.context_timer_review = None;
+            return;
+        }
+        query_focus.focus(window, cx);
+        let root = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if root.context_timer_review.as_ref().is_none_or(|review| review.serial != receipt.serial) { return; }
+                let current = root.context_timer_review_current(&receipt, window, cx)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && root.query.focus_handle(cx).is_focused(window)
+                    && root.context_favorite_is_live(&receipt, window, cx);
+                root.context_timer_review = None;
+                if current { root.dispatch_context_timer(receipt, choice, window, cx); }
+            });
+        });
+    }
+
+    fn dispatch_context_timer(&mut self, receipt: ContextFavoriteReceipt, choice: TimerWatchChoice,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if !choice.available() || self.context_favorite_serial != receipt.serial
+            || !self.context_favorite_is_live(&receipt, window, cx)
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        let Some(target) = receipt.timer_watch.clone() else { return; };
+        let query = receipt.invocation.history_query.clone();
+        let Some((generation, index)) = target.published_position(self, &query, receipt.generation, receipt.row, cx) else { return; };
+        // The checked action-sheet runner owns search focus during preflight.
+        self.query.focus_handle(cx).focus(window, cx);
+        self.start_sheet_timer_watch(target, choice.0, query, generation, index, ActivationSource::Click, window, cx);
+    }
+
     fn context_note_current(&self, receipt: &ContextFavoriteReceipt, slug: &str, cx: &App) -> bool {
         use multi_launcher::plugins::omni_search::OmniSource;
         if self.plugin_membership_uncertain { return false; }
@@ -407,6 +555,16 @@ mod tests {
     use super::super::{Action, LauncherResultOrigin, LauncherSearchResult};
     use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry, UniversalUiIntent};
     use std::collections::HashMap;
+
+    #[test]
+    fn timer_review_restores_only_owned_focus() {
+        use super::timer_review_focus_allowed;
+        assert!(timer_review_focus_allowed(None, Some(&2), Some(&1), &3));
+        assert!(timer_review_focus_allowed(Some(&2), Some(&2), Some(&1), &3));
+        assert!(timer_review_focus_allowed(Some(&1), Some(&2), Some(&1), &3));
+        assert!(timer_review_focus_allowed(Some(&3), Some(&2), Some(&1), &3));
+        assert!(!timer_review_focus_allowed(Some(&4), Some(&2), Some(&1), &3));
+    }
 
     #[::core::prelude::v1::test]
     fn context_editor_choices_require_the_stock_visible_exact_operation() {

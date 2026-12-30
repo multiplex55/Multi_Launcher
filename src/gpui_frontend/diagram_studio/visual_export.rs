@@ -61,7 +61,7 @@ impl VisualExport {
 }
 
 #[derive(Clone, Copy)]
-enum Choice {
+pub(super) enum Choice {
     Export(DiagramExportFormat),
     Scale(f64),
     Background(Option<VisualColor>),
@@ -105,6 +105,38 @@ fn source_receipt_current(revision: u64, current_revision: u64, draft: &str, fie
     !composing && revision == current_revision && draft == field
 }
 
+#[derive(Clone)]
+pub(super) struct ExportReceipt {
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: Option<u64>,
+    source_revision: Option<u64>,
+    mermaid: bool,
+    options: DiagramVisualExportOptions,
+}
+
+fn export_choices(mermaid: bool, options: DiagramVisualExportOptions) -> impl Iterator<Item = (&'static str, Choice, bool)> {
+    [
+        ("Export SVG…", Choice::Export(DiagramExportFormat::Svg)),
+        ("Export PNG…", Choice::Export(DiagramExportFormat::Png)),
+        ("Image scale 0.5×", Choice::Scale(0.5)),
+        ("Image scale 1×", Choice::Scale(1.)),
+        ("Image scale 1.5×", Choice::Scale(1.5)),
+        ("Image scale 2×", Choice::Scale(2.)),
+        ("Transparent background", Choice::Background(None)),
+        ("White background", Choice::Background(Some(VisualColor::rgba(255, 255, 255, 255)))),
+        ("Charcoal background", Choice::Background(Some(VisualColor::rgba(34, 39, 46, 255)))),
+    ].into_iter().filter_map(move |(label, choice)| {
+        if mermaid && matches!(choice, Choice::Background(_)) { return None; }
+        let checked = match choice {
+            Choice::Export(_) => false,
+            Choice::Scale(scale) => options.scale == scale,
+            Choice::Background(color) => options.background == color,
+        };
+        Some((label, choice, checked))
+    })
+}
+
 impl DiagramStudio {
     pub(super) fn rebind_visual_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (color, subscription) = VisualExport::bind_color(self.visual_export.options.background, window, cx);
@@ -146,72 +178,49 @@ impl DiagramStudio {
                     }
                 })), "export-source", "Export Mermaid source", 19, !locked && !self.source.read(cx).has_active_composition(), cx));
         }
-        let revision = self.document.as_ref().and_then(DiagramDocumentController::visual_revision);
-        let owner = cx.weak_entity();
-        let menu_id = if mermaid { "diagram-rendered-mermaid-export" } else { "diagram-visual-export" };
+        let receipt = ExportReceipt {
+            mount: self.mount.clone(), identity: self.identity.clone(),
+            revision: self.document.as_ref().and_then(DiagramDocumentController::visual_revision),
+            source_revision: self.document.as_ref().and_then(DiagramDocumentController::session).map(DiagramSession::revision),
+            mermaid, options,
+        };
         let enabled = !locked && !(mermaid && self.source.read(cx).has_active_composition());
-        let menu = self.jump.bind(Button::new(menu_id).label("Export image"), "export-image", enabled, cx)
-            .disabled(!enabled)
-            .dropdown_menu(move |mut menu, _, _| {
-                let choices = [
-                    ("Export SVG…", Choice::Export(DiagramExportFormat::Svg)),
-                    ("Export PNG…", Choice::Export(DiagramExportFormat::Png)),
-                    ("Image scale 0.5×", Choice::Scale(0.5)),
-                    ("Image scale 1×", Choice::Scale(1.)),
-                    ("Image scale 1.5×", Choice::Scale(1.5)),
-                    ("Image scale 2×", Choice::Scale(2.)),
-                    ("Transparent background", Choice::Background(None)),
-                    ("White background", Choice::Background(Some(VisualColor::rgba(255, 255, 255, 255)))),
-                    ("Charcoal background", Choice::Background(Some(VisualColor::rgba(34, 39, 46, 255)))),
-                ];
-                for (label, choice) in choices {
-                    if mermaid && matches!(choice, Choice::Background(_)) { continue; }
-                    let owner = owner.clone();
-                    let mount = mount.clone();
-                    let identity = identity.clone();
-                    let checked = match choice {
-                        Choice::Export(_) => false,
-                        Choice::Scale(scale) => options.scale == scale,
-                        Choice::Background(color) => options.background == color,
-                    };
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let mount = mount.clone();
-                        let identity = identity.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if !studio.mount.matches(&mount) || studio.identity != identity || studio.busy()
-                                    || studio.pending() || !studio.input_owner_current(window, cx)
-                                    || window.has_active_prompt()
-                                    || !mermaid && studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) != revision
-                                    || mermaid && studio.source.read(cx).has_active_composition()
-                                    || studio.visual.template_interaction_blocked()
-                                {
-                                    return;
-                                }
-                                match choice {
-                                    Choice::Export(format) => {
-                                        if !mermaid || studio.sync_source(cx) { studio.start_export(format, window, cx); }
-                                    }
-                                    Choice::Scale(scale) => studio.visual_export.options.scale = scale,
-                                    Choice::Background(color) => {
-                                        studio.visual_export.options.background = color;
-                                        studio.visual_export.color.update(cx, |picker, cx| picker.set_value(picker_color(color), window, cx));
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        });
-                    }));
-                }
-                menu
-            });
-        controls = controls.child(self.jump.wrap(menu, "export-image", "Export image", 20, enabled, cx));
+        let items = export_choices(mermaid, options).map(|(label, choice, checked)| {
+            super::popup_jump::Item::action(label,
+                super::popup_jump::Command::Export(choice, receipt.clone()), true, checked)
+        }).collect();
+        controls = controls.child(self.diagram_picker_button(
+            super::popup_jump::Menu::Export, "Export image".into(), items, !enabled, cx,
+        ));
         if !locked && !mermaid {
             controls = controls.child(ColorPicker::new(&self.visual_export.color)
                 .label("Custom background").accessibility_label("Custom image export background"));
         }
         controls
+    }
+
+    pub(super) fn apply_export_choice(&mut self, choice: Choice, receipt: &ExportReceipt,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.mount.matches(&receipt.mount) || self.identity != receipt.identity || self.busy()
+            || self.pending() || !self.input_owner_current(window, cx) || window.has_active_prompt()
+            || self.visual.template_interaction_blocked() || self.visual_export.options != receipt.options
+            || !receipt.mermaid && self.document.as_ref().and_then(DiagramDocumentController::visual_revision) != receipt.revision
+            || receipt.mermaid && (self.source.read(cx).has_active_composition()
+                || self.document.as_ref().and_then(DiagramDocumentController::session).map(DiagramSession::revision) != receipt.source_revision)
+        { return; }
+        match choice {
+            Choice::Export(format) => {
+                if !receipt.mermaid || self.sync_source(cx) { self.start_export(format, window, cx); }
+            }
+            Choice::Scale(scale) => self.visual_export.options.scale = scale,
+            Choice::Background(color) if !receipt.mermaid => {
+                self.visual_export.options.background = color;
+                self.visual_export.color.update(cx, |picker, cx| picker.set_value(picker_color(color), window, cx));
+            }
+            Choice::Background(_) => return,
+        }
+        cx.notify();
     }
 
     fn start_export(&mut self, format: DiagramExportFormat, window: &mut Window, cx: &mut Context<Self>) {
@@ -404,7 +413,24 @@ fn publish_export(image: multi_launcher::diagram::StagedDiagramExport, format: &
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagramSession, ExportInput, capture_mermaid_image, source_receipt_current};
+    use super::{Choice, DiagramSession, DiagramVisualExportOptions, ExportInput, VisualColor, capture_mermaid_image, export_choices, source_receipt_current};
+
+    #[::core::prelude::v1::test]
+    fn export_menu_keeps_choices_and_checks_scoped_to_the_active_document_kind() {
+        let options = DiagramVisualExportOptions {
+            scale: 1.5,
+            background: Some(VisualColor::rgba(255, 255, 255, 255)),
+        };
+        let visual: Vec<_> = export_choices(false, options).collect();
+        let mermaid: Vec<_> = export_choices(true, options).collect();
+        assert_eq!(visual.len(), 9);
+        assert_eq!(mermaid.len(), 6);
+        assert!(visual.iter().any(|(_, choice, checked)| *checked && matches!(choice, Choice::Scale(scale) if *scale == 1.5)));
+        assert!(visual.iter().any(|(_, choice, checked)| *checked && matches!(choice, Choice::Background(Some(_)))));
+        assert!(!mermaid.iter().any(|(_, choice, _)| matches!(choice, Choice::Background(_))));
+        assert_eq!(mermaid.iter().filter(|(_, _, checked)| *checked).count(), 1);
+        assert!(visual.iter().filter(|(_, choice, _)| matches!(choice, Choice::Export(_))).count() == 2);
+    }
 
     #[test]
     fn source_export_receipt_rejects_composition_stale_revision_and_different_bytes() {

@@ -10,6 +10,8 @@ struct Scope {
     request: u64,
     publication: Option<u64>,
     sort: DirectorySort,
+    refreshing: bool,
+    navigation_waiting: bool,
     query: String,
     scroll: gpui::Point<gpui::Pixels>,
 }
@@ -39,7 +41,7 @@ impl Paint {
             "filter".into(),
             "Filter",
             TargetKind::TextEntry,
-            0,
+            1,
             self.draft.clone(),
             cx,
         )
@@ -78,18 +80,19 @@ impl DirectoryView {
         if !self.open || !self.mount.is_current() || self.rehosting {
             return None;
         }
+        let root = self.root.upgrade()?;
+        let root = root.read(cx);
+        if root.restart_admission.is_fenced() { return None; }
         Some(Scope {
             mount: self.mount.generation(),
-            visibility: self
-                .root
-                .upgrade()?
-                .read(cx)
-                .root_visibility
+            visibility: root.root_visibility
                 .request_revision
                 .load(Ordering::Acquire),
             request: self.request,
             publication: self.snapshot.as_ref().map(Snapshot::publication),
             sort: self.sort,
+            refreshing: self.refreshing,
+            navigation_waiting: self.navigation_waiting,
             query: self.input.read(cx).value().to_string(),
             scroll: self.rows_scroll.offset(),
         })
@@ -182,7 +185,12 @@ impl DirectoryView {
             || !window.is_window_active()
             || !self.owns_focus(window, cx)
             || self.input.read(cx).has_active_composition()
-            || window.has_active_prompt()
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+            || !scoped_jump::host_matches(
+                self.native,
+                checked_native_window(window).ok().flatten() == self.native,
+                true, window.is_window_active(), receipt,
+            )
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || self.jump_scope(cx).as_ref() != Some(&panel.scope)
             || (!self.popout
@@ -225,5 +233,37 @@ impl DirectoryView {
             window.refresh();
         }
         outcome.consumed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectorySort, Scope};
+    use gpui_kit::{point, px};
+
+    fn scope() -> Scope {
+        Scope {
+            mount: 1, visibility: 2, request: 3, publication: Some(4),
+            sort: DirectorySort::Owner, refreshing: false, navigation_waiting: false,
+            query: String::new(), scroll: point(px(0.), px(0.)),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn toolbar_jump_scope_is_retired_when_sort_busy_or_mount_changes() {
+        let original = scope();
+        let mut changed = scope();
+        assert!(original == changed);
+        changed.sort = DirectorySort::Status;
+        assert!(original != changed);
+        changed = scope();
+        changed.refreshing = true;
+        assert!(original != changed);
+        changed = scope();
+        changed.navigation_waiting = true;
+        assert!(original != changed);
+        changed = scope();
+        changed.mount += 1;
+        assert!(original != changed);
     }
 }

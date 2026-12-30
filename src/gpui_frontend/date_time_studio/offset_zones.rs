@@ -82,7 +82,7 @@ fn field_visible(mode: Mode, index: usize, include_time: bool) -> bool {
     }
 }
 
-const UNITS: [(DateOffsetUnit, &str); 10] = [
+pub(super) const UNITS: [(DateOffsetUnit, &str); 10] = [
     (DateOffsetUnit::Day, "days"),
     (DateOffsetUnit::Week, "weeks"),
     (DateOffsetUnit::Month, "months"),
@@ -103,7 +103,7 @@ pub(super) struct Draft {
     targets: Vec<String>,
     include_time: bool,
     subtract: bool,
-    unit: DateOffsetUnit,
+    pub(super) unit: DateOffsetUnit,
     fold: Option<FoldChoice>,
     pub(super) error: Option<String>,
     calendar: Option<(usize, NaiveDate)>,
@@ -556,34 +556,7 @@ impl BetweenPresenter {
                         let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| draft.subtract = subtract));
                     }), cx));
             }
-            let unit_label = UNITS.iter().find(|(unit, _)| *unit == draft.unit).map_or("days", |(_, label)| *label);
-            let owner = cx.weak_entity();
-            let mount = self.mount.clone();
-            let current_unit = draft.unit;
-            let focus = self.jump.focus("studio-offset-unit", cx);
-            let button = Button::new("studio-offset-unit").small().label(unit_label).track_focus(&focus)
-                .accessibility_label(format!("Offset unit: {unit_label}"))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (unit, label) in UNITS {
-                        let owner = owner.clone();
-                        let mount = mount.clone();
-                        menu = menu.item(PopupMenuItem::new(label).checked(unit == current_unit).on_click(move |_, window, app| {
-                            let owner = owner.clone();
-                            let mount = mount.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |view, cx| {
-                                    if !refresh_current(&mount, &view.mount, view.current(window, cx)) { return; }
-                                    view.extra_change(mode, window, cx, |draft| {
-                                        if draft.unit == current_unit { draft.unit = unit; }
-                                    });
-                                });
-                            });
-                        }));
-                    }
-                    menu
-                });
-            operations = operations.child(self.jump.wrap("studio-offset-unit", multi_launcher::launcher::jump_mode::TargetKind::ComboBox,
-                focus, div().pr(self.jump.gutter(cx)).child(button), cx));
+            operations = operations.child(self.unit_selector(unit_chooser::Value::Unit(draft.unit), cx));
             body = body.child(operations);
         } else {
             body = body.child(Label::new(format!("Offline IANA rules {} · compare the same UTC instant in each target zone.",

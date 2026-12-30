@@ -39,6 +39,73 @@ struct DirectoryDelivery {
     sequence_receipt: Option<multi_launcher::paste_sequence::SequenceReadReceipt>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum ToolbarControl {
+    Presentation,
+    Owner,
+    Status,
+    Conflicts,
+    Refresh,
+}
+
+impl ToolbarControl {
+    const ALL: [Self; 5] = [Self::Presentation, Self::Owner, Self::Status, Self::Conflicts, Self::Refresh];
+
+    fn sort(self) -> Option<DirectorySort> {
+        match self {
+            Self::Owner => Some(DirectorySort::Owner),
+            Self::Status => Some(DirectorySort::Status),
+            Self::Conflicts => Some(DirectorySort::Conflicts),
+            Self::Presentation | Self::Refresh => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Presentation => "presentation",
+            Self::Owner => "sort-owner",
+            Self::Status => "sort-status",
+            Self::Conflicts => "sort-conflicts",
+            Self::Refresh => "refresh",
+        }
+    }
+
+    fn element_id(self) -> &'static str {
+        match self {
+            Self::Presentation => "directory-presentation",
+            Self::Owner => "directory-owner",
+            Self::Status => "directory-status",
+            Self::Conflicts => "directory-conflicts",
+            Self::Refresh => "directory-refresh",
+        }
+    }
+
+    fn label(self, popout: bool) -> &'static str {
+        match self {
+            Self::Presentation if popout => "Dock",
+            Self::Presentation => "Pop Out",
+            Self::Owner => "Owner",
+            Self::Status => "Status",
+            Self::Conflicts => "Conflicts first",
+            Self::Refresh => "Refresh",
+        }
+    }
+
+    fn selected(self, sort: DirectorySort) -> Option<bool> {
+        self.sort().map(|candidate| candidate == sort)
+    }
+
+    fn available(self, refreshing: bool, navigation_waiting: bool) -> bool {
+        self != Self::Refresh || (!refreshing && !navigation_waiting)
+    }
+
+    fn order(self) -> u64 {
+        // The filter is between the presentation button and the sort controls.
+        self as u64 + u64::from(self != Self::Presentation)
+    }
+}
+
 #[derive(Clone)]
 enum DirectorySourceCheck {
     Runtime,
@@ -547,6 +614,7 @@ pub(super) struct DirectoryView {
     selected: Option<RowKey>,
     unique_rows: std::collections::HashSet<RowKey>,
     row_focus: std::collections::HashMap<RowKey, [FocusHandle; 2]>,
+    toolbar_focus: [FocusHandle; ToolbarControl::ALL.len()],
     rows_scroll: ScrollHandle,
     jump: Option<std::rc::Rc<std::cell::RefCell<jump::Panel>>>,
     pub(super) root: WeakEntity<RootWindow>,
@@ -601,6 +669,7 @@ impl DirectoryView {
         });
         self.input = input;
         self.row_focus.clear();
+        self.toolbar_focus = std::array::from_fn(|_| cx.focus_handle());
         self.jump = None;
         self.rows_scroll = ScrollHandle::new();
         self._subscription = subscription;
@@ -633,7 +702,53 @@ impl DirectoryView {
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open && (self.input.focus_handle(cx).is_focused(window)
             || self.row_focus.values().flatten().any(|focus| focus.is_focused(window))
+            || self.toolbar_focus.iter().any(|focus| focus.is_focused(window))
             || self.title_focus.is_focused(window) || self.resize_focus.is_focused(window))
+    }
+
+    fn toolbar_enabled(&self, control: ToolbarControl, cx: &Context<Self>) -> bool {
+        self.open && !self.rehosting && self.mount.is_current()
+            && control.available(self.refreshing, self.navigation_waiting)
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                !root.restart_admission.is_fenced()
+                    && root.hotkey_directory.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
+            })
+    }
+
+    fn activate_toolbar(
+        &mut self, control: ToolbarControl, mount: &utility_mount::MountReceipt,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.toolbar_enabled(control, cx) || !self.mount.matches(mount) || !mount.is_current()
+            || !self.mounted(window.window_handle().window_id(), self.popout) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.native.is_some_and(|native| checked_native_window(window).ok().flatten() != Some(native)
+                || current_foreground_identity() != Some(native.identity))
+        { return; }
+        if let Some(sort) = control.sort() {
+            self.sort = sort;
+            cx.notify();
+        } else {
+            match control {
+                ToolbarControl::Presentation => self.request_rehost(!self.popout, true, cx),
+                ToolbarControl::Refresh => { self.refresh(None, cx); cx.notify(); }
+                _ => {}
+            }
+        }
+    }
+
+    fn toolbar_button(&self, control: ToolbarControl, jump: &jump::Paint, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.toolbar_enabled(control, cx);
+        let label = control.label(self.popout);
+        let mount = self.mount.clone();
+        let mut button = Button::new(control.element_id())
+            .label(label)
+            .on_click(cx.listener(move |view, _, window, cx| view.activate_toolbar(control, &mount, window, cx)));
+        if let Some(selected) = control.selected(self.sort) {
+            button = button.selected(selected).toggled(selected);
+        }
+        jump.button(button, control.name(), label, control.order(), &self.toolbar_focus[control as usize], enabled, cx)
     }
 
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
@@ -725,6 +840,7 @@ impl DirectoryView {
             owner, mount, open: true, popout: false, rehosting: false,
             title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), geometry_error: None, presentation_error: None,
             input, _subscription: subscription, sort: DirectorySort::Owner,
+            toolbar_focus: std::array::from_fn(|_| cx.focus_handle()),
             selected: None, unique_rows: Default::default(), row_focus: Default::default(), rows_scroll: ScrollHandle::new(), jump: None,
             publication: None, snapshot: None, request: 0, refreshing: false, refresh_again: false, pending_watch: None, navigation_waiting: false, status: None }
     }
@@ -861,14 +977,12 @@ impl Render for DirectoryView {
         let mut body = div().relative().id("hotkey-directory").key_context("HotkeyDirectoryPane").flex().flex_col().min_h_0().size_full().gap_2().p_4()
             .child(Label::new("Hotkey Directory"))
             .child(Label::new("Browse shortcuts and runtime status. Editing opens the owning settings."))
-            .child(Button::new("directory-presentation").label(if self.popout { "Dock" } else { "Pop Out" })
-                .on_click(cx.listener(|view, _, _, cx| view.request_rehost(!view.popout, true, cx))))
+            .child(self.toolbar_button(ToolbarControl::Presentation, &jump, cx))
             .child(jump.filter(&self.input, cx))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(Button::new("directory-owner").label("Owner").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Owner; cx.notify(); })))
-                .child(Button::new("directory-status").label("Status").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Status; cx.notify(); })))
-                .child(Button::new("directory-conflicts").label("Conflicts first").on_click(cx.listener(|view, _, _, cx| { view.sort = DirectorySort::Conflicts; cx.notify(); })))
-                .child(Button::new("directory-refresh").label("Refresh").on_click(cx.listener(|view, _, _, cx| view.refresh(None, cx)))))
+            .child(div().flex().flex_wrap().gap_2().children(
+                [ToolbarControl::Owner, ToolbarControl::Status, ToolbarControl::Conflicts, ToolbarControl::Refresh]
+                    .into_iter().map(|control| self.toolbar_button(control, &jump, cx)),
+            ))
             ;
         if let Some(status) = &self.status { body = body.child(Label::new(status.clone())); }
         if let Some(status) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) {
@@ -899,7 +1013,7 @@ impl Render for DirectoryView {
                 let name = format!("{:?}-{}", entry.source, entry.id.as_str());
                 let name = if unique { name } else { format!("duplicate-{index}-{name}") };
                 let focus = self.row_focus.entry(key.clone()).or_insert_with(|| [cx.focus_handle(), cx.focus_handle()]).clone();
-                let order = 1 + index as u64 * 2;
+                let order = 6 + index as u64 * 2;
                 let selected = self.selected.as_ref() == Some(&key) && unique;
                 let mount = self.mount.clone();
                 let action = Button::new(SharedString::from(format!("directory-select-{name}")))
@@ -1286,6 +1400,34 @@ mod tests {
     use super::super::utility_mount::MountOwner;
     use multi_launcher::hotkey::{parse_hotkey, directory::{Source, SourceSnapshot, Status}};
     use multi_launcher::settings::Settings;
+
+    #[::core::prelude::v1::test]
+    fn toolbar_identifies_one_current_sort_and_distinct_jump_targets() {
+        use super::{DirectorySort, ToolbarControl};
+        use std::collections::HashSet;
+
+        let controls = ToolbarControl::ALL;
+        assert_eq!(controls.iter().map(|control| control.name()).collect::<HashSet<_>>().len(), controls.len());
+        assert_eq!(controls.iter().map(|control| control.element_id()).collect::<HashSet<_>>().len(), controls.len());
+        assert_eq!(controls.iter().map(|control| control.order()).collect::<HashSet<_>>().len(), controls.len());
+        for sort in [DirectorySort::Owner, DirectorySort::Status, DirectorySort::Conflicts] {
+            let selected: Vec<_> = controls.into_iter().filter(|control| control.selected(sort) == Some(true)).collect();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].sort(), Some(sort));
+        }
+        assert_eq!(ToolbarControl::Refresh.selected(DirectorySort::Owner), None);
+        assert_eq!(ToolbarControl::Presentation.selected(DirectorySort::Owner), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn refresh_cannot_interrupt_a_pending_read_or_navigation() {
+        use super::ToolbarControl;
+        assert!(ToolbarControl::Refresh.available(false, false));
+        assert!(!ToolbarControl::Refresh.available(true, false));
+        assert!(!ToolbarControl::Refresh.available(false, true));
+        assert!(!ToolbarControl::Refresh.available(true, true));
+        assert!(ToolbarControl::Status.available(true, true));
+    }
 
     #[::core::prelude::v1::test]
     fn directory_selection_tracks_source_and_id_and_rejects_retired_or_ambiguous_rows() {

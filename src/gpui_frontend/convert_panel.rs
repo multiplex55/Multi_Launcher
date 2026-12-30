@@ -12,6 +12,7 @@ use multi_launcher::plugins::convert_panel::ConvertPanelPlugin;
 use utility_mount::{MountOwner, MountReceipt};
 
 mod copy;
+mod chooser;
 mod digits;
 mod jump;
 mod prefs;
@@ -241,6 +242,7 @@ pub(super) struct ConvertPanel {
     editors: Option<Editors>,
     digits: Option<digits::Digits>,
     jump: jump::Jump,
+    chooser: Option<chooser::Chooser>,
     selection: MenuSelection,
     session: Session,
     preferences: PreferencesState,
@@ -262,6 +264,7 @@ impl ConvertPanel {
             editors: None,
             digits: None,
             jump: jump::Jump::new(controller),
+            chooser: None,
             selection: MenuSelection::default(),
             session,
             preferences: PreferencesState::default(),
@@ -386,6 +389,7 @@ impl ConvertPanel {
         self.digits = None;
         self.jump.reset();
         self.jump.popup = None;
+        self.chooser = None;
         self.selection = MenuSelection::default();
         cx.notify();
     }
@@ -427,64 +431,9 @@ impl ConvertPanel {
         current: Option<Change>,
         options: Vec<(&'static str, Change)>,
         mount: MountIdentity,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let owner = cx.weak_entity();
-        let revision = self.session.revision;
-        let selection = self.selection.clone();
-        let pending = selection.clone();
-        let id = SharedString::from(id);
-        let menu_id = id.clone();
-        let format = matches!(current, Some(Change::Preference(prefs::Edit::Format(_))));
-        let enabled = !options.is_empty();
-        let name = id.to_string();
-        let focus = if format { self.reveal.format.clone() } else { self.jump.selector_focus(&name, cx) };
-        let menu = Button::new(id.clone())
-            .track_focus(&focus)
-            .small()
-            .label(format!("{label}  ▾"))
-            .disabled(options.is_empty())
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.max_h(px(260.)).scrollable(true);
-                for (label, change) in options.iter().copied() {
-                    let pending = pending.clone();
-                    let menu_id = menu_id.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(Some(change) == current)
-                            .on_click(move |_, _, _| {
-                                pending.select(menu_id.clone(), mount, revision, change)
-                            }),
-                    );
-                }
-                menu
-            })
-            .on_open_change(move |open, window, app| {
-                let _ = owner.update(app, |view, cx| {
-                    if view.mount() != Some(mount) { return; }
-                    if *open {
-                        view.jump.popup = Some(id.clone());
-                        view.jump.reset();
-                    } else if view.jump.popup.as_ref() == Some(&id) {
-                        view.jump.popup = None;
-                    }
-                    cx.notify();
-                });
-                if *open { return; }
-                let Some(choice) = selection.dismiss(&id, mount) else {
-                    return;
-                };
-                let owner = owner.clone();
-                window.defer(app, move |window, app| {
-                    let _ = owner.update(app, |view, cx| {
-                        view.apply(choice.mount, choice.revision, choice.change, window, cx)
-                    });
-                });
-            })
-            .into_any_element();
-        let menu = self.reveal_wrapper(&focus, false, mount, cx).child(menu);
-        self.jump.wrap(&name, label, multi_launcher::launcher::jump_mode::TargetKind::ComboBox,
-            focus, menu, enabled, cx)
+        self.unit_chooser_selector(id, label, current, options, mount, cx)
     }
 
     fn units(
@@ -492,7 +441,7 @@ impl ConvertPanel {
         index: Option<usize>,
         selected: Option<PanelUnit>,
         mount: MountIdentity,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let draft = &self.session.draft;
         let filter = if index.is_some() {
@@ -550,6 +499,7 @@ impl Render for ConvertPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_digits(window, cx);
         let Some(mount) = self.mount() else { return Empty.into_any_element(); };
+        self.reconcile_chooser(mount, cx);
         self.begin_jump(mount, cx);
         let Some(editors) = &self.editors else { return Empty.into_any_element(); };
         self.reveal.begin_frame(window.focused(cx));
@@ -570,7 +520,7 @@ impl Render for ConvertPanel {
                 .max_w_full()
                 .self_start()
         };
-        let action = |id: String, label: &'static str, change: Change, focus: &FocusHandle| {
+        let action = |id: String, label: &'static str, change: Change, focus: &FocusHandle, cx: &Context<Self>| {
             let button = Button::new(SharedString::from(id.clone()))
                 .track_focus(focus)
                 .disabled(change == Change::Add && draft.targets.len() >= MAX_TARGETS)
@@ -649,6 +599,7 @@ impl Render for ConvertPanel {
                         "Swap",
                         Change::Swap(index),
                         &self.reveal.swap[index],
+                        cx,
                     ))
                     .when(draft.targets.len() > 1, |row| {
                         row.child(action(
@@ -656,12 +607,13 @@ impl Render for ConvertPanel {
                             "Remove",
                             Change::Remove(index),
                             &self.reveal.remove[index],
+                            cx,
                         ))
                     }),
             );
         }
         targets = targets.child(action(
-            "convert-add".into(), "Add target", Change::Add, &self.reveal.add,
+            "convert-add".into(), "Add target", Change::Add, &self.reveal.add, cx,
         ));
         let mut results = div()
             .id("convert-results")

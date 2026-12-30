@@ -80,7 +80,7 @@ impl ConvertPanel {
         )
     }
 
-    pub(super) fn format_controls(&self, mount: MountIdentity, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn format_controls(&self, mount: MountIdentity, cx: &mut Context<Self>) -> AnyElement {
         if self.loading_preferences {
             return div()
                 .child("Loading display preferences…")
@@ -98,6 +98,14 @@ impl ConvertPanel {
                 .collect()
         };
         let digits = prefs.decimal_places;
+        let format_control = self.choices(
+            "convert-number-format".into(),
+            prefs.number_format.label(),
+            Some(format(prefs.number_format)),
+            options,
+            mount,
+            cx,
+        );
         let step = |focus: &FocusHandle,
                     id: &'static str,
                     label: &'static str,
@@ -141,14 +149,7 @@ impl ConvertPanel {
             .items_center()
             .gap_1()
             .child("Number format")
-            .child(self.choices(
-                "convert-number-format".into(),
-                prefs.number_format.label(),
-                Some(format(prefs.number_format)),
-                options,
-                mount,
-                cx,
-            ))
+            .child(format_control)
             .child(
                 div()
                     .flex()

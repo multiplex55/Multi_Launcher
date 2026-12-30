@@ -9,7 +9,7 @@ use chrono::{Offset as _, TimeZone as _};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Draft {
-    cadence: ScheduleCadence,
+    pub(super) cadence: ScheduleCadence,
     selected: Option<usize>,
     fold: Option<FoldChoice>,
     revision: u64,
@@ -22,6 +22,13 @@ impl Default for Draft {
 }
 
 impl Draft {
+    pub(super) fn set_cadence(&mut self, cadence: ScheduleCadence) {
+        if self.cadence != cadence {
+            self.cadence = cadence;
+            self.clear_selection();
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -303,19 +310,8 @@ impl BetweenPresenter {
                     }), cx));
             }
         }
-        for (cadence, label) in [(ScheduleCadence::Daily, "Daily"), (ScheduleCadence::Weekly, "Weekly")] {
-            let owner = cx.weak_entity();
-            body = body.child(self.jump.button(&format!("studio-schedule-{label}"), Button::new(format!("studio-schedule-{label}")).small()
-                .label(if draft.cadence == cadence { format!("✓ {label}") } else { label.into() })
-                .on_click(move |_, window, app| {
-                    let _ = owner.update(app, |view, cx| view.extra_change(Mode::Schedule, window, cx, |extra| {
-                        if extra.schedule.cadence != cadence {
-                            extra.schedule.cadence = cadence;
-                            extra.schedule.clear_selection();
-                        }
-                    }));
-                }), cx));
-        }
+        body = body.child(div().flex().items_center().gap_2().child(Label::new("Schedule cadence"))
+            .child(self.unit_selector(unit_chooser::Value::Cadence(draft.cadence), cx)));
         body = body.child(input_row(&self.jump, cx, "studio-schedule-count", "Occurrences (1–32)", &self.extra.fields[11]));
         match draft.occurrences(&fields) {
             Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
@@ -415,6 +411,19 @@ impl BetweenPresenter {
 #[cfg(test)]
 mod tests {
     #[::core::prelude::v1::test]
+    fn cadence_invalidates_occurrence_and_fold_only_on_change() {
+        let mut draft = Draft::default();
+        draft.select(1);
+        draft.fold = Some(FoldChoice::Later);
+        let previous = draft.clone();
+        draft.set_cadence(ScheduleCadence::Daily);
+        assert_eq!(draft, previous);
+        draft.set_cadence(ScheduleCadence::Weekly);
+        assert_eq!((draft.selected, draft.fold), (None, None));
+        assert_eq!(draft.revision, previous.revision + 1);
+    }
+
+    #[::core::prelude::v1::test]
     fn calendar_reveal_accepts_hidden_root_only_for_current_source() {
         // Root visibility is deliberately absent from the source gate. A hidden
         // root is revealed only after these receipts have been accepted.
@@ -427,7 +436,7 @@ mod tests {
         assert!(!super::reveal_revision_current(7, 8, true));
         assert!(!super::reveal_revision_current(7, 7, false));
     }
-    use super::{Draft, FoldChoice, LocalResolution, NaiveDateTime, KEY, source_focus_current};
+    use super::{Draft, FoldChoice, LocalResolution, NaiveDateTime, ScheduleCadence, KEY, source_focus_current};
 
     fn fields() -> [String; 12] {
         let mut fields = std::array::from_fn(|_| String::new());

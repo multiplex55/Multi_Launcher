@@ -17,6 +17,17 @@ struct Scope {
     viewport: gpui::Size<Pixels>,
 }
 
+pub(super) fn direction_choice_current(
+    mode: DirMode,
+    index: usize,
+    selected: Option<usize>,
+    basis: Option<&GestureEntry>,
+    expected: &GestureEntry,
+    dirty: bool,
+) -> bool {
+    !dirty && mode != expected.dir_mode && selected == Some(index) && basis == Some(expected)
+}
+
 pub(super) struct Jump {
     core: scoped_jump::ScopedJump,
     scope: Option<Scope>,
@@ -240,21 +251,6 @@ impl GestureEditor {
         jump.wrap(key, label, TargetKind::Checkbox, focus, checkbox, cx)
     }
 
-    pub(super) fn editor_jump_menu(
-        &self,
-        key: String,
-        label: &str,
-        menu: impl IntoElement,
-        focus: FocusHandle,
-        enabled: bool,
-        cx: &App,
-    ) -> AnyElement {
-        let Some(jump) = self.jump.as_ref().filter(|_| enabled) else {
-            return menu.into_any_element();
-        };
-        jump.wrap(key, label, TargetKind::ComboBox, focus, menu, cx)
-    }
-
     pub(super) fn editor_jump_input(
         &self,
         key: String,
@@ -340,6 +336,20 @@ impl GestureEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn direction_choices_reject_stale_or_dirty_rows() {
+        let row = GestureEntry {
+            label: "Example".into(), tokens: "UR".into(), dir_mode: DirMode::Four,
+            stroke: Vec::new(), enabled: true, bindings: Vec::new(),
+        };
+        let changed = GestureEntry { tokens: "DL".into(), ..row.clone() };
+        assert!(direction_choice_current(DirMode::Eight, 2, Some(2), Some(&row), &row, false));
+        assert!(!direction_choice_current(DirMode::Four, 2, Some(2), Some(&row), &row, false));
+        assert!(!direction_choice_current(DirMode::Eight, 2, Some(2), Some(&row), &row, true));
+        assert!(!direction_choice_current(DirMode::Eight, 2, Some(1), Some(&row), &row, false));
+        assert!(!direction_choice_current(DirMode::Eight, 2, Some(2), Some(&changed), &row, false));
+        assert!(!direction_choice_current(DirMode::Eight, 2, Some(2), None, &row, false));
+    }
     #[::core::prelude::v1::test]
     fn missing_frame_cannot_focus_a_target() {
         let id = scoped_jump::target_id("mouse-gestures", 1, "button");

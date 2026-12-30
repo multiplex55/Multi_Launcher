@@ -19,13 +19,10 @@ struct Scope {
 pub(super) enum Control {
     Group(Group),
     Session(Mode),
-    Space,
-    HudDetail,
-    ClickStyle,
+    Option(&'static str, &'static str, u64),
     CrossGuides,
     CrossOutline,
     HaloOutline,
-    ZoomMode,
     ZoomOutline,
     Reset(Group),
     Field(Field),
@@ -37,7 +34,7 @@ pub(super) enum Control {
 
 impl Control {
     fn spec(self) -> (String, &'static str, TargetKind, u64) {
-        use TargetKind::{Button, Checkbox, ComboBox, Slider};
+        use TargetKind::{Button, Checkbox, Selectable, Slider};
         let (name, label, kind, order) = match self {
             Self::Group(group) => {
                 return (
@@ -75,9 +72,7 @@ impl Control {
                     10,
                 ),
             },
-            Self::Space => ("hud/coordinate-space", "Coordinate space", ComboBox, 11),
-            Self::HudDetail => ("hud/detail", "HUD detail", Button, 12),
-            Self::ClickStyle => ("click/style", "Click effect style", ComboBox, 11),
+            Self::Option(name, label, order) => (name, label, Selectable, order),
             Self::CrossGuides => (
                 "crosshair/virtual-desktop-guides",
                 "Virtual desktop guide lines",
@@ -91,23 +86,17 @@ impl Control {
                 12,
             ),
             Self::HaloOutline => ("halo/outline-enabled", "Halo outline", Checkbox, 11),
-            Self::ZoomMode => (
-                "magnifier/destination-mode",
-                "Magnifier destination mode",
-                ComboBox,
-                11,
-            ),
             Self::ZoomOutline => (
                 "magnifier/outline-enabled",
                 "Magnifier outline",
                 Checkbox,
-                12,
+                14,
             ),
             Self::Reset(group) => match group {
-                Group::Click => ("click/reset", "Reset click draft", Button, 13),
-                Group::Halo => ("halo/reset", "Reset halo draft", Button, 13),
-                Group::Magnifier => ("magnifier/reset", "Reset magnifier draft", Button, 13),
-                _ => ("draft/reset", "Reset draft", Button, 13),
+                Group::Click => ("click/reset", "Reset click draft", Button, 18),
+                Group::Halo => ("halo/reset", "Reset halo draft", Button, 18),
+                Group::Magnifier => ("magnifier/reset", "Reset magnifier draft", Button, 18),
+                _ => ("draft/reset", "Reset draft", Button, 18),
             },
             Self::Field(field) => {
                 let (name, label) = match field {
@@ -453,13 +442,13 @@ mod tests {
             Control::Session(Mode::Crosshair),
             Control::Session(Mode::Halo),
             Control::Session(Mode::Magnifier),
-            Control::Space,
-            Control::HudDetail,
-            Control::ClickStyle,
+            Control::Option("space/desktop", "Desktop", 11),
+            Control::Option("hud/detail-compact", "Compact HUD", 14),
+            Control::Option("style/ripple", "Ripple", 11),
             Control::CrossGuides,
             Control::CrossOutline,
             Control::HaloOutline,
-            Control::ZoomMode,
+            Control::Option("mode/offset", "Offset", 11),
             Control::ZoomOutline,
             Control::Reset(Group::Click),
             Control::Reset(Group::Halo),

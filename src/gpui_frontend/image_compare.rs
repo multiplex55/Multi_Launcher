@@ -577,7 +577,7 @@ pub(super) struct CompareView {
     session: Arc<ImageCompareSession>,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
-    controls: [FocusHandle; 12],
+    controls: [FocusHandle; jump::CONTROL_COUNT],
     jump: Option<jump::Panel>,
     frame: Option<Arc<Frame>>,
     failed: Option<(PairKey, String)>,
@@ -630,16 +630,15 @@ impl CompareView {
     pub(super) fn is_mounted_in(&self, host: WindowId, popout: bool) -> bool {
         self.open && self.mount.is_current() && self.host == host && self.popout == popout
     }
-    fn rehost_ready(&self) -> bool {
-        let snapshot = self.session.snapshot();
-        let settled_frame = PairKey::of(&snapshot).is_none_or(|key| self.frame.as_ref().is_some_and(|frame| frame.key == key)
+    fn rehost_ready(&self, snapshot: &ImageCompareSnapshot) -> bool {
+        let settled_frame = PairKey::of(snapshot).is_none_or(|key| self.frame.as_ref().is_some_and(|frame| frame.key == key)
             || self.failed.as_ref().is_some_and(|(failed, _)| *failed == key));
         transfer_allowed(self.open, self.picking || self.paste_guards.iter().any(Option::is_some),
             [ImageSide::A, ImageSide::B].into_iter().any(|side| matches!(snapshot.status(side), ImageLoadStatus::Loading { .. })),
             settled_frame, self.mount.is_current(), self.admission.is_fenced())
     }
     fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(window, cx) || !self.rehost_ready() { return; }
+        if !self.current(window, cx) || !self.rehost_ready(&self.session.snapshot()) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let Some(source) = self.native.filter(|native| native_window_is_valid(*native) && current_foreground_identity() == Some(native.identity)) else { return; };
         let gesture = hash_dock::Gesture { source, foreground_authorized: true,
@@ -1201,7 +1200,7 @@ impl Render for CompareView {
                                 .top(px(-7.)).ml(px(-8.)).w(px(16.)).h(px(22.))
                                 .rounded(px(4.)).bg(cx.theme().primary)))), cx))
                 .child(self.numbers.input(numbers::Field::Zoom, self.picking || self.rehosting))
-                .child(Button::new("image-zoom-reset").label("Fit").small()
+                .child(jump.button(Control::Fit, Button::new("image-zoom-reset").label("Fit").small()
                     .disabled(self.picking || self.rehosting)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.current(window, cx) && view.mount.matches(&mount) && mount.is_current() && view.frame.as_ref().map(|frame| frame.key) == key {
@@ -1210,8 +1209,10 @@ impl Render for CompareView {
                             view.sync_zoom(window, cx);
                             cx.notify();
                         }
-                    }))));
+                    })), cx)));
         }
+        let presentation_mount = self.mount.clone();
+        let rendered_popout = self.popout;
         let close_root = self.root.clone();
         let close_mount = self.mount.clone();
         let mut body = div()
@@ -1230,13 +1231,17 @@ impl Render for CompareView {
                     }
                 }))
             .child(
-                div().flex().child(
+                div().flex().child(jump.button(Control::Presentation,
                     Button::new("image-pop-out")
                         .small()
-                        .label(if self.popout { "Dock" } else { "Pop Out" })
-                        .disabled(self.rehosting || !self.rehost_ready())
-                        .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
-                ),
+                        .label(jump::presentation_label(rendered_popout))
+                        .disabled(self.rehosting || !self.rehost_ready(&snapshot))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.popout == rendered_popout && presentation_mount.is_current()
+                                && view.mount.matches(&presentation_mount) {
+                                view.request_rehost(window, cx);
+                            }
+                        })), cx)),
             )
             .child(inputs)
             .child(modes);

@@ -306,6 +306,8 @@ fn editor_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         ("MarkdownStudioPopup", EditorScope::MarkdownStudio),
         ("DiagramStudioPopup", EditorScope::Diagram),
         ("BatchRenameRuleChooser", EditorScope::BatchRename),
+        ("DateStudioUnitChooser", EditorScope::DateStudio),
+        ("ConvertUnitChooser", EditorScope::Convert),
     ].into_iter().filter_map(|(name, owner)| {
         context_stack_has_primary(inner, name).then_some(owner)
     });
@@ -675,18 +677,25 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if matches!(editor_popup, Some(EditorScope::MarkdownStudio | EditorScope::Diagram | EditorScope::BatchRename)) {
+        if let Some(owner @ (EditorScope::MarkdownStudio | EditorScope::Diagram
+            | EditorScope::BatchRename | EditorScope::DateStudio | EditorScope::Convert)) = editor_popup
+        {
             if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
                 || root.restart_admission.is_fenced() || root.floating_workspace.active_capture().is_some()
             {
                 return false;
             }
-            if editor_popup == Some(EditorScope::BatchRename) {
-                batch_rename = hosted_jump_view(root, root.batch_rename_view.clone(), contexts, receipt, window, cx);
-            } else if editor_popup == Some(EditorScope::MarkdownStudio) {
-                markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx);
-            } else {
-                diagram = hosted_jump_view(root, root.diagram_studio.clone(), contexts, receipt, window, cx);
+            match owner {
+                EditorScope::BatchRename => batch_rename = hosted_jump_view(root, root.batch_rename_view.clone(), contexts, receipt, window, cx),
+                EditorScope::MarkdownStudio => markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx),
+                EditorScope::Diagram => diagram = hosted_jump_view(root, root.diagram_studio.clone(), contexts, receipt, window, cx),
+                EditorScope::DateStudio => date_studio = hosted_jump_view(root, root.date_time_studio.view.clone(), contexts, receipt, window, cx),
+                EditorScope::Convert => {
+                    if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
+                        convert = root.convert_panel.clone();
+                    }
+                }
+                _ => return false,
             }
             return false;
         }
@@ -979,6 +988,9 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| view.handle_password_jump(receipt, window, cx));
     }
     if let Some(view) = date_studio {
+        if editor_popup == Some(EditorScope::DateStudio) {
+            return view.update(app, |view, cx| view.handle_date_studio_unit_key(receipt, window, cx));
+        }
         return view.update(app, |view, cx| view.handle_date_studio_jump(receipt, window, cx));
     }
     if let Some(view) = diagram {
@@ -991,6 +1003,9 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| view.handle_viewer_jump(receipt, window, cx));
     }
     if let Some(view) = convert {
+        if editor_popup == Some(EditorScope::Convert) {
+            return view.update(app, |view, cx| view.handle_convert_chooser_key(receipt, window, cx));
+        }
         return view.update(app, |view, cx| view.handle_convert_jump(receipt, window, cx));
     }
     if let Some(view) = calendar {
@@ -1155,6 +1170,8 @@ mod tests {
             ("MarkdownStudioPopup", EditorScope::MarkdownStudio),
             ("DiagramStudioPopup", EditorScope::Diagram),
             ("BatchRenameRuleChooser", EditorScope::BatchRename),
+            ("DateStudioUnitChooser", EditorScope::DateStudio),
+            ("ConvertUnitChooser", EditorScope::Convert),
         ] {
             assert_eq!(route(&["CalculationPad", "PopupMenu", name, "Button"]), Some(scope));
             assert_eq!(route(&["PopupMenu", name, "PopupMenu", "Button"]), None);
@@ -1162,6 +1179,7 @@ mod tests {
         }
         assert_eq!(route(&["PopupMenu", "CalculationPadConfig", "CalculationChartSelector"]), None);
         assert_eq!(route(&["PopupMenu", "MarkdownStudioPopup", "DiagramStudioPopup"]), None);
+        assert_eq!(route(&["PopupMenu", "DateStudioUnitChooser", "ConvertUnitChooser"]), None);
         assert_eq!(route(&["PopupMenu", "MarkdownStudioPopup", "PopupMenu", "DiagramStudioPopup"]), Some(EditorScope::Diagram));
     }
 

@@ -18,7 +18,7 @@ pub(super) enum SheetTimerWatchOperation {
 }
 
 impl SheetTimerWatch {
-    fn capture(root: &RootWindow, result: &LauncherSearchResult, query: &str,
+    pub(super) fn capture(root: &RootWindow, result: &LauncherSearchResult, query: &str,
         generation: u64, index: usize, cx: &App) -> Option<Self>
     {
         let target = timer_search::SheetTarget::capture(root, result, query, generation, index, cx).map(Self::Timer)
@@ -70,12 +70,38 @@ impl SheetTimerWatch {
 
     // A command may reach deferred preflight after a clock publication.
     pub(super) fn current_published(&self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App) -> bool {
-        if root.launcher_results.query != query { return false; }
+        self.published_position(root, query, generation, index, cx).is_some()
+    }
+
+    pub(super) fn published_position(&self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App)
+        -> Option<(u64, usize)>
+    {
+        if root.launcher_results.query != query { return None; }
         if root.launcher_results.generation == generation {
-            return self.current(root, query, generation, index, cx);
+            return self.current(root, query, generation, index, cx).then_some((generation, index));
         }
-        let Some((row, _)) = unique_sheet_row(&root.launcher_results, |result| self.matches_result(result)) else { return false; };
-        self.current(root, query, root.launcher_results.generation, row, cx)
+        let (row, _) = unique_sheet_row(&root.launcher_results, |result| self.matches_result(result))?;
+        let generation = root.launcher_results.generation;
+        self.current(root, query, generation, row, cx).then_some((generation, row))
+    }
+
+    pub(super) fn set_resolution_state(&self, context: &mut ActionResolutionContext<'_>) {
+        match self {
+            Self::Timer(target) => context.timer_paused = Some(target.occurrence.paused),
+            Self::Stopwatch(target) => context.stopwatch_paused = Some(target.watch.paused),
+        }
+    }
+
+    /// Include stock disabled pause/resume choices while keeping their commands
+    /// unavailable. The opposite state is used only to validate their identity.
+    pub(super) fn context_recognizes(&self, choice: &UniversalAction) -> bool {
+        let (target, paused, action) = match self {
+            Self::Timer(target) => (multi_launcher::universal_actions::ActionTarget::Timer { id: target.occurrence.id },
+                target.occurrence.paused, &target.entry.action),
+            Self::Stopwatch(target) => (multi_launcher::universal_actions::ActionTarget::Stopwatch { id: target.watch.id },
+                target.watch.paused, &target.entry.action),
+        };
+        sheet_timer_watch_context_recognizes(&target, paused, action, choice)
     }
 
     pub(super) fn operation(&self, choice: &UniversalAction) -> Option<SheetTimerWatchOperation> {
@@ -114,6 +140,21 @@ impl SheetTimerWatch {
             "pause" => "Pause", "resume" => "Resume", "cancel" => "Remove", _ => "Stop",
         }), desc: desc.into(), action: format!("{}:{verb}:{id}", desc.to_ascii_lowercase()), args: None })
     }
+}
+
+fn sheet_timer_watch_context_recognizes(
+    target: &multi_launcher::universal_actions::ActionTarget, paused: bool, action: &Action, choice: &UniversalAction,
+) -> bool {
+    use multi_launcher::universal_actions::{ActionAvailability, ActionSafety, action_ids};
+    if !choice.effective_presentation(ActionSurface::ContextMenu).visible { return false; }
+    let destructive = choice.id == action_ids::TIMER_CANCEL || choice.id == action_ids::STOPWATCH_STOP;
+    if choice.safety != if destructive { ActionSafety::Destructive } else { ActionSafety::Normal } {
+        return false;
+    }
+    let mut candidate = choice.clone();
+    candidate.availability = ActionAvailability::Available;
+    sheet_timer_watch_operation(target, paused, action, &candidate).is_some()
+        || (!choice.is_available() && sheet_timer_watch_operation(target, !paused, action, &candidate).is_some())
 }
 
 fn unique_sheet_row(
@@ -1914,6 +1955,45 @@ mod tests {
         let mut foreign = Op::InvokePrimary(other.clone());
         rebind_timer_watch_operation(&mut foreign, &captured, &captured);
         assert_eq!(foreign, Op::InvokePrimary(other));
+    }
+
+    #[test]
+    fn timer_watch_context_preserves_stock_disabled_and_destructive_actions() {
+        use super::sheet_timer_watch_context_recognizes;
+        use multi_launcher::universal_actions::{
+            ActionPresentationOverride, ActionResolutionContext, ActionSurface, ActionTarget,
+            ResolvedActionTarget, UniversalActionRegistry, action_ids,
+        };
+        for (target, desc, wire, pause, resume, destructive) in [
+            (ActionTarget::Timer { id: 7 }, "Timer", "timer:show:7",
+                action_ids::TIMER_PAUSE, action_ids::TIMER_RESUME, action_ids::TIMER_CANCEL),
+            (ActionTarget::Stopwatch { id: 7 }, "Stopwatch", "stopwatch:show:7",
+                action_ids::STOPWATCH_PAUSE, action_ids::STOPWATCH_RESUME, action_ids::STOPWATCH_STOP),
+        ] {
+            let row = Action { label: "Fixture".into(), desc: desc.into(), action: wire.into(), args: None };
+            let resolved = ResolvedActionTarget { target: target.clone(), selected_action: row.clone(), custom_action_index: None };
+            for paused in [false, true] {
+                let mut context = ActionResolutionContext::new(ActionSurface::ContextMenu, "fixture");
+                context.timer_paused = Some(paused);
+                context.stopwatch_paused = Some(paused);
+                let choices = UniversalActionRegistry.resolve(&resolved, &context);
+                for choice in &choices {
+                    if [pause.clone(), resume.clone(), destructive.clone(), action_ids::STOPWATCH_COPY_TIME].contains(&choice.id) {
+                        assert!(sheet_timer_watch_context_recognizes(&target, paused, &row, choice));
+                        if choice.id == pause { assert_eq!(choice.is_available(), !paused); }
+                        if choice.id == resume { assert_eq!(choice.is_available(), paused); }
+                        let mut hidden = choice.clone();
+                        hidden.presentation.surface_overrides.insert(ActionSurface::ContextMenu,
+                            ActionPresentationOverride { visible: Some(false), ..Default::default() });
+                        assert!(!sheet_timer_watch_context_recognizes(&target, paused, &row, &hidden));
+                        let mut wrong = choice.clone();
+                        wrong.target = ActionTarget::Timer { id: 99 };
+                        assert!(!sheet_timer_watch_context_recognizes(&target, paused, &row, &wrong));
+                    }
+                }
+                assert!(choices.iter().any(|choice| choice.id == destructive));
+            }
+        }
     }
 
     #[test]

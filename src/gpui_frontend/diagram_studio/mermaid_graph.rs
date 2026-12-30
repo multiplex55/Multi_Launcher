@@ -333,7 +333,7 @@ pub(super) fn paint_graph_selection(scene: &DiagramScene, selection: &GraphSelec
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GraphElement {
+pub(super) enum GraphElement {
     Node(NodeId),
     Edge(EdgeId),
     Group(GroupId),
@@ -372,7 +372,7 @@ enum DraftFields {
 }
 
 #[derive(Clone, Copy)]
-enum EdgeEnd { From, To }
+pub(super) enum EdgeEnd { From, To }
 
 fn default_edge_operation(graph: &DiagramDocument) -> Option<GraphOperation> {
     if graph.edges.len() >= MAX_DIAGRAM_EDGES { return None; }
@@ -519,7 +519,7 @@ impl GraphReceipt {
 }
 
 #[derive(Clone)]
-enum GraphChoice {
+pub(super) enum GraphChoice {
     Select(Option<GraphElement>),
     Shape(NodeShape),
     Group(Option<GroupId>),
@@ -706,80 +706,61 @@ impl DiagramStudio {
             .child(action(Button::new("diagram-mermaid-auto-layout")
                 .on_click(cx.listener(move |studio, _, window, cx| studio.auto_layout_mermaid_graph(&layout_receipt, window, cx))),
                 "layout", "Auto-layout", 9, !locked))
-            .child(self.graph_picker("diagram-mermaid-direction", format!("Direction: {}", graph.direction.as_mermaid()),
+            .child(self.graph_picker(super::popup_jump::Menu::GraphDirection, format!("Direction: {}", graph.direction.as_mermaid()),
                 directions, receipt.clone(), None, locked, cx))
-            .child(self.graph_picker("diagram-mermaid-select-element", selected.map_or("Selection: None".into(), GraphElement::label),
+            .child(self.graph_picker(super::popup_jump::Menu::GraphSelection, selected.map_or("Selection: None".into(), GraphElement::label),
                 rows, receipt, None, locked, cx))
     }
 
-    fn graph_picker(&self, id: &'static str, label: String, rows: Vec<(GraphChoice, String, bool)>,
+    fn graph_picker(&self, menu: super::popup_jump::Menu, label: String, rows: Vec<(GraphChoice, String, bool)>,
         receipt: GraphReceipt, draft_token: Option<Rc<()>>, locked: bool, cx: &Context<Self>,
     ) -> impl IntoElement {
-        let owner = cx.weak_entity();
-        let order = match id {
-            "diagram-mermaid-direction" => 10,
-            "diagram-mermaid-select-element" => 11,
-            "diagram-mermaid-node-shape" | "diagram-mermaid-edge-from" => 110,
-            _ => 111,
-        };
-        let menu = self.jump.bind(Button::new(id).label(label.clone()).disabled(locked), id, !locked, cx)
-            .dropdown_menu(move |mut menu, _, _| {
-            for (choice, label, checked) in &rows {
-                let selected = choice.clone();
-                let owner = owner.clone();
-                let receipt = receipt.clone();
-                let draft_token = draft_token.clone();
-                menu = menu.item(PopupMenuItem::new(label.clone()).checked(*checked)
-                    .on_click(move |_, window, app| {
-                        let selected = selected.clone();
-                        let owner = owner.clone();
-                        let receipt = receipt.clone();
-                        let draft_token = draft_token.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if !studio.owns_focus(window, cx) || !receipt.current(studio, window, cx) { return; }
-                                match selected {
-                                    GraphChoice::Select(id) => {
-                                        let mut selection = GraphSelection::default();
-                                        selection.pick(id.clone(), false);
-                                        if studio.mermaid_graph.selection != selection {
-                                            studio.select_mermaid_element(id, window, cx);
-                                        }
-                                    }
-                                    GraphChoice::Shape(shape) => {
-                                        if let Some(GraphDraft { fields: DraftFields::Node { shape: current, .. }, .. }) =
-                                            studio.current_graph_draft(draft_token.as_ref(), receipt.revision)
-                                        { *current = shape; }
-                                    }
-                                    GraphChoice::Group(group) => {
-                                        if let Some(GraphDraft { fields: DraftFields::Node { group: current, .. }, .. }) =
-                                            studio.current_graph_draft(draft_token.as_ref(), receipt.revision)
-                                        { *current = group; }
-                                    }
-                                    GraphChoice::Endpoint { end, expected, node } => {
-                                        if let Some(GraphDraft { fields: DraftFields::Edge { from, to }, .. }) =
-                                            studio.current_graph_draft(draft_token.as_ref(), receipt.revision)
-                                        {
-                                            let current = match end { EdgeEnd::From => from, EdgeEnd::To => to };
-                                            if *current == expected { *current = node; }
-                                        }
-                                    }
-                                    GraphChoice::Direction { expected, choice } => {
-                                        if let Some((_, graph)) = studio.native_graph()
-                                            && let Some(operation) = direction_operation(graph.direction, expected, choice)
-                                        {
-                                            studio.apply_mermaid_graph_transaction(&[operation], None, window, cx);
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        });
-                    }));
+        let items = rows.into_iter().map(|(choice, label, checked)| {
+            super::popup_jump::Item::action(label,
+                super::popup_jump::Command::Graph(choice, receipt.clone(), draft_token.clone()), true, checked)
+        }).collect();
+        self.diagram_picker_button(menu, label, items, locked, cx)
+    }
+
+    pub(super) fn apply_graph_choice(&mut self, choice: GraphChoice, receipt: &GraphReceipt, token: Option<&Rc<()>>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.owns_focus(window, cx) || !receipt.current(self, window, cx) { return; }
+        match choice {
+            GraphChoice::Select(id) => {
+                let mut selection = GraphSelection::default();
+                selection.pick(id.clone(), false);
+                if self.mermaid_graph.selection != selection {
+                    self.select_mermaid_element(id, window, cx);
+                }
             }
-            menu
-        });
-        self.jump.wrap(menu, id, &label, order, !locked, cx)
+            GraphChoice::Shape(shape) => {
+                if let Some(GraphDraft { fields: DraftFields::Node { shape: current, .. }, .. }) =
+                    self.current_graph_draft(token, receipt.revision)
+                { *current = shape; }
+            }
+            GraphChoice::Group(group) => {
+                if let Some(GraphDraft { fields: DraftFields::Node { group: current, .. }, .. }) =
+                    self.current_graph_draft(token, receipt.revision)
+                { *current = group; }
+            }
+            GraphChoice::Endpoint { end, expected, node } => {
+                if let Some(GraphDraft { fields: DraftFields::Edge { from, to }, .. }) =
+                    self.current_graph_draft(token, receipt.revision)
+                {
+                    let current = match end { EdgeEnd::From => from, EdgeEnd::To => to };
+                    if *current == expected { *current = node; }
+                }
+            }
+            GraphChoice::Direction { expected, choice } => {
+                if let Some((_, graph)) = self.native_graph()
+                    && let Some(operation) = direction_operation(graph.direction, expected, choice)
+                {
+                    self.apply_mermaid_graph_transaction(&[operation], None, window, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn current_graph_draft(&mut self, token: Option<&Rc<()>>, revision: u64) -> Option<&mut GraphDraft> {
@@ -830,14 +811,14 @@ impl DiagramStudio {
                     (GraphChoice::Group(Some(candidate.id.clone())), candidate.id.as_str().to_owned(), group.as_ref() == Some(&candidate.id))
                 }));
                 controls = controls
-                    .child(self.graph_picker("diagram-mermaid-node-shape", format!("Shape: {shape_label}"), shapes, receipt.clone(), Some(token.clone()), actions_locked, cx))
-                    .child(self.graph_picker("diagram-mermaid-node-group", format!("Group: {}", group.as_ref().map_or("None", GroupId::as_str)),
+                    .child(self.graph_picker(super::popup_jump::Menu::GraphShape, format!("Shape: {shape_label}"), shapes, receipt.clone(), Some(token.clone()), actions_locked, cx))
+                    .child(self.graph_picker(super::popup_jump::Menu::GraphGroup, format!("Group: {}", group.as_ref().map_or("None", GroupId::as_str)),
                         groups, receipt.clone(), Some(token.clone()), actions_locked, cx));
             }
             DraftFields::Edge { from, to } => {
                 for (end, id, label, current) in [
-                    (EdgeEnd::From, "diagram-mermaid-edge-from", "From", from),
-                    (EdgeEnd::To, "diagram-mermaid-edge-to", "To", to),
+                    (EdgeEnd::From, super::popup_jump::Menu::GraphFrom, "From", from),
+                    (EdgeEnd::To, super::popup_jump::Menu::GraphTo, "To", to),
                 ] {
                     let rows = graph.nodes.iter().map(|node| {
                         (GraphChoice::Endpoint { end, expected: current.clone(), node: node.id.clone() },

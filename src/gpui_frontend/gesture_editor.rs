@@ -6,7 +6,6 @@ mod bind_action;
 mod query_picker;
 mod recorder;
 use gpui_kit::base::{Radio, RadioGroup, Selectable};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::mouse_gestures::db::{BindingKind, GestureEntry};
 use multi_launcher::mouse_gestures::engine::DirMode;
 use multi_launcher::plugin::Plugin;
@@ -2012,39 +2011,25 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current = row.dir_mode;
-        let caption = match current { DirMode::Four => "4-way", DirMode::Eight => "8-way" };
-        let expected = row.clone();
-        let mount = self.mount.clone();
-        let weak = cx.entity().downgrade();
-        let key = format!("gesture-direction-mode-{index}");
-        let focus = self.editor_jump_focus(&key, cx);
-        div().flex().items_center().gap_2()
-            .child(Label::new("Direction mode"))
-            .child(self.editor_jump_menu(key, "Direction mode", Button::new("gesture-direction-mode").label(caption)
-                .track_focus(&focus)
-                .accessibility_label(format!("Direction mode, {caption}"))
-                .disabled(busy || self.dirty(cx))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (mode, label) in [(DirMode::Four, "4-way"), (DirMode::Eight, "8-way")] {
-                        let weak = weak.clone();
-                        let mount = mount.clone();
-                        let expected = expected.clone();
-                        menu = menu.item(PopupMenuItem::new(label).checked(mode == current)
-                            .on_click(move |_, window, app| {
-                                let _ = weak.update(app, |view, cx| {
-                                    if mode == current || view.dirty(cx) || !mount.is_current()
-                                        || !mount.matches(&view.mount) || view.selected != Some(index)
-                                        || view.selected_basis.as_ref() != Some(&expected)
-                                    { return; }
-                                    view.run(Some(GestureEdit::DirectionMode {
-                                        index, expected: expected.clone(), mode,
-                                    }), window, cx);
-                                });
-                            }));
-                    }
-                    menu
-                }), focus, !(busy || self.dirty(cx)), cx))
+        let disabled = busy || self.dirty(cx);
+        let mut controls = div().flex().items_center().gap_2().child(Label::new("Direction mode"));
+        for (mode, key, label) in [(DirMode::Four, "four", "4-way"), (DirMode::Eight, "eight", "8-way")] {
+            let expected = row.clone();
+            let mount = self.mount.clone();
+            let button = Button::new(SharedString::from(format!("gesture-direction-{index}-{key}")))
+                .small().label(label).selected(row.dir_mode == mode).disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
+                        || view.busy || !view.token_row_is_current(index, &expected)
+                        || !jump::direction_choice_current(mode, index, view.selected,
+                            view.selected_basis.as_ref(), &expected, view.dirty(cx))
+                    { return; }
+                    view.run(Some(GestureEdit::DirectionMode { index, expected: expected.clone(), mode }), window, cx);
+                }));
+            controls = controls.child(self.editor_jump_button(
+                format!("gesture-direction-{index}-{key}"), label, button, !disabled, cx));
+        }
+        controls
     }
 
     #[inline(never)]

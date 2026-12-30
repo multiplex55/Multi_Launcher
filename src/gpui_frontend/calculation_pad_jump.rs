@@ -18,6 +18,18 @@ enum Tools {
     Goto,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DocumentScope {
+    surface: DocumentSurface,
+    serial: u64,
+    revision: u64,
+    pending: Option<calculation_pad::PendingTransition>,
+    conflict: Option<calculation_pad::DocumentId>,
+    host_popout: bool,
+    host_enabled: bool,
+    controls_enabled: bool,
+}
+
 fn config_popup_context_is_current(contexts: &[KeyContext]) -> bool {
     let Some(popup_index) = contexts.iter().rposition(|context| {
         context_stack_has_primary(std::slice::from_ref(context), "PopupMenu")
@@ -35,6 +47,7 @@ struct Scope {
     cancel: bool,
     config_popup: Option<u64>,
     inspector: Option<u64>,
+    document: Option<DocumentScope>,
 }
 
 impl Scope {
@@ -73,10 +86,23 @@ pub(super) enum Role {
     MenuRemember,
     MenuCopy,
     MenuPresentation,
+    DocumentsRefresh,
+    DocumentsHide,
+    SaveName,
+    SaveCopy,
+    SaveCancel,
+    DecisionSave,
+    DecisionSaveAs,
+    DecisionDiscard,
+    DecisionKeep,
+    DecisionHost,
+    ConflictReload,
+    ConflictSaveAs,
+    ConflictKeep,
 }
 
 impl Role {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 37] = [
         Self::Config,
         Self::Calculate,
         Self::Cancel,
@@ -101,10 +127,41 @@ impl Role {
         Self::MenuRemember,
         Self::MenuCopy,
         Self::MenuPresentation,
+        Self::DocumentsRefresh,
+        Self::DocumentsHide,
+        Self::SaveName,
+        Self::SaveCopy,
+        Self::SaveCancel,
+        Self::DecisionSave,
+        Self::DecisionSaveAs,
+        Self::DecisionDiscard,
+        Self::DecisionKeep,
+        Self::DecisionHost,
+        Self::ConflictReload,
+        Self::ConflictSaveAs,
+        Self::ConflictKeep,
     ];
 
     fn spec(self, scope: Scope) -> Option<(&'static str, &'static str, TargetKind)> {
         use TargetKind::{Button, Checkbox, TextEntry};
+        if let Some(document) = scope.document {
+            return Some(match self {
+                Self::DocumentsRefresh if document.surface == DocumentSurface::Chooser && document.controls_enabled => ("child/documents/refresh", "Refresh", Button),
+                Self::DocumentsHide if document.surface == DocumentSurface::Chooser => ("child/documents/hide", "Hide", Button),
+                Self::SaveName if document.surface == DocumentSurface::SaveAs && document.controls_enabled => ("child/save-as/name", "Document name", TextEntry),
+                Self::SaveCopy if document.surface == DocumentSurface::SaveAs && document.controls_enabled => ("child/save-as/save", "Save Copy", Button),
+                Self::SaveCancel if document.surface == DocumentSurface::SaveAs => ("child/save-as/cancel", "Cancel", Button),
+                Self::DecisionSave if document.surface == DocumentSurface::Decision => ("child/transition/save", "Save", Button),
+                Self::DecisionSaveAs if document.surface == DocumentSurface::Decision && document.conflict.is_some() => ("child/transition/save-as", "Save As…", Button),
+                Self::DecisionDiscard if document.surface == DocumentSurface::Decision => ("child/transition/discard", "Discard", Button),
+                Self::DecisionKeep if document.surface == DocumentSurface::Decision => ("child/transition/cancel", "Keep Editing", Button),
+                Self::DecisionHost if document.surface == DocumentSurface::Decision && document.host_enabled => ("child/transition/host", if document.host_popout { "Pop Out" } else { "Dock" }, Button),
+                Self::ConflictReload if document.surface == DocumentSurface::Conflict && document.controls_enabled => ("child/conflict/reload", "Reload saved version…", Button),
+                Self::ConflictSaveAs if document.surface == DocumentSurface::Conflict && document.controls_enabled => ("child/conflict/save-as", "Save As…", Button),
+                Self::ConflictKeep if document.surface == DocumentSurface::Conflict && document.controls_enabled => ("child/conflict/cancel", "Keep Editing", Button),
+                _ => return None,
+            });
+        }
         if scope.inspector.is_some() { return None; }
         if scope.config_popup.is_some() {
             return Some(match self {
@@ -241,6 +298,7 @@ pub(super) struct PadJump {
     buttons: [FocusHandle; Role::ALL.len()],
     guards: Option<(Subscription, Subscription)>,
     inspector_focus: RefCell<HashMap<String, InspectorFocus>>,
+    document_focus: RefCell<HashMap<calculation_pad::DocumentId, FocusHandle>>,
 }
 
 #[derive(Clone)]
@@ -302,6 +360,7 @@ impl PadJump {
             buttons: std::array::from_fn(|_| cx.focus_handle()),
             guards: None,
             inspector_focus: RefCell::new(HashMap::new()),
+            document_focus: RefCell::new(HashMap::new()),
         }
     }
 
@@ -310,6 +369,7 @@ impl PadJump {
         self.core.frame = Default::default();
         self.scope = None;
         self.inspector_focus.borrow_mut().clear();
+        self.document_focus.borrow_mut().clear();
     }
 
     pub(super) fn inspector_button(&self, button: Button, name: String, enabled: bool, draft: &Draft, cx: &App) -> AnyElement {
@@ -327,6 +387,33 @@ impl PadJump {
         self.inspector_focus.borrow_mut().insert(name.clone(), InspectorFocus::Text(focus));
         let order = inspector_order(&name);
         self.core.wrap(input, name, label, TargetKind::TextEntry, order, draft.clone(), cx)
+    }
+
+    pub(super) fn document_item(
+        &self,
+        button: Button,
+        document: &calculation_pad::PadDocumentSummary,
+        index: usize,
+        enabled: bool,
+        draft: &Draft,
+        cx: &App,
+    ) -> AnyElement {
+        if !enabled || self.scope.and_then(|scope| scope.document)
+            .is_none_or(|scope| scope.surface != DocumentSurface::Chooser || !scope.controls_enabled)
+        {
+            return button.into_any_element();
+        }
+        let focus = self.document_focus.borrow_mut().entry(document.id)
+            .or_insert_with(|| cx.focus_handle()).clone();
+        self.core.wrap(
+            button.track_focus(&focus),
+            format!("child/documents/{:?}", document.id),
+            &document.name,
+            TargetKind::Button,
+            100 + index as u64,
+            draft.clone(),
+            cx,
+        )
     }
 
     pub(super) fn button(&self, role: Role) -> &FocusHandle {
@@ -392,7 +479,13 @@ impl CalculationPadView {
     fn pad_jump_focus_is_current(&self, popup: Option<u64>, window: &Window, cx: &App) -> bool {
         match popup {
             Some(serial) => self.config_popup_owns_key(serial, window),
-            None => self.focus.contains_focused(window, cx),
+            None => self.focus.contains_focused(window, cx)
+                || self.jump.scope.is_some_and(|scope| scope.document.is_some())
+                    && (self.save_name.focus_handle(cx).is_focused(window)
+                        || self.document_hide_focus.is_focused(window)
+                        || self.document_decision_focus.iter().any(|focus| focus.is_focused(window))
+                        || self.jump.buttons.iter().any(|focus| focus.is_focused(window))
+                        || self.jump.document_focus.borrow().values().any(|focus| focus.is_focused(window))),
         }
     }
 
@@ -432,6 +525,24 @@ impl CalculationPadView {
 
     fn pad_jump_scope(&self, cx: &App) -> Option<Scope> {
         let session = self.session.as_ref()?;
+        let pending = session.pending_transition();
+        let surface = document_surface_with_conflict(self.document_panel, pending, self.document_conflict);
+        // The document panel replaces the source body. Retained source tools
+        // and their composition cannot own input while the panel is visible.
+        let source_blocked = surface == DocumentSurface::Source && (
+            self.config_menu.as_ref().is_some_and(|menu| menu.submenu.is_some())
+                || self.result_menu.is_some()
+                || self.result_context.is_some()
+                || self.completion_receipt.is_some()
+                || self.split.drag.is_some()
+                || self.comparison.open
+                || self.inspector.file_choosing()
+                || self.inspector_composition_active(cx)
+                || self.editor.read(cx).has_active_composition()
+                || self.find.query.read(cx).has_active_composition()
+                || self.find.replacement.read(cx).has_active_composition()
+                || self.find.goto_input.read(cx).has_active_composition()
+        );
         if !self.open
             || !self.mount.is_current()
             || self.transition_pending
@@ -439,26 +550,27 @@ impl CalculationPadView {
             || self.presentation == calculation_pad_host::Presentation::Attached
                 && self.attached_collapsed
             || self.document_lease.is_some()
-            || self.document_panel != DocumentPanel::Closed
             || self.rename.is_open()
-            || session.pending_transition().is_some()
             || self.recovery.busy()
             || self.pending_copy
-            || self.config_menu.as_ref().is_some_and(|menu| menu.submenu.is_some())
-            || self.result_menu.is_some()
-            || self.result_context.is_some()
-            || self.completion_receipt.is_some()
-            || self.split.drag.is_some()
-            || self.comparison.open
-            || self.inspector.file_choosing()
-            || self.inspector_composition_active(cx)
-            || self.editor.read(cx).has_active_composition()
-            || self.find.query.read(cx).has_active_composition()
-            || self.find.replacement.read(cx).has_active_composition()
-            || self.find.goto_input.read(cx).has_active_composition()
+            || source_blocked
+            || surface == DocumentSurface::SaveAs && self.save_name.read(cx).has_active_composition()
         {
             return None;
         }
+        let document = (surface != DocumentSurface::Source).then(|| DocumentScope {
+            surface,
+            serial: self.document_panel_revision,
+            revision: self.document_revision,
+            pending,
+            conflict: self.document_conflict,
+            host_popout: self.presentation == calculation_pad_host::Presentation::Attached,
+            host_enabled: self.transition_work_ready() && !self.rename.is_open(),
+            controls_enabled: !self.format.busy && !self.transition_pending && self.document_lease.is_none()
+                && (surface != DocumentSurface::Chooser || pending.is_none())
+                && (surface != DocumentSurface::Conflict || !self.document_commands_busy()),
+        });
+        if document.is_some() && self.config_menu.is_some() { return None; }
         let tools = if !self.find.is_open() {
             Tools::Closed
         } else if self.find.goto {
@@ -480,8 +592,14 @@ impl CalculationPadView {
                     .is_some_and(|o| o.calculation == CalculationPolicy::Manual),
             cancel,
             config_popup: self.config_menu.as_ref().map(|menu| menu.receipt.serial),
-            inspector: (self.inspector.open && self.config_menu.is_none()).then_some(self.inspector.epoch),
+            inspector: (document.is_none() && self.inspector.open && self.config_menu.is_none()).then_some(self.inspector.epoch),
+            document,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn document_jump_available_for_test(&self, cx: &App) -> bool {
+        self.pad_jump_scope(cx).is_some_and(|scope| scope.document.is_some())
     }
 
     pub(super) fn begin_pad_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Draft {
@@ -559,6 +677,9 @@ impl CalculationPadView {
         if held_activation
             && (self.config_focus.is_focused(window)
                 || self.jump.inspector_focus.borrow().values().any(|focus| focus.owns_button(window))
+                || self.jump.document_focus.borrow().values().any(|focus| focus.is_focused(window))
+                || self.document_decision_focus.iter().any(|focus| focus.is_focused(window))
+                || self.document_hide_focus.is_focused(window)
                 || self
                     .jump
                     .buttons
@@ -595,8 +716,16 @@ impl CalculationPadView {
                 .and_then(|id| self.jump.inspector_focus.borrow().iter()
                     .find(|(name, _)| core.id((*name).clone()) == *id).map(|(_, focus)| focus.handle().clone()))
         } else { None };
+        let document_focus = if scope.document.is_some_and(|document| document.surface == DocumentSurface::Chooser) {
+            outcome.selected_target.as_ref().filter(|id| frame.as_ref().is_some_and(|frame| frame.has_target(id)))
+                .and_then(|id| self.jump.document_focus.borrow().iter().find(|(document, _)| {
+                    self.documents.iter().any(|row| row.id == **document)
+                        && core.id(format!("child/documents/{document:?}")) == *id
+                }).map(|(_, focus)| focus.clone()))
+        } else { None };
         drop(frame);
         if let Some(focus) = inspector_focus { focus.focus(window, cx); }
+        if let Some(focus) = document_focus { focus.focus(window, cx); }
         if let Some(role) = role {
             let focus = match role {
                 Role::Config => self.config_focus.clone(),
@@ -604,6 +733,16 @@ impl CalculationPadView {
                 Role::Query => self.find.query.focus_handle(cx),
                 Role::Replacement => self.find.replacement.focus_handle(cx),
                 Role::Editor => self.editor.focus_handle(cx),
+                Role::DocumentsHide => self.document_hide_focus.clone(),
+                Role::SaveName => self.save_name.focus_handle(cx),
+                Role::DecisionSave => self.document_decision_focus[0].clone(),
+                Role::DecisionDiscard => self.document_decision_focus[1].clone(),
+                Role::DecisionKeep => self.document_decision_focus[2].clone(),
+                Role::DecisionSaveAs => self.document_decision_focus[DOCUMENT_SAVE_AS_FOCUS_INDEX].clone(),
+                Role::DecisionHost => self.document_decision_focus[DOCUMENT_HOST_FOCUS_INDEX].clone(),
+                Role::ConflictReload => self.document_decision_focus[0].clone(),
+                Role::ConflictSaveAs => self.document_decision_focus[DOCUMENT_SAVE_AS_FOCUS_INDEX].clone(),
+                Role::ConflictKeep => self.document_decision_focus[2].clone(),
                 _ => self.jump.button(role).clone(),
             };
             focus.focus(window, cx);
@@ -644,6 +783,7 @@ mod tests {
             cancel: false,
             config_popup: None,
             inspector: None,
+            document: None,
         }
     }
 
@@ -658,6 +798,127 @@ mod tests {
         let core = mounted();
         assert_ne!(core.id("inspector/bit/1"), core.id("inspector/bit/2"));
         assert_ne!(core.id("inspector/group/1"), core.id("inspector/bit/1"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn document_targets_follow_the_visible_surface_and_exact_decision() {
+        let ordinary = scope(Tools::Closed);
+        let conflict: calculation_pad::DocumentId = serde_json::from_str("17").unwrap();
+        let decision = DocumentScope {
+            surface: DocumentSurface::Decision,
+            serial: 4,
+            revision: 9,
+            pending: Some(calculation_pad::PendingTransition::Close),
+            conflict: Some(conflict),
+            host_popout: true,
+            host_enabled: true,
+            controls_enabled: true,
+        };
+        let shown = Scope { document: Some(decision), ..ordinary };
+        for role in [Role::DecisionSave, Role::DecisionSaveAs, Role::DecisionDiscard, Role::DecisionKeep, Role::DecisionHost] {
+            assert!(role.spec(shown).is_some());
+            assert!(role.spec(ordinary).is_none());
+        }
+        assert!(Role::Editor.spec(shown).is_none());
+        assert!(Role::SaveName.spec(shown).is_none());
+        let no_conflict = Scope { document: Some(DocumentScope { conflict: None, ..decision }), ..ordinary };
+        assert!(Role::DecisionSaveAs.spec(no_conflict).is_none());
+        let no_host = Scope { document: Some(DocumentScope { host_enabled: false, ..decision }), ..ordinary };
+        assert!(Role::DecisionHost.spec(no_host).is_none());
+        for stale in [
+            DocumentScope { serial: 5, ..decision },
+            DocumentScope { revision: 10, ..decision },
+            DocumentScope { pending: Some(calculation_pad::PendingTransition::New), ..decision },
+            DocumentScope { conflict: None, ..decision },
+            DocumentScope { host_popout: false, ..decision },
+        ] {
+            assert!(!Scope { document: Some(stale), ..ordinary }.current(Some(shown)));
+        }
+        let chooser = Scope { document: Some(DocumentScope { surface: DocumentSurface::Chooser, ..decision }), ..ordinary };
+        assert!(Role::DocumentsRefresh.spec(chooser).is_some());
+        assert!(Role::DocumentsHide.spec(chooser).is_some());
+        assert!(Role::DecisionSave.spec(chooser).is_none());
+        let save = Scope { document: Some(DocumentScope { surface: DocumentSurface::SaveAs, ..decision }), ..ordinary };
+        assert!(Role::SaveName.spec(save).is_some());
+        assert!(Role::SaveCopy.spec(save).is_some());
+        assert!(Role::SaveCancel.spec(save).is_some());
+        let busy = Scope { document: Some(DocumentScope {
+            controls_enabled: false, ..save.document.unwrap()
+        }), ..save };
+        assert!(Role::SaveName.spec(busy).is_none());
+        assert!(Role::SaveCopy.spec(busy).is_none());
+        assert!(Role::SaveCancel.spec(busy).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn conflict_save_as_is_limited_to_the_current_document() {
+        let current: calculation_pad::DocumentId = serde_json::from_str("17").unwrap();
+        let other: calculation_pad::DocumentId = serde_json::from_str("18").unwrap();
+        let conflict = Err(calculation_pad::SessionError::Store(
+            calculation_pad::PadStoreError::DiskConflict(current),
+        ));
+        assert_eq!(document_conflict_for_current(&conflict, Some(current)), Some(current));
+        assert_eq!(document_conflict_for_current(&conflict, Some(other)), None);
+        assert_eq!(document_conflict_for_current(&conflict, None), None);
+        assert_eq!(document_conflict_for_current(&Ok(()), Some(current)), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn conflict_jump_targets_are_scoped_to_the_current_conflict() {
+        let ordinary = scope(Tools::Closed);
+        let id: calculation_pad::DocumentId = serde_json::from_str("17").unwrap();
+        let conflict = DocumentScope {
+            surface: DocumentSurface::Conflict,
+            serial: 4,
+            revision: 9,
+            pending: None,
+            conflict: Some(id),
+            host_popout: true,
+            host_enabled: true,
+            controls_enabled: true,
+        };
+        let shown = Scope { document: Some(conflict), ..ordinary };
+        for role in [Role::ConflictReload, Role::ConflictSaveAs, Role::ConflictKeep] {
+            assert!(role.spec(shown).is_some());
+            assert!(role.spec(ordinary).is_none());
+            assert!(role.spec(Scope { document: Some(DocumentScope { controls_enabled: false, ..conflict }), ..ordinary }).is_none());
+        }
+        assert!(Role::DecisionSave.spec(shown).is_none());
+        for stale in [DocumentScope { serial: 5, ..conflict }, DocumentScope { revision: 10, ..conflict },
+            DocumentScope { conflict: None, ..conflict }, DocumentScope { pending: Some(calculation_pad::PendingTransition::Close), ..conflict }] {
+            assert!(!Scope { document: Some(stale), ..ordinary }.current(Some(shown)));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn conflict_save_copy_preserves_the_external_document_and_pending_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&data);
+        session.replace_source("1").unwrap();
+        session.save_as("Original").unwrap();
+        let original = session.current_id().unwrap();
+        let path = dir.path().join("calculation_pad").join("documents").join(format!("{original}.json"));
+        let mut writer = CalculationPadSession::new(&data);
+        writer.request_open(original).unwrap();
+        writer.replace_source("3").unwrap();
+        writer.save().unwrap();
+        let external = std::fs::read(&path).unwrap();
+
+        session.replace_source("2").unwrap();
+        session.request_close().unwrap();
+        assert!(matches!(session.resolve_pending(calculation_pad::TransitionDecision::Save),
+            Err(calculation_pad::SessionError::Store(calculation_pad::PadStoreError::DiskConflict(id))) if id == original));
+        assert!(matches!(session.save_as("Original"),
+            Err(calculation_pad::SessionError::Store(calculation_pad::PadStoreError::NameAlreadyExists(_)))));
+        assert_eq!(session.current_id(), Some(original));
+        assert_eq!(session.pending_transition(), Some(calculation_pad::PendingTransition::Close));
+        session.save_as("Copy").unwrap();
+        assert_ne!(session.current_id(), Some(original));
+        assert_eq!(session.source(), Some("2"));
+        assert_eq!(session.pending_transition(), Some(calculation_pad::PendingTransition::Close));
+        session.resolve_pending(calculation_pad::TransitionDecision::Save).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), external);
     }
 
     #[::core::prelude::v1::test]
