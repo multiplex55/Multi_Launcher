@@ -85,6 +85,7 @@ struct PreparedPresentation {
     transfer_state: bool,
     focus: FocusHandle,
     resize_focus: FocusHandle,
+    document_decision_focus: [FocusHandle; 4],
     result_context_focus: FocusHandle,
     result_focus: HashMap<LineId, FocusHandle>,
     format_focus: [FocusHandle; 11],
@@ -295,6 +296,8 @@ enum DocumentSurface {
     SaveAs,
     Chooser,
 }
+
+const DOCUMENT_HOST_FOCUS_INDEX: usize = 3;
 
 fn document_surface(panel: DocumentPanel, pending: Option<calculation_pad::PendingTransition>) -> DocumentSurface {
     match panel {
@@ -1346,7 +1349,7 @@ pub(super) struct CalculationPadView {
     document_panel: DocumentPanel,
     document_panel_revision: u64,
     escape_handled_frame: bool,
-    document_decision_focus: [FocusHandle; 3],
+    document_decision_focus: [FocusHandle; 4],
     document_hide_focus: FocusHandle,
     config_focus: FocusHandle,
     config_menu_serial: u64,
@@ -2122,7 +2125,13 @@ impl CalculationPadView {
         window: &Window,
         cx: &App,
     ) -> calculation_pad_host::FocusTarget {
-        if self.editor.focus_handle(cx).is_focused(window) {
+        if self.document_panel == DocumentPanel::Closed
+            && self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+        {
+            calculation_pad_host::FocusTarget::DocumentDecision(
+                self.document_decision_focus.iter().position(|focus| focus.is_focused(window)).unwrap_or(2),
+            )
+        } else if self.editor.focus_handle(cx).is_focused(window) {
             calculation_pad_host::FocusTarget::Source
         } else if self.find.query.focus_handle(cx).is_focused(window) {
             calculation_pad_host::FocusTarget::FindQuery
@@ -2204,6 +2213,12 @@ impl CalculationPadView {
                 Some(self.find.goto_input.focus_handle(cx))
             }
             calculation_pad_host::FocusTarget::SaveAs => Some(self.save_name.focus_handle(cx)),
+            calculation_pad_host::FocusTarget::DocumentDecision(index)
+                if self.document_panel == DocumentPanel::Closed
+                    && self.session.as_ref().is_some_and(|session| session.pending_transition().is_some()) =>
+            {
+                self.document_decision_focus.get(index).cloned()
+            }
             calculation_pad_host::FocusTarget::ComparisonInput(index) => self.comparison_focus_handle(index, cx),
             calculation_pad_host::FocusTarget::EditableInputValue(_)
             | calculation_pad_host::FocusTarget::EditableInputConfiguration(_, _) => {
@@ -2259,6 +2274,18 @@ impl CalculationPadView {
             || self.save_name.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
     }
 
+    fn transition_work_ready(&self) -> bool {
+        !self.recovery.busy() && !self.split.saving() && transition_work_is_clear(
+            self.transition_pending,
+            self.pending_copy,
+            self.copy_lease.is_some(),
+            self.document_lease.is_some(),
+            self.session.is_some(),
+            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
+            self.format.uncertain,
+        )
+    }
+
     fn begin_transition(
         &mut self,
         target: calculation_pad_host::Presentation,
@@ -2268,22 +2295,12 @@ impl CalculationPadView {
         if self.presentation == target {
             return Err("Calculation Pad already uses that presentation.".into());
         }
-        if self.rename.is_open() || self.document_panel != DocumentPanel::Closed
-            || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
-        {
+        if self.rename.is_open() || self.document_panel != DocumentPanel::Closed {
             self.message = Some("Finish the open document panel before changing windows.".into());
             cx.notify();
             return Err("Calculation Pad has an open document panel or transition.".into());
         }
-        if self.recovery.busy() || self.split.saving() || !transition_work_is_clear(
-            self.transition_pending,
-            self.pending_copy,
-            self.copy_lease.is_some(),
-            self.document_lease.is_some(),
-            self.session.is_some(),
-            self.format.busy || self.format.source_display.loading || self.format.source_display.busy || self.format.document_usage.loading || self.format.document_usage.busy || self.format.parameter_hints.loading || self.format.parameter_hints.busy || self.format.completion.loading || self.format.completion.busy || self.format.auto_close_delimiters.loading || self.format.auto_close_delimiters.busy,
-            self.format.uncertain,
-        ) {
+        if !self.transition_work_ready() {
             self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
             cx.notify();
             return Err("Calculation Pad still owns an active document, copy, or format operation.".into());
@@ -2474,6 +2491,7 @@ impl CalculationPadView {
             transfer_state,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            document_decision_focus: std::array::from_fn(|_| cx.focus_handle()),
             result_context_focus: cx.focus_handle(),
             result_focus: self.session.as_ref()
                 .and_then(|session| session.displayed_evaluation())
@@ -2731,6 +2749,7 @@ impl CalculationPadView {
         self.install_comparison(prepared.comparison);
         self.focus = prepared.focus;
         self.resize_focus = prepared.resize_focus;
+        self.document_decision_focus = prepared.document_decision_focus;
         self.result_context_focus = prepared.result_context_focus;
         self.result_focus = prepared.result_focus;
         self.format.focus = prepared.format_focus;
@@ -6553,6 +6572,24 @@ impl CalculationPadView {
                     }
                 })));
         }
+        let target = match self.presentation {
+            calculation_pad_host::Presentation::Attached => calculation_pad_host::Presentation::Popout,
+            calculation_pad_host::Presentation::Popout => calculation_pad_host::Presentation::Attached,
+        };
+        let host_label = if target == calculation_pad_host::Presentation::Popout { "Pop Out" } else { "Dock" };
+        let host_receipt = receipt.clone();
+        let host_button = Button::new("pad-decision-change-window").label(host_label).small().h(px(28.0))
+            .debug_selector(|| "pad-decision-change-window".to_owned())
+            .track_focus(&self.document_decision_focus[DOCUMENT_HOST_FOCUS_INDEX])
+            .tab_stop(true)
+            .disabled(!self.transition_work_ready() || self.rename.is_open())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if host_receipt.panel == DocumentPanel::Closed && host_receipt.pending.is_some()
+                    && view.document_panel_receipt_is_current(&host_receipt, window, cx)
+                {
+                    view.request_transition(target, window, cx);
+                }
+            }));
         layout::inline_card(cx)
             .self_start().max_w_full().flex_shrink_0()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(Label::new("Unsaved changes").id("pad-decision-title")
@@ -6560,6 +6597,7 @@ impl CalculationPadView {
             .child(Label::new(description).id("pad-decision-description")
                 .text_size(px(metrics.body_text_size)))
             .child(actions)
+            .child(host_button)
     }
 
     fn render_document_usage(
@@ -8522,11 +8560,84 @@ mod tests {
             assert!(super::context_stack_has_primary(&window.context_stack(), "CalculationPad"));
             assert!(!pad.focus.contains(&pad.editor.focus_handle(cx), window));
         });
-        for button in ["pad-decision-save", "pad-decision-discard", "pad-decision-cancel"] {
+        for button in ["pad-decision-save", "pad-decision-discard", "pad-decision-cancel", "pad-decision-change-window"] {
             let bounds = visual.debug_bounds(button).unwrap();
             assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(FLOATING_MIN_SIZE.height - ATTACHED_TITLE_HEIGHT));
             assert!(bounds.left() >= px(0.) && bounds.right() <= px(FLOATING_MIN_SIZE.width));
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn pad_host_preparation_preserves_pending_decision_and_its_focus() {
+        use super::*;
+        struct Host(Entity<CalculationPadView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        ).unwrap();
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, host) = app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let pad = cx.new(|cx| {
+                    let mut view = CalculationPadView::new(
+                        window, cx, WeakEntity::new_invalid(), None, RootVisibility::new(),
+                        Arc::new(RestartAdmission::default()), data,
+                        JumpModeController::new(true, Default::default(), Default::default()),
+                    );
+                    view.native = Some(attached_host_authority(&view.mount).native);
+                    let session = view.session.as_mut().unwrap();
+                    session.replace_source("255").unwrap();
+                    assert!(matches!(session.request_new().unwrap(), calculation_pad::TransitionOutcome::DecisionRequired));
+                    view
+                });
+                cx.new(|_| Host(pad))
+            }).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            let pad = host.read(cx).0.clone();
+            pad.update(cx, |view, cx| {
+                view.editor.update(cx, |editor, cx| editor.set_value("255".to_owned(), window, cx));
+                view.document_decision_focus[1].focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+            pad.update(cx, |view, cx| {
+                assert_eq!(view.capture_transition_focus(window, cx), calculation_pad_host::FocusTarget::DocumentDecision(1));
+                let session = view.session.as_ref().unwrap();
+                let before = (session.source().map(str::to_owned), session.revision(), session.evaluation_basis(),
+                    session.pending_transition(), session.is_dirty(), session.can_undo());
+                view.transition = 1;
+                view.transition_pending = true;
+                view.transition_guard.store(1, Ordering::Release);
+                let receipt = calculation_pad_host::TransitionReceipt {
+                    mount: view.mount.clone(), transition: 1, source_mode: view.presentation,
+                    source_presentation: view.presentation_epoch, source_window: view.host.window_id(),
+                    source_native: view.native.unwrap(), source_visibility_revision: 0,
+                    destination_window: window.window_handle().window_id(),
+                };
+                view.prepare_transition_destination(receipt, window, cx).unwrap();
+                let session = view.session.as_ref().unwrap();
+                let after = (session.source().map(str::to_owned), session.revision(), session.evaluation_basis(),
+                    session.pending_transition(), session.is_dirty(), session.can_undo());
+                assert_eq!(before, after);
+                assert!(view.pending_presentation.as_ref().is_some_and(|prepared| prepared.transfer_state));
+                view.cancel_transition(1, "Test cancelled the window switch.", cx);
+                assert_eq!(view.capture_transition_focus(window, cx), calculation_pad_host::FocusTarget::DocumentDecision(1));
+                view.document_decision_focus[DOCUMENT_HOST_FOCUS_INDEX].focus(window, cx);
+                let host_focus = calculation_pad_host::FocusTarget::DocumentDecision(DOCUMENT_HOST_FOCUS_INDEX);
+                assert_eq!(view.capture_transition_focus(window, cx), host_focus);
+                assert!(view.transition_focus_handle(host_focus, cx).is_some_and(|focus| focus.is_focused(window)));
+                assert!(view.session.as_ref().unwrap().pending_transition().is_some());
+            });
+        });
     }
 
     #[test]

@@ -20,24 +20,16 @@ pub(crate) fn handle_headless_gui_with_history_query<H: HeadlessCommandHost + ?S
     if let Command::Clipboard(ClipboardCommand::CopyGeneratedPassword { length }) =
         &invocation.command
     {
-        use crate::platform::protected_clipboard::CopyStatus;
-
-        let status = host
-            .copy_generated_password(*length)
-            .map_err(CommandError::with_gui_failure_policy)?;
-        let mut outcome = success_outcome(host, invocation);
-        outcome.history = HistoryPolicy::Skip;
-        outcome.favorite_log = FavoriteLogPolicy::None;
-        outcome.toasts = vec![match status {
-            CopyStatus::AcceptedAndPersisted => {
-                ToastPolicy::Success("Copied a password privately.".into())
-            }
-            CopyStatus::AcceptedButNotPersisted => ToastPolicy::Info(
-                "Windows accepted the private copy. Clipboard persistence could not be confirmed."
-                    .into(),
-            ),
-        }];
-        return Ok(outcome);
+        let result = host.copy_generated_password(*length);
+        return checked_generated_password_copy_outcome(
+            super::super::LauncherRunPreferences {
+                clear_query_after_run: host.clear_query_after_run(),
+                hide_after_run: host.hide_after_run(),
+                refocus: host.launcher_should_refocus(),
+            },
+            invocation,
+            result,
+        );
     }
 
     if let Command::Storage(StorageCommand::HistoryLaunch(index)) = &invocation.command
@@ -81,6 +73,27 @@ pub(crate) fn handle_headless_gui_with_history_query<H: HeadlessCommandHost + ?S
 
     let result = host.execute_headless_command(&invocation.command, &invocation.original_action);
     finish_execution(invocation, result, || success_outcome(host, invocation))
+}
+
+/// Apply the stock password policy to an already completed private copy.
+pub(crate) fn checked_generated_password_copy_outcome(
+    preferences: super::super::LauncherRunPreferences,
+    invocation: &CommandInvocation,
+    result: Result<crate::platform::protected_clipboard::CopyStatus, CommandError>,
+) -> Result<CommandOutcome, CommandError> {
+    use crate::platform::protected_clipboard::CopyStatus;
+
+    let status = result.map_err(CommandError::with_gui_failure_policy)?;
+    let mut outcome = initial_success_outcome(invocation);
+    outcome.history = HistoryPolicy::Skip;
+    outcome.favorite_log = FavoriteLogPolicy::None;
+    outcome.toasts = vec![match status {
+        CopyStatus::AcceptedAndPersisted => ToastPolicy::Success("Copied a password privately.".into()),
+        CopyStatus::AcceptedButNotPersisted => ToastPolicy::Info(
+            "Windows accepted the private copy. Clipboard persistence could not be confirmed.".into(),
+        ),
+    }];
+    Ok(finish_success_with_preferences(preferences, invocation, outcome, false))
 }
 
 pub(crate) fn handle_external<H: ExternalCommandHost + ?Sized>(

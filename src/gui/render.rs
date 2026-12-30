@@ -79386,7 +79386,7 @@ mod tests {
         let query_id = egui::Id::new("query_input");
         let screen_size = egui::vec2(1600.0, 1200.0);
         let ctx = egui::Context::default();
-        let (_workspace, mut app) = launcher_show_focus_test_app(&ctx, "app café");
+        let (_workspace, mut app) = boxed_focus_app(&ctx, "app café");
         install_notes_query_activation_fixture_actions(&mut app);
         app.set_jump_mode_enabled(true);
         app.query_autocomplete = true;

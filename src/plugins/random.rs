@@ -4,6 +4,16 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::Mutex;
 
+/// The stock Random result for an explicit password-copy request.
+pub fn password_copy_action(length: usize) -> Option<Action> {
+    crate::password_generator::PASSWORD_LENGTH_RANGE.contains(&length).then(|| Action {
+        label: "Generate and copy password".into(),
+        desc: format!("Password length: {length}"),
+        action: format!("password:copy:{length}"),
+        args: None,
+    })
+}
+
 pub struct RandomPlugin {
     rng: Mutex<StdRng>,
 }
@@ -98,15 +108,8 @@ impl Plugin for RandomPlugin {
                 if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Vec::new();
                 }
-                if let Ok(length) = raw.parse::<usize>()
-                    && crate::password_generator::PASSWORD_LENGTH_RANGE.contains(&length)
-                {
-                    return vec![Action {
-                        label: "Generate and copy password".into(),
-                        desc: format!("Password length: {length}"),
-                        action: format!("password:copy:{length}"),
-                        args: None,
-                    }];
+                if let Ok(length) = raw.parse::<usize>() {
+                    return password_copy_action(length).into_iter().collect();
                 }
             }
             _ => {}

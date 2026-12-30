@@ -1,7 +1,9 @@
 //! Offline password and passphrase generation using fallible OS randomness.
-//! Secret values are never formatted, serialized, or retained by this module.
+//! Secret values are never formatted or serialized. Refused legacy copies retain
+//! their result only for an explicit retry.
 use num_bigint::BigUint;
 use rand::{TryRng, rngs::SysRng};
+use crate::platform::protected_clipboard::{ClipboardError, CopyStatus, copy_secret_if};
 use std::{
     collections::HashSet,
     fmt,
@@ -172,6 +174,62 @@ impl SecretResult {
     }
     pub fn expose(&self) -> &str {
         &self.secret
+    }
+}
+
+/// A refused private copy retains its exact generated result for a retry.
+/// The owner deliberately exposes neither the pending value nor formatting.
+#[derive(Default)]
+pub struct LegacyPasswordCopy {
+    pending: Option<(usize, SecretResult)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyPasswordCopyError {
+    Generation(GeneratorError),
+    Clipboard(ClipboardError),
+}
+
+impl fmt::Display for LegacyPasswordCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Generation(error) => fmt::Display::fmt(error, f),
+            Self::Clipboard(error) => write!(f, "{error} Run the same command again to retry this password."),
+        }
+    }
+}
+
+impl std::error::Error for LegacyPasswordCopyError {}
+
+impl LegacyPasswordCopy {
+    /// The predicate may be evaluated more than once by the protected clipboard.
+    pub fn copy_if(&mut self, length: usize, current: &dyn Fn() -> bool) -> Result<CopyStatus, LegacyPasswordCopyError> {
+        self.attempt_with(length, generate_legacy_password, |secret| copy_secret_if(secret, current))
+    }
+
+    fn attempt_with(
+        &mut self,
+        length: usize,
+        generate: impl FnOnce(usize) -> Result<SecretResult, GeneratorError>,
+        publish: impl FnOnce(&SecretResult) -> Result<CopyStatus, ClipboardError>,
+    ) -> Result<CopyStatus, LegacyPasswordCopyError> {
+        let result = match self.pending.take() {
+            Some((pending_length, result)) if pending_length == length => result,
+            previous => match generate(length) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.pending = previous;
+                    return Err(LegacyPasswordCopyError::Generation(error));
+                }
+            },
+        };
+        match publish(&result) {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                self.pending = Some((length, result));
+                Err(LegacyPasswordCopyError::Clipboard(error))
+            }
+        }
     }
 }
 fn result(
@@ -418,6 +476,56 @@ pub fn generate_passphrase(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_copy_retries_the_same_result_and_replaces_only_after_valid_generation() {
+        let mut owner = LegacyPasswordCopy::default();
+        let mut first = None;
+        let refused = owner.attempt_with(12, |_| result("fixture one".into(), 0, 0), |secret| {
+            first = Some(secret.id());
+            Err(ClipboardError::Busy)
+        });
+        assert_eq!(refused, Err(LegacyPasswordCopyError::Clipboard(ClipboardError::Busy)));
+        assert!(refused.unwrap_err().to_string().contains("Run the same command again"));
+
+        let invalid = owner.attempt_with(7, |_| Err(GeneratorError::InvalidLength), |_| {
+            panic!("Invalid generation must not publish")
+        });
+        assert_eq!(invalid, Err(LegacyPasswordCopyError::Generation(GeneratorError::InvalidLength)));
+        let retried = owner.attempt_with(12, |_| panic!("Retry must reuse the result"), |secret| {
+            assert_eq!(Some(secret.id()), first);
+            Err(ClipboardError::Busy)
+        });
+        assert!(retried.is_err());
+
+        let mut second = None;
+        let replaced = owner.attempt_with(16, |_| result("fixture two".into(), 0, 0), |secret| {
+            second = Some(secret.id());
+            Err(ClipboardError::NotAccepted)
+        });
+        assert!(replaced.is_err());
+        assert_ne!(first, second);
+        assert_eq!(owner.pending.as_ref().map(|(length, _)| *length), Some(16));
+        let accepted = owner.attempt_with(16, |_| panic!("Retry must reuse the result"), |secret| {
+            assert_eq!(Some(secret.id()), second);
+            Ok(CopyStatus::AcceptedAndPersisted)
+        });
+        assert_eq!(accepted, Ok(CopyStatus::AcceptedAndPersisted));
+        assert!(owner.pending.is_none());
+    }
+
+    #[test]
+    fn legacy_copy_clears_pending_for_both_accepted_statuses() {
+        for status in [CopyStatus::AcceptedAndPersisted, CopyStatus::AcceptedButNotPersisted] {
+            let mut owner = LegacyPasswordCopy::default();
+            assert!(owner.attempt_with(12, |_| result("fixture".into(), 0, 0), |_| {
+                Err(ClipboardError::Busy)
+            }).is_err());
+            assert_eq!(owner.attempt_with(12, |_| panic!("Expected retry"), |_| Ok(status)), Ok(status));
+            assert!(owner.pending.is_none());
+        }
+    }
+
     struct Fixed {
         values: Vec<u64>,
         index: usize,

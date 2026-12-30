@@ -713,6 +713,35 @@ impl CommandBus {
         Ok(outcome)
     }
 
+    /// Settle a stock Random password copy without retaining or repeating the secret.
+    pub fn complete_checked_generated_password_copy(
+        &self,
+        length: usize,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: Result<crate::platform::protected_clipboard::CopyStatus, crate::password_generator::LegacyPasswordCopyError>,
+    ) -> Result<CommandOutcome, CommandError> {
+        let command = Command::Clipboard(super::ClipboardCommand::CopyGeneratedPassword { length });
+        if !matches!(source, ActivationSource::Enter | ActivationSource::Click)
+            || crate::plugins::random::password_copy_action(length).as_ref() != Some(action)
+            || super::parse_action(action).ok() != Some(command.clone())
+        {
+            return Err(CommandError::new("password", "Invalid checked password copy"));
+        }
+        let invocation = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: None,
+            source,
+        };
+        crate::commands::handlers::checked_generated_password_copy_outcome(
+            preferences,
+            &invocation,
+            result.map_err(|error| CommandError::new("password", error.to_string())),
+        )
+    }
+
     /// Apply the normal launcher outcome to an already checked clipboard text effect.
     pub fn complete_checked_clipboard_text(
         &self,
@@ -1642,10 +1671,13 @@ mod tests {
     struct FakeHost {
         visible: bool,
         refocus: bool,
+        clear_after_run: bool,
+        hide_after_run: bool,
         headless_calls: usize,
         headless_failure: bool,
         protected_password_calls: Vec<usize>,
         protected_password_failure: bool,
+        protected_password_status: Option<crate::platform::protected_clipboard::CopyStatus>,
         headless_commands: Vec<(Command, Action)>,
         dialog_calls: usize,
         settings_search_queries: Vec<String>,
@@ -2080,6 +2112,70 @@ mod tests {
         assert!(failed.favorite.is_none());
     }
 
+    #[test]
+    fn checked_password_copy_matches_stock_policy_and_rejects_forged_actions() {
+        use crate::password_generator::LegacyPasswordCopyError;
+        use crate::platform::protected_clipboard::{ClipboardError, CopyStatus};
+
+        let action = crate::plugins::random::password_copy_action(12).unwrap();
+        let command = Command::Clipboard(super::super::ClipboardCommand::CopyGeneratedPassword { length: 12 });
+        let request = CommandInvocation {
+            command,
+            original_action: action.clone(),
+            query_override: None,
+            source: ActivationSource::Enter,
+        };
+        for status in [CopyStatus::AcceptedAndPersisted, CopyStatus::AcceptedButNotPersisted] {
+            for clear in [false, true] {
+                for hide in [false, true] {
+                    for refocus in [false, true] {
+                        let mut host = FakeHost {
+                            clear_after_run: clear,
+                            hide_after_run: hide,
+                            refocus,
+                            protected_password_status: Some(status),
+                            ..FakeHost::default()
+                        };
+                        let preferences = LauncherRunPreferences {
+                            clear_query_after_run: clear,
+                            hide_after_run: hide,
+                            refocus,
+                        };
+                        let stock = CommandBus.dispatch(&request, &mut host).unwrap();
+                        let checked = CommandBus.complete_checked_generated_password_copy(
+                            12, &action, ActivationSource::Enter, preferences, Ok(status),
+                        ).unwrap();
+                        assert_eq!(checked, stock);
+                        assert_eq!(host.protected_password_calls, vec![12]);
+                    }
+                }
+            }
+        }
+        let preferences = LauncherRunPreferences {
+            clear_query_after_run: false, hide_after_run: false, refocus: false,
+        };
+        let failure = CommandBus.complete_checked_generated_password_copy(
+            12, &action, ActivationSource::Click, preferences,
+            Err(LegacyPasswordCopyError::Clipboard(ClipboardError::Busy)),
+        ).unwrap_err();
+        assert_eq!(failure.domain, "password");
+        assert!(failure.toast && failure.refocus && failure.favorite.is_none());
+        assert!(failure.message.contains("Run the same command again"));
+
+        let mut forged = action.clone();
+        forged.desc = "Other result".into();
+        assert!(CommandBus.complete_checked_generated_password_copy(
+            12, &forged, ActivationSource::Enter, preferences, Ok(CopyStatus::AcceptedAndPersisted),
+        ).is_err());
+        assert!(CommandBus.complete_checked_generated_password_copy(
+            16, &action, ActivationSource::Enter, preferences, Ok(CopyStatus::AcceptedAndPersisted),
+        ).is_err());
+        assert!(CommandBus.complete_checked_generated_password_copy(
+            12, &action, ActivationSource::Macro, preferences, Ok(CopyStatus::AcceptedAndPersisted),
+        ).is_err());
+        assert!(crate::plugins::random::password_copy_action(7).is_none());
+    }
+
     impl HeadlessCommandHost for FakeHost {
         fn copy_generated_password(
             &mut self,
@@ -2089,7 +2185,7 @@ mod tests {
             if self.protected_password_failure {
                 return Err(CommandError::new("password", "Private copy was refused."));
             }
-            Ok(crate::platform::protected_clipboard::CopyStatus::AcceptedAndPersisted)
+            Ok(self.protected_password_status.unwrap_or(crate::platform::protected_clipboard::CopyStatus::AcceptedAndPersisted))
         }
 
         fn execute_headless_command(
@@ -2107,10 +2203,10 @@ mod tests {
         }
         fn spawn_headless_command(&mut self, _: Command, _: Action) {}
         fn clear_query_after_run(&self) -> bool {
-            false
+            self.clear_after_run
         }
         fn hide_after_run(&self) -> bool {
-            false
+            self.hide_after_run
         }
         fn preserve_command(&self) -> bool {
             false

@@ -561,6 +561,18 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn saved_query_requires_manual_activation_for_generated_passwords() {
+        let row = LauncherSearchResult {
+            action: multi_launcher::plugins::random::password_copy_action(20).unwrap(),
+            origin: LauncherResultOrigin::Provider("random".into()),
+            ..hash_row()
+        };
+        for query in ["rand pw 20", "random password 20"] {
+            assert!(!supported_first(query, &row, None, None));
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn saved_query_scalar_requires_worker_receipt_membership_and_filters() {
         use multi_launcher::plugins_builtin::CalculatorPlugin;
         let query = "= 2+2";

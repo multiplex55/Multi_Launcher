@@ -325,7 +325,8 @@ fn row_can_submit(row: &LauncherSearchResult) -> bool {
     !network_search::passive(row)
         && row.action.action != "error"
         && parse_action(&row.action).is_ok_and(|command| {
-            !matches!(command, Command::Query(QueryCommand::ExecuteFirst { .. }) | Command::Launcher(_))
+            !matches!(command, Command::Query(QueryCommand::ExecuteFirst { .. }) | Command::Launcher(_)
+                | Command::Clipboard(multi_launcher::commands::ClipboardCommand::CopyGeneratedPassword { .. }))
                 && match (&row.origin, &command) {
                     (LauncherResultOrigin::Provider(name), Command::External(_)) =>
                         external_launch::provider_association(&row.origin, &row.action).is_some()
@@ -440,6 +441,12 @@ impl RootWindow {
                 || !provider_row_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) { return false; }
         }
         match &row.origin {
+            LauncherResultOrigin::Provider(name) if name == "random" =>
+                self.search_catalog.providers.password_opener.current_row(
+                    query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ) || self.search_catalog.providers.random.receipt(
+                    query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                ).is_some(),
             LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "text_case" | "unit_convert") =>
                 static_copy_row(row, query).is_some(),
             LauncherResultOrigin::Provider(name) if offline_tool_provider(name) => true,
@@ -939,6 +946,18 @@ impl RootWindow {
                     cx.notify();
                     return;
                 }
+                if matches!(&row.origin, LauncherResultOrigin::Provider(name) if name == "random")
+                    && let Some(receipt) = self.search_catalog.providers.random.receipt(
+                        actual, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    )
+                {
+                    let Some(witness) = copy_witness else { return; };
+                    if !witness.current() { return; }
+                    let text = receipt.text().to_owned();
+                    self.start_checked_provider_copy(row.action, text, actual.to_owned(), ActivationSource::Click,
+                        "random", Arc::new(move || witness.current() && receipt.current()), window, cx);
+                    return;
+                }
                 if let Some((provider, text)) = static_copy_row(&row, actual) {
                     let Some(witness) = copy_witness else { return; };
                     if !witness.current() { return; }
@@ -1040,6 +1059,24 @@ mod tests {
             assert!(saved_row_current(&row, std::slice::from_ref(&row.action), &[]), "{extension}");
             assert!(!saved_row_current(&row, &[], &[]));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn quick_tool_rejects_generated_password_with_manual_search_notice() {
+        let row = LauncherSearchResult {
+            action: Action { label: "Generate and copy password".into(),
+                desc: "Password length: 20".into(), action: "password:copy:20".into(), args: None },
+            origin: LauncherResultOrigin::Provider("random".into()),
+            display_label: None, hide_description: false,
+        };
+        assert!(matches!(parse_action(&row.action),
+            Ok(Command::Clipboard(multi_launcher::commands::ClipboardCommand::CopyGeneratedPassword { length: 20 }))));
+        assert!(!row_can_submit(&row));
+        let mut results = LauncherSearchResults::default();
+        let submit = Submission::new("rand pw 20".into(), results.generation, 7, 9);
+        results.replace("rand pw 20".into(), vec![row], Default::default(), 0);
+        assert!(matches!(submit.first(&results, true, 8, 9),
+            Err("The first result doesn't support auto submit. Choose a result in Search.")));
     }
 
     #[::core::prelude::v1::test]

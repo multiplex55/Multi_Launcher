@@ -104,6 +104,7 @@ mod screen_recorder_controller;
 mod screen_recorder_run;
 mod screen_recorder_setup;
 mod calculator_search;
+mod random_search;
 mod calculation_pad;
 mod calculation_pad_host;
 mod base_convert_search;
@@ -2441,6 +2442,8 @@ fn provider_action_is_publishable(
         convert_panel::current_row(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "random" {
         providers.password_opener.current_row(query, action, enabled_plugins, enabled_capabilities)
+            || providers.random.password_length(query, action, enabled_plugins, enabled_capabilities).is_some()
+            || providers.random.receipt(query, action, enabled_plugins, enabled_capabilities).is_some()
     } else if provider == "recording" {
         screen_recorder::current_row(query, action, enabled_plugins, enabled_capabilities).is_some()
     } else if provider == "image_compare" {
@@ -16410,6 +16413,20 @@ impl RootWindow {
                 origin, source, &query, &result, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
             ) {
                 self.open_password_generator(window, cx);
+            } else if ordinary_result_activation_is_supported(origin, source)
+                && let Some(length) = self.search_catalog.providers.random.password_length(
+                    &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                )
+            {
+                self.start_generated_password_copy(result.action, length, query, source, window, cx);
+            } else if ordinary_result_activation_is_supported(origin, source)
+                && let Some(receipt) = self.search_catalog.providers.random.receipt(
+                    &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                )
+            {
+                let text = receipt.text().to_owned();
+                self.start_checked_provider_copy(result.action, text, query, source, "random",
+                    Arc::new(move || receipt.current()), window, cx);
             }
             return;
         }
@@ -32065,6 +32082,39 @@ mod tests {
     }
 
     #[test]
+    fn random_search_publishes_only_the_current_ordinary_value() {
+        use super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults,
+            ResolvedQueryResultsLayout, provider_action_is_publishable, search_providers};
+        let enabled = HashSet::from(["random".to_owned()]);
+        let denied = HashMap::from([("random".to_owned(), Vec::new())]);
+        let catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        for query in ["rand number 10", "random dice"] {
+            let rows = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+            let [(provider, row)] = rows.as_slice() else { panic!("expected one random row") };
+            assert_eq!(provider, "random");
+            assert!(provider_action_is_publishable(&catalog.providers, provider, query, row, Some(&enabled), None));
+            assert!(!provider_action_is_publishable(&catalog.providers, provider, query, row, Some(&HashSet::new()), None));
+            assert!(!provider_action_is_publishable(&catalog.providers, provider, query, row, Some(&enabled), Some(&denied)));
+            assert!(!provider_action_is_publishable(&catalog.providers, provider, &format!("{query} !kind:clipboard"), row, Some(&enabled), None));
+            let receipt = catalog.providers.random.receipt(query, row, Some(&enabled), None).unwrap();
+            let mut results = LauncherSearchResults::default();
+            results.replace(query.into(), vec![LauncherSearchResult {
+                action: row.clone(), origin: LauncherResultOrigin::Provider(provider.clone()),
+                display_label: None, hide_description: false,
+            }], ResolvedQueryResultsLayout::default(), 0);
+            assert!(results.resolve_result(results.generation.wrapping_add(1), 0, query).is_none());
+            assert!(results.resolve_result(results.generation, 0, query).is_some());
+            let _next = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+            assert!(!receipt.current());
+        }
+        for query in ["rand pw 20", "random password 20"] {
+            let rows = search_providers::search_routed(catalog.providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows.len(), 1);
+            assert!(catalog.providers.random.receipt(query, &rows[0].1, Some(&enabled), None).is_none());
+        }
+    }
+
+    #[test]
     fn password_generator_stock_search_opens_only_the_current_enabled_typed_row() {
         use super::{
             ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
@@ -32081,8 +32131,14 @@ mod tests {
         assert_eq!(row.action, "password:generator");
         assert!(provider_action_is_publishable(&catalog.providers, name, query, row, Some(&enabled), None));
         let opener = &catalog.providers.password_opener;
-        for other in ["rand number 10", "random dice", "rand pw 20", "random password 20"] {
-            assert!(search_providers::search_routed(catalog.providers.plugins(), other, Some(&enabled), None).is_empty());
+        for other in ["rand pw 20", "random password 20"] {
+            let rows = search_providers::search_routed(catalog.providers.plugins(), other, Some(&enabled), None);
+            let [(provider, copy)] = rows.as_slice() else { panic!("expected one password length row") };
+            assert_eq!(provider, name);
+            assert_eq!(copy.action, "password:copy:20");
+            assert!(!opener.current_row(other, copy, Some(&enabled), None));
+            assert!(provider_action_is_publishable(&catalog.providers, name, other, copy, Some(&enabled), None));
+            assert!(!provider_action_is_publishable(&catalog.providers, name, query, copy, Some(&enabled), None));
         }
         assert!(opener.current_row(query, row, Some(&enabled), None));
         assert!(opener.current_row("password !id:unrelated", row, Some(&enabled), None));
