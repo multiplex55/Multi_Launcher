@@ -45,6 +45,10 @@ fn staged_root_dock_current(source_popout: Option<bool>, parent_current: bool, d
     source_popout == Some(true) && parent_current && document_current && registered
 }
 
+fn staged_viewer_focus_current(accepts: bool, parent_current: bool, mounted: bool, root_host_current: bool, blocked: bool) -> bool {
+    accepts && parent_current && mounted && root_host_current && !blocked
+}
+
 fn visual_pan_center(center: multi_launcher::diagram::ScenePoint, delta: (f64, f64), zoom: f64) -> Option<multi_launcher::diagram::ScenePoint> {
     if !zoom.is_finite() || zoom <= 0. || !delta.0.is_finite() || !delta.1.is_finite() { return None; }
     Some(multi_launcher::diagram::ScenePoint { x: center.x - delta.0 / zoom, y: center.y - delta.1 / zoom })
@@ -509,14 +513,23 @@ impl RootWindow {
         let viewer = view.read(cx);
         let Some(mount) = viewer.mount() else { return false; };
         let Some(native) = self.native_window else { return false; };
-        if viewer.locked || !viewer.accepts_dock(receipt, window.window_handle().window_id()) || !viewer.transfer_parent_current(cx)
-            || !self.floating_workspace.is_mounted(VIEWER_KEY, mount) || !window.is_window_active()
-            || checked_native_window(window).ok().flatten() != Some(native) || current_foreground_identity() != Some(native.identity)
-            || window.has_active_prompt() || window.has_active_dialog(cx) || self.restart_admission.is_fenced()
-        { return false; }
-        self.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
-        view.update(cx, |view, cx| view.focus(window, cx));
-        true
+        // This stage runs before the shared dock owner activates the root HWND.
+        let current = staged_viewer_focus_current(
+            !viewer.locked && viewer.accepts_dock(receipt, window.window_handle().window_id()),
+            viewer.transfer_parent_current(cx),
+            self.floating_workspace.is_mounted(VIEWER_KEY, mount),
+            self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && checked_native_window(window).ok().flatten() == Some(native),
+            window.has_active_prompt() || !self.utility_dock_focus_available(window, cx) || self.restart_admission.is_fenced(),
+        );
+        if !current || !self.floating_workspace.raise(VIEWER_KEY) { return false; }
+        let focused = view.update(cx, |view, cx| {
+            view.focus(window, cx);
+            view.focus.is_focused(window)
+        });
+        cx.notify();
+        focused && self.floating_workspace.is_mounted(VIEWER_KEY, mount)
+            && self.floating_workspace.focused_window() == Some(VIEWER_KEY)
     }
 
     pub(in crate::gpui_frontend) fn diagram_viewer(&self, cx: &App) -> Option<Entity<Viewer>> {
@@ -1390,6 +1403,20 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::{Camera, MountOwner, Receipt, RenderDocumentIdentity, RenderKey, RenderOptions, ViewerDocument};
+
+    #[test]
+    fn dock_focus_can_be_staged_before_native_activation() {
+        use super::staged_viewer_focus_current;
+        // Native activation follows this stage, so only the destination and blockers matter.
+        assert!(staged_viewer_focus_current(true, true, true, true, false));
+        for (accepts, parent, mounted, host, blocked) in [
+            (false, true, true, true, false), (true, false, true, true, false),
+            (true, true, false, true, false), (true, true, true, false, false),
+            (true, true, true, true, true),
+        ] {
+            assert!(!staged_viewer_focus_current(accepts, parent, mounted, host, blocked));
+        }
+    }
     use super::{FLOATING_KEY, VIEWER_KEY};
     use crate::gpui_frontend::floating_workspace::{FloatingWorkspace, MountIdentity};
 

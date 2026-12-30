@@ -174,7 +174,13 @@ enum TileAction {
 impl TileAction {
     fn dialog_label<'a>(&self, action: &'a Action) -> Option<&'a str> {
         match self {
-            Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) | Self::Inbox =>
+            Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) | Self::Inbox
+            | Self::Table(_) | Self::SearchReplace | Self::DuplicateFinder | Self::FolderSize
+            | Self::Activity | Self::ConvertPanel =>
+                Some(action.label.as_str()),
+            #[cfg(windows)]
+            Self::FileOperations | Self::FileLock => Some(action.label.as_str()),
+            Self::HashOrHelp(installed) if matches!(installed.route, InstalledSearchRoute::Help) =>
                 Some(action.label.as_str()),
             _ => None,
         }
@@ -561,6 +567,10 @@ mod tests {
             let route = |query: &str, action: &Action| tile_action(PluginHomeMode::Search, name, Some(query), action, None, None);
             let selected = route(seed, &row);
             assert!(selected.is_some(), "{seed}");
+            let publishes_label = matches!(name, "settings" | "table_utility" | "csv" | "notification_inbox"
+                | "help" | "search_replace" | "duplicate_finder" | "folder_size" | "file_operations" | "file_lock");
+            assert_eq!(selected.as_ref().unwrap().dialog_label(&row),
+                publishes_label.then_some(row.label.as_str()), "{seed}");
             if seed == "settings theme colors" {
                 assert!(matches!(selected, Some(TileAction::SettingsSearch(term)) if term == "theme colors"));
             } else if seed == "json minify" {

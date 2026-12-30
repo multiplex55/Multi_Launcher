@@ -9,6 +9,16 @@ pub(super) enum Route {
     Markdown,
     Diagram,
     Regex,
+    FolderSize,
+    DuplicateFinder,
+    BatchRename,
+    SearchReplace,
+    #[cfg(windows)]
+    FileOperations,
+    #[cfg(windows)]
+    FileLock,
+    #[cfg(windows)]
+    ZipExtractor,
 }
 
 impl Route {
@@ -21,6 +31,13 @@ impl Route {
                 | "markdown:studio"
                 | "diagram:studio"
                 | "regex:open"
+                | "foldersize:open"
+                | "dff:open"
+                | "rename:open"
+                | "replace:open"
+                | "file_operations:open"
+                | "filelock:open"
+                | "zip:open"
         )
     }
 
@@ -35,6 +52,22 @@ impl Route {
             Command::Dialog(DialogCommand::MarkdownStudio) => Some(Self::Markdown),
             Command::Dialog(DialogCommand::DiagramStudio) => Some(Self::Diagram),
             Command::Dialog(DialogCommand::RegexTester) => Some(Self::Regex),
+            Command::Dialog(DialogCommand::FolderSize) => Some(Self::FolderSize),
+            Command::Dialog(DialogCommand::DuplicateFinder) => Some(Self::DuplicateFinder),
+            Command::BatchRename(multi_launcher::commands::BatchRenameCommand::Open) => {
+                Some(Self::BatchRename)
+            }
+            Command::SearchReplace(multi_launcher::commands::SearchReplaceCommand::Open) => {
+                Some(Self::SearchReplace)
+            }
+            #[cfg(windows)]
+            Command::Dialog(DialogCommand::FileOperationsCenter) => Some(Self::FileOperations),
+            #[cfg(windows)]
+            Command::Dialog(DialogCommand::FileLock { path: None }) => Some(Self::FileLock),
+            #[cfg(windows)]
+            Command::ZipExtractor(multi_launcher::commands::ZipExtractorCommand::Open) => {
+                Some(Self::ZipExtractor)
+            }
             _ => None,
         }
     }
@@ -74,6 +107,16 @@ impl Route {
             Self::Markdown => "markdown_studio",
             Self::Diagram => "diagram_studio",
             Self::Regex => "regex_tester",
+            Self::FolderSize => "folder_size",
+            Self::DuplicateFinder => "duplicate_finder",
+            Self::BatchRename => "batch_rename",
+            Self::SearchReplace => "search_replace",
+            #[cfg(windows)]
+            Self::FileOperations => "file_operations",
+            #[cfg(windows)]
+            Self::FileLock => "file_lock",
+            #[cfg(windows)]
+            Self::ZipExtractor => "zip_extractor",
         }
     }
 
@@ -105,8 +148,17 @@ impl Route {
 
     fn search_label(self, action: &Action) -> Option<&str> {
         match self {
-            Self::Settings | Self::Help | Self::Activity => Some(&action.label),
-            Self::Markdown | Self::Diagram | Self::Regex => None,
+            Self::Settings
+            | Self::Help
+            | Self::Activity
+            | Self::FolderSize
+            | Self::DuplicateFinder
+            | Self::SearchReplace => Some(&action.label),
+            Self::Markdown | Self::Diagram | Self::Regex | Self::BatchRename => None,
+            #[cfg(windows)]
+            Self::FileOperations | Self::FileLock => Some(&action.label),
+            #[cfg(windows)]
+            Self::ZipExtractor => None,
         }
     }
 
@@ -119,8 +171,13 @@ impl Route {
         cx: &mut Context<RootWindow>,
     ) {
         if let Some(label) = self.search_label(&origin.row.action) {
-            if !root.publish_dashboard_dialog_label(issued_query, label, origin.revision, window, cx)
-                || !Arc::ptr_eq(&origin.source, &root.dashboard_source)
+            if !root.publish_dashboard_dialog_label(
+                issued_query,
+                label,
+                origin.revision,
+                window,
+                cx,
+            ) || !Arc::ptr_eq(&origin.source, &root.dashboard_source)
                 || !origin.layout_current()
                 || !matches!(origin.activation(root), Some(PinActivation::Dialog(route)) if route == self)
             {
@@ -135,6 +192,16 @@ impl Route {
             Self::Markdown => root.open_markdown_studio(window, cx),
             Self::Diagram => root.open_diagram_studio(window, cx),
             Self::Regex => root.open_regex_tester(window, cx),
+            Self::FolderSize => root.open_folder_size(window, cx),
+            Self::DuplicateFinder => root.open_duplicate_finder(window, cx),
+            Self::BatchRename => root.open_batch_rename_view(window, cx),
+            Self::SearchReplace => root.open_search_replace_view(window, cx),
+            #[cfg(windows)]
+            Self::FileOperations => root.open_file_operations_center_view(None, window, cx),
+            #[cfg(windows)]
+            Self::FileLock => root.open_file_lock(window, cx),
+            #[cfg(windows)]
+            Self::ZipExtractor => root.open_zip_extractor(window, cx),
         }
     }
 }
@@ -201,6 +268,66 @@ mod tests {
             "regex:run",
             "launcher:hide",
             "query:help",
+        ] {
+            assert_eq!(Route::classify(&pin(wire)), None);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_dialog_pins_bind_installed_openers_without_paths_or_operations() {
+        let providers =
+            search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (route, seed, publish_label) in [
+            (Route::FolderSize, "foldersize", true),
+            (Route::DuplicateFinder, "dff", true),
+            (Route::BatchRename, "rename", false),
+            (Route::SearchReplace, "replace", true),
+            #[cfg(windows)]
+            (Route::FileOperations, "fileops", true),
+            #[cfg(windows)]
+            (Route::FileLock, "filelock", true),
+            #[cfg(windows)]
+            (Route::ZipExtractor, "zip", false),
+        ] {
+            let plugin = providers
+                .plugins()
+                .find(|p| p.name() == route.provider())
+                .unwrap();
+            let mut action = providers
+                .retained_projection(plugin, seed)
+                .unwrap()
+                .remove(0);
+            assert_eq!(Route::classify(&action), Some(route));
+            assert_eq!(
+                route.search_label(&action),
+                publish_label.then_some(action.label.as_str())
+            );
+            let lookup = ActionIdLookup::new(Arc::new(vec![action.clone()]));
+            let config = PinnedCommandsConfig {
+                action_ids: vec![action.action.clone()],
+                layout: PinnedLayout::List,
+            };
+            let row = project(&config, &lookup, &[]).remove(0);
+            assert_eq!(
+                Route::resolve(&row, &lookup, &[], &[action.clone()]),
+                Some(route)
+            );
+            let denied = HashMap::from([(route.provider().to_owned(), Vec::new())]);
+            assert!(!route.permitted(None, Some(&denied)));
+            assert!(!route.permitted(Some(&HashSet::new()), None));
+            action.label.push('!');
+            assert_eq!(Route::resolve(&row, &lookup, &[], &[action.clone()]), None);
+            for payload in ["", "sample.txt"] {
+                action.args = Some(payload.into());
+                assert!(Route::owns(&action));
+                assert_eq!(Route::classify(&action), None);
+            }
+        }
+        for wire in [
+            "rename:apply",
+            "replace:run",
+            "zip:extract",
+            "filelock:open:sample.txt",
         ] {
             assert_eq!(Route::classify(&pin(wire)), None);
         }
