@@ -6,7 +6,7 @@ description = "Alternative specialist for bounded difficult debugging or archite
 # model_reasoning_effort = "low"
 # Med
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"
 

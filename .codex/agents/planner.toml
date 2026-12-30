@@ -6,8 +6,8 @@ description = "Architecture planner that produces explicit, implementer-ready mi
 # model_reasoning_effort = "max"
 
 # Med
-model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model = "gpt-6-luna"
+model_reasoning_effort = "max"
 
 sandbox_mode = "read-only"
 

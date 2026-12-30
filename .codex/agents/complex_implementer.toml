@@ -5,7 +5,7 @@ description = "Implementer for genuinely complex architectural, shared-infrastru
 # model_reasoning_effort = "low"
 # Med
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "low"
 
 sandbox_mode = "workspace-write"
 
