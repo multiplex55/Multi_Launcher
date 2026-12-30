@@ -3,7 +3,9 @@ use super::*;
 use gpui_kit::base::FocusTrapElement;
 use multi_launcher::mouse_gestures::db::GestureEntry;
 mod native;
+mod jump;
 use native::{NativeHost, PendingHost, Retirement};
+use jump::Jump;
 
 #[derive(Clone)]
 pub(super) struct SaveAuthority {
@@ -55,6 +57,23 @@ fn action_placeholder(kind: BindingKind) -> &'static str {
     if kind == BindingKind::Execute { "Absolute executable path" } else { "Search query" }
 }
 
+const BINDING_TYPES: [(BindingKind, &str, &str); 5] = [
+    (BindingKind::Execute, "binding/type/execute", "Execute"),
+    (BindingKind::SetQuery, "binding/type/query", "Set query"),
+    (BindingKind::SetQueryAndShow, "binding/type/query-show", "Set query + show"),
+    (BindingKind::SetQueryAndExecute, "binding/type/query-execute", "Set query + execute"),
+    (BindingKind::ToggleLauncher, "binding/type/toggle", "Toggle launcher"),
+];
+
+fn adjacent_type(index: usize, key: &str) -> Option<usize> {
+    let count = BINDING_TYPES.len();
+    match key {
+        "left" | "up" => Some((index + count - 1) % count),
+        "right" | "down" => Some((index + 1) % count),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     kind: DragKind,
@@ -70,6 +89,8 @@ pub(super) struct BindAction {
     expected: GestureEntry,
     basis: Option<BindingEditBasis>,
     focus: FocusHandle,
+    type_focus: [FocusHandle; 5],
+    jump: Option<Jump>,
     restore: Option<FocusHandle>,
     parent: AnyWindowHandle,
     native: Option<NativeHost>,
@@ -201,13 +222,17 @@ impl BindAction {
                 x: 18.0, y: 336.0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT,
             }
         };
+        let focus = cx.focus_handle();
+        let jump = root.upgrade().map(|root| Jump::new(root.read(cx).search_jump_mode.fresh(), &focus, window, cx));
         let view = Self {
             manager,
             root: root.clone(),
             mount,
             index,
             expected,
-            focus: cx.focus_handle(),
+            focus,
+            type_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            jump,
             restore: window.focused(cx),
             parent: window.window_handle(),
             native: None,
@@ -258,6 +283,87 @@ impl BindAction {
             converted: self.basis.as_ref().is_some_and(|basis| basis.entry.kind != self.kind.read(cx).kind),
             focus: self.focus.clone(),
         }
+    }
+
+    fn type_edit_current(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.pending.is_none() && self.authority(cx).window_current(window, cx)
+            && self.manager.upgrade().is_some_and(|manager| {
+                let manager = manager.read(cx);
+                !manager.busy && manager.binding_parent_current(cx.entity_id(), &self.mount, cx)
+            })
+    }
+
+    fn select_type(&mut self, selected: BindingKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kind.read(cx).kind == selected || !self.type_edit_current(window, cx) {
+            return false;
+        }
+        let previous = self.kind.read(cx).kind;
+        let hiding_picker = selected == BindingKind::ToggleLauncher;
+        let leaving_execute = previous == BindingKind::Execute;
+        let changing_category = leaving_execute != (selected == BindingKind::Execute);
+        let category = if leaving_execute { &self.picker.saved_category } else { &self.picker.category };
+        let focus_will_unmount = (hiding_picker
+            && [&self.action, &self.picker.filter, &self.picker.args].iter().any(|input| {
+                input.focus_handle(cx).contains_focused(window, cx)
+            }))
+            || (leaving_execute && selected != BindingKind::Execute
+                && self.execute_args.focus_handle(cx).contains_focused(window, cx))
+            || ((hiding_picker || changing_category)
+                && category.focus_handle(cx).contains_focused(window, cx));
+        if focus_will_unmount {
+            self.label.focus_handle(cx).focus(window, cx);
+        }
+        self.kind.update(cx, |draft, cx| {
+            draft.kind = selected;
+            draft.revision = draft.revision.wrapping_add(1);
+            cx.notify();
+        });
+        self.action.update(cx, |input, cx| input.set_placeholder(action_placeholder(selected), window, cx));
+        true
+    }
+
+    fn type_choices(&self, selected: BindingKind, disabled: bool, cx: &Context<Self>) -> AnyElement {
+        let palette = appearance::current(cx).palette;
+        RadioGroup::new("gesture-binding-type")
+            .axis(gpui::Axis::Horizontal)
+            .aria_label("Binding type")
+            .flex().flex_wrap().gap_2().min_w(px(0.))
+            .children(BINDING_TYPES.into_iter().enumerate().map(|(index, (kind, key, label))| {
+                let checked = selected == kind;
+                let focus = &self.type_focus[index];
+                let owner = cx.weak_entity();
+                let radio = Radio::new(key).checked(checked).disabled(disabled)
+                    .track_focus(focus).set_position(index + 1, BINDING_TYPES.len())
+                    .accessibility_label(label)
+                    .flex().items_center().gap_1().border_1().rounded_sm()
+                    .when_some(self.jump.as_ref(), |radio, jump| radio.pr(jump.gutter(cx)))
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(move |style| style.border_color(appearance::to_hsla(palette.focus)))
+                    .child(div().size(px(15.)).rounded_full().border_1()
+                        .border_color(appearance::to_hsla(palette.control_border))
+                        .flex().items_center().justify_center()
+                        .when(checked, |ring| ring.child(div().size(px(9.)).rounded_full()
+                            .bg(appearance::to_hsla(palette.accent)))))
+                    .child(Label::new(label))
+                    .on_change(move |_, _, window, app| {
+                        let _ = owner.update(app, |child, cx| child.select_type(kind, window, cx));
+                    });
+                if let Some(jump) = self.jump.as_ref().filter(|_| !disabled) {
+                    jump.radio(key, label, focus, radio, cx)
+                } else {
+                    radio.into_any_element()
+                }
+            }))
+            .on_key_down(cx.listener(|child, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers != Modifiers::default() { return; }
+                let Some(index) = child.type_focus.iter().position(|focus| focus.is_focused(window)) else { return; };
+                let Some(next) = adjacent_type(index, event.keystroke.key.as_str()) else { return; };
+                if !child.type_edit_current(window, cx) { return; }
+                child.select_type(BINDING_TYPES[next].0, window, cx);
+                child.type_focus[next].focus(window, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -434,13 +540,7 @@ impl Render for BindAction {
         let selected = self.kind.read(cx).kind;
         let enabled = *self.enabled.read(cx);
         let enabled_control = self.enabled.clone();
-        let types = [
-            (BindingKind::Execute, "Execute"),
-            (BindingKind::SetQuery, "Set query"),
-            (BindingKind::SetQueryAndShow, "Set query + show"),
-            (BindingKind::SetQueryAndExecute, "Set query + execute"),
-            (BindingKind::ToggleLauncher, "Toggle launcher"),
-        ];
+        let jump_publisher = self.begin_jump(window, cx);
         let title = div().flex().items_center().px_2().py_1()
             .child(div().flex_1().child(Label::new("Bind action"))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |child, event: &MouseDownEvent, _, cx| {
@@ -463,44 +563,7 @@ impl Render for BindAction {
                     .child(Input::new(&self.label).readonly(disabled).aria_label("Binding name"))))
             .child(div().flex().items_center().gap_2()
                 .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Type")))
-                .child(RadioGroup::horizontal("gesture-binding-type").min_w(px(0.0))
-                    .children(types.iter().map(|(_, label)| *label))
-                    .selected_index(types.iter().position(|(kind, _)| *kind == selected))
-                    .disabled(disabled)
-                    .on_change(cx.listener(move |child, index, window, cx| {
-                        if let Some((selected, _)) = types.get(*index)
-                            && child.kind.read(cx).kind != *selected
-                            && child.pending.is_none()
-                            && child.authority(cx).window_current(window, cx)
-                            && child.manager.upgrade().is_some_and(|manager| {
-                                let manager = manager.read(cx);
-                                !manager.busy && manager.binding_parent_current(cx.entity_id(), &child.mount, cx)
-                            })
-                        {
-                            let previous = child.kind.read(cx).kind;
-                            let hiding_picker = *selected == BindingKind::ToggleLauncher;
-                            let leaving_execute = previous == BindingKind::Execute;
-                            let changing_category = leaving_execute != (*selected == BindingKind::Execute);
-                            let category = if leaving_execute { &child.picker.saved_category } else { &child.picker.category };
-                            let focus_will_unmount = (hiding_picker
-                                && [&child.action, &child.picker.filter, &child.picker.args].iter().any(|input| {
-                                    input.focus_handle(cx).contains_focused(window, cx)
-                                }))
-                                || (leaving_execute && *selected != BindingKind::Execute
-                                    && child.execute_args.focus_handle(cx).contains_focused(window, cx))
-                                || ((hiding_picker || changing_category)
-                                    && category.focus_handle(cx).contains_focused(window, cx));
-                            if focus_will_unmount {
-                                child.label.focus_handle(cx).focus(window, cx);
-                            }
-                            child.kind.update(cx, |draft, cx| {
-                                draft.kind = *selected;
-                                draft.revision = draft.revision.wrapping_add(1);
-                                cx.notify();
-                            });
-                            child.action.update(cx, |input, cx| input.set_placeholder(action_placeholder(*selected), window, cx));
-                        }
-                    }))))
+                .child(self.type_choices(selected, disabled, cx)))
             .when(selected.uses_query(), |form| {
                 form.child(div().flex().items_center().gap_2()
                     .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Query")))
@@ -589,12 +652,47 @@ impl Render for BindAction {
                 child.escape(window, cx);
             }))
             .child(self.pointer_capture(available, cx))
-            .child(floating_workspace::floating_frame(
+            .child(div().key_context("GestureBindingDialog").size_full().child(floating_workspace::floating_frame(
                 "gesture-binding-child".into(), "Bind action", rect,
                 appearance::to_hsla(palette.panel_surface), appearance::to_hsla(palette.focus),
                 appearance::current(cx).metrics.corner_radius, title, body,
-            ))
+            )))
+            .children(jump_publisher)
             .focus_trap("gesture-binding-child-focus", &self.focus)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adjacent_type, BindingKind, BINDING_TYPES};
+    use std::collections::HashSet;
+
+    #[::core::prelude::v1::test]
+    fn binding_type_targets_have_stock_ids_and_distinct_choices() {
+        let expected = [
+            (BindingKind::Execute, "binding/type/execute"),
+            (BindingKind::SetQuery, "binding/type/query"),
+            (BindingKind::SetQueryAndShow, "binding/type/query-show"),
+            (BindingKind::SetQueryAndExecute, "binding/type/query-execute"),
+            (BindingKind::ToggleLauncher, "binding/type/toggle"),
+        ];
+        assert_eq!(BINDING_TYPES.map(|(kind, id, _)| (kind, id)), expected);
+        assert_eq!(BINDING_TYPES.iter().map(|(_, id, _)| *id).collect::<HashSet<_>>().len(), expected.len());
+    }
+
+    #[::core::prelude::v1::test]
+    fn binding_type_arrows_wrap_and_leave_other_keys_to_the_control() {
+        for index in 0..BINDING_TYPES.len() {
+            let next = (index + 1) % BINDING_TYPES.len();
+            let previous = (index + BINDING_TYPES.len() - 1) % BINDING_TYPES.len();
+            assert_eq!(adjacent_type(index, "right"), Some(next));
+            assert_eq!(adjacent_type(index, "down"), Some(next));
+            assert_eq!(adjacent_type(index, "left"), Some(previous));
+            assert_eq!(adjacent_type(index, "up"), Some(previous));
+            for key in ["enter", "space", "tab", "escape"] {
+                assert_eq!(adjacent_type(index, key), None);
+            }
+        }
     }
 }

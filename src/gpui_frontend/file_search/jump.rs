@@ -17,6 +17,8 @@ struct Scope {
     validating: bool,
     ready: bool,
     disclosures: (bool, bool, bool, bool),
+    matching: matching_modes::MatchingModes,
+    criteria: request_filters::Criteria,
     diagnostics: (u64, u64, bool),
     roots: RootScope,
     query: String,
@@ -137,6 +139,8 @@ impl FileSearchView {
                 self.request_filters.date_open,
                 self.request_filters.size_open,
             ),
+            matching: self.mode_preferences.draft,
+            criteria: self.request_filters.draft.clone(),
             diagnostics: (
                 self.diagnostics.epoch.load(Ordering::Acquire),
                 self.diagnostics.recovery_revision,

@@ -1,6 +1,5 @@
 //! Stock sort preferences and finalized File Search projection.
 use super::*;
-use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::file_search::{
     settings::{FileSearchContentSort as ContentSort, FileSearchFilenameSort as FilenameSort},
     sorting::sort_and_dedup_results,
@@ -278,40 +277,35 @@ impl FileSearchView {
         let controls = match self.kind {
             SearchKind::Filename => {
                 let painted = self.request_filters.draft.filename_sort;
-                RadioGroup::horizontal("file-search-filename-sort")
-                    .selected_index(FILENAME.iter().position(|(sort, _)| *sort == painted))
-                    .children(FILENAME.iter().map(|(_, label)| *label))
-                    .disabled(disabled)
-                    .on_change(cx.listener(move |view, index, window, cx| {
-                        if view.mode_preferences.filters_expanded()
-                            && let Some((desired, _)) = FILENAME.get(*index)
-                        {
-                            view.change_filename_sort(&mount, painted, *desired, window, cx);
+                self.radio_options(
+                    "file-search-filename-sort", "Filename sort", Axis::Horizontal,
+                    &FILENAME, painted, disabled, None, cx,
+                    move |view, desired, window, cx| {
+                        if view.mode_preferences.filters_expanded() {
+                            view.change_filename_sort(&mount, painted, desired, window, cx);
                         }
-                    }))
-                    .into_any_element()
+                    },
+                )
             }
             SearchKind::Content => {
                 let painted = self.request_filters.draft.content_sort;
-                RadioGroup::horizontal("file-search-content-sort")
-                    .selected_index(CONTENT.iter().position(|(sort, _)| *sort == painted))
-                    .children(CONTENT.iter().map(|(_, label)| *label))
-                    .disabled(disabled)
-                    .on_change(cx.listener(move |view, index, window, cx| {
+                self.radio_options(
+                    "file-search-content-sort", "Content sort", Axis::Horizontal,
+                    &CONTENT, painted, disabled, None, cx,
+                    move |view, desired, window, cx| {
                         if view.mode_preferences.filters_expanded()
                             && view.kind == SearchKind::Content
                             && view.request_filters.draft.content_sort == painted
                             && view.request_filters.loaded
                             && view.form_gesture_current(&mount, window, cx)
                             && view.settle_request_filter_inputs(cx)
-                            && let Some((desired, _)) = CONTENT.get(*index)
                         {
                             let mut updated = view.request_filters.draft.clone();
-                            updated.content_sort = *desired;
+                            updated.content_sort = desired;
                             view.author_request_filters(updated, cx);
                         }
-                    }))
-                    .into_any_element()
+                    },
+                )
             }
         };
         div()

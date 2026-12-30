@@ -1,6 +1,6 @@
 //! Retained File Search workspace and native host.
 use super::*;
-use gpui_kit::{KeyUpEvent, base::Selectable};
+use gpui_kit::{Axis, KeyUpEvent, base::Selectable};
 use multi_launcher::settings::UtilitySizeRevision;
 use multi_launcher::file_search::{
     coordinator::SearchCoordinator,
@@ -23,6 +23,7 @@ mod matching_modes;
 mod search_source;
 mod result_navigation;
 mod metadata_filters;
+mod radio_options;
 mod refinement;
 mod request_filters;
 
@@ -449,6 +450,7 @@ pub(super) struct FileSearchView {
     pub(super) outer_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
     form_focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
+    radio_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     collapsed: bool,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -582,6 +584,7 @@ impl FileSearchView {
             outer_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
             form_focus: Default::default(),
+            radio_focus: Default::default(),
             collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             root,
             admission,
@@ -678,6 +681,7 @@ impl FileSearchView {
         self.host = host;
         self.native = native;
         self.jump = None;
+        self.radio_focus.get_mut().clear();
         self.focus = cx.focus_handle();
         self.calculate_focus = cx.focus_handle();
         self.folder_size_focus = cx.focus_handle();

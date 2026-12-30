@@ -124,7 +124,8 @@ impl MultiManagerView {
                         div()
                             .flex()
                             .gap_1()
-                            .child(CheckboxIndicator::new().checked(checked))
+                            .items_center()
+                            .child(crate::gpui_frontend::appearance::checkbox_indicator(checked, cx))
                             .child(Label::new(label)),
                     ),
             );

@@ -4,6 +4,7 @@
 //! and the attached window lifecycle. This module only presents the accepted
 //! report rows and forwards explicit refresh, open and copy actions.
 
+use super::data_health_host::jump::{Control, Paint};
 use super::*;
 use multi_launcher::gui::theme::SemanticPalette;
 use multi_launcher::persistence::{
@@ -52,6 +53,7 @@ pub(super) fn render_storage_health<F>(
     error: Option<&str>,
     open_enabled: bool,
     open_failed: bool,
+    jump: &Paint,
     cx: &App,
     on_refresh: F,
     on_open: impl Fn(PersistentStoreId, StoreOpenTarget, &mut Window, &mut App) + 'static,
@@ -80,7 +82,14 @@ where
         .flex_shrink_0()
         .items_center()
         .gap_2()
-        .child(refresh);
+        .child(jump.button(
+            refresh,
+            Control::HealthRefresh,
+            "Refresh storage health",
+            4,
+            !busy,
+            cx,
+        ));
     if busy {
         toolbar = toolbar.child(Label::new("Checking storage…").id(PENDING_ID));
     }
@@ -108,6 +117,7 @@ where
         .min_h_0()
         .min_w_0()
         .overflow_scroll()
+        .track_scroll(&jump.scroll)
         .child(
             div()
                 .id("data-health-table")
@@ -156,17 +166,37 @@ where
                             column.child(Label::new("Unavailable").id(("data-health-unavailable", id as usize)))
                         })
                         .children(targets.into_iter().map(|target| {
-                            let (key, label) = match &target {
-                                StoreOpenTarget::File(_) => ("data-health-open-file", "Open file"),
-                                StoreOpenTarget::Folder(_) => ("data-health-open-folder", "Open folder"),
+                            let (key, label, control, order) = match &target {
+                                StoreOpenTarget::File(_) => (
+                                    "data-health-open-file",
+                                    "Open file",
+                                    Control::StoreFile(id),
+                                    5 + index as u64 * 2,
+                                ),
+                                StoreOpenTarget::Folder(_) => (
+                                    "data-health-open-folder",
+                                    "Open folder",
+                                    Control::StoreFolder(id),
+                                    6 + index as u64 * 2,
+                                ),
                             };
                             let open = on_open.clone();
-                            Button::new((key, id as usize))
+                            let button = Button::new((key, id as usize))
                                 .label(label)
                                 .small()
                                 .compact()
                                 .disabled(!open_enabled)
-                                .on_click(move |_, window, app| open(id, target.clone(), window, app))
+                                .on_click(move |_, window, app| {
+                                    open(id, target.clone(), window, app)
+                                });
+                            jump.button(
+                                button,
+                                control,
+                                &format!("{label} for {}", report.label),
+                                order,
+                                open_enabled,
+                                cx,
+                            )
                         }));
                     div()
                         .id(("data-health-row", report.id as usize))
@@ -311,6 +341,7 @@ pub(super) fn render_diagnostics(
     rows: &[StoreHealthReport],
     busy: bool,
     failed: bool,
+    jump: &Paint,
     cx: &App,
     folder_failed: bool,
     on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -334,19 +365,33 @@ pub(super) fn render_diagnostics(
                 .items_center()
                 .gap_2()
                 .child(
-                    Button::new("data-diagnostics-open-folder")
-                        .label("Open data folder")
-                        .small()
-                        .compact()
-                        .on_click(on_open),
+                    jump.button(
+                        Button::new("data-diagnostics-open-folder")
+                            .label("Open data folder")
+                            .small()
+                            .compact()
+                            .on_click(on_open),
+                        Control::DiagnosticsOpen,
+                        "Open data folder",
+                        4,
+                        true,
+                        cx,
+                    ),
                 )
                 .child(
-                    Button::new("data-diagnostics-copy")
-                        .label("Copy diagnostics")
-                        .small()
-                        .compact()
-                        .disabled(copy_pending)
-                        .on_click(on_copy),
+                    jump.button(
+                        Button::new("data-diagnostics-copy")
+                            .label("Copy diagnostics")
+                            .small()
+                            .compact()
+                            .disabled(copy_pending)
+                            .on_click(on_copy),
+                        Control::DiagnosticsCopy,
+                        "Copy diagnostics",
+                        5,
+                        !copy_pending,
+                        cx,
+                    ),
                 ),
         )
         .when_some(copy_feedback, |lines, feedback| {
@@ -419,6 +464,7 @@ pub(super) fn render_diagnostics(
         .min_h_0()
         .min_w_0()
         .overflow_scroll()
+        .track_scroll(&jump.scroll)
         .child(lines)
         .into_any_element()
 }

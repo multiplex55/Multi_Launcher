@@ -4,9 +4,9 @@
 //! and the attached window lifecycle. This module only presents the current
 //! list and forwards explicit creation, refresh and selection actions.
 
+use super::data_health_host::jump::{Control, Paint};
 use super::*;
-use gpui_kit::base::RadioGroup;
-use gpui_kit::component::radio::Radio;
+use gpui_kit::base::{Radio, RadioGroup};
 use multi_launcher::persistence::SnapshotRecord;
 use std::rc::Rc;
 
@@ -31,6 +31,7 @@ pub(super) fn render_backups<FRefresh, FSelect>(
     selected_id: Option<&str>,
     busy: bool,
     error: Option<&str>,
+    jump: &Paint,
     cx: &App,
     on_create: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_refresh: FRefresh,
@@ -63,8 +64,15 @@ where
         .flex_shrink_0()
         .items_center()
         .gap_2()
-        .child(create)
-        .child(refresh);
+        .child(jump.button(create, Control::BackupCreate, "Create backup", 4, !busy, cx))
+        .child(jump.button(
+            refresh,
+            Control::BackupRefresh,
+            "Refresh list",
+            5,
+            !busy,
+            cx,
+        ));
     if busy {
         toolbar = toolbar.child(Label::new("Backup worker is active…").id(PENDING_ID));
     }
@@ -82,20 +90,49 @@ where
             let on_select = Rc::clone(&select);
             let (radio_id, checked) = snapshot_radio(&snapshot_id, selected_id);
             let label_id = format!("data-backups-snapshot-label-{snapshot_id}");
+            let control = Control::Snapshot(snapshot_id.clone());
+            let accessible = label.clone();
 
-            Radio::new(radio_id)
+            let radio = Radio::new(radio_id)
                 .checked(checked)
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(rows.len())
+                .set_position(index + 1, rows.len())
                 .accessibility_label(label.clone())
-                .on_change(move |_, window, app| on_select(snapshot_id.clone(), window, app))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .min_h(px(24.0))
+                .flex_shrink_0()
+                .border_1()
+                .rounded_sm()
+                .border_color(gpui_kit::transparent_black())
+                .focus_visible(move |style| style.border_color(appearance::to_hsla(palette.focus)))
+                .on_change(move |_, _, window, app| on_select(snapshot_id.clone(), window, app))
+                .child(
+                    div()
+                        .size(px(15.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(appearance::to_hsla(palette.control_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |ring| {
+                            ring.child(
+                                div()
+                                    .size(px(9.0))
+                                    .rounded_full()
+                                    .bg(appearance::to_hsla(palette.accent)),
+                            )
+                        }),
+                )
                 .child(
                     Label::new(label)
                         .id(label_id)
                         .w_full()
                         .min_w(px(0.0))
                         .whitespace_normal(),
-                )
+                );
+            jump.radio(radio, control, &accessible, 6 + index as u64, true, cx)
         }));
 
     let list = div()
@@ -104,6 +141,7 @@ where
         .min_h_0()
         .min_w_0()
         .overflow_y_scroll()
+        .track_scroll(&jump.scroll)
         .child(radios);
 
     let mut body = div()

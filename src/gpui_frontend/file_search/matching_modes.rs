@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::component::radio::{Radio, RadioGroup};
 use multi_launcher::file_search::{
     model::{ContentMatchMode, FilenameMatchMode},
     settings::FileSearchUiPreferences,
@@ -403,31 +402,14 @@ impl FileSearchView {
         let (heading, controls) = match self.kind {
             SearchKind::Filename => (
                 "Filename matching",
-                div().flex().items_center().child(
-                    RadioGroup::horizontal("file-search-filename-matching")
-                        .selected_index(
-                            FILENAME_MODES
-                                .iter()
-                                .position(|(mode, _)| *mode == modes.filename),
-                        )
-                        .children(FILENAME_MODES.iter().map(|(_, label)| *label))
-                        .disabled(blocked)
-                        .on_change(cx.listener(move |view, index, window, cx| {
-                            if let Some((filename, _)) = FILENAME_MODES.get(*index) {
-                                view.change_matching_modes(
-                                    SearchKind::Filename,
-                                    &mount,
-                                    modes,
-                                    MatchingModes {
-                                        filename: *filename,
-                                        ..modes
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                ),
+                div().flex().items_center().child(self.radio_options(
+                    "file-search-filename-matching", "Filename matching", Axis::Horizontal,
+                    &FILENAME_MODES, modes.filename, blocked, None, cx,
+                    move |view, filename, window, cx| {
+                        view.change_matching_modes(SearchKind::Filename, &mount, modes,
+                            MatchingModes { filename, ..modes }, window, cx);
+                    },
+                )),
             ),
             SearchKind::Content => {
                 let word_mount = mount.clone();
@@ -442,32 +424,14 @@ impl FileSearchView {
                         .gap(px(6.0))
                         .child(
                             div().w(px(231.0)).max_w_full().flex_none().child(
-                                RadioGroup::horizontal("file-search-content-matching")
-                                    .w_full().min_w_0()
-                                    .selected_index(
-                                        CONTENT_MODES
-                                            .iter()
-                                            .position(|(mode, _)| *mode == modes.content),
-                                    )
-                                    .children(CONTENT_MODES.iter().zip([104.0, 112.0]).map(|((_, label), width)| {
-                                        Radio::from(*label).gap(px(4.0)).w(px(width)).flex_shrink_0()
-                                    }))
-                                    .disabled(blocked)
-                                    .on_change(cx.listener(move |view, index, window, cx| {
-                                        if let Some((content, _)) = CONTENT_MODES.get(*index) {
-                                            view.change_matching_modes(
-                                                SearchKind::Content,
-                                                &mount,
-                                                modes,
-                                                MatchingModes {
-                                                    content: *content,
-                                                    ..modes
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
+                                self.radio_options(
+                                    "file-search-content-matching", "Content matching", Axis::Horizontal,
+                                    &CONTENT_MODES, modes.content, blocked, Some(&[104.0, 112.0]), cx,
+                                    move |view, content, window, cx| {
+                                        view.change_matching_modes(SearchKind::Content, &mount, modes,
+                                            MatchingModes { content, ..modes }, window, cx);
+                                    },
+                                ),
                             ),
                         )
                         .child(
@@ -482,17 +446,7 @@ impl FileSearchView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(
-                                            CheckboxIndicator::new()
-                                                .size(px(16.0))
-                                                .rounded(px(3.0))
-                                                .checked(modes.whole_word)
-                                                .border_1()
-                                                .border_color(appearance::to_hsla(
-                                                    appearance::current(cx).palette.control_border,
-                                                ))
-                                                .child(if modes.whole_word { "✓" } else { "" }),
-                                        )
+                                        .child(appearance::checkbox_indicator(modes.whole_word, cx))
                                         .child(
                                             Label::new("Whole word")
                                                 .id("file-search-whole-word-label")

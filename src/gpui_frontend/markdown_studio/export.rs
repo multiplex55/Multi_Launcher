@@ -7,12 +7,6 @@ use multi_launcher::notes_markdown::{
 };
 use std::{path::Path, sync::atomic::AtomicBool};
 
-#[derive(Clone, Copy)]
-enum ExportAction {
-    File(MarkdownExportFormat),
-    Print,
-}
-
 struct Request {
     source: String,
     path: Option<PathBuf>,
@@ -41,55 +35,7 @@ impl Studio {
         }
     }
 
-    pub(super) fn render_export_menu(&self, locked: bool, cx: &Context<Self>) -> AnyElement {
-        let studio = cx.weak_entity();
-        let mount = self.mount.clone();
-        let epoch = self.document_epoch;
-        let button = Button::new("studio-export")
-            .label(if self.export.is_some() {
-                "Exporting…"
-            } else {
-                "Export"
-            })
-            .disabled(locked || self.export.is_some());
-        self.jump.button_with(button, "studio-export", "Export", !locked && self.export.is_none(), cx, |button|
-            button.dropdown_menu(move |mut menu, _, _| {
-                for (label, action) in [
-                    (
-                        "Markdown (.md)",
-                        ExportAction::File(MarkdownExportFormat::Markdown),
-                    ),
-                    (
-                        "Static HTML (.html)",
-                        ExportAction::File(MarkdownExportFormat::Html),
-                    ),
-                    ("Export / Print…", ExportAction::Print),
-                ] {
-                    let studio = studio.clone();
-                    let mount = mount.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
-                        let studio = studio.clone();
-                        let mount = mount.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = studio.update(app, |studio, cx| {
-                                if !mount.matches(&studio.mount) || epoch != studio.document_epoch {
-                                    return;
-                                }
-                                match action {
-                                    ExportAction::File(format) => {
-                                        studio.export_file(format, window, cx)
-                                    }
-                                    ExportAction::Print => studio.open_print(window, cx),
-                                }
-                            });
-                        });
-                    }));
-                }
-                menu
-            }))
-    }
-
-    fn export_file(
+    pub(super) fn export_file(
         &mut self,
         format: MarkdownExportFormat,
         window: &mut Window,

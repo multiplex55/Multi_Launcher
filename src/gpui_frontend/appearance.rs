@@ -18,6 +18,25 @@ pub(crate) struct AppAppearance {
 
 impl Global for AppAppearance {}
 
+/// GPUI Base records the toggle state but leaves the visible mark to the caller.
+pub(super) fn checkbox_indicator(checked: bool, cx: &App) -> gpui_kit::base::CheckboxIndicator {
+    use gpui_kit::{ParentElement as _, Styled as _, component::ActiveTheme as _};
+    let theme = cx.theme();
+    gpui_kit::base::CheckboxIndicator::new()
+        .checked(checked)
+        .size(px(18.))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(theme.input)
+        .bg(if checked { theme.accent } else { theme.button })
+        .text_color(theme.accent_foreground)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if checked { "✓" } else { "" })
+}
+
 pub(crate) fn should_observe_system(settings: &ThemeSettings) -> bool {
     settings.mode == ThemeMode::System
 }
@@ -234,6 +253,32 @@ mod tests {
         assert!(flexible.size.width > compact.size.width);
         assert_eq!(flexible.right(), trailing.left());
         assert_eq!(flexible.center().y, trailing.center().y);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn checkbox_states_reserve_the_same_visible_square() {
+        use gpui_kit::{
+            Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+            Styled as _, Window, div, size,
+        };
+        struct States;
+        impl Render for States {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().flex().items_start().children([false, true].map(|checked| {
+                    div().flex().child(super::checkbox_indicator(checked, cx))
+                        .debug_selector(move || if checked { "on".into() } else { "off".into() })
+                }))
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let host = app.open_window(size(px(160.), px(60.)), |_, _| States);
+        let mut visual = gpui_test::VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for state in ["on", "off"] {
+            assert_eq!(visual.debug_bounds(state).unwrap().size, size(px(18.), px(18.)));
+        }
     }
 
     #[test]

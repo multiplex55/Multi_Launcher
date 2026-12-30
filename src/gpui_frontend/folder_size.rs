@@ -312,6 +312,7 @@ impl FolderSizeView {
     }
 }
 impl Drop for FolderSizeView { fn drop(&mut self) { self.session.close(); self.wake.close(); } }
+
 impl Render for FolderSizeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_report();
@@ -366,7 +367,8 @@ impl Render for FolderSizeView {
             .disabled(self.picker).on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) && !view.picker && view.recursive == recursive
                     && view.session.view().generation() == generation && view.gesture_current(window, cx) { view.recursive = state == CheckboxState::Checked; cx.notify(); } });
-            }).child(div().flex().gap_2().child(CheckboxIndicator::new().checked(self.recursive)).child(Label::new("Include subfolders")));
+            }).child(div().flex().items_center().gap_2()
+                .child(appearance::checkbox_indicator(self.recursive, cx)).child(Label::new("Include subfolders")));
         if let Some(error) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) { panel = panel.child(Label::new(error.clone())); }
         let target = !self.popout; let rehost_mount = self.mount.clone();
         panel = panel.child(div().flex().child(self.paint.button(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {

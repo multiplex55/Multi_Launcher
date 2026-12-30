@@ -1,6 +1,5 @@
 //! Authored Type, extension and directory-exclusion filters.
 use super::*;
-use gpui_kit::component::radio::{Radio, RadioGroup};
 use multi_launcher::file_search::{
     model::FileTypeFilter, predicate::{MetadataPreferences, SizeMode}, settings::{FileSearchColumn, FileSearchContentSort, FileSearchFilenameSort, FileSearchUiPreferences},
 };
@@ -635,38 +634,32 @@ impl FileSearchView {
             return Empty.into_any_element();
         };
         let options = [
-            (FileTypeFilter::FilesOnly, "Files", 48.0),
-            (FileTypeFilter::DirectoriesOnly, "Directories", 90.0),
-            (FileTypeFilter::FilesAndDirectories, "Files and directories", 145.0),
+            (FileTypeFilter::FilesOnly, "Files"),
+            (FileTypeFilter::DirectoriesOnly, "Directories"),
+            (FileTypeFilter::FilesAndDirectories, "Files and directories"),
         ];
         let size_active = self.request_filters.draft.metadata.size.mode != SizeMode::Any;
         let blocked = self.rehosting || self.form.picker_pending;
         let mount = self.mount_receipt.clone();
         let criteria = state.draft.clone();
         let kind = criteria.kind;
-        let types = RadioGroup::horizontal("file-search-type")
-            .flex_1().min_w_0()
-            .selected_index(options.iter().position(|(value, _, _)| *value == kind))
-            // Kit's wrapping line measures its children before shrinking them.
-            // Use compact widths for the fixed captions so a third option does
-            // not break away solely because the radio label fills its parent.
-            .children(options.iter().map(|(_, label, width)| {
-                Radio::from(*label).gap(px(4.0)).w(px(*width)).flex_shrink_0()
-            }))
-            .disabled(blocked || self.kind != SearchKind::Filename || size_active)
-            .on_change(cx.listener(move |view, index, window, cx| {
+        let types = self.radio_options(
+            "file-search-type", "File type", Axis::Horizontal, &options, kind,
+            blocked || self.kind != SearchKind::Filename || size_active,
+            Some(&[48.0, 90.0, 145.0]), cx,
+            move |view, desired, window, cx| {
                 if view.kind == SearchKind::Filename
                     && view.request_filters.draft.metadata.size.mode == SizeMode::Any
                     && view.mode_preferences.filters_expanded()
                     && view.request_filters.draft.kind == kind
                     && view.form_gesture_current(&mount, window, cx)
-                    && let Some((kind, _, _)) = options.get(*index)
                 {
                     let mut draft = view.request_filters.draft.clone();
-                    draft.kind = *kind;
+                    draft.kind = desired;
                     view.author_request_filters(draft, cx);
                 }
-            }));
+            },
+        );
         let metadata = self.render_metadata_sections(cx);
         let extension_row = |label: &'static str, input: &Entity<InputState>| {
             div()

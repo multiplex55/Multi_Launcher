@@ -179,6 +179,42 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[::core::prelude::v1::test]
+    fn logical_size_heading_fits_both_sort_arrows_with_jump_padding() {
+        use super::*;
+        use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+        struct Headings;
+        impl Render for Headings {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let jump = scoped_jump::ScopedJump::new(
+                    "folder-size",
+                    JumpModeController::new(true, JumpModeChord::default(), HintAlphabet::default()),
+                );
+                let mut probes = div().flex().flex_col().items_start().w(px(TABLE_WIDTH));
+                for (id, arrow) in [("ascending", "↑"), ("descending", "↓")] {
+                    let button = Button::new(id).label(format!("Logical size {arrow}"))
+                        .debug_selector(move || id.to_owned());
+                    probes = probes.child(jump.reserve_button_hint(button, 128, 22, cx));
+                }
+                probes
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+        });
+        let host = app.open_window(size(px(900.), px(620.)), |_, _| Headings);
+        let mut visual = gpui_test::VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for id in ["ascending", "descending"] {
+            let width = visual.debug_bounds(id).unwrap().size.width;
+            assert!(width > px(0.) && width <= px(SIZE_WIDTH), "{id} requires {width:?}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
     fn both_panes_fit_at_stock_breakpoint_and_footer_spans_both() {
         use super::*;
         struct Both;
@@ -406,7 +442,11 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
 const TABLE_WIDTH: f32 = 580.;
 const MAP_WIDTH: f32 = 258.;
 const BOTH_HEIGHT: f32 = 192.;
-const STATUS_WIDTH: f32 = 132.;
+// Keep room for the active sort arrow and Jump badge in every heading.
+const TYPE_WIDTH: f32 = 88.;
+const SIZE_WIDTH: f32 = 164.;
+const SHARE_WIDTH: f32 = 96.;
+const STATUS_WIDTH: f32 = 108.;
 
 fn table_pane<T: gpui::Styled>(pane: T) -> T {
     pane.min_w(px(0.)).flex_basis(px(TABLE_WIDTH)).flex_grow(3.)
@@ -574,9 +614,9 @@ fn render_table(
         let cell = div().overflow_hidden().child(view.paint.button(button, label, label, 20 + position as u64, true, cx));
         headings = headings.child(match column {
             SortColumn::Name => cell.flex_1().min_w(px(0.0)),
-            SortColumn::Type => cell.w(px(80.0)),
-            SortColumn::Size => cell.w(px(112.0)),
-            SortColumn::Share => cell.w(px(75.0)),
+            SortColumn::Type => cell.w(px(TYPE_WIDTH)),
+            SortColumn::Size => cell.w(px(SIZE_WIDTH)),
+            SortColumn::Share => cell.w(px(SHARE_WIDTH)),
             SortColumn::Status => cell.w(px(STATUS_WIDTH)),
         });
     }
@@ -675,9 +715,9 @@ fn render_table_row(
             app.stop_propagation();
         })
         .child(div().flex_1().min_w(px(0.0)).overflow_hidden().flex().child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(name)).child(div().flex_shrink_0().child(menu)))
-        .child(div().w(px(80.0)).overflow_hidden().child(Label::new(kind)))
-        .child(div().w(px(112.0)).overflow_hidden().child(Label::new(bytes.map_or_else(|| "—".into(), format_bytes))))
-        .child(div().w(px(75.0)).overflow_hidden().child(Label::new(share.map_or_else(|| "—".into(), |n| format!("{n:.1}%")))))
+        .child(div().w(px(TYPE_WIDTH)).overflow_hidden().child(Label::new(kind)))
+        .child(div().w(px(SIZE_WIDTH)).overflow_hidden().child(Label::new(bytes.map_or_else(|| "—".into(), format_bytes))))
+        .child(div().w(px(SHARE_WIDTH)).overflow_hidden().child(Label::new(share.map_or_else(|| "—".into(), |n| format!("{n:.1}%")))))
         .child(div().w(px(STATUS_WIDTH)).overflow_hidden().child(Label::new(row_status(row))))
         .into_any_element())
 }

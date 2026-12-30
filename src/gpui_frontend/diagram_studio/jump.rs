@@ -89,6 +89,11 @@ impl Jump {
         core.reserve_button_hint(button.track_focus(handle), 40, 40, app)
     }
 
+    pub fn bind_focus(&self, button: Button, name: &'static str, focus: &FocusHandle, enabled: bool, app: &App) -> Button {
+        self.focus.borrow_mut().insert(name, focus.clone());
+        self.bind(button.track_focus(focus), name, enabled, app)
+    }
+
     pub fn wrap(
         &self,
         element: impl IntoElement,
@@ -331,7 +336,7 @@ mod tests {
 }
 
 impl DiagramStudio {
-    fn jump_scope(&self, cx: &App) -> Option<Scope> {
+    pub(super) fn jump_scope(&self, cx: &App) -> Option<Scope> {
         if !self.open
             || !self.mount.is_current()
             || self.busy()

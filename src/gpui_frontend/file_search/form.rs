@@ -141,21 +141,8 @@ impl FileSearchView {
     ) -> AnyElement {
         let mount = self.mount_receipt.clone();
         let weak = cx.entity().downgrade();
-        let theme = cx.theme();
-        let ring = theme.ring;
-        let indicator = CheckboxIndicator::new()
-            .checked(checked)
-            .size(px(16.0))
-            .flex_shrink_0()
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(theme.input)
-            .when(checked, |indicator| indicator.bg(theme.accent).text_color(theme.accent_foreground))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(if checked { "✓" } else { "" })
-            .into_any_element();
+        let ring = cx.theme().ring;
+        let indicator = appearance::checkbox_indicator(checked, cx);
         let focus = self.jump_handle(id, cx);
         let checkbox = Checkbox::new(id).accessibility_label(label).checked(checked)
             .when_some(focus.as_ref(), |checkbox, focus| checkbox.track_focus(focus).tab_stop(true).min_h(px(26.)))

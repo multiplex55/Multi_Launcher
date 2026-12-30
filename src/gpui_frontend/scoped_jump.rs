@@ -291,7 +291,7 @@ pub(super) fn transfer_held(child: &mut JumpModeController, root: &mut JumpModeC
 
 // GPUI supplies contexts from the root to the focused control. A native
 // submenu must retain its own keys even while its parent chooser is mounted.
-fn calculation_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
+fn editor_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let popup = contexts.iter().rposition(|context| {
         context_stack_has_primary(std::slice::from_ref(context), "PopupMenu")
     })?;
@@ -299,9 +299,13 @@ fn calculation_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     match (
         context_stack_has_primary(inner, "CalculationPadConfig"),
         context_stack_has_primary(inner, "CalculationChartSelector"),
+        context_stack_has_primary(inner, "MarkdownStudioPopup"),
+        context_stack_has_primary(inner, "DiagramStudioPopup"),
     ) {
-        (true, false) => Some(EditorScope::Pad),
-        (false, true) => Some(EditorScope::Charts),
+        (true, false, false, false) => Some(EditorScope::Pad),
+        (false, true, false, false) => Some(EditorScope::Charts),
+        (false, false, true, false) => Some(EditorScope::MarkdownStudio),
+        (false, false, false, true) => Some(EditorScope::Diagram),
         _ => None,
     }
 }
@@ -452,6 +456,31 @@ pub(super) fn dispatch(
         });
     }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if context_stack_has_primary(contexts, "GestureBindingDialog") {
+        if popup || !dialog || context_stack_has_primary(contexts, "AlertDialog")
+            || !window.is_window_active() || window.has_active_prompt()
+        {
+            return false;
+        }
+        let editor = root.upgrade().and_then(|root| {
+            let state = root.read(app);
+            if state.restart_admission.is_fenced() { return None; }
+            state.gesture_editor.clone()
+        });
+        return editor.is_some_and(|editor| {
+            gesture_editor::dispatch_binding_jump(&editor, receipt, window, app)
+        });
+    }
+    if context_stack_has_primary(contexts, "DataHealthPane") {
+        if dialog || popup || context_stack_has_primary(contexts, "DataHealthResize") {
+            return false;
+        }
+        return root.update(app, |root, cx| {
+            exact_host(root, None, false, receipt, window)
+                && !root.root_menu_or_dialog_open(contexts)
+                && root.handle_data_health_jump(receipt, window, cx)
+        }).unwrap_or(false);
+    }
     if context_stack_has_primary(contexts, "NotificationInboxPane") {
         return root.update(app, |root, cx| {
             let Some(view) = root.notification_inbox_view.clone() else { return false; };
@@ -528,8 +557,8 @@ pub(super) fn dispatch(
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
     let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
         || context_stack_has_primary(contexts, "DashboardSlotRemove");
-    let calculation_popup = if popup && !dialog { calculation_popup_scope(contexts) } else { None };
-    let editor = calculation_popup.or_else(|| editor_scope(contexts));
+    let editor_popup = if popup && !dialog { editor_popup_scope(contexts) } else { None };
+    let editor = editor_popup.or_else(|| editor_scope(contexts));
     if editor.is_none() && !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !clipboard && !table && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
@@ -606,7 +635,20 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if popup && calculation_popup.is_none() && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
+        if matches!(editor_popup, Some(EditorScope::MarkdownStudio | EditorScope::Diagram)) {
+            if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+                || root.restart_admission.is_fenced() || root.floating_workspace.active_capture().is_some()
+            {
+                return false;
+            }
+            if editor_popup == Some(EditorScope::MarkdownStudio) {
+                markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx);
+            } else {
+                diagram = hosted_jump_view(root, root.diagram_studio.clone(), contexts, receipt, window, cx);
+            }
+            return false;
+        }
+        if popup && editor_popup.is_none() && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
             && !mode_chooser && !results_chooser
         {
             note = root.note_editors.focused_image_menu(window, cx)
@@ -895,6 +937,9 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| view.handle_date_studio_jump(receipt, window, cx));
     }
     if let Some(view) = diagram {
+        if editor_popup == Some(EditorScope::Diagram) {
+            return view.update(app, |view, cx| view.handle_popup_jump(receipt, window, cx));
+        }
         return view.update(app, |view, cx| view.handle_diagram_jump(receipt, window, cx));
     }
     if let Some(view) = viewer {
@@ -922,6 +967,9 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| view.handle_hotkey_directory_jump(receipt, window, cx));
     }
     if let Some(view) = markdown {
+        if editor_popup == Some(EditorScope::MarkdownStudio) {
+            return view.update(app, |view, cx| view.handle_popup_jump(receipt, window, cx));
+        }
         return view.update(app, |view, cx| view.handle_markdown_jump(receipt, window, cx));
     }
     if let Some(view) = image_compare {
@@ -1037,21 +1085,25 @@ pub(super) fn host_matches(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn calculation_popup_jump_stays_with_the_innermost_menu() {
-        use super::{calculation_popup_scope, EditorScope, KeyContext};
+    fn editor_popup_jump_stays_with_the_innermost_menu() {
+        use super::{editor_popup_scope, EditorScope, KeyContext};
         let route = |names: &[&str]| {
             let contexts: Vec<_> = names.iter().map(|name| KeyContext::parse(name).unwrap()).collect();
-            calculation_popup_scope(&contexts)
+            editor_popup_scope(&contexts)
         };
         for (name, scope) in [
             ("CalculationPadConfig", EditorScope::Pad),
             ("CalculationChartSelector", EditorScope::Charts),
+            ("MarkdownStudioPopup", EditorScope::MarkdownStudio),
+            ("DiagramStudioPopup", EditorScope::Diagram),
         ] {
             assert_eq!(route(&["CalculationPad", "PopupMenu", name, "Button"]), Some(scope));
             assert_eq!(route(&["PopupMenu", name, "PopupMenu", "Button"]), None);
             assert_eq!(route(&[name]), None);
         }
         assert_eq!(route(&["PopupMenu", "CalculationPadConfig", "CalculationChartSelector"]), None);
+        assert_eq!(route(&["PopupMenu", "MarkdownStudioPopup", "DiagramStudioPopup"]), None);
+        assert_eq!(route(&["PopupMenu", "MarkdownStudioPopup", "PopupMenu", "DiagramStudioPopup"]), Some(EditorScope::Diagram));
     }
 
     #[test]

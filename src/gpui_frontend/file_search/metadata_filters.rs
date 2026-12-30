@@ -1,6 +1,5 @@
 //! Date and size controls for the retained File Search filter draft.
 use super::*;
-use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::file_search::{
     model::SearchRequest,
     predicate::{DateMode, MetadataPreferences, ResolvedMetadata, SizeMode, SizeUnit},
@@ -388,22 +387,21 @@ impl FileSearchView {
         }
         let date = self.request_filters.draft.metadata.date.mode;
         let mount = self.mount_receipt.clone();
-        let controls = RadioGroup::vertical("file-search-date-options")
-            .selected_index(DATES.iter().position(|(value, _)| *value == date))
-            .children(DATES.iter().map(|(_, label)| *label))
-            .disabled(self.rehosting || self.form.picker_pending)
-            .on_change(cx.listener(move |view, index, window, cx| {
+        let controls = self.radio_options(
+            "file-search-date-options", "Date", Axis::Vertical, &DATES, date,
+            self.rehosting || self.form.picker_pending, None, cx,
+            move |view, value, window, cx| {
                 if view.mode_preferences.filters_expanded()
                     && view.request_filters.date_open
                     && view.request_filters.draft.metadata.date.mode == date
-                    && let Some((value, _)) = DATES.get(*index)
                     && view.metadata_gesture(&mount, window, cx)
                 {
                     let mut desired = view.request_filters.draft.clone();
-                    desired.metadata.date.mode = *value;
+                    desired.metadata.date.mode = value;
                     view.author_request_filters(desired, cx);
                 }
-            }));
+            },
+        );
         div().flex().flex_col().gap(px(4.0)).child(header).child(
             div().flex().flex_col().gap(px(4.0)).pl(px(14.0)).child(controls)
                 .when(date == DateMode::Custom, |fields| fields.child(
@@ -423,22 +421,21 @@ impl FileSearchView {
         let size = &self.request_filters.draft.metadata.size;
         let mode = size.mode;
         let mount = self.mount_receipt.clone();
-        let controls = RadioGroup::vertical("file-search-size-options")
-            .selected_index(SIZES.iter().position(|(value, _)| *value == mode))
-            .children(SIZES.iter().map(|(_, label)| *label))
-            .disabled(self.rehosting || self.form.picker_pending)
-            .on_change(cx.listener(move |view, index, window, cx| {
+        let controls = self.radio_options(
+            "file-search-size-options", "File size", Axis::Vertical, &SIZES, mode,
+            self.rehosting || self.form.picker_pending, None, cx,
+            move |view, value, window, cx| {
                 if view.mode_preferences.filters_expanded()
                     && view.request_filters.size_open
                     && view.request_filters.draft.metadata.size.mode == mode
-                    && let Some((value, _)) = SIZES.get(*index)
                     && view.metadata_gesture(&mount, window, cx)
                 {
                     let mut desired = view.request_filters.draft.clone();
-                    desired.metadata.size.mode = *value;
+                    desired.metadata.size.mode = value;
                     view.author_request_filters(desired, cx);
                 }
-            }));
+            },
+        );
         div()
             .flex()
             .flex_col()
@@ -470,24 +467,23 @@ impl FileSearchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mount = self.mount_receipt.clone();
-        let units = RadioGroup::horizontal("file-search-size-unit")
-            .selected_index(UNITS.iter().position(|(value, _)| *value == unit))
-            .children(UNITS.iter().map(|(_, label)| *label))
-            .disabled(self.rehosting || self.form.picker_pending)
-            .on_change(cx.listener(move |view, index, window, cx| {
+        let units = self.radio_options(
+            "file-search-size-unit", "Size unit", Axis::Horizontal, &UNITS, unit,
+            self.rehosting || self.form.picker_pending, None, cx,
+            move |view, value, window, cx| {
                 let current = &view.request_filters.draft.metadata.size;
                 if view.mode_preferences.filters_expanded()
                     && view.request_filters.size_open
                     && current.mode == mode
                     && current.unit == unit
-                    && let Some((value, _)) = UNITS.get(*index)
                     && view.metadata_gesture(&mount, window, cx)
                 {
                     let mut desired = view.request_filters.draft.clone();
-                    desired.metadata.size.unit = *value;
+                    desired.metadata.size.unit = value;
                     view.author_request_filters(desired, cx);
                 }
-            }));
+            },
+        );
         let mut fields = div().flex().flex_wrap().items_center().gap(px(6.0));
         if matches!(mode, SizeMode::LargerThan | SizeMode::Between) {
             let label = if mode == SizeMode::Between {

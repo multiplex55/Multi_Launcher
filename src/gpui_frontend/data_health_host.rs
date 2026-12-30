@@ -2,15 +2,16 @@
 //! snapshot listing and acknowledged next-launch staging.
 use super::*;
 mod diagnostics_copy;
+pub(super) mod jump;
 mod recovery;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::{
-    commands::{DataCommand, CommandBus, LauncherRunPreferences},
+    commands::{CommandBus, DataCommand, LauncherRunPreferences},
     persistence::{
         DataRequestId, DataService, DataServiceCompletion, DataServiceFailure, DataServiceRequest,
-        DataServiceResult, RecoveryCleanupError, SafeStartupDiagnostic, SnapshotRecord,
-        PersistentStoreId, StoreHealthReport, StoreOpenTarget, store_open_targets,
+        DataServiceResult, PersistentStoreId, RecoveryCleanupError, SafeStartupDiagnostic,
+        SnapshotRecord, StoreHealthReport, StoreOpenTarget, store_open_targets,
     },
     plugin::Plugin,
     plugins::data::DataPlugin,
@@ -335,7 +336,7 @@ impl Drop for Host {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Section {
+pub(super) enum Section {
     #[default]
     Health,
     Backups,
@@ -466,14 +467,17 @@ impl Report {
         }
         let mut rows = self.rows.iter().filter(|row| row.id == id);
         let row = rows.next()?;
-        if rows.next().is_some() || !store_open_targets(row).iter().any(|candidate| {
-            match (candidate, target) {
-                (StoreOpenTarget::File(a), StoreOpenTarget::File(b))
-                | (StoreOpenTarget::Folder(a), StoreOpenTarget::Folder(b)) =>
-                    a.as_os_str() == b.as_os_str(),
-                _ => false,
-            }
-        }) {
+        if rows.next().is_some()
+            || !store_open_targets(row)
+                .iter()
+                .any(|candidate| match (candidate, target) {
+                    (StoreOpenTarget::File(a), StoreOpenTarget::File(b))
+                    | (StoreOpenTarget::Folder(a), StoreOpenTarget::Folder(b)) => {
+                        a.as_os_str() == b.as_os_str()
+                    }
+                    _ => false,
+                })
+        {
             return None;
         }
         Some(self.begin_open())
@@ -643,6 +647,7 @@ pub(super) struct PanelView {
     pub(super) resize_focus: FocusHandle,
     report: Report,
     recovery: recovery::ReviewState,
+    jump: jump::State,
 }
 impl PanelView {
     pub(super) fn mount(&self) -> Option<MountIdentity> {
@@ -723,7 +728,9 @@ impl RootWindow {
                     cx.notify();
                 }
             }
-            DataCommand::OpenFolder => self.start_checked_data_folder(action, source, generation, index, query, window, cx),
+            DataCommand::OpenFolder => {
+                self.start_checked_data_folder(action, source, generation, index, query, window, cx)
+            }
             _ => {}
         }
     }
@@ -774,14 +781,29 @@ impl RootWindow {
         };
         let worker_action = action.clone();
         let task = cx.background_executor().spawn(async move {
-            let current = || generation_signal.load(Ordering::Acquire) == generation
-                && epoch_signal.load(Ordering::Acquire) == epoch
-                && worker_guard.current() && !folder_visibility_pending(&worker_guard.visibility);
-            let result = open_data_folder_with(&path, &current, || worker_guard.effect_gate.claim(&current), |path, claim| {
-                multi_launcher::actions::exec::launch_association_if_current(path, claim)
-            });
-            if !current() && !worker_guard.effect_gate.is_entered() { return None; }
-            Some(CommandBus.complete_checked_data_folder(&worker_action, source, preferences, result))
+            let current = || {
+                generation_signal.load(Ordering::Acquire) == generation
+                    && epoch_signal.load(Ordering::Acquire) == epoch
+                    && worker_guard.current()
+                    && !folder_visibility_pending(&worker_guard.visibility)
+            };
+            let result = open_data_folder_with(
+                &path,
+                &current,
+                || worker_guard.effect_gate.claim(&current),
+                |path, claim| {
+                    multi_launcher::actions::exec::launch_association_if_current(path, claim)
+                },
+            );
+            if !current() && !worker_guard.effect_gate.is_entered() {
+                return None;
+            }
+            Some(CommandBus.complete_checked_data_folder(
+                &worker_action,
+                source,
+                preferences,
+                result,
+            ))
         });
         let root = cx.entity().downgrade();
         let host = window.window_handle();
@@ -794,7 +816,9 @@ impl RootWindow {
                     let current = guard.lease.load(Ordering::Acquire)
                         && root.native_window.is_some_and(|native| native.identity == guard.native.identity)
                         && native_window_is_valid(guard.native)
-                        && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                        && root.root_window.is_some_and(|host| {
+                            host.window_id() == window.window_handle().window_id()
+                        })
                         && root.root_visibility.visible.load(Ordering::Acquire)
                         && !folder_visibility_pending(&root.root_visibility)
                         && !root.restart_admission.is_fenced()
@@ -1060,6 +1084,7 @@ impl RootWindow {
             resize_focus: cx.focus_handle(),
             report: Report::default(),
             recovery: recovery::ReviewState::default(),
+            jump: jump::State::default(),
         });
         let Some(mount) = view.mount() else {
             return;
@@ -1166,14 +1191,18 @@ impl RootWindow {
         let worker = guard.clone();
         let worker_mount = receipt.clone();
         let task = cx.background_executor().spawn(async move {
-            let current = || worker_mount.is_current()
-                && worker.current()
-                && !folder_visibility_pending(&worker.visibility);
+            let current = || {
+                worker_mount.is_current()
+                    && worker.current()
+                    && !folder_visibility_pending(&worker.visibility)
+            };
             open_dialog_target_with(
                 &target,
                 &current,
                 || worker.effect_gate.claim(&current),
-                |path, claim| multi_launcher::actions::exec::launch_association_if_current(path, claim),
+                |path, claim| {
+                    multi_launcher::actions::exec::launch_association_if_current(path, claim)
+                },
             )
         });
         let receipt = receipt.clone();
@@ -1289,6 +1318,7 @@ pub(super) fn render_current_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let key = KEY;
+    let (jump, publisher) = jump::prepare(root, cx)?;
     let state = root.data_health.view.as_ref()?;
     let receipt = state.mount.clone();
     let refresh_receipt = receipt.clone();
@@ -1389,7 +1419,7 @@ pub(super) fn render_current_frame(
         .pb_1()
         .border_b_1()
         .border_color(appearance::to_hsla(palette.control_border));
-    for (id, section, label) in [
+    for (order, (id, section, label)) in [
         ("data-section-health", Section::Health, "Storage Health"),
         ("data-section-backups", Section::Backups, "Backups"),
         ("data-section-recovery", Section::Recovery, "Recovery"),
@@ -1398,24 +1428,28 @@ pub(super) fn render_current_frame(
             Section::Diagnostics,
             "Diagnostics",
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let target = state.mount.clone();
-        tabs = tabs.child(
-            Button::new(id)
-                .label(label)
-                .small()
-                .ghost()
-                .selected(state.report.section == section)
-                .disabled(root.data_health.staging())
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    root.apply_data_report_action(
-                        &target,
-                        ReportAction::Select(section),
-                        window,
-                        cx,
-                    );
-                })),
-        );
+        let button = Button::new(id)
+            .label(label)
+            .small()
+            .ghost()
+            .selected(state.report.section == section)
+            .disabled(root.data_health.staging())
+            .on_click(cx.listener(move |root, _, window, cx| {
+                root.apply_data_report_action(&target, ReportAction::Select(section), window, cx);
+            }));
+        tabs = tabs.child(jump.button(
+            button,
+            jump::Control::Section(section),
+            label,
+            order as u64,
+            !root.data_health.staging(),
+            cx,
+        ));
     }
     let published = state.report.health_published;
     let store_receipt = state.mount.clone();
@@ -1429,6 +1463,7 @@ pub(super) fn render_current_frame(
             state.report.error.as_deref(),
             published.is_some() && !state.report.scan.busy() && state.report.error.is_none(),
             state.report.open_failed,
+            &jump,
             cx,
             cx.listener(move |root, _, window, cx| {
                 root.apply_data_report_action(&refresh_receipt, ReportAction::Refresh, window, cx);
@@ -1456,6 +1491,7 @@ pub(super) fn render_current_frame(
                 state.report.snapshots.selected.as_deref(),
                 state.report.busy(),
                 state.report.snapshots.error.as_deref(),
+                &jump,
                 cx,
                 cx.listener(move |root, _, window, cx| {
                     root.apply_data_report_action(&create_receipt, ReportAction::CreateBackup, window, cx);
@@ -1485,19 +1521,24 @@ pub(super) fn render_current_frame(
                 .flex()
                 .flex_col()
                 .size_full()
-                .children(state.report.backup_summary.as_ref().map(|summary| {
-                    Label::new(summary.clone()).id("data-backup-summary")
-                }))
+                .children(
+                    state
+                        .report
+                        .backup_summary
+                        .as_ref()
+                        .map(|summary| Label::new(summary.clone()).id("data-backup-summary")),
+                )
                 .child(list)
                 .into_any_element()
         }
-        Section::Recovery => recovery::render(state, cx),
+        Section::Recovery => recovery::render(state, &jump, cx),
         Section::Diagnostics => data_health_view::render_diagnostics(
             &root.app_data_root,
             &root.data_health.startup_diagnostics,
             &state.report.rows,
             state.report.scan.busy(),
             state.report.error.is_some(),
+            &jump,
             cx,
             state.report.open_failed,
             cx.listener(move |root, _, window, cx| {
@@ -1535,7 +1576,8 @@ pub(super) fn render_current_frame(
             resize,
             fitted,
             cx,
-        ));
+        ))
+        .children(publisher);
     Some(
         floating_workspace::floating_frame(
             "data-health-frame".into(),
@@ -1731,7 +1773,7 @@ mod tests {
 
     #[test]
     fn explicit_backup_is_serialized_and_only_its_current_completion_refreshes() {
-        use multi_launcher::persistence::{DataServiceFailure, BackupEngine, PersistenceCatalog};
+        use multi_launcher::persistence::{BackupEngine, DataServiceFailure, PersistenceCatalog};
         use multi_launcher::platform::app_data::AppDataRoot;
         use multi_launcher::settings::Settings;
 
@@ -1787,8 +1829,8 @@ mod tests {
 
     #[test]
     fn data_folder_checks_current_path_and_effect_claim_without_shell() {
-        use std::cell::Cell;
         use super::open_data_folder_with;
+        use std::cell::Cell;
         let temp = tempfile::tempdir().unwrap();
         let current = Cell::new(true);
         let claimed = Cell::new(false);

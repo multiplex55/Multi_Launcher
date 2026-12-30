@@ -124,7 +124,7 @@ impl ZipExtractorView {
                 let checkbox = Checkbox::new(("zip-entry-choice", ordinal)).checked(selected).disabled(disabled)
                     .accessibility_label(SharedString::from(format!("Select archive entry {name}")))
                     .child(div().flex().min_w(px(0.0)).gap_2().items_center()
-                        .child(CheckboxIndicator::new().checked(selected))
+                        .child(crate::gpui_frontend::appearance::checkbox_indicator(selected, app))
                         .child(Label::new(name).id(("zip-entry-name", ordinal)).truncate()))
                     .on_change(move |state, _, window, app| {
                         let _ = weak.update(app, |view, cx| {
@@ -313,7 +313,7 @@ impl ZipExtractorView {
             let acknowledgement_label = "I reviewed this preview and destination";
             let acknowledge = Checkbox::new("zip-review-preview").accessibility_label(acknowledgement_label)
                 .checked(reviewed).disabled(idle_controls_locked)
-                .child(div().flex().items_center().gap_2().child(CheckboxIndicator::new().checked(reviewed))
+                .child(div().flex().items_center().gap_2().child(crate::gpui_frontend::appearance::checkbox_indicator(reviewed, cx))
                     .child(Label::new(acknowledgement_label)))
                 .on_change(move |state, _, window, app| {
                     let _ = weak.update(app, |view, cx| {

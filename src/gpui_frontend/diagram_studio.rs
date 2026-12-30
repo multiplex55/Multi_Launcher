@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod floating;
 mod jump;
+mod popup_jump;
 mod camera_keyboard;
 mod document_templates;
 mod drawio;
@@ -124,8 +125,8 @@ fn diagram_notices(message: Option<String>, geometry_error: Option<String>) -> i
     .filter_map(|(id, text)| text.map(|text| (id, text)))
 }
 
-fn menu_owns_escape(key: &str, popup: bool) -> bool {
-    key == "escape" && popup
+fn document_shortcuts_yield_to_popup(contexts: &[KeyContext]) -> bool {
+    context_stack_has_primary(contexts, "PopupMenu")
 }
 
 impl ViewMode {
@@ -160,7 +161,6 @@ struct ViewModeReceipt {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileAction {
-    NewVisual,
     Open,
     ImportMermaid,
     ConvertMermaidCopy,
@@ -178,6 +178,7 @@ enum NewKind {
 
 pub(super) struct DiagramStudio {
     jump: jump::Jump,
+    popup_jump: popup_jump::PopupState,
     pub(super) root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     pub(super) native: Option<NativeWindow>,
@@ -340,6 +341,7 @@ impl DiagramStudio {
             source,
             source_subscription,
             jump: jump::Jump::default(),
+            popup_jump: popup_jump::PopupState::new(cx),
             preview: Preview::default(),
             editor_camera: preview_camera::EditorCamera::default(),
             visual: visual_canvas::CanvasState::default(),
@@ -945,7 +947,7 @@ impl DiagramStudio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if menu_owns_escape(&event.keystroke.key, context_stack_has_primary(&window.context_stack(), "PopupMenu")) {
+        if document_shortcuts_yield_to_popup(&window.context_stack()) {
             return;
         }
         if self.source_split_active() {
@@ -1314,85 +1316,11 @@ impl Render for DiagramStudio {
                     .map_or_else(|| "Untitled".into(), |path| path.display().to_string())
             });
         if visual_document.is_none() { self.visual.retire_keyboard_frame(); }
-        let owner = cx.weak_entity();
-        let menu_mount = self.mount.clone();
-        let menu_identity = self.identity.clone();
-        let file = self.jump.bind(Button::new("diagram-studio-file"), "file", !locked, cx)
-            .label("File")
-            .disabled(locked)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (label, action) in [
-                    ("New Mermaid", None),
-                    ("New Visual", Some(FileAction::NewVisual)),
-                    ("Open…", Some(FileAction::Open)),
-                    ("Import Mermaid source…", Some(FileAction::ImportMermaid)),
-                    ("Convert to Visual Copy…", Some(FileAction::ConvertMermaidCopy)),
-                    ("Save", Some(FileAction::Save)),
-                    ("Save As…", Some(FileAction::SaveAs)),
-                ] {
-                    if action == Some(FileAction::ConvertMermaidCopy) && !is_mermaid { continue; }
-                    let owner = owner.clone();
-                    let menu_mount = menu_mount.clone();
-                    let menu_identity = menu_identity.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let mount = menu_mount.clone();
-                        let identity = menu_identity.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if !studio.mount.matches(&mount) || studio.identity != identity {
-                                    return;
-                                }
-                                match action {
-                                    Some(FileAction::NewVisual) => studio.new_document(NewKind::Visual, window, cx),
-                                    Some(action) => studio.file_action(action, window, cx),
-                                    None => studio.new_document(NewKind::Mermaid, window, cx),
-                                }
-                            });
-                        });
-                    }));
-                }
-                menu
-            });
+        let popup = self.render_diagram_popup(window, cx);
+        let current = self.viewer.as_ref().map(Entity::entity_id);
         let receipt = ViewModeReceipt { mount: self.mount.clone(), host: self.host.window_id(), native: self.native,
             identity: self.identity.clone(), mode: self.mode };
-        let editor = cx.weak_entity();
-        let current = self.viewer.as_ref().map(Entity::entity_id);
         let document = viewer::document_key(self);
-        let edit_document = document.clone();
-        let edit_receipt = receipt.clone();
-        let dirty = self.visual_properties_dirty(cx);
-        let history = [
-            ("Undo", false, self.document.as_ref().is_some_and(DiagramDocumentController::can_undo)),
-            ("Redo", true, self.document.as_ref().is_some_and(DiagramDocumentController::can_redo)),
-        ];
-        let edit_owner = editor.clone();
-        let edit = self.jump.bind(Button::new("diagram-studio-edit"), "edit", !locked, cx).label("Edit").disabled(locked)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (label, redo, available) in history {
-                    let owner = edit_owner.clone();
-                    let receipt = edit_receipt.clone();
-                    let document = edit_document.clone();
-                    menu = menu.item(PopupMenuItem::new(label)
-                        .disabled(!history_available(locked, dirty, available))
-                        .on_click(move |_, window, app| {
-                            let owner = owner.clone();
-                            let receipt = receipt.clone();
-                            let document = document.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |studio, cx| {
-                                    if !studio.toolbar_current(&receipt, &document, window, cx) { return; }
-                                    let available = studio.document.as_ref().is_some_and(|doc|
-                                        if redo { doc.can_redo() } else { doc.can_undo() });
-                                    if history_available(locked, studio.visual_properties_dirty(cx), available) {
-                                        studio.edit_history(redo, window, cx);
-                                    }
-                                });
-                            });
-                        }));
-                }
-                menu
-            });
         let viewer_label = if current.is_some() { "Focus viewer" } else { "Open viewer" };
         let viewer_receipt = receipt.clone();
         let viewer_document = document.clone();
@@ -1402,51 +1330,20 @@ impl Render for DiagramStudio {
                     studio.open_or_focus_viewer(current, window, cx);
                 }
             }));
-        let view = self.jump.bind(Button::new("diagram-studio-view"), "view", !locked, cx).label("View").disabled(locked)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (label, action, checked) in [
-                    ("Source", Some(ViewAction::Source), receipt.mode.is_source()),
-                    ("Visual", Some(ViewAction::Visual), receipt.mode == ViewMode::Visual),
-                    ("Split", Some(ViewAction::Split), receipt.mode == ViewMode::Split),
-                    ("Show preview", Some(ViewAction::ShowPreview), false),
-                    (viewer_label, None, false),
-                ] {
-                    if action.is_some() != is_mermaid { continue; }
-                    if matches!(action, Some(ViewAction::ShowPreview)) && !receipt.mode.is_source() { continue; }
-                    let owner = editor.clone();
-                    let receipt = receipt.clone();
-                    let document = document.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let receipt = receipt.clone();
-                        let document = document.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if !studio.toolbar_current(&receipt, &document, window, cx) { return; }
-                                match action {
-                                    Some(action) => studio.change_view_mode(action, &receipt, window, cx),
-                                    None => studio.open_or_focus_viewer(current, window, cx),
-                                }
-                            });
-                        });
-                    }));
-                }
-                menu
-            });
         let toolbar = div()
             .flex()
             .flex_wrap()
             .gap_1()
-            .child(self.jump.wrap(file, "file", "File", 0, !locked, cx))
-            .child(self.jump.wrap(view, "view", "View", 1, !locked, cx))
-            .child(self.jump.wrap(edit, "edit", "Edit", 2, !locked, cx))
+            .child(self.diagram_popup_button(popup_jump::Menu::File, locked, cx))
+            .child(self.diagram_popup_button(popup_jump::Menu::View, locked, cx))
+            .child(self.diagram_popup_button(popup_jump::Menu::Edit, locked, cx))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.jump.button(viewer_button, "viewer", viewer_label, 3, !locked, cx)))
             .child(self.recent_diagrams_toggle(locked, cx))
             .when(is_mermaid, |row| row.child(self.mermaid_graph_controls(locked, cx)))
             .when_some(self.mermaid_preview_recovery_control(locked, cx), |row, control| row.child(control))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.export_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
-            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
+            .when(is_mermaid || visual_document.is_some(), |row| row.child(self.diagram_popup_button(popup_jump::Menu::Templates, locked || self.template_receipt(cx).is_none(), cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.help_examples_menu(locked, cx)))
             .when_some(self.links.active().map(Origin::return_label), |row, label| {
                 row.child(
@@ -1611,6 +1508,7 @@ impl Render for DiagramStudio {
             .children(diagram_notices(self.message.clone(), self.geometry_error.clone())
                 .map(|(id, text)| Label::new(text).id(id)))
             .child(panes)
+            .children(popup)
             .children(publisher)
     }
 }
@@ -1686,9 +1584,12 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn diagram_menus_reserve_popup_escape_and_block_dirty_or_unavailable_history() {
-        assert!(super::menu_owns_escape("escape", true));
-        assert!(!super::menu_owns_escape("escape", false));
-        assert!(!super::menu_owns_escape("enter", true));
+        use super::KeyContext;
+        let popup = vec![KeyContext::parse("DiagramStudioPane").unwrap(), KeyContext::parse("PopupMenu").unwrap()];
+        let editor = vec![KeyContext::parse("DiagramStudioPane").unwrap()];
+        // The popup owns every shortcut while open, including Escape, Ctrl+S and Delete.
+        assert!(super::document_shortcuts_yield_to_popup(&popup));
+        assert!(!super::document_shortcuts_yield_to_popup(&editor));
         assert!(super::history_available(false, false, true));
         assert!(!super::history_available(true, false, true));
         assert!(!super::history_available(false, true, true));

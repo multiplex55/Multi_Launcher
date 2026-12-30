@@ -7,7 +7,7 @@ use multi_launcher::diagram::{DiagramFamily, DiagramTemplate, MermaidStyle, Merm
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Choice {
+pub(super) enum Choice {
     Mermaid(DiagramTemplate, Option<MermaidTheme>),
     Visual(VisualAuthoringTemplate),
     Preset(Option<MermaidTheme>),
@@ -222,7 +222,7 @@ const PRESETS: [(Option<MermaidTheme>, &str); 5] = [
     (Some(MermaidTheme::Neutral), "Neutral"),
 ];
 
-fn choices(kind: DiagramAuthoringKind, preset: Option<MermaidTheme>) -> Vec<(String, Choice)> {
+pub(super) fn choices(kind: DiagramAuthoringKind, preset: Option<MermaidTheme>) -> Vec<(String, Choice)> {
     match kind {
         DiagramAuthoringKind::Visual => VisualAuthoringTemplate::ALL.into_iter()
             .map(|template| (template.name().to_owned(), Choice::Visual(template))).collect(),
@@ -262,17 +262,17 @@ impl TemplateInteraction {
 }
 
 #[derive(Clone)]
-struct MenuReceipt {
+pub(super) struct MenuReceipt {
     mount: utility_mount::MountReceipt,
     identity: RenderDocumentIdentity,
     native: Option<NativeWindow>,
     host: WindowId,
     editor: Entity<TextareaState>,
     mode: ViewMode,
-    kind: DiagramAuthoringKind,
+    pub(super) kind: DiagramAuthoringKind,
     revision: u64,
     source: Option<Rc<str>>,
-    preset: Option<MermaidTheme>,
+    pub(super) preset: Option<MermaidTheme>,
 }
 
 impl MenuReceipt {
@@ -306,7 +306,7 @@ impl DiagramStudio {
         }.allows(kind)
     }
 
-    fn template_receipt(&self, cx: &App) -> Option<MenuReceipt> {
+    pub(super) fn template_receipt(&self, cx: &App) -> Option<MenuReceipt> {
         if !self.open || self.busy() || self.pending() { return None; }
         let document = self.document.as_ref()?;
         let kind = document.authoring_kind()?;
@@ -338,7 +338,7 @@ impl DiagramStudio {
         }
     }
 
-    fn apply_template_choice(&mut self, receipt: &MenuReceipt, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_template_choice(&mut self, receipt: &MenuReceipt, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         if !self.menu_action_current(receipt, window, cx) { return; }
         if let Choice::Preset(preset) = choice {
             if receipt.kind == DiagramAuthoringKind::Mermaid {
@@ -425,34 +425,6 @@ impl DiagramStudio {
         self.jump.wrap(popover, "help", "Help", 29, enabled, cx)
     }
 
-    pub(super) fn template_menu(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let receipt = self.template_receipt(cx);
-        let owner = cx.weak_entity();
-        let enabled = !locked && receipt.is_some();
-        let menu = self.jump.bind(Button::new("diagram-studio-templates"), "templates", enabled, cx).label("Templates").disabled(!enabled)
-            .dropdown_menu(move |mut menu, _, _| {
-                if let Some(receipt) = &receipt {
-                    for (label, choice) in choices(receipt.kind, receipt.preset) {
-                        if choice == Choice::Preset(None) {
-                            menu = menu.separator().item(PopupMenuItem::label("Preset for new templates"));
-                        }
-                        let receipt = receipt.clone();
-                        let owner = owner.clone();
-                        let item = PopupMenuItem::new(label);
-                        let item = if let Choice::Preset(theme) = choice { item.checked(theme == receipt.preset) } else { item };
-                        menu = menu.item(item.on_click(move |_, window, app| {
-                            let receipt = receipt.clone();
-                            let owner = owner.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |studio, cx| studio.apply_template_choice(&receipt, choice, window, cx));
-                            });
-                        }));
-                    }
-                }
-                menu
-            });
-        self.jump.wrap(menu, "templates", "Templates", 28, enabled, cx)
-    }
 }
 
 #[cfg(test)]

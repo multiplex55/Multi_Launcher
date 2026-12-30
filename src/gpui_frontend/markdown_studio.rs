@@ -68,6 +68,8 @@ fn studio_popup_owns_keyboard(window: &Window) -> bool {
 }
 
 mod authoring;
+mod popup;
+use popup::AuthoringMenu;
 mod export;
 pub(super) mod fence;
 mod floating;
@@ -190,13 +192,6 @@ struct AuthoringSnapshot {
     source: String,
     selection: std::ops::Range<usize>,
     reversed: bool,
-}
-
-struct AuthoringMenu {
-    position: Point<Pixels>,
-    menu: Entity<PopupMenu>,
-    mount: utility_mount::MountReceipt,
-    _dismiss: Subscription,
 }
 
 pub(super) struct Studio {
@@ -710,178 +705,6 @@ impl Studio {
         }
         self.outline_moves.set_drag_hover(None);
         self.complete_outline_move(window, outline::Action::Prepare(request), cx);
-    }
-
-    fn open_authoring_menu(
-        &mut self,
-        kind: AuthoringMenuKind,
-        position: Point<Pixels>,
-        snapshot: AuthoringSnapshot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.authoring_menu.is_some() || !self.authoring_snapshot_current(&snapshot, window, cx)
-        {
-            return;
-        }
-        let table_context = match kind {
-            AuthoringMenuKind::Table => {
-                let Some(context) =
-                    authoring::TableContext::at_selection(&snapshot.source, &snapshot.selection)
-                else {
-                    return;
-                };
-                Some(context)
-            }
-            _ => None,
-        };
-        let action = Rc::new(Cell::new(None));
-        let picked = action.clone();
-        let return_focus = self.source.focus_handle(cx);
-        let action_context = return_focus.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let item = |label: &'static str, value: authoring::Action| {
-                let picked = picked.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, _| picked.set(Some(value)))
-            };
-            let menu = menu.action_context(action_context);
-            match kind {
-                AuthoringMenuKind::Format => menu
-                    .item(item("Bold", authoring::Action::Bold))
-                    .item(item("Italic", authoring::Action::Italic))
-                    .item(item("Strike", authoring::Action::Strike))
-                    .item(item("Inline code", authoring::Action::InlineCode))
-                    .item(item("Link…", authoring::Action::Link))
-                    .item(item("Image…", authoring::Action::Image)),
-                AuthoringMenuKind::Insert => menu
-                    .item(item("Heading 1", authoring::Action::Heading(1)))
-                    .item(item("Heading 2", authoring::Action::Heading(2)))
-                    .item(item("Heading 3", authoring::Action::Heading(3)))
-                    .item(item("Quote", authoring::Action::Quote))
-                    .item(item("Bullet", authoring::Action::Bullet))
-                    .item(item("Task", authoring::Action::Task))
-                    .item(item("Code fence", authoring::Action::CodeFence))
-                    .item(item("Wiki link", authoring::Action::WikiLink))
-                    .item(item("2-column table", authoring::Action::TwoColumnTable)),
-                AuthoringMenuKind::Table => {
-                    let Some(context) = table_context else {
-                        return menu;
-                    };
-                    let mut menu = menu;
-                    if context.has_insert_row() {
-                        menu = menu.item(item(
-                            "Insert row below",
-                            authoring::Action::Table(authoring::TableAction::InsertRowBelow),
-                        ));
-                    }
-                    if context.has_insert_column() {
-                        menu = menu.item(item(
-                            "Insert column",
-                            authoring::Action::Table(authoring::TableAction::InsertColumn),
-                        ));
-                    }
-                    if context.has_remove_row() {
-                        menu = menu.item(item(
-                            "Remove last row",
-                            authoring::Action::Table(authoring::TableAction::RemoveLastRow),
-                        ));
-                    }
-                    if context.has_remove_column() {
-                        menu = menu.item(item(
-                            "Remove last column",
-                            authoring::Action::Table(authoring::TableAction::RemoveLastColumn),
-                        ));
-                    }
-                    if context.has_first_cell() {
-                        menu = menu.item(item(
-                            "Set first cell",
-                            authoring::Action::Table(authoring::TableAction::SetFirstCell),
-                        ));
-                    }
-                    menu
-                }
-            }
-        });
-        let popup_focus = menu.focus_handle(cx);
-        let owner = cx.weak_entity();
-        let menu_mount = snapshot.mount.clone();
-        let dismissed_action = action.clone();
-        let dismissed_snapshot = snapshot.clone();
-        let dismissed_focus = return_focus.clone();
-        let dismiss = window.subscribe(
-            &menu,
-            cx,
-            move |dismissed, _: &DismissEvent, window, app| {
-                let _ = owner.update(app, |studio, cx| {
-                    if !studio.authoring_menu.as_ref().is_some_and(|open| {
-                        open.menu == dismissed && open.mount.matches(&menu_mount)
-                    }) {
-                        return;
-                    }
-                    studio.authoring_menu = None;
-                    cx.notify();
-                    let owner = cx.weak_entity();
-                    let action = dismissed_action.clone();
-                    let snapshot = dismissed_snapshot.clone();
-                    let return_focus = dismissed_focus.clone();
-                    let popup_focus = popup_focus.clone();
-                    let mount = menu_mount.clone();
-                    window.defer(cx, move |window, app| {
-                        let _ = owner.update(app, |studio, cx| {
-                            if !mount.matches(&studio.mount)
-                                || !mount.is_current()
-                                || !window.is_window_active()
-                                || window.focused(cx).is_some_and(|focus| {
-                                    focus != return_focus && !popup_focus.contains(&focus, window)
-                                })
-                                || !studio.authoring_snapshot_current(&snapshot, window, cx)
-                            {
-                                return;
-                            }
-                            return_focus.focus(window, cx);
-                            let Some(action) = action.take() else {
-                                return;
-                            };
-                            studio.apply_authoring_action(&snapshot, action, window, cx);
-                        });
-                    });
-                });
-            },
-        );
-        self.authoring_menu = Some(AuthoringMenu {
-            position,
-            menu,
-            mount: snapshot.mount,
-            _dismiss: dismiss,
-        });
-        if let Some(open) = self.authoring_menu.as_ref() {
-            open.menu.focus_handle(cx).focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn render_authoring_menu(&mut self) -> Option<AnyElement> {
-        let open = self.authoring_menu.as_ref()?;
-        if !self.open
-            || self.busy()
-            || self.pending()
-            || !open.mount.matches(&self.mount)
-            || !open.mount.is_current()
-        {
-            self.authoring_menu = None;
-            return None;
-        }
-        Some(
-            deferred(
-                anchored()
-                    .position(open.position)
-                    .snap_to_window_with_margin(px(8.0))
-                    .anchor(Anchor::TopLeft)
-                    .child(open.menu.clone()),
-            )
-            .with_priority(gpui_kit::base::POPUP_PRIORITY)
-            .into_any_element(),
-        )
     }
 
     fn apply_authoring_action(
@@ -2023,7 +1846,7 @@ impl Render for Studio {
                         ),
                 )
             });
-        let authoring_menu = self.render_authoring_menu();
+        let authoring_menu = self.render_authoring_menu(window, cx);
         div()
             .id("studio-workspace-scroll")
             .size_full()

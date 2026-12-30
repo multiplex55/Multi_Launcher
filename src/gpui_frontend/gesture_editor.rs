@@ -4,14 +4,25 @@ pub(super) mod host;
 mod bind_action;
 mod query_picker;
 mod recorder;
-use gpui_kit::base::Selectable;
+use gpui_kit::base::{Radio, RadioGroup, Selectable};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::mouse_gestures::db::{BindingKind, GestureEntry};
 use multi_launcher::mouse_gestures::engine::DirMode;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
+
+pub(in crate::gpui_frontend) fn dispatch_binding_jump(
+    editor: &Entity<GestureEditor>,
+    receipt: PhysicalKeydown,
+    window: &mut Window,
+    app: &mut App,
+) -> bool {
+    let child = editor.read(app).binding_child.clone();
+    child.is_some_and(|child| {
+        child.update(app, |child, cx| child.handle_binding_jump(receipt, window, cx))
+    })
+}
 
 fn direction_tokens_hint(mode: DirMode) -> &'static str {
     match mode {

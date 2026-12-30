@@ -244,6 +244,7 @@ impl BindAction {
                                 child.picker = fields.picker.clone();
                                 child.observe_fields(cx);
                                 child.pending = None;
+                                child.rebind_jump(window, cx);
                                 child.focus_field(fields.focus, window, cx);
                                 cx.notify();
                                 if let Some(manager) = child.manager.upgrade() { manager.update(cx, |_, cx| cx.notify()); }

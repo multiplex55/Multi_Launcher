@@ -325,7 +325,11 @@ impl ReviewState {
     }
 }
 
-pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyElement {
+pub(super) fn render(
+    view: &PanelView,
+    jump: &jump::Paint,
+    cx: &mut Context<RootWindow>,
+) -> AnyElement {
     let report = &view.report;
     let palette = appearance::current(cx).palette;
     let mut panel = div().id("data-recovery-body").size_full().min_h_0().min_w_0().flex().flex_col().gap_2().p_2()
@@ -369,8 +373,9 @@ pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyEleme
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .overflow_y_scroll();
-    for row in report.source().rows() {
+        .overflow_y_scroll()
+        .track_scroll(&jump.scroll);
+    for (index, row) in report.source().rows().enumerate() {
         let store = row.store.id;
         let controls = view
             .recovery
@@ -396,20 +401,24 @@ pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyEleme
                     })
                     .child(Label::new(row.label).id(("data-recovery-name", store as usize))),
             );
-        for (focus, (id, label, intent, accessible)) in controls.into_iter().zip([
-            (
-                "data-recovery-restore",
-                "Restore selected backup",
-                row.restore,
-                format!("Restore {}", row.label),
-            ),
-            (
-                "data-recovery-reset",
-                "Reset",
-                row.reset,
-                format!("Reset {}", row.store.label),
-            ),
-        ]) {
+        for (control_index, (focus, (id, label, intent, accessible))) in controls
+            .into_iter()
+            .zip([
+                (
+                    "data-recovery-restore",
+                    "Restore selected backup",
+                    row.restore,
+                    format!("Restore {}", row.label),
+                ),
+                (
+                    "data-recovery-reset",
+                    "Reset",
+                    row.reset,
+                    format!("Reset {}", row.store.label),
+                ),
+            ])
+            .enumerate()
+        {
             let issued = intent
                 .filter(|_| view.recovery.stage.is_none())
                 .and_then(|intent| Review::issue(&view.mount, report, store, intent));
@@ -417,15 +426,30 @@ pub(super) fn render(view: &PanelView, cx: &mut Context<RootWindow>) -> AnyEleme
                 .small()
                 .compact()
                 .label(label)
-                .accessibility_label(accessible)
+                .accessibility_label(accessible.clone())
                 .track_focus(&focus)
                 .disabled(issued.is_none());
+            let enabled = issued.is_some();
+            let jump_focus = focus.clone();
             if let Some(review) = issued {
                 button = button.on_click(cx.listener(move |root, _, window, cx| {
                     root.open_data_recovery_review(review.clone(), &focus, window, cx);
                 }));
             }
-            line = line.child(button);
+            let control = if control_index == 0 {
+                jump::Control::Restore(store)
+            } else {
+                jump::Control::Reset(store)
+            };
+            line = line.child(jump.button_with_focus(
+                button,
+                control,
+                &accessible,
+                4 + index as u64 * 2 + control_index as u64,
+                enabled,
+                Some(jump_focus),
+                cx,
+            ));
         }
         if row.store.ownership == StoreOwnership::External {
             line = line.child(
