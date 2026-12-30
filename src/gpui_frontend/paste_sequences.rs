@@ -1152,10 +1152,6 @@ impl RootWindow {
 }
 
 impl RootWindow {
-    fn reveal_paste_sequences_popup(&mut self, cx: &mut Context<Self>) {
-        self.reveal_paste_sequences_popup_for(None, cx);
-    }
-
     fn paste_popup_attempt_current(&self, view: &Entity<PasteSequencesView>, handle: AnyWindowHandle,
         mount: &utility_mount::MountReceipt, target: NativeWindow, attempt: u64, prior: (bool, bool), cx: &App) -> bool {
         self.paste_sequences.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
@@ -1176,25 +1172,21 @@ impl RootWindow {
         }
     }
 
-    fn reveal_paste_sequences_popup_for(&mut self, named: Option<Arc<()>>, cx: &mut Context<Self>) {
+    fn reveal_paste_sequences_popup(&mut self, cx: &mut Context<Self>) {
         let (Some(popup), Some(view), Some(root_native)) = (
             &self.paste_sequences_popup,
             &self.paste_sequences,
             self.native_window,
         ) else {
-            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor is unavailable.", cx); }
             return;
         };
         let Some(native) = popup.native else {
-            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor has no live native window.", cx); }
             return;
         };
         if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting {
-            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor no longer has a current activation request.", cx); }
             return;
         }
         let Some(permit) = self.restart_admission.admit() else {
-            if let Some(token) = &named { self.refuse_named_token(token, "The launcher is closing.", cx); }
             return;
         };
         view.update(cx, |view, _| view.begin_popup_activation());
@@ -1244,15 +1236,6 @@ impl RootWindow {
                         view.focus_host(window, cx);
                     }
                 });
-                if let Some(token) = named {
-                    if handle.update(cx, |_, window, app| {
-                        let _ = root.update(app, |root, cx| root.present_named_paste(&token, native, Some(mount), window, cx));
-                    }).is_err() {
-                        let _ = root.update(cx, |root, cx| root.refuse_named_token(&token, "The saved sequence prompt host closed.", cx));
-                    }
-                }
-            } else if let Some(token) = named {
-                let _ = root.update(cx, |root, cx| root.refuse_named_token(&token, "The saved sequence editor could not take focus.", cx));
             }
         })
         .detach();

@@ -513,48 +513,46 @@ impl RootWindow {
         if prefers_popup { let weak = view.downgrade(); cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_rehost(true, cx)); }).detach(); }
         cx.notify();
     }
-    fn folder_size_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool, cx: &mut Context<Self>) -> bool {
-        if self.root_window.is_none_or(|window| window.window_id() != host.window_id()) || self.restart_admission.is_fenced() { return false; }
-        host.update(cx, |_, window, app| {
-            (!require_active || window.is_window_active()) && !window.has_active_dialog(app)
-                && window.focused(app).as_ref() == Some(focus)
-                && self.external_owner_is_current(Some(focus), window, app)
-        }).unwrap_or(false)
-    }
     fn reveal_folder_size_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(popup), Some(view), Some(source)) = (&self.folder_size_popup, &self.folder_size_view, self.native_window) else { return; };
-        let Some(native) = popup.native else { return; };
-        if view.read(cx).rehosting || current_foreground_identity() != Some(source.identity) { return; }
-        let Some(permit) = self.restart_admission.admit() else { return; };
-        let Some(focus) = window.focused(cx) else { return; };
-        let origin_host = window.window_handle();
-        let host = popup.window; let view = view.clone(); let mount = view.read(cx).mount.clone();
-        let worker_mount = mount.clone(); let visibility = self.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire); let admission = self.restart_admission.clone();
-        let root = cx.entity().downgrade(); let guard = Arc::new(AtomicU64::new(1));
-        cx.spawn(async move |_, cx| {
-            let _permit = permit;
-            let origin_current = root.update(cx, |root, cx| root.folder_size_reveal_origin_current(&focus, origin_host, true, cx)).unwrap_or(false);
-            if !origin_current || current_foreground_identity() != Some(source.identity) { return; }
-            let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
-                worker_mount.is_current() && !admission.is_fenced()
-                    && json_utility::native_host_current(&visibility, revision, Some(source), false));
-            if !accepted || current_foreground_identity() != Some(native.identity) || !mount.is_current() { return; }
-            let current = root.update(cx, |root, cx| root.folder_size_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
-                && root.folder_size_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()) && !root.restart_admission.is_fenced()
-                && view.read(cx).is_mounted_in(host.window_id(), true)
-                && root.folder_size_reveal_origin_current(&focus, origin_host, false, cx)).unwrap_or(false);
-            if current { let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                if mount.is_current() && view.is_mounted_in(window.window_handle().window_id(), true) { view.focus_host(window, cx); cx.notify(); }
-            }); }
-        }).detach();
+        let Some(view) = &self.folder_size_view else { return; };
+        let state = view.read(cx);
+        if state.host_close_blocked() { return; }
+        let mount = state.mount.clone();
+        let attempt = state.picker_attempt;
+        // The shared reveal checks the launcher's exact focus and visibility
+        // through the active frame. A picker must not lose its return focus.
+        self.reveal_hosted_popup_if_with_guard::<FolderSizeView>(window, cx, true, None,
+            move |root, cx| root.folder_size_view.as_ref().is_some_and(|view| {
+                let state = view.read(cx);
+                popup_focus_current(&mount, &state.mount, attempt, state.picker_attempt, state.host_close_blocked())
+            }),
+            |view, window, cx| view.focus_host(window, cx));
     }
+}
+
+fn popup_focus_current(issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
+    attempt: u64, current_attempt: u64, blocked: bool) -> bool {
+    !blocked && attempt == current_attempt && issued.is_current() && issued.matches(current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{current_provider, escape_disposition, inherited_prefers_popout, picker_current, prefill_changes_root, rehost_allowed, session_status_label, EscapeDisposition, ScanDraft};
     use multi_launcher::plugin::Plugin;
+    #[test]
+    fn direct_popup_focus_rejects_picker_transitions_and_replaced_mounts() {
+        use super::{popup_focus_current, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        assert!(popup_focus_current(&mount, &mount, 4, 4, false));
+        assert!(!popup_focus_current(&mount, &mount, 4, 4, true));
+        assert!(!popup_focus_current(&mount, &mount, 4, 5, false));
+        let other = MountOwner::default();
+        assert!(!popup_focus_current(&mount, &other.attach(), 4, 4, false));
+        let next = owner.attach();
+        assert!(!popup_focus_current(&mount, &next, 4, 4, false));
+        assert!(!popup_focus_current(&mount, &mount, 4, 4, false));
+    }
     #[test]
     fn exact_installed_folder_size_admission_and_forgery() {
         let plugin = multi_launcher::plugins::folder_size::FolderSizePlugin;

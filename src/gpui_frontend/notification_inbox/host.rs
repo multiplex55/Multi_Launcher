@@ -2,6 +2,65 @@ use super::*;
 use multi_launcher::settings::RememberedPresentation;
 use utility_host::HostedUtility;
 use utility_mount::{MountReceipt, UtilityPopup};
+use multi_launcher::plugins::timer_session::{InboxRelated, InboxRelatedRoute};
+use std::rc::Rc;
+
+struct RelatedIntent {
+    related: InboxRelated,
+    route: InboxRelatedRoute,
+    mount: MountReceipt,
+    identity: MountIdentity,
+    focus: FocusHandle,
+    source: AnyWindowHandle,
+    source_native: NativeWindow,
+    target: AnyWindowHandle,
+    target_native: NativeWindow,
+    revision: u64,
+}
+
+pub(super) struct RelatedDelivery {
+    intent: Rc<RelatedIntent>,
+    _delivery: utility_host::ForegroundDelivery,
+}
+
+fn owns_delivery<T>(current: Option<&Rc<T>>, requested: &Rc<T>) -> bool {
+    current.is_some_and(|current| Rc::ptr_eq(current, requested))
+}
+
+impl RelatedIntent {
+    fn current(this: &Rc<Self>, root: &RootWindow, view: &Entity<InboxView>, cx: &App) -> bool {
+        let state = view.read(cx);
+        owns_delivery(state.related_delivery.as_ref().map(|pending| &pending.intent), this)
+            && this.mount.is_current()
+            && this.mount.matches(&state.receipt)
+            && state.is_current(this.identity)
+            && state.presentation.popout
+            && !state.presentation.rehosting
+            && state.presentation.host == this.source
+            && state.presentation.native == Some(this.source_native)
+            && state.host_current(root)
+            && state.session_current(root)
+            && !state.write_busy()
+            && root.notification_inbox_view.as_ref() == Some(view)
+            && !root.restart_admission.is_fenced()
+            && root.root_window == Some(this.target)
+            && root.native_window == Some(this.target_native)
+            && json_utility::native_host_current(&root.root_visibility, this.revision, Some(this.target_native), false)
+            && !root.root_menu_or_dialog_open(&[])
+            && state.session.resolve_inbox_related(&this.related, state.selected.as_ref()).as_ref() == Some(&this.route)
+    }
+
+    fn source_focused(&self, cx: &mut App) -> bool {
+        checked_hash_popup_visible(self.source_native)
+            && self.source.update(cx, |_, window, app| {
+                checked_native_window(window).ok().flatten() == Some(self.source_native)
+                    && self.focus.is_focused(window)
+                    && !window.has_active_prompt()
+                    && !window.has_active_dialog(app)
+                    && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            }).unwrap_or(false)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FocusTarget {
@@ -481,6 +540,7 @@ impl HostedUtility for InboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.related_delivery = None;
         self.receipt = self.lifetime.attach();
         self.mount = MountIdentity {
             generation: self.receipt.generation(),
@@ -647,7 +707,10 @@ impl HostedUtility for InboxView {
     }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.presentation.rehosting = value;
-        if value { self.jump.retire(); }
+        if value {
+            self.related_delivery = None;
+            self.jump.retire();
+        }
         if !value {
             self.presentation.gesture = None;
             self.presentation.transfer_source = None;
@@ -690,6 +753,7 @@ impl HostedUtility for InboxView {
     }
     fn shutdown(&mut self, cx: &mut Context<Self>) {
         // The close observer transfers accepted requests to root retirement.
+        self.related_delivery = None;
         self.lifetime.retire();
         self.open = false;
         cx.notify();
@@ -758,20 +822,64 @@ impl InboxView {
             || state.context_favorite_popup.is_some()
             || checked_native_window(window).ok().flatten() != Some(source_native)
             || current_foreground_identity() != Some(source_native.identity)
-            || (popup
-                && !activate_for_secondary_window_if(
-                    &AtomicU64::new(1),
-                    1,
-                    native,
-                    Some(source_native.identity),
-                    &|| {
-                        receipt.is_current()
-                            && !self.admission.is_fenced()
-                            && focus.is_focused(window)
-                    },
-                ))
         {
             return false;
+        }
+        if popup {
+            let Some(resolved) = self.session.resolve_inbox_related(&route, self.selected.as_ref()) else {
+                return false;
+            };
+            let intent = Rc::new(RelatedIntent {
+                related: route,
+                route: resolved,
+                mount: receipt.clone(),
+                identity: self.mount,
+                focus,
+                source,
+                source_native,
+                target,
+                target_native: native,
+                revision,
+            });
+            let view_id = cx.entity_id();
+            let validate = intent.clone();
+            let deliver = intent.clone();
+            let finish = intent.clone();
+            let admission = self.admission.clone();
+            let delivery = root.update(cx, |_, cx| utility_host::ForegroundDelivery::start(
+                cx, permit, (source, source_native), (target, native),
+                move |root, foreground, cx| {
+                    let Some(view) = root.notification_inbox_view.as_ref().filter(|view| view.entity_id() == view_id) else {
+                        return false;
+                    };
+                    (foreground == source_native.identity || foreground == native.identity)
+                        && RelatedIntent::current(&validate, root, view, cx)
+                        && validate.source_focused(cx)
+                },
+                move || receipt.is_current() && !admission.is_fenced(),
+                || true,
+                move |root, window, cx| root.open_inbox_related(deliver.related.clone(), window, cx),
+                move |root, delivered, cx| {
+                    let Some(view) = root.notification_inbox_view.clone().filter(|view| view.entity_id() == view_id) else {
+                        return;
+                    };
+                    let report = !delivered
+                        && current_foreground_identity().is_some_and(|foreground| foreground == source_native.identity || foreground == native.identity)
+                        && RelatedIntent::current(&finish, root, &view, cx)
+                        && finish.source_focused(cx);
+                    view.update(cx, |view, cx| {
+                        if owns_delivery(view.related_delivery.as_ref().map(|pending| &pending.intent), &finish) {
+                            view.related_delivery = None;
+                            if report {
+                                view.notice = Some("Could not open the related item. Check the source and try again.".into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                },
+            ));
+            self.related_delivery = Some(RelatedDelivery { intent, _delivery: delivery });
+            return true;
         }
         let view = cx.entity();
         cx.spawn(async move |_, cx| {
@@ -800,24 +908,8 @@ impl InboxView {
                 {
                     return false;
                 }
-                let retained = if popup {
-                    checked_hash_popup_visible(source_native)
-                        && source
-                            .update(cx, |_, window, app| {
-                                checked_native_window(window).ok().flatten() == Some(source_native)
-                                    && focus.is_focused(window)
-                                    && !window.has_active_prompt()
-                                    && !window.has_active_dialog(app)
-                                    && !context_stack_has_primary(
-                                        &window.context_stack(),
-                                        "PopupMenu",
-                                    )
-                            })
-                            .unwrap_or(false)
-                } else {
-                    focus.is_focused(window)
-                        && root.floating_workspace.focused_window() == Some(KEY)
-                };
+                let retained = focus.is_focused(window)
+                    && root.floating_workspace.focused_window() == Some(KEY);
                 retained && root.open_inbox_related(route, window, cx)
             })
             .unwrap_or(false);
@@ -958,6 +1050,16 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn related_delivery_rejects_replaced_and_retired_requests() {
+        use super::{Rc, owns_delivery};
+        let first = Rc::new(1);
+        let replacement = Rc::new(1);
+        assert!(owns_delivery(Some(&first), &first));
+        assert!(!owns_delivery(Some(&replacement), &first));
+        assert!(!owns_delivery(None, &first));
+    }
+
     #[::core::prelude::v1::test]
     fn inbox_host_transfer_retains_drafts_and_pending_receipts_and_rejects_stale_mounts() {
         use super::*;

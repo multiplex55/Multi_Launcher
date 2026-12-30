@@ -3375,7 +3375,11 @@ impl RootWindow {
                             if view.finish_inbox_open(&request, window, cx) { view.focus_host(window, cx); }
                         });
                 }
-                return self.reveal_mkmacro_popup(&view, cx);
+                return self.reveal_hosted_popup_if::<Manager>(
+                    window, cx,
+                    |root, _| root.mkmacro_open_allowed(),
+                    |view, window, cx| view.focus_host(window, cx),
+                );
             } else if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
                 self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
                 return inbox.is_none_or(|request| {
@@ -3408,7 +3412,8 @@ impl RootWindow {
         view.read(cx).pending.is_some() && self.floating_workspace.focused_window() == Some(FLOATING_KEY)
     }
 
-    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, cx: &mut Context<Self>) -> bool {
+    // Shutdown recovery has no originating Search window or menu receipt.
+    fn reveal_blocking_mkmacro_popup(&mut self, view: &Entity<Manager>, cx: &mut Context<Self>) -> bool {
         let (Some(popup), Some(source)) = (&self.mkmacro_popup, self.native_window) else {
             return false;
         };
@@ -3480,7 +3485,7 @@ impl RootWindow {
                 let _ = view.allow_close(cx);
             });
             if view.read(cx).popout {
-                self.reveal_mkmacro_popup(&view, cx);
+                self.reveal_blocking_mkmacro_popup(&view, cx);
             } else if self.sync_mkmacro_workspace_mount(cx).is_some() {
                 self.floating_workspace.raise(FLOATING_KEY);
             }

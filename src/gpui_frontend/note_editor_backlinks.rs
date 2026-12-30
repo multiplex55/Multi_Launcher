@@ -430,6 +430,24 @@ impl TodoOrigin {
                 .unwrap_or(false)
     }
 
+    /// Check the source editor without borrowing the root entity again.
+    pub(in crate::gpui_frontend) fn source_can_depart(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.is_current(cx)
+            && self.host.window_id() == window.window_handle().window_id()
+            && self.focus.is_focused(window)
+            && self.editor.update(cx, |view, cx| {
+                view.host_current(window, cx)
+                    && view.owns_focus(window, cx)
+                    && !view.find_composing(window, cx)
+                    && !view.aliases.composing(window, cx)
+                    && !view.outline.composing(window, cx)
+            }).unwrap_or(false)
+    }
+
     pub(in crate::gpui_frontend) fn report(&self, message: SharedString, cx: &mut App) {
         if self.is_current(cx) {
             let _ = self.editor.update(cx, |view, cx| {

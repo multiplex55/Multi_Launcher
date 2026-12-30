@@ -1016,6 +1016,10 @@ impl SettingsNavigation {
         {
             return None;
         }
+        Some(self.catalog_rows(root, cx))
+    }
+
+    fn catalog_rows(&self, root: &RootWindow, cx: &App) -> Vec<SearchRow> {
         let query = self.input.read(cx).value();
         let note_options_malformed = root.settings_actions.as_ref().is_some_and(|view| {
             view.read(cx).note_external_open_is_malformed()
@@ -1078,7 +1082,23 @@ impl SettingsNavigation {
                 (SearchTarget::Plugin(target), entry.id.clone(), availability)
             })
         }));
-        Some(matches)
+        matches
+    }
+
+    fn resolve_hit(&self, root: &RootWindow, target: &SearchTarget, cx: &App) -> Option<SearchTarget> {
+        let (_, id, availability) = self.pages.visible().iter().find(|row| &row.0 == target)?;
+        match availability {
+            SearchAvailability::Enabled => Some(target.clone()),
+            SearchAvailability::RevealEnabled => {
+                let catalog = self.plugin_catalog.get()?;
+                let source = match target {
+                    SearchTarget::Main(_) => &self.catalog,
+                    SearchTarget::Plugin(_) => catalog,
+                };
+                reveal_prerequisite(root, catalog, source.entry(id.as_str())?, cx).map(SearchTarget::Plugin)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1149,18 +1169,8 @@ fn navigate(
     }
     // Resolve again at delivery. Keep each hit's original ID for paging, row
     // focus and Jump even when several controls share the same prerequisite.
-    let target = if let Some((_, id, SearchAvailability::RevealEnabled)) =
-        nav_state.pages.visible().iter().find(|row| row.0 == target)
-    {
-        let Some(catalog) = nav_state.plugin_catalog.get() else { return; };
-        let source = match &target {
-            SearchTarget::Main(_) => &nav_state.catalog,
-            SearchTarget::Plugin(_) => catalog,
-        };
-        let Some(entry) = source.entry(id.as_str()) else { return; };
-        let Some(prerequisite) = reveal_prerequisite(state, catalog, entry, app) else { return; };
-        SearchTarget::Plugin(prerequisite)
-    } else { target };
+    let hit = target;
+    let Some(target) = nav_state.resolve_hit(state, &hit, app) else { return; };
     let target = match target {
         SearchTarget::Main(Target::ThemeField(field)) => {
             let Some(theme) = state.settings_theme.clone() else { return; };
@@ -1188,25 +1198,16 @@ fn navigate(
         SearchTarget::Main(target) => target,
         SearchTarget::Plugin(target) => {
             let origin = window.window_handle().window_id();
-            let plugin_root = root_entity.clone();
             let Some(launcher) = state.root_window else { return; };
             if launcher.window_id() == origin {
                 root_entity.update(app, |root, cx| root.open_plugin_editor_exact(target, window, cx));
             } else {
-                // Validate the initiating Settings host above before crossing into
-                // the launcher host that owns Plugin Settings.
-                let _ = update_kit_window_content(launcher, &plugin_root, app, |root, launcher, cx| {
-                    if root.settings_editor.is_current(frame_mount)
-                        && root.settings_editor.shell_receipt().is_some_and(|shell| {
-                            root.settings_shell_host_current(&shell, origin, cx)
-                        })
-                        && let Some(native) = root.native_window
-                        && checked_native_window(launcher).ok().flatten() == Some(native)
-                        && activate_native_window(native).is_ok()
-                    {
-                        root.open_plugin_editor_exact(target, launcher, cx);
-                    }
-                });
+                let request = PluginSearchRequest {
+                    receipt, frame_mount, issued, epoch, generation, serial, expected_query, hit, target,
+                };
+                transfer_settings_request(&root_entity, window, app, request.receipt.shell_receipt().clone(),
+                    request, PluginSearchRequest::current,
+                    |request, root, window, cx| root.open_plugin_editor_exact(request.target, window, cx));
             }
             return;
         }
@@ -1226,8 +1227,104 @@ fn navigate(
     window.on_next_frame(move |window, app| delivery.deliver(2, window, app));
 }
 
+// Settings is a dedicated shell, separate from the utility it is opening.
+// The launcher must actually have an active frame before it can host the
+// destination, which may itself need to reveal an existing detached window.
+fn transfer_settings_request<T: Clone + 'static>(
+    entity: &Entity<RootWindow>, window: &mut Window, app: &mut App,
+    shell: settings_editor::SettingsShellReceipt, request: T,
+    current: fn(&T, &RootWindow, &App) -> bool,
+    open: fn(T, &mut RootWindow, &mut Window, &mut Context<RootWindow>),
+) {
+    let source = window.window_handle();
+    let Some(focus) = window.focused(app) else { return; };
+    if shell.presentation != settings_editor::SettingsPresentation::Popout
+        || shell.window != source.window_id() || !window.is_window_active()
+        || window.has_active_dialog(app) || window.has_active_prompt()
+        || checked_native_window(window).ok().flatten() != Some(shell.native)
+        || current_foreground_identity() != Some(shell.native.identity)
+    { return; }
+    entity.update(app, |root, cx| {
+        let (Some(launcher), Some(native)) = (root.root_window, root.native_window) else { return; };
+        if launcher.window_id() == shell.window || !root.settings_interaction_current(window, cx)
+            || !root.settings_shell_host_current(&shell, shell.window, cx) || !current(&request, root, cx)
+        { return; }
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let mount = shell.mount().clone();
+        let origin = shell.native;
+        let checked = request.clone();
+        root.pending_settings_delivery = Some(utility_host::ForegroundDelivery::start(
+            cx, permit, (source, origin), (launcher, native),
+            move |root, expected, cx| {
+                root.root_window == Some(launcher) && root.native_window == Some(native)
+                    && !root.settings_footer.busy() && !root.settings_host.transition_pending()
+                    && !root.settings_host.recovery_pending()
+                    && root.settings_editor.shell_receipt().is_some_and(|live| live.matches_exact(&shell))
+                    && root.settings_host.native_host_current(&shell, shell.window)
+                    && current(&checked, root, cx)
+                    && source.update(cx, |_, window, app| {
+                        window.focused(app).as_ref() == Some(&focus)
+                            && (expected != origin.identity || root.settings_interaction_current(window, app))
+                    }).unwrap_or(false)
+            },
+            move || mount.is_current() && checked_hash_popup_visible(origin)
+                && json_utility::native_host_current(&visibility, revision, Some(native), false),
+            || true,
+            move |root, window, cx| {
+                if !current(&request, root, cx) { return false; }
+                open(request, root, window, cx);
+                true
+            },
+            |root, _, _| root.pending_settings_delivery = None,
+        ));
+    });
+}
+
+#[derive(Clone)]
+struct PluginSearchRequest {
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    generation: u64,
+    serial: u64,
+    expected_query: String,
+    hit: SearchTarget,
+    target: BuiltinPluginEditorControl,
+}
+
+impl ResultPages {
+    // One suspension is expected when the Settings window yields foreground.
+    // A changed page, catalog or a second activation retires this handoff.
+    fn transfer_current(&self, generation: u64, epoch: u64, hit: &SearchTarget, rows: &[SearchRow]) -> bool {
+        self.generation == generation.wrapping_add(u64::from(self.suspended))
+            && self.epoch == epoch && self.rows == rows
+            && self.visible().iter().any(|row| &row.0 == hit && row.2.navigable())
+    }
+}
+
+impl PluginSearchRequest {
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        let Some(nav) = root.settings_navigation.as_ref() else { return false; };
+        let state = nav.read(cx);
+        !root.restart_admission.is_fenced() && !root.settings_editor.showing_theme()
+            && root.settings_editor.is_current(self.frame_mount)
+            && root.settings_operation_session_current(&self.receipt, nav.entity_id(), &state.mount, self.epoch)
+            && root.root_visibility.is_current(self.receipt.visibility_revision(), true)
+            && state.delivery_serial.is_current(self.serial)
+            && navigation_receipt_current(&self.issued, &state.mount, self.epoch, state.query_epoch,
+                &self.expected_query, state.input.read(cx).value().as_str())
+            && state.pages.transfer_current(self.generation, self.epoch, &self.hit, &state.catalog_rows(root, cx))
+            && matches!(state.resolve_hit(root, &self.hit, cx), Some(SearchTarget::Plugin(target)) if target == self.target)
+            && plugin_editor::exact_target_available(root, &self.target)
+    }
+}
+
 /// After handoff the destination owns the foreground. The initiating host must
 /// still be mounted and visible, with the same query and most recent request.
+#[derive(Clone)]
 pub(super) struct GestureRequest {
     pub(super) target: GestureTarget,
     receipt: settings_editor::SettingsOperationReceipt,
@@ -1303,30 +1400,8 @@ impl MouseOpenRequest {
         if launcher.window_id() == origin {
             entity.update(app, |root, cx| self.open(root, window, cx));
         } else {
-            let _ = update_kit_window_content(launcher, entity, app, |root, window, cx| {
-                let Some(native) = root.native_window else { return; };
-                if self.current(root, cx) && root.settings_shell_host_current(self.shell(), origin, cx)
-                    && current_foreground_identity() == Some(self.shell().native.identity)
-                    && checked_native_window(window).ok().flatten() == Some(native)
-                    && !window.has_active_dialog(cx) && activate_native_window(native).is_ok()
-                { self.after_activation(root, native, window, cx, 2); }
-            });
-        }
-    }
-    fn after_activation(self, root: &mut RootWindow, native: NativeWindow, window: &mut Window, cx: &mut Context<RootWindow>, retries: u8) {
-        if !self.current(root, cx) || root.native_window != Some(native)
-            || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
-            || checked_native_window(window).ok().flatten() != Some(native)
-            || current_foreground_identity() != Some(native.identity) || window.has_active_dialog(cx)
-        { return; }
-        if window.is_window_active() {
-            self.open(root, window, cx);
-        } else if retries > 0 {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |window, app| {
-                let _ = weak.update(app, |root, cx| self.after_activation(root, native, window, cx, retries - 1));
-            });
-            window.refresh();
+            transfer_settings_request(entity, window, app, shell.clone(), self, Self::current,
+                |request, root, window, cx| request.open(root, window, cx));
         }
     }
     fn open(self, root: &mut RootWindow, window: &mut Window, cx: &mut Context<RootWindow>) {
@@ -1368,6 +1443,7 @@ impl GestureRequest {
 
 }
 
+#[derive(Clone)]
 pub(super) enum GestureOpenRequest {
     Search(GestureRequest),
     Section(settings_editor::GestureSectionOrigin),
@@ -1421,43 +1497,8 @@ impl GestureOpenRequest {
         if launcher.window_id() == origin {
             entity.update(app, |root, cx| root.open_gesture_settings_from_settings(self, window, cx));
         } else {
-            let _ = update_kit_window_content(launcher, entity, app, |root, window, cx| {
-                let Some(native) = root.native_window else { return; };
-                if self.current(root, cx)
-                    && root.settings_shell_host_current(self.shell(), origin, cx)
-                    && current_foreground_identity() == Some(self.shell().native.identity)
-                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                    && checked_native_window(window).ok().flatten() == Some(native)
-                    && !window.has_active_dialog(cx)
-                    && activate_native_window(native).is_ok()
-                {
-                    self.after_activation(root, native, window, cx, 2);
-                }
-            });
-        }
-    }
-
-    fn after_activation(
-        self, root: &mut RootWindow, native: NativeWindow, window: &mut Window,
-        cx: &mut Context<RootWindow>, retries: u8,
-    ) {
-        if !self.current(root, cx)
-            || root.native_window != Some(native)
-            || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
-            || checked_native_window(window).ok().flatten() != Some(native)
-            || current_foreground_identity() != Some(native.identity)
-            || window.has_active_dialog(cx)
-        {
-            return;
-        }
-        if window.is_window_active() {
-            root.open_gesture_settings_from_settings(self, window, cx);
-        } else if retries > 0 {
-            let root = cx.weak_entity();
-            window.on_next_frame(move |window, app| {
-                let _ = root.update(app, |root, cx| self.after_activation(root, native, window, cx, retries - 1));
-            });
-            window.refresh();
+            transfer_settings_request(entity, window, app, shell.clone(), self, Self::current,
+                |request, root, window, cx| root.open_gesture_settings_from_settings(request, window, cx));
         }
     }
 }
@@ -2241,6 +2282,31 @@ mod tests {
         assert_eq!(pages.selected.as_ref(), Some(&rows[18].0));
         pages.select_page(0);
         assert!(!pages.current(first, 1, &rows));
+    }
+
+    #[test]
+    fn settings_plugin_handoff_allows_one_departure_but_rejects_changed_catalog_page_or_host() {
+        let mut rows = settings_page_rows();
+        rows[11].2 = SearchAvailability::RevealEnabled;
+        let hit = rows[11].0.clone();
+        let mut pages = super::ResultPages::default();
+        pages.sync_host(7, Some(rows.clone()));
+        pages.select_page(1);
+        let issued = pages.generation;
+        assert!(pages.transfer_current(issued, 7, &hit, &rows));
+        assert!(!pages.transfer_current(issued, 8, &hit, &rows));
+        assert!(!pages.transfer_current(issued, 7, &rows[0].0, &rows));
+        assert!(pages.sync_host(7, None));
+        assert!(!pages.enabled(&hit));
+        assert!(pages.transfer_current(issued, 7, &hit, &rows));
+        let mut changed = rows.clone();
+        changed[11].2 = SearchAvailability::Enabled;
+        assert!(!pages.transfer_current(issued, 7, &hit, &changed));
+        assert!(pages.sync_host(7, Some(rows.clone())));
+        assert!(!pages.transfer_current(issued, 7, &hit, &rows));
+        let reissued = pages.generation;
+        pages.select_page(0);
+        assert!(!pages.transfer_current(reissued, 7, &hit, &rows));
     }
 
     #[test]

@@ -6979,6 +6979,11 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let RunCommand::WindowClose(checked, _) = &receipt.request.command
+            && receipt.result.outcome.is_ok()
+        {
+            self.refresh_window_catalog_after_close(checked.selected.native, cx);
+        }
         if matches!(&receipt.request.command, RunCommand::GeneratedPasswordCopy { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::DashboardClipboardCopy { .. }) && self.launcher_search_error.as_deref() == Some(super::clipboard_modify_view::LAUNCHER_EFFECT_WAIT) {
             self.launcher_search_error = None;
         }

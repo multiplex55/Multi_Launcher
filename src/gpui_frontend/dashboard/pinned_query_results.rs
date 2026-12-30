@@ -995,7 +995,7 @@ impl HomePage {
         provider: &str, generation: u64, epoch: u64, revision: u64) -> Option<Self>
     {
         let provider = match provider {
-            "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks",
+            "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks", "todo" => "todo",
             "text_case" => "text_case", "unit_convert" => "unit_convert", _ => return None,
         };
         let spec = Arc::new(Spec::Home { plugin: config.plugin.clone(), provider,
@@ -1020,7 +1020,14 @@ impl HomePage {
     }
 }
 
+fn home_todo_query(config: &Spec, action: &Action) -> Option<String> {
+    (matches!(config, Spec::Home { provider: "todo", .. })).then(|| action.label.clone())
+}
+
 impl Origin {
+    pub(super) fn home_todo_query(&self) -> Option<String> {
+        home_todo_query(&self.scope.config, self.action())
+    }
     pub(in crate::gpui_frontend) fn revision(&self) -> u64 {
         self.scope.revision
     }
@@ -1216,7 +1223,7 @@ impl Origin {
         .then_some(command)
     }
 
-    fn todo_source(&self) -> Option<&super::super::todo_view::TodoSearchEntry> {
+    pub(super) fn todo_source(&self) -> Option<&super::super::todo_view::TodoSearchEntry> {
         let RowSource::Todo(entry) = self.row.source.as_ref()? else { return None; };
         (self.published_row()
             && self.scope.config.engine() == Some("todo")
@@ -1226,7 +1233,7 @@ impl Origin {
             .then_some(entry)
     }
 
-    fn todo_navigation(&self) -> Option<multi_launcher::commands::TodoCommand> {
+    pub(super) fn todo_navigation(&self) -> Option<multi_launcher::commands::TodoCommand> {
         if !matches!(self.row.source, Some(RowSource::TodoNavigation))
             || !self.published_row()
             || self.scope.config.engine() != Some("todo")
@@ -1667,7 +1674,7 @@ impl RootWindow {
         (refresh, body.into_any_element())
     }
 
-    fn open_pinned_todo(
+    pub(super) fn open_pinned_todo(
         &mut self,
         origin: Origin,
         entry: super::super::todo_view::TodoSearchEntry,
@@ -1689,16 +1696,25 @@ impl RootWindow {
             let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
                 if !origin.current(root, window, cx) || !entry.is_current(root) { return; }
                 let Some(basis) = basis else { return; };
-                root.present_dashboard_todo(owner, snapshot, basis, permit,
+                let query_override = origin.home_todo_query();
+                root.present_dashboard_todo_with_query(owner, snapshot, basis, permit,
                     move |root, require_epoch, _| {
                         entry.is_current(root)
                             && Arc::ptr_eq(&root.dashboard_source, &origin.scope.source)
                             && origin.scope.live()
                             && Provider::installed(root, &origin.scope.config).stamp() == origin.publication.stamp
                             && (!require_epoch || root.dashboard_epoch == origin.scope.epoch)
-                            && root.dashboard_ui.pinned_results.cards.get(&origin.scope.slot)
-                                .is_some_and(|card| origin.handoff_page(card, root.dashboard_epoch, require_epoch))
-                    }, window, cx);
+                            && if matches!(origin.scope.config.as_ref(), Spec::Home { .. }) {
+                                !root.plugin_membership_uncertain
+                                    && !root.pending_search_save.pending_for("todo")
+                                    && (root.dashboard_epoch == origin.scope.epoch
+                                        || (!require_epoch && root.dashboard_epoch == origin.scope.epoch.wrapping_add(1)))
+                                    && origin.layout_current()
+                            } else {
+                                root.dashboard_ui.pinned_results.cards.get(&origin.scope.slot)
+                                    .is_some_and(|card| origin.handoff_page(card, root.dashboard_epoch, require_epoch))
+                            }
+                    }, query_override, window, cx);
             });
         }).detach();
     }
@@ -1784,6 +1800,17 @@ fn fill_query(action: &Action) -> CommandOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn home_todo_search_uses_exact_clicked_label_only_for_home() {
+        let action = Action { label: "[ ] Parity Draft".into(), desc: "Todo".into(),
+            action: "todo:edit:0".into(), args: None };
+        let home = Spec::Home { plugin: Some("todo".into()), provider: "todo", query: "todo edit".into(), limit: 5 };
+        assert_eq!(super::home_todo_query(&home, &action).as_deref(), Some("[ ] Parity Draft"));
+        let other = Spec::QueryList(super::QueryListConfig::default());
+        assert!(super::home_todo_query(&other, &action).is_none());
+        let navigation = multi_launcher::plugins::todo::todo_view_action();
+        assert_eq!(super::home_todo_query(&home, &navigation).as_deref(), Some("todo: view list"));
+    }
     #[::core::prelude::v1::test]
     fn pinned_static_engines_publish_only_their_own_enabled_results() {
         use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
@@ -1962,10 +1989,19 @@ mod tests {
         assert!(Arc::ptr_eq(&owner, &actual_owner));
         assert!(Arc::ptr_eq(&owner.snapshot(), &snapshot));
         assert_eq!(id, "review");
+        let home = |query: &str| Spec::Home { plugin: Some("todo".into()), provider: "todo", query: query.into(), limit: 1 };
+        let home_rows = provider.query(&home("Todo edit Review kind:todo")).unwrap();
+        assert_eq!(home_rows.len(), 1);
+        let Some(RowSource::Todo(home_entry)) = &home_rows[0].source else { panic!("missing checked Home Todo") };
+        assert_eq!(home_entry, entry);
+        let navigation = provider.query(&home("todo view")).unwrap();
+        assert_eq!(navigation.len(), 1);
+        assert!(matches!(navigation[0].source, Some(RowSource::TodoNavigation)));
         assert!(provider.query(&spec("todo rm 0")).is_err());
         membership.fetch_add(1, Ordering::AcqRel);
         assert_eq!(provider.stamp(), Stamp::Unavailable);
         assert!(provider.query(&spec("todo edit Review")).is_err());
+        assert!(provider.query(&home("todo edit Review")).is_err());
         owner.shutdown();
     }
 

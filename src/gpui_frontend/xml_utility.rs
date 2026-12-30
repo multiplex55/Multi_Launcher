@@ -3025,45 +3025,8 @@ impl RootWindow {
         if !receipt.current(self, cx) || !self.query.focus_handle(cx).is_focused(window)
             || !self.xml_gesture_source_in_window(&source, true, window, cx) { return; }
         let existing = self.xml_view.clone();
-        if let Some(popup) = &self.xml_popup {
-            let (Some(view), Some(target)) = (existing, popup.native) else { return; };
-            let state = view.read(cx);
-            if state.rehosting || !state.transfer_effects_idle() || !state.is_mounted_in(popup.window.window_id(), true) { return; }
-            let mount = state.mount_receipt();
-            let activation = state.activation_revision.clone();
-            let popup_window = popup.window;
-            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                xml_gesture_popup_current(view, &mount, target, window, cx)
-            }).unwrap_or(false);
-            if !target_current || !receipt.current(self, cx) || !self.xml_gesture_source_in_window(&source, true, window, cx)
-                || !self.xml_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                || !self.xml_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
-                || checked_native_window(window).ok().flatten() != Some(native) || !focus.is_focused(window) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
-            if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
-                && receipt.claim_admitted()) != Some(true) { return; }
-            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let source_dialog_clear = !window.has_active_dialog(cx);
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.xml_gesture_source_current(&source, false, cx)
-                    && root.xml_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.xml_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
-                    || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if xml_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
-                        && current_foreground_identity() == Some(target.identity) { view.reopen(window, cx); }
-                });
-            }).detach();
+        if self.xml_popup.is_some() {
+            self.reveal_retained_xml(source, Some(receipt), window, cx);
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -3137,6 +3100,63 @@ impl RootWindow {
         self.floating_workspace.unmount(KEY);
         if let Some(view) = self.xml_view.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
     }
+    // XML has a dedicated host. Keep the same activation lifetime as hosted
+    // utilities while retaining its transfer and source checks.
+    fn reveal_retained_xml(&mut self, source: utility_host::ColdUtilityOrigin,
+        gesture: Option<gesture_query::GestureXmlOpenReceipt>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(popup), Some(view)) = (&self.xml_popup, self.xml_view.clone()) else { return; };
+        let Some(target) = popup.native else { return; };
+        let host = popup.window;
+        let mount = view.read(cx).mount_receipt();
+        let activation = view.read(cx).activation_revision.clone();
+        let owner = view.entity_id();
+        let target_current = update_kit_window_content(host, &view, cx, |view, window, cx| {
+            xml_gesture_popup_current(view, &mount, target, window, cx)
+        }).unwrap_or(false);
+        if !target_current || !self.xml_gesture_source_in_window(&source, true, window, cx)
+            || !self.xml_view.as_ref().is_some_and(|v| v.entity_id() == owner)
+            || !self.xml_popup.as_ref().is_some_and(|p| p.window == host && p.native == Some(target))
+        { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if let Some(receipt) = &gesture
+            && (!receipt.current(self, cx)
+                || self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                    && receipt.claim_admitted()) != Some(true))
+        { return; }
+
+        let current = json_utility::retained_popup_guard(activation, mount.clone());
+        let visibility = self.root_visibility.clone();
+        let revision = source.revision;
+        let native = source.native;
+        let checked_mount = mount.clone();
+        let pending = utility_host::ForegroundDelivery::start_unbound(
+            cx, permit, (source.host, source.native), (host, target),
+            move |root, expected, cx| {
+                gesture.as_ref().is_none_or(|receipt| receipt.current(root, cx))
+                    && root.xml_gesture_source_current(&source, expected == native.identity, cx)
+                    && root.xml_popup.as_ref().is_some_and(|popup| popup.window == host && popup.native == Some(target))
+                    && root.xml_view.as_ref().is_some_and(|view| {
+                        let state = view.read(cx);
+                        view.entity_id() == owner && !state.rehosting && state.transfer_effects_idle()
+                            && checked_mount.matches(&state.mount) && state.is_mounted_in(host.window_id(), true)
+                    })
+            },
+            move || current() && json_utility::native_host_current(&visibility, revision, Some(native), false),
+            || true,
+            move |window, app| view.update(app, |view, cx| {
+                if !xml_gesture_popup_current(view, &mount, target, window, cx) { return false; }
+                view.reopen(window, cx);
+                true
+            }),
+            move |root, _, _| {
+                if let Some(popup) = root.xml_popup.as_mut().filter(|p| p.window == host && p.native == Some(target)) {
+                    popup.pending_reveal = None;
+                }
+            },
+        );
+        if let Some(popup) = &mut self.xml_popup { popup.pending_reveal = Some(pending); }
+    }
+
     pub(super) fn open_xml_toolkit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut host = OpenHost::default();
         multi_launcher::commands::handlers::handle_xml_toolkit(&mut host, XmlToolkitCommand::Open);
@@ -3144,27 +3164,10 @@ impl RootWindow {
             return;
         }
         if self.xml_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
-        if let (Some(popup), Some(view), Some(root_native)) = (&self.xml_popup, &self.xml_view, self.native_window) {
-            let Some(native) = popup.native else { return; };
-            if current_foreground_identity() != Some(root_native.identity) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
-            let popup_window = popup.window;
-            let view = view.clone();
-            let receipt = view.read(cx).mount_receipt();
-            let guard = view.read(cx).activation_revision.clone();
-            let revision = guard.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let worker_guard = guard.clone();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                cx.background_executor().spawn(async move {
-                    activate_for_secondary_window(&worker_guard, revision, native, Some(root_native.identity));
-                }).await;
-                if !receipt.is_current() || guard.load(Ordering::Acquire) != revision
-                    || current_foreground_identity() != Some(native.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if receipt.is_current() && view.popout && !view.rehosting { view.reopen(window, cx); }
-                });
-            }).detach();
+        if self.xml_popup.is_some() {
+            if let Some(source) = self.raised_file_origin(window, cx) {
+                self.reveal_retained_xml(source, None, window, cx);
+            }
             return;
         }
         let Some(root_window) = self.root_window else {

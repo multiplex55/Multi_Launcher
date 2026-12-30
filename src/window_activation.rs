@@ -355,6 +355,7 @@ trait ActivationBackend {
 }
 
 const MAX_ROOT_FOREGROUND_TRANSITIONS: usize = 256;
+const MAX_WINDOW_DESTRUCTION_WATCHES: usize = 64;
 const ROOT_FOREGROUND_EVENT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ROOT_FOCUS_COMPENSATION_ATTEMPTS: usize = 3;
 const HIDDEN_ROOT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
@@ -392,6 +393,20 @@ struct ForegroundJournalState {
     current_lifetimes: BTreeMap<usize, u64>,
     invalidated_lifetimes: BTreeSet<usize>,
     tracked_handles: BTreeSet<usize>,
+    next_destruction_watch: u64,
+    destruction_watches: std::collections::VecDeque<WindowDestructionWatch>,
+}
+
+struct WindowDestructionWatch {
+    id: u64,
+    hwnd: usize,
+    registered_at: u64,
+    notify: Box<dyn FnOnce() + Send>,
+}
+
+fn deliver_destruction_notification(notify: Box<dyn FnOnce() + Send>) {
+    // Native WinEvent callbacks must never unwind across the FFI boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(notify));
 }
 
 struct ForegroundJournalInner {
@@ -490,6 +505,57 @@ impl ForegroundTransitionJournal {
             let token = state.next_lifetime_token;
             state.current_lifetimes.insert(hwnd, token);
         }
+    }
+
+    fn watch_destruction(
+        &self,
+        target: crate::window_catalog::WindowNativeIdentity,
+        current: impl Fn(usize) -> Option<crate::window_catalog::WindowNativeIdentity>,
+        registered_at: u64,
+        notify: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        if !self.inner.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        // The close may have completed before the journal was initialized.
+        if current(target.hwnd) != Some(target) {
+            deliver_destruction_notification(notify);
+            return true;
+        }
+        let id = {
+            let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.destruction_watches.retain(|watch| watch.hwnd != target.hwnd);
+            if state.destruction_watches.len() == MAX_WINDOW_DESTRUCTION_WATCHES {
+                state.destruction_watches.pop_front();
+            }
+            state.next_destruction_watch = state.next_destruction_watch.wrapping_add(1).max(1);
+            let id = state.next_destruction_watch;
+            state.destruction_watches.push_back(WindowDestructionWatch {
+                id, hwnd: target.hwnd, registered_at, notify,
+            });
+            id
+        };
+        // A destroy event can arrive between the initial check and registration.
+        if current(target.hwnd) != Some(target) {
+            let watch = {
+                let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.destruction_watches.iter().position(|watch| watch.id == id)
+                    .and_then(|index| state.destruction_watches.remove(index))
+            };
+            if let Some(watch) = watch { deliver_destruction_notification(watch.notify); }
+        }
+        true
+    }
+
+    fn record_destroyed(&self, hwnd: usize, event_time: u64) {
+        let watch = {
+            let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let index = state.destruction_watches.iter().position(|watch|
+                watch.hwnd == hwnd && event_time >= watch.registered_at);
+            index.and_then(|index| state.destruction_watches.remove(index))
+        };
+        self.record_event(ForegroundJournalEventKind::WindowDestroyed, hwnd, None);
+        if let Some(watch) = watch { deliver_destruction_notification(watch.notify); }
     }
 
     fn record_event(
@@ -889,7 +955,7 @@ impl ForegroundTransitionJournal {
 
     #[cfg(test)]
     fn record_test_destroyed(&self, hwnd: usize) {
-        self.record_event(ForegroundJournalEventKind::WindowDestroyed, hwnd, None);
+        self.record_destroyed(hwnd, u64::MAX);
     }
 
     #[cfg(test)]
@@ -935,7 +1001,7 @@ unsafe extern "system" fn root_foreground_event_callback(
     object_id: i32,
     child_id: i32,
     event_thread_id: u32,
-    _: u32,
+    event_time_ms: u32,
 ) {
     if hwnd.0.is_null() {
         return;
@@ -958,11 +1024,13 @@ unsafe extern "system" fn root_foreground_event_callback(
                         journal.record_event(ForegroundJournalEventKind::WindowCreated, hwnd, None);
                     }
                     EVENT_OBJECT_DESTROY => {
-                        journal.record_event(
-                            ForegroundJournalEventKind::WindowDestroyed,
-                            hwnd,
-                            None,
-                        );
+                        use windows::Win32::System::SystemInformation::GetTickCount64;
+                        // WinEvent timestamps contain the low 32 bits of the
+                        // system tick count. Ignore destruction from an older
+                        // lifetime of a reused HWND.
+                        let now = unsafe { GetTickCount64() };
+                        let age = u64::from((now as u32).wrapping_sub(event_time_ms));
+                        journal.record_destroyed(hwnd, now.saturating_sub(age));
                     }
                     _ => {}
                 }
@@ -1081,22 +1149,40 @@ fn start_root_foreground_journal() -> Option<ForegroundTransitionJournal> {
     }
 }
 
-fn current_root_foreground_observation() -> Option<ForegroundObservation> {
+fn root_foreground_journal() -> Option<ForegroundTransitionJournal> {
     #[cfg(windows)]
     {
         static JOURNAL: OnceLock<Option<ForegroundTransitionJournal>> = OnceLock::new();
-        let journal = JOURNAL
-            .get_or_init(start_root_foreground_journal)
-            .as_ref()?;
-        Some(ForegroundObservation {
-            journal: journal.clone(),
-            cursor: journal.cursor()?,
-        })
+        JOURNAL.get_or_init(start_root_foreground_journal).clone()
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+fn current_root_foreground_observation() -> Option<ForegroundObservation> {
+    let journal = root_foreground_journal()?;
+    Some(ForegroundObservation { cursor: journal.cursor()?, journal })
+}
+
+/// Notify once when the selected native window is destroyed. The bounded
+/// journal retains the callback until destruction or eviction. A repeated
+/// watch for the same HWND replaces the previous callback. Call this off the UI
+/// thread because the shared journal may need to initialize its native hook.
+/// The notification is a refresh signal and does not establish target authority.
+/// The callback runs on the native event thread and must not wait for UI,
+/// native work, or other blocking operations. Panics are contained at delivery.
+pub fn notify_on_window_destroyed(
+    target: crate::window_catalog::WindowNativeIdentity,
+    notify: impl FnOnce() + Send + 'static,
+) -> bool {
+    let Some(journal) = root_foreground_journal() else { return false; };
+    #[cfg(windows)]
+    let registered_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    #[cfg(not(windows))]
+    let registered_at = 0;
+    journal.watch_destruction(target, crate::window_catalog::native_window_identity, registered_at, Box::new(notify))
 }
 
 const FOREGROUND_VERIFY_DELAYS: [Duration; 4] = [
@@ -2530,6 +2616,68 @@ pub(crate) fn activate_root_fixture_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destruction_watches_are_one_shot_and_ignore_older_handle_lifetimes() {
+        use crate::window_catalog::WindowNativeIdentity;
+        use std::sync::atomic::AtomicUsize;
+        let journal = ForegroundTransitionJournal::new();
+        let target = WindowNativeIdentity { hwnd: 12, pid: 4, tid: 5 };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let watch = |registered_at, calls: Arc<AtomicUsize>| {
+            journal.watch_destruction(target, |_| Some(target), registered_at,
+                Box::new(move || { calls.fetch_add(1, Ordering::SeqCst); }))
+        };
+        assert!(watch(100, calls.clone()));
+        assert!(watch(200, calls.clone()));
+        journal.record_destroyed(13, 220);
+        journal.record_destroyed(12, 199);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        journal.record_destroyed(12, 200);
+        journal.record_destroyed(12, 201);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn destruction_watch_handles_registration_races_and_stays_bounded() {
+        use crate::window_catalog::WindowNativeIdentity;
+        use std::sync::atomic::AtomicUsize;
+        let journal = ForegroundTransitionJournal::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let target = WindowNativeIdentity { hwnd: 1, pid: 4, tid: 5 };
+        let race = AtomicUsize::new(0);
+        let signal = calls.clone();
+        assert!(journal.watch_destruction(target, |_| {
+            (race.fetch_add(1, Ordering::SeqCst) == 0).then_some(target)
+        }, 100, Box::new(move || { signal.fetch_add(1, Ordering::SeqCst); })));
+        journal.record_destroyed(1, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        for hwnd in 1..=MAX_WINDOW_DESTRUCTION_WATCHES + 1 {
+            let target = WindowNativeIdentity { hwnd, ..target };
+            assert!(journal.watch_destruction(target, |_| Some(target), 200, Box::new(|| {})));
+        }
+        let state = journal.inner.state.lock().unwrap();
+        assert_eq!(state.destruction_watches.len(), MAX_WINDOW_DESTRUCTION_WATCHES);
+        assert!(state.destruction_watches.iter().all(|watch| watch.hwnd != 1));
+    }
+
+    #[test]
+    fn destruction_notification_panics_do_not_escape_or_stop_later_watches() {
+        use crate::window_catalog::WindowNativeIdentity;
+        use std::sync::atomic::AtomicUsize;
+        let journal = ForegroundTransitionJournal::new();
+        let first = WindowNativeIdentity { hwnd: 1, pid: 4, tid: 5 };
+        let second = WindowNativeIdentity { hwnd: 2, ..first };
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(journal.watch_destruction(first, |_| Some(first), 10, Box::new(|| panic!("callback"))));
+        let signal = calls.clone();
+        assert!(journal.watch_destruction(second, |_| Some(second), 10,
+            Box::new(move || { signal.fetch_add(1, Ordering::SeqCst); })));
+        journal.record_destroyed(first.hwnd, 11);
+        journal.record_destroyed(second.hwnd, 11);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     struct FakeBackend {
         events: Vec<String>,

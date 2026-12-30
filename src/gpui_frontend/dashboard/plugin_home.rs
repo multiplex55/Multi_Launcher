@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
         | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
-        | "notes" | "folders" | "bookmarks")
+        | "notes" | "folders" | "bookmarks" | "todo")
 }
 
 fn search_rows(
@@ -23,7 +23,7 @@ fn dashboard_search_rows(
     root: &RootWindow, plugin: &dyn Plugin, seed: &str, limit: usize,
 ) -> Result<Vec<Action>, String> {
     let providers = &root.search_catalog.providers;
-    if !matches!(plugin.name(), "notes" | "folders" | "bookmarks") {
+    if !matches!(plugin.name(), "notes" | "folders" | "bookmarks" | "todo") {
         return search_rows(providers, plugin, seed, limit);
     }
     project_search(plugin.name(), seed, limit, |query| match plugin.name() {
@@ -36,6 +36,12 @@ fn dashboard_search_rows(
         }
         "folders" => Ok(providers.pinned_folders().ok_or("Folders search is unavailable.")?.search(query)),
         "bookmarks" => Ok(providers.pinned_bookmarks().ok_or("Bookmarks search is unavailable.")?.search(query)),
+        "todo" => {
+            if !root.todo_membership_enabled() { return Err("Todo search is disabled.".into()); }
+            let rows = super::super::todo_view::project_pinned_todos(&root.todo_owner, query);
+            if rows.is_empty() { Ok(super::super::todo_view::pinned_todo_navigation(query)) }
+            else { Ok(rows.into_iter().map(|(action, _)| action).collect()) }
+        }
         _ => providers.retained_projection(plugin, query),
     })
 }
@@ -207,7 +213,8 @@ impl RootWindow {
         for (index, action) in rows.iter().enumerate() {
             let checked = home_page.as_ref().and_then(|page| page.origin(index, action))
                 .filter(|origin| origin.folder_command().is_some() || origin.bookmark_command().is_some()
-                    || origin.note_source().is_some() || origin.static_copy_text().is_some());
+                    || origin.note_source().is_some() || origin.static_copy_text().is_some()
+                    || origin.todo_source().is_some() || origin.todo_navigation().is_some());
             let supported = (config.mode != PluginHomeMode::Search
                 || (!self.plugin_membership_uncertain && !self.pending_search_save.pending_for(&name)))
                 && (checked.is_some() || tile_action(config.mode, &name, config.query_seed.as_deref(), action,
@@ -232,6 +239,18 @@ impl RootWindow {
                             root.start_dashboard_pinned_folder(command, checked.clone(), window, cx);
                         } else if let Some(command) = checked.bookmark_command().cloned() {
                             root.start_dashboard_pinned_bookmark(command, checked.clone(), window, cx);
+                        } else if let Some(entry) = checked.todo_source().cloned() {
+                            root.open_pinned_todo(checked.clone(), entry, window, cx);
+                        } else if let Some(command) = checked.todo_navigation() {
+                            let Some(permit) = root.restart_admission.admit() else { return; };
+                            let opened = match command {
+                                multi_launcher::commands::TodoCommand::Dialog => root.open_todo_list_view_checked(window, cx),
+                                multi_launcher::commands::TodoCommand::View => root.open_todo_view_checked(window, cx),
+                                _ => false,
+                            };
+                            if opened && let Some(query) = checked.home_todo_query() {
+                                let _ = root.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx);
+                            }
                         } else if let Some((version, note)) = checked.note_source() {
                             root.open_checked_note(note.as_ref().clone(), version,
                                 super::super::note_editor::OpenOrigin::PinnedDashboard { source: checked.clone() }, window, cx);
@@ -263,6 +282,19 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn todo_home_search_keeps_filters_and_limit_on_checked_rows() {
+        let rows = project_search("todo", "todo edit Review kind:todo", 1, |query| {
+            assert_eq!(query, "todo edit Review");
+            Ok(["todo:edit:review", "other:review", "todo:edit:second"].into_iter().map(|id| Action {
+                label: id.into(), desc: if id.starts_with("todo:") { "Todo" } else { "Other" }.into(),
+                action: id.into(), args: None,
+            }).collect())
+        }).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "todo:edit:review");
+    }
 
     fn entry(name: &str, labels: &[&str]) -> CommandHelpProvider {
         CommandHelpProvider { name: name.into(), description: String::new(), capabilities: Vec::new(),

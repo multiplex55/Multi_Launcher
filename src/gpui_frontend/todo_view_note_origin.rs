@@ -5,12 +5,16 @@ use crate::gpui_restart::EffectPermit;
 const OPEN_FAILED: &str = "Could not open that Todo entry.";
 const STALE_ENTRY: &str = "That todo is no longer available or has a duplicate identity.";
 
+fn note_mount_current(mount: &utility_mount::MountReceipt, receipt: &utility_mount::MountReceipt) -> bool {
+    receipt.is_current() && receipt.matches(mount)
+}
+
 pub(super) struct NoteTodoHandoff {
     origin: TodoOrigin,
     owner: Arc<CheckedTodoOwner>,
     snapshot: Arc<CheckedTodoSnapshot>,
     basis: CheckedTodoEditBasis,
-    _permit: EffectPermit,
+    _permit: Option<EffectPermit>,
 }
 
 pub(super) struct NoteTodoReveal {
@@ -101,9 +105,8 @@ impl TodoView {
         receipt: &utility_mount::MountReceipt,
         cx: &App,
     ) -> bool {
-        self.mounted(window, false)
-            && receipt.matches(&self.mount)
-            && receipt.is_current()
+        self.mounted(window, self.popout)
+            && note_mount_current(&self.mount, receipt)
             && self
                 .note_reveal
                 .as_ref()
@@ -277,7 +280,7 @@ impl RootWindow {
                     owner,
                     snapshot,
                     basis,
-                    _permit: permit,
+                    _permit: Some(permit),
                 };
                 root.stage_todo_from_note(request, cx);
             });
@@ -407,15 +410,92 @@ impl RootWindow {
             (view.host, native, view.popout, view.mount.clone())
         };
         let source = request.origin.native();
-        let requires_attached_focus = !popout && source != native;
-        let activation = if popout {
-            if !self.todo_popup.as_ref().is_some_and(|popup| {
-                popup.window.window_id() == target.window_id() && popup.native == Some(native)
-            }) {
+        if popout {
+            let source_host = request.origin.host();
+            if source == native || source_host.window_id() == target.window_id()
+                || !self.todo_popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == target.window_id() && popup.native == Some(native)
+                })
+            {
                 return;
             }
-            None
-        } else if source == native {
+            let mut request = request;
+            let Some(permit) = request._permit.take() else { return; };
+            let request = std::rc::Rc::new(request);
+            let validate_request = request.clone();
+            let validate_mount = mount.clone();
+            let live_mount = mount.clone();
+            let deliver_mount = mount.clone();
+            let view_id = view.entity_id();
+            let root = cx.weak_entity();
+            let delivery = utility_host::ForegroundDelivery::start_unbound(
+                cx, permit, (source_host, source), (target, native),
+                move |root, foreground, cx| {
+                    let source_current = foreground != source.identity || source_host
+                        .update(cx, |_, window, app| {
+                            validate_request.origin.source_can_depart(window, app)
+                                && root.external_owner_is_current(window.focused(app).as_ref(), window, app)
+                        })
+                        .unwrap_or(false);
+                    (foreground == source.identity || foreground == native.identity)
+                        && source_current && validate_request.current(cx)
+                        && root.todo_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == target.window_id() && popup.native == Some(native)
+                        })
+                        && root.todo_view.as_ref().is_some_and(|entity| {
+                            if entity.entity_id() != view_id { return false; }
+                            let view = entity.read(cx);
+                            view.popout && view.native == Some(native) && !view.host_close_blocked()
+                                && view.note_destination_current(target.window_id(), &validate_mount, cx)
+                        })
+                },
+                move || live_mount.is_current(),
+                || true,
+                move |window, app| {
+                    let destination = root.update(app, |root, cx| {
+                        if !request.current(cx) || !deliver_mount.is_current()
+                            || !root.todo_popup.as_ref().is_some_and(|popup| {
+                                popup.window.window_id() == target.window_id() && popup.native == Some(native)
+                            })
+                        { return None; }
+                        root.todo_view.as_ref().filter(|entity| entity.entity_id() == view_id).cloned()
+                    }).ok().flatten();
+                    let Some(destination) = destination else { return false; };
+                    destination.update(app, |view, cx| {
+                        if window.window_handle().window_id() != target.window_id()
+                            || !view.popout || view.native != Some(native) || view.host_close_blocked()
+                            || !view.note_destination_current(target.window_id(), &deliver_mount, cx)
+                            || !view.current(window, cx) || !request.current(cx)
+                        { return false; }
+                        match view.install_note_entry(&request, window, cx) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                view.feedback = Some(error);
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                },
+                move |root, _, cx| {
+                    if let Some(popup) = root.todo_popup.as_mut().filter(|popup| {
+                        popup.window.window_id() == target.window_id() && popup.native == Some(native)
+                    }) {
+                        // A replaced delivery is retired by Drop before its finish can run.
+                        popup.pending_reveal = None;
+                    }
+                    cx.notify();
+                },
+            );
+            if let Some(popup) = self.todo_popup.as_mut().filter(|popup| {
+                popup.window.window_id() == target.window_id() && popup.native == Some(native)
+            }) {
+                popup.pending_reveal = Some(delivery);
+            }
+            return;
+        }
+        let requires_attached_focus = !popout && source != native;
+        let activation = if source == native {
             None
         } else {
             let gesture = hash_dock::Gesture {
@@ -481,30 +561,8 @@ impl RootWindow {
                 if !current {
                     return;
                 }
-            } else if popout {
-                let initial = cx.update(|cx| request.origin_foreground(cx));
-                let before = initial
-                    && root
-                        .update(cx, |root, _| {
-                            root.todo_popup.as_ref().is_some_and(|popup| {
-                                popup.window.window_id() == target.window_id()
-                                    && popup.native == Some(native)
-                            })
-                        })
-                        .unwrap_or(false);
-                if !before
-                    || !activate_for_secondary_window_if(
-                        &AtomicU64::new(1),
-                        1,
-                        native,
-                        Some(source.identity),
-                        &|| mount.is_current(),
-                    )
-                {
-                    return;
-                }
             }
-            if !popout && source == native && !cx.update(|cx| request.origin_foreground(cx)) {
+            if source == native && !cx.update(|cx| request.origin_foreground(cx)) {
                 return;
             }
             let target_current = root
@@ -519,20 +577,13 @@ impl RootWindow {
                     {
                         return false;
                     }
-                    if popout {
-                        root.todo_popup.as_ref().is_some_and(|popup| {
-                            popup.window.window_id() == target.window_id()
-                                && popup.native == Some(native)
-                        })
-                    } else {
-                        root.native_window == Some(native)
-                            && root.floating_workspace.raise(FLOATING_KEY)
-                    }
+                    root.native_window == Some(native)
+                        && root.floating_workspace.raise(FLOATING_KEY)
                 })
                 .unwrap_or(false);
             if target_current {
                 let _ = update_kit_window_content(target, &view, cx, |view, window, cx| {
-                    if !view.mounted(window.window_handle().window_id(), popout)
+                    if !view.mounted(window.window_handle().window_id(), false)
                         || !view.mount.matches(&mount)
                         || view.host_close_blocked()
                         || !view.current(window, cx)
@@ -548,5 +599,25 @@ impl RootWindow {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn note_delivery_rejects_replaced_and_retired_mounts() {
+        let owner = utility_mount::MountOwner::default();
+        let first = owner.attach();
+        let unrelated = utility_mount::MountOwner::default().attach();
+        assert!(note_mount_current(&first, &first));
+        assert!(!note_mount_current(&first, &unrelated));
+        let replacement = owner.attach();
+        assert!(!note_mount_current(&replacement, &first));
+        assert!(!note_mount_current(&first, &first));
+        assert!(note_mount_current(&replacement, &replacement));
+        owner.retire();
+        assert!(!note_mount_current(&replacement, &replacement));
     }
 }

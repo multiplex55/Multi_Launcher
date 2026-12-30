@@ -130,6 +130,11 @@ fn notes_owner_readiness(ready: bool, started: bool) -> NotesOwnerReadiness {
     else { NotesOwnerReadiness::Failed }
 }
 
+#[cfg(any(windows, test))]
+fn notes_reveal_current(mount: &utility_mount::MountReceipt, activation: &AtomicU64, attempt: u64) -> bool {
+    mount.is_current() && activation.load(Ordering::Acquire) == attempt
+}
+
 fn gesture_owns_notes_mount(owned: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
     owned.is_current() && owned.matches(current)
 }
@@ -3925,33 +3930,37 @@ impl RootWindow {
             let Some(permit) = self.restart_admission.admit() else { return; };
             if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(revision, true)
                 && receipt.claim_admitted(&self.root_visibility)) != Some(true) { return; }
-            let guard = Arc::new(AtomicU64::new(1));
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx)
-                    && root.quick_notes_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.quick_notes_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
-                    && root.quick_notes_host_authority.current(&host_receipt, popup_window.window_id())).unwrap_or(false);
-                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+            let activation = view.read(cx).activation_revision.clone();
+            let attempt = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let worker = receipt.clone();
+            let visibility = self.root_visibility.clone();
+            let worker_mount = mount.clone();
+            let guard = Arc::new(move || notes_reveal_current(&worker_mount, &activation, attempt)
+                && worker.worker_current(&visibility));
+            let expected_host = host_receipt.clone();
+            let owner = view.entity_id();
+            self.reveal_hosted_popup_if_with_guard::<QuickNotesView>(window, cx, true, Some(guard),
+                move |root, cx| {
+                    receipt.current(root, cx) && !root.notes_membership_pending()
+                        && root.quick_notes_view.as_ref().is_some_and(|v| {
+                            let state = v.read(cx);
+                            v.entity_id() == owner && !state.transition_pending && !state.rehosting
+                                && state.gesture_open.is_none() && state.native_host_current(popup_window.window_id())
+                        })
+                        && root.quick_notes_popup.as_ref().is_some_and(|p| p.window == popup_window && p.native == Some(target))
+                        && root.quick_notes_host_authority.current(&expected_host, popup_window.window_id())
+                },
+                move |view, window, cx| {
                     let contexts = window.context_stack();
-                    if view.native_host_current(popup_window.window_id()) && window.is_window_active()
-                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    if gesture_owns_notes_mount(&mount, &view.mount) && !view.transition_pending && view.gesture_open.is_none()
+                        && view.native_host_current(popup_window.window_id())
+                        && view.host_receipt().is_some_and(|current| host_receipt.matches(&current))
                         && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
-                        && !context_stack_has_primary(&contexts, "AlertDialog")
-                        && checked_native_window(window).ok().flatten() == Some(target)
-                        && current_foreground_identity() == Some(target.identity) && !view.owns_floating_focus(window, cx) {
+                        && !context_stack_has_primary(&contexts, "AlertDialog") && !view.owns_floating_focus(window, cx) {
                         view.focus_host(window, cx);
                     }
                 });
-            }).detach();
+            drop(permit);
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -4420,6 +4429,19 @@ mod tests {
         }
         results.replace("note".into(), vec![first, second], base_layout, 2);
         assert_ne!(results.generation, generation);
+    }
+
+    #[::core::prelude::v1::test]
+    fn notes_reveal_expires_on_new_activation_or_retired_mount() {
+        use super::{AtomicU64, Ordering, notes_reveal_current, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let activation = AtomicU64::new(2);
+        assert!(notes_reveal_current(&mount, &activation, 2));
+        activation.store(3, Ordering::Release);
+        assert!(!notes_reveal_current(&mount, &activation, 2));
+        owner.retire();
+        assert!(!notes_reveal_current(&mount, &activation, 3));
     }
 
     #[::core::prelude::v1::test]

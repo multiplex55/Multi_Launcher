@@ -151,6 +151,11 @@ pub(super) fn gesture_run_supported(entry: &SnippetEntry) -> bool {
         Ok(PreparedInvocation::Plain(_) | PreparedInvocation::Automatic(_) | PreparedInvocation::Prompted(_)))
 }
 
+#[cfg(any(windows, test))]
+fn snippets_reveal_uncontested(rehosting: bool, gesture: bool, named: bool, cold: bool) -> bool {
+    !rehosting && !gesture && !named && !cold
+}
+
 fn membership_guard(epoch: Arc<AtomicU64>, enabled: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
     let expected = epoch.load(Ordering::Acquire);
     Arc::new(move || enabled && epoch.load(Ordering::Acquire) == expected)
@@ -3132,31 +3137,41 @@ impl RootWindow {
         if let Some(popup) = &self.snippets_popup {
             let (Some(view), Some(target)) = (existing, popup.native) else { return; };
             let current = view.read(cx);
-            if current.rehosting || current.gesture_open.is_some() || current.pending_named.is_some() || current.cold_origin.is_some()
+            if !snippets_reveal_uncontested(current.rehosting, current.gesture_open.is_some(),
+                current.pending_named.is_some(), current.cold_origin.is_some())
                 || !current.is_mounted_in(popup.window.window_id(), true) || !checked_hash_popup_visible(target) { return; }
             let mount = current.mount.clone();
             let activation = current.activation.clone();
             let popup_window = popup.window;
             if self.root_visibility.claim_without_visibility_request(|| receipt.claim_admitted()) != Some(true) { return; }
             let revision = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            if !activate_for_secondary_window_if(&activation, revision, target, Some(native.identity),
-                &|| mount.is_current() && receipt.current(self, cx)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let current = root.update(cx, |root, cx| receipt.current(root, cx)
-                    && root.snippets_view.as_ref().is_some_and(|live| live.entity_id() == view.entity_id())
-                    && root.snippets_popup.as_ref().is_some_and(|popup| popup.window.window_id() == popup_window.window_id() && popup.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != revision
-                    || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if mount.is_current() && mount.matches(&view.mount) && !view.rehosting && window.is_window_active()
-                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            let worker = receipt.clone();
+            let worker_mount = mount.clone();
+            let visibility = self.root_visibility.clone();
+            let guard = Arc::new(move || worker.worker_current() && worker_mount.is_current()
+                && activation.load(Ordering::Acquire) == revision && !visibility.has_current_visibility_request());
+            let owner = view.entity_id();
+            self.reveal_hosted_popup_if_with_guard::<SnippetsView>(window, cx, true, Some(guard),
+                move |root, cx| {
+                    receipt.current(root, cx)
+                        && root.snippets_view.as_ref().is_some_and(|live| {
+                            let state = live.read(cx);
+                            live.entity_id() == owner && snippets_reveal_uncontested(state.rehosting,
+                                state.gesture_open.is_some(), state.pending_named.is_some(), state.cold_origin.is_some())
+                        })
+                        && root.snippets_popup.as_ref().is_some_and(|popup| popup.window == popup_window && popup.native == Some(target))
+                },
+                move |view, window, cx| {
+                    let contexts = window.context_stack();
+                    if mount.is_current() && mount.matches(&view.mount)
+                        && snippets_reveal_uncontested(view.rehosting, view.gesture_open.is_some(),
+                            view.pending_named.is_some(), view.cold_origin.is_some())
+                        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
+                        && !context_stack_has_primary(&contexts, "AlertDialog")
                         && host::HostAuthority::capture(view, window, cx).is_some() {
                         view.focus_host(window, cx);
                     }
                 });
-            }).detach();
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -3270,6 +3285,15 @@ impl RootWindow {
 mod tests {
     use std::sync::Arc;
     use multi_launcher::plugins::snippets::SnippetEntry;
+    #[test]
+    fn snippets_gesture_reveal_rejects_competing_owners() {
+        use super::snippets_reveal_uncontested;
+        assert!(snippets_reveal_uncontested(false, false, false, false));
+        for index in 0..4 {
+            assert!(!snippets_reveal_uncontested(index == 0, index == 1, index == 2, index == 3));
+        }
+    }
+
     #[test]
     fn saved_notice_requires_current_successful_snippet_save() {
         use super::Mutation;

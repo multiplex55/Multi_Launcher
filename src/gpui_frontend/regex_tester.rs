@@ -2218,31 +2218,17 @@ impl RootWindow {
                 || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
                 || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
                 || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
+            let Some(_permit) = self.restart_admission.admit() else { return; };
             if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
                 && receipt.claim_admitted()) != Some(true) { return; }
-            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let source_dialog_clear = !window.has_active_dialog(cx);
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.regex_source_retained(&source, cx)
-                    && root.regex_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.regex_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
-                    || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if regex_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
-                        && current_foreground_identity() == Some(target.identity) { view.focus_editor(window, cx); }
+            let current = json_utility::retained_popup_guard(activation, mount.clone());
+            self.reveal_hosted_popup_if_with_guard::<RegexWorkspace>(window, cx, true, Some(current),
+                move |root, cx| receipt.current(root, cx),
+                move |view, window, cx| {
+                    if regex_gesture_popup_current(view, &mount, target, window, cx) {
+                        view.focus_editor(window, cx);
+                    }
                 });
-            }).detach();
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -2385,49 +2371,17 @@ impl RootWindow {
         {
             return;
         }
-        if let (Some(popup), Some(view), Some(root_native)) =
-            (&self.regex_popup, &self.regex_view, self.native_window)
-        {
-            let Some(native) = popup.native else {
-                return;
-            };
-            if current_foreground_identity() != Some(root_native.identity) {
-                return;
-            }
-            let Some(permit) = self.restart_admission.admit() else {
-                return;
-            };
-            let popup_window = popup.window;
-            let view = view.clone();
-            let receipt = view.read(cx).mount_receipt();
-            let guard = view.read(cx).activation_revision.clone();
-            let revision = guard.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let worker = guard.clone();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                cx.background_executor()
-                    .spawn(async move {
-                        activate_for_secondary_window(
-                            &worker,
-                            revision,
-                            native,
-                            Some(root_native.identity),
-                        );
-                    })
-                    .await;
-                if !receipt.is_current()
-                    || guard.load(Ordering::Acquire) != revision
-                    || current_foreground_identity() != Some(native.identity)
-                {
-                    return;
-                }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if receipt.is_current() && view.popout && !view.rehosting {
+        if let (Some(popup), Some(view)) = (&self.regex_popup, &self.regex_view) {
+            let Some(target) = popup.native else { return; };
+            let state = view.read(cx);
+            let mount = state.mount_receipt();
+            let current = json_utility::retained_popup_guard(state.activation_revision.clone(), mount.clone());
+            self.reveal_hosted_popup_if_with_guard::<RegexWorkspace>(window, cx, false, Some(current),
+                |_, _| true, move |view, window, cx| {
+                    if mount.matches(&view.mount.receipt) && checked_native_window(window).ok().flatten() == Some(target) {
                         view.focus_editor(window, cx);
                     }
                 });
-            })
-            .detach();
             return;
         }
         let Some(root_window) = self.root_window else {

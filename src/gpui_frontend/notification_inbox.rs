@@ -263,6 +263,7 @@ pub(super) struct InboxView {
     clear: Option<ClearConfirmation>,
     clear_generation: u64,
     write_pending: Option<InboxWriteRequest>,
+    related_delivery: Option<host::RelatedDelivery>,
     settings: Option<SettingsEditor>,
     settings_revision: u64,
     windows_consent: InboxWindowsConsent,
@@ -321,6 +322,7 @@ impl InboxView {
             clear: None,
             clear_generation: 0,
             write_pending: None,
+            related_delivery: None,
             settings: None,
             settings_revision: 0,
             windows_consent: InboxWindowsConsent::default(),
@@ -358,6 +360,7 @@ impl InboxView {
         self.pending = None;
         self.clear = None;
         self.write_pending = None;
+        self.related_delivery = None;
         self.selected = None;
         self.snapshot = None;
         self.notice = None;

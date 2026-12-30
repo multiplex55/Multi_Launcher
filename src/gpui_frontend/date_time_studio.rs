@@ -54,6 +54,11 @@ fn date_gesture_popup_allowed(mounted: bool, native: bool, idle: bool, modal: bo
     mounted && native && idle && !modal && !prompt && !menu
 }
 
+fn date_popup_intent_current<T: PartialEq>(owner: &T, current: &T, issued: &utility_mount::MountReceipt,
+    mounted: &utility_mount::MountReceipt, presentation: bool, idle: bool) -> bool {
+    owner == current && issued.is_current() && issued.matches(mounted) && presentation && idle
+}
+
 fn date_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, retired: bool) -> bool {
     current == Some(owner) && retired
 }
@@ -376,39 +381,25 @@ impl RootWindow {
             if state.rehosting || state.composing(cx) || !state.mounted(popup.window.window_id(), true) { return; }
             let mount = state.mount.clone();
             let popup_window = popup.window;
-            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx|
-                date_gesture_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
-            if !target_current || !receipt.current(self, cx)
-                || !self.date_time_studio.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                || !self.date_time_studio.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
-                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
-                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
-                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
-                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
+            let Some(_permit) = self.restart_admission.admit() else { return; };
             if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
                 && receipt.claim_admitted()) != Some(true) { return; }
-            let guard = Arc::new(AtomicU64::new(1));
-            let source_dialog_clear = !window.has_active_dialog(cx);
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.date_studio_source_retained(&source, cx)
-                    && root.date_time_studio.view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.date_time_studio.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if date_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
+            let owner = view.entity_id();
+            let live_mount = mount.clone();
+            let target_mount = mount.clone();
+            self.reveal_hosted_popup_if_with_guard::<BetweenPresenter>(window, cx, true,
+                Some(Arc::new(move || live_mount.is_current())),
+                move |root, cx| receipt.current(root, cx)
+                    && root.date_time_studio.popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
+                    && root.date_time_studio.view.as_ref().is_some_and(|v| {
+                        let view = v.read(cx);
+                        date_popup_intent_current(&owner, &v.entity_id(), &mount, &view.mount,
+                            view.mounted(popup_window.window_id(), true), !view.rehosting && !view.composing(cx))
+                    }),
+                move |view, window, cx| {
+                    if date_gesture_popup_current(view, &target_mount, target, window, cx) && window.is_window_active()
                         && current_foreground_identity() == Some(target.identity) { view.focus_start(window, cx); }
                 });
-            }).detach();
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -1590,6 +1581,20 @@ pub(super) fn render_current_frame(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn date_popup_intent_rejects_replaced_mount_and_busy_presentation() {
+        use super::{date_popup_intent_current, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let other = MountOwner::default().attach();
+        assert!(date_popup_intent_current(&1, &1, &mount, &mount, true, true));
+        assert!(!date_popup_intent_current(&1, &2, &mount, &mount, true, true));
+        assert!(!date_popup_intent_current(&1, &1, &mount, &other, true, true));
+        assert!(!date_popup_intent_current(&1, &1, &mount, &mount, false, true));
+        assert!(!date_popup_intent_current(&1, &1, &mount, &mount, true, false));
+        owner.retire();
+        assert!(!date_popup_intent_current(&1, &1, &mount, &mount, true, true));
+    }
     use super::{
         BetweenDraft, BetweenSession, Field, calculate_between, format_calendar_span,
         format_number, format_signed_duration,

@@ -70,33 +70,17 @@ impl RootWindow {
                 || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
                 || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
                 || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
+            let Some(_permit) = self.restart_admission.admit() else { return; };
             if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
                 && receipt.claim_admitted()) != Some(true) { return; }
-            let serial = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let source_dialog_clear = !window.has_active_dialog(cx);
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !source_dialog_clear || !activate_for_secondary_window_if(&activation, serial, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.json_source_retained(&source, cx)
-                    && root.json_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.json_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || activation.load(Ordering::Acquire) != serial
-                    || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if json_popup_current(view, &mount, target, window, cx) && window.is_window_active()
-                        && current_foreground_identity() == Some(target.identity) {
+            let current = retained_popup_guard(activation, mount.clone());
+            self.reveal_hosted_popup_if_with_guard::<JsonWorkspace>(window, cx, true, Some(current),
+                move |root, cx| receipt.matches_intent(intent) && receipt.current(root, cx),
+                move |view, window, cx| {
+                    if json_popup_current(view, &mount, target, window, cx) {
                         view.reopen(intent, None, point(px(0.0), px(0.0)), window, cx);
                     }
                 });
-            }).detach();
             return;
         }
         if existing.as_ref().is_some_and(|view| {
@@ -217,6 +201,15 @@ fn apply_paste_result(
         *checking = None;
     }
     session.finish_reload(result);
+}
+
+// The shared host owns native activation. Each workspace also retires
+// intents on rehost, shutdown or a more recent request for the same popup.
+pub(super) fn retained_popup_guard(
+    revision: Arc<AtomicU64>, mount: utility_mount::MountReceipt,
+) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let serial = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    Arc::new(move || mount.is_current() && revision.load(Ordering::Acquire) == serial)
 }
 
 pub(super) fn native_host_current(
@@ -1310,29 +1303,17 @@ impl RootWindow {
             return;
         }
         if self.json_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
-        if let (Some(popup), Some(view), Some(root_native)) = (&self.json_popup, &self.json_view, self.native_window) {
-            let Some(native) = popup.native else { return; };
-            if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
-            let popup_window = popup.window;
-            let view = view.clone();
-            let receipt = view.read(cx).mount_receipt();
-            let revision_guard = view.read(cx).activation_revision.clone();
-            let revision = revision_guard.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let worker_guard = revision_guard.clone();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                cx.background_executor().spawn(async move {
-                    activate_for_secondary_window(&worker_guard, revision, native, Some(root_native.identity));
-                }).await;
-                if !receipt.is_current() || revision_guard.load(Ordering::Acquire) != revision
-                    || current_foreground_identity() != Some(native.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if receipt.is_current() && view.popout && !view.rehosting {
+        if let (Some(popup), Some(view)) = (&self.json_popup, &self.json_view) {
+            let Some(target) = popup.native else { return; };
+            let state = view.read(cx);
+            let mount = state.mount_receipt();
+            let current = retained_popup_guard(state.activation_revision.clone(), mount.clone());
+            self.reveal_hosted_popup_if_with_guard::<JsonWorkspace>(window, cx, false, Some(current),
+                |_, _| true, move |view, window, cx| {
+                    if json_popup_current(view, &mount, target, window, cx) {
                         view.reopen(intent, None, point(px(0.0), px(0.0)), window, cx);
                     }
                 });
-            }).detach();
             return;
         }
         let Some(root_window) = self.root_window else {
@@ -1388,6 +1369,32 @@ mod tests {
         plugin::Plugin,
         plugins::json_utility::JsonUtilityPlugin,
     };
+
+    #[::core::prelude::v1::test]
+    fn retained_popup_delivery_rechecks_activation_and_mount_after_foreground_transfer() {
+        use super::{retained_popup_guard, utility_mount::MountOwner};
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+        let workspace = MountOwner::default();
+        let mount = workspace.attach();
+        let activation = Arc::new(AtomicU64::new(0));
+        let first = retained_popup_guard(activation.clone(), mount.clone());
+        assert!(first());
+        let next = retained_popup_guard(activation.clone(), mount.clone());
+        assert!(!first());
+        assert!(next());
+        activation.fetch_add(1, Ordering::AcqRel);
+        assert!(!next());
+        let transferring = retained_popup_guard(activation.clone(), mount);
+        assert!(transferring());
+        let replacement = workspace.attach();
+        assert!(!transferring());
+        let reopened = retained_popup_guard(activation, replacement);
+        assert!(reopened());
+        workspace.retire();
+        assert!(!reopened());
+    }
+
     #[::core::prelude::v1::test]
     fn json_source_undo_preserves_transforms_and_clear_until_a_new_projection() {
         use super::SourceUpdate::{Projection, UserEdit};

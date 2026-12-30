@@ -146,7 +146,11 @@ mod tests {
     }
 }
 
+#[path = "named_reveal.rs"]
+mod named_reveal;
+
 pub(in crate::gpui_frontend) struct NamedRun {
+    reveal_live: Option<Arc<()>>,
     token: Arc<()>,
     presentation: Option<SavedRunPresentation>,
     preflight: Option<ReferencePreview>,
@@ -229,7 +233,7 @@ impl RootWindow {
             temporary_reveal: Arc::new(Mutex::new(None)),
         };
         self.named_paste = Some(NamedRun {
-            token: token.clone(), presentation: None, preflight: None, prompt: None, host: None,
+            reveal_live: None, token: token.clone(), presentation: None, preflight: None, prompt: None, host: None,
             keep: false, running: false, receipt: None, status: None, cold: Some(cold.clone()),
         });
         let profile = self.app_data_root.clone();
@@ -430,7 +434,7 @@ impl RootWindow {
             return;
         }
         self.named_paste = Some(NamedRun {
-            token: token.clone(), presentation: None, preflight: None, prompt: None, host: None,
+            reveal_live: None, token: token.clone(), presentation: None, preflight: None, prompt: None, host: None,
             keep: false, running: false, receipt: None, status: None, cold: None,
         });
         let visibility = self.root_visibility.clone();
@@ -511,11 +515,13 @@ impl RootWindow {
                             root.refuse_named_token(&token, WAIT, cx);
                             return;
                         }
-                        editor.update(cx, |editor, cx| { editor.open = true; editor.suspended = false; cx.notify(); });
                         if root.paste_sequences_popup.is_some() {
-                            root.reveal_paste_sequences_popup_for(Some(token.clone()), cx);
+                            if !root.reveal_named_editor(token.clone(), window, cx) {
+                                root.refuse_named_token(&token, "The saved sequence editor could not take focus.", cx);
+                            }
                             return;
                         }
+                        editor.update(cx, |editor, cx| { editor.open = true; editor.suspended = false; cx.notify(); });
                         root.raise_paste_sequences_workspace(window, cx);
                         host_mount = Some(editor.read(cx).receipt());
                     } else {
@@ -664,6 +670,7 @@ impl RootWindow {
         let focus = window.focused(cx).unwrap_or_else(|| self.query.read(cx).focus_handle(cx).clone());
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let host = Host { token: token.clone(), window: window.window_handle(), native, keep: run.keep, focus, revision, mount, cold, prompted };
+        run.reveal_live = None;
         run.host = Some(host.clone());
         let Some(preflight) = run.preflight.take() else { return; };
         match preflight {
@@ -818,6 +825,7 @@ impl RootWindow {
             if let Some(cold) = &run.cold { cold.schedule_temporary_reveal_cleanup(cx); }
             run.preflight = None;
             run.running = false;
+            run.reveal_live = None;
             run.status = Some("Cancelled");
             cx.notify();
         }

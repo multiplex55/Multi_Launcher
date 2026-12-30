@@ -76,6 +76,54 @@ fn context_review_blocks_repeat(key: &str, held: bool) -> bool {
     held && matches!(key, "enter" | "space" | "escape")
 }
 
+struct RefreshSelection {
+    result: LauncherSearchResult,
+    window: Option<WindowOperationRow>,
+}
+
+// Window action wires contain only an HWND. Capture the complete published
+// row before retirement so a reused handle cannot inherit selection.
+fn capture_refresh_selection(
+    index: usize,
+    results: &[LauncherSearchResult],
+    windows: Option<&HashMap<usize, WindowOperationRow>>,
+) -> Option<RefreshSelection> {
+    let result = results.get(index)?;
+    if results.iter().filter(|candidate| *candidate == result).count() != 1 { return None; }
+    let window = if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "windows") {
+        let windows = windows?;
+        let row = windows.get(&index)?;
+        if !row_matches_action(row, &result.action)
+            || windows.values().filter(|candidate| candidate.action == row.action).count() != 1
+        { return None; }
+        Some(row.clone())
+    } else {
+        None
+    };
+    Some(RefreshSelection { result: result.clone(), window })
+}
+
+// Restore focus only for a unique, unchanged result and its exact native row.
+fn retained_refresh_selection(
+    selected: Option<&RefreshSelection>,
+    results: &[LauncherSearchResult],
+    windows: &HashMap<usize, WindowOperationRow>,
+    automated: bool,
+) -> Option<usize> {
+    if automated { return None; }
+    let selected = selected?;
+    let mut matches = results.iter().enumerate().filter(|(_, result)| **result == selected.result);
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    if let Some(expected) = &selected.window {
+        let actual = windows.get(&index)?;
+        if actual != expected || windows.values().filter(|candidate| candidate.action == actual.action).count() != 1 {
+            return None;
+        }
+    }
+    Some(index)
+}
+
 impl SheetWindow {
     // Keep disabled registry choices visible when the pin store is read-only.
     // Dispatch separately checks availability and the current publication.
@@ -157,6 +205,7 @@ pub(super) struct Owner {
     epoch: Arc<AtomicU64>,
     generation: u64,
     rows: HashMap<usize, WindowOperationRow>,
+    retired_rows: Option<(u64, HashMap<usize, WindowOperationRow>)>,
     deferred_search_update: bool,
     deferred_desktop_update: bool,
     pending: Option<SearchRequest>,
@@ -455,7 +504,9 @@ impl Owner {
 
     pub fn retire(&mut self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.rows.clear();
+        if !self.rows.is_empty() {
+            self.retired_rows = Some((self.generation, std::mem::take(&mut self.rows)));
+        }
         self.pending = None;
         self.switch_births.clear();
         #[cfg(windows)]
@@ -468,6 +519,7 @@ impl Owner {
 
     fn retire_membership(&mut self) {
         self.retire();
+        self.retired_rows = None;
         self.deferred_search_update = false;
     }
 }
@@ -714,6 +766,31 @@ impl RootWindow {
         }).clone()
     }
 
+    pub(super) fn refresh_window_catalog_after_close(
+        &self,
+        target: multi_launcher::window_catalog::WindowNativeIdentity,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(catalog) = self.window_search.catalog.as_ref().map(Arc::downgrade) else { return; };
+        // WM_CLOSE is only queued. Watch the exact native target off the UI
+        // thread, then let enumeration and live enrichment publish the result.
+        cx.background_executor().spawn(async move {
+            let on_destroy = catalog.clone();
+            let refresh = move || {
+                if let Some(catalog) = on_destroy.upgrade() {
+                    catalog.window_catalog().request_refresh();
+                }
+            };
+            if !multi_launcher::window_activation::notify_on_window_destroyed(target, refresh) {
+                // The shared native journal is unavailable. Refresh once from
+                // the live catalog without assuming that the close succeeded.
+                if let Some(catalog) = catalog.upgrade() {
+                    catalog.window_catalog().request_refresh();
+                }
+            }
+        }).detach();
+    }
+
     pub(super) fn start_window_search(
         &mut self,
         query: String,
@@ -723,6 +800,15 @@ impl RootWindow {
     ) {
         if !self.window_search_membership_enabled() { return; }
         let capture_gesture = self.window_search.next_gesture_query.take().as_deref() == Some(query.as_str());
+        let retired = self.window_search.retired_rows.take();
+        let previous_windows = retired.as_ref().filter(|(generation, _)| *generation == self.launcher_results.generation)
+            .map(|(_, rows)| rows)
+            .or_else(|| (self.window_search.generation == self.launcher_results.generation)
+                .then_some(&self.window_search.rows));
+        let previous_selection = if !scroll && !capture_gesture && self.launcher_results.query == query {
+            self.launcher_results.selected.and_then(|index|
+                capture_refresh_selection(index, &self.launcher_results.actions, previous_windows))
+        } else { None };
         let names: Vec<_> = self
             .search_catalog
             .providers
@@ -819,6 +905,14 @@ impl RootWindow {
                 }
                 let request = root.window_search.take_quick_tool_request(&query, generation);
                 let provisional_unselected = root.launcher_results.selected.is_none();
+                // A pending Quick Tool or gesture owns publication without a
+                // restored selection. An explicit provisional selection wins.
+                let selected = if request.is_none() && !capture_gesture {
+                    match root.launcher_results.selected {
+                        Some(index) => capture_refresh_selection(index, &root.launcher_results.actions, None),
+                        None => previous_selection,
+                    }
+                } else { None };
                 let mut all = other;
                 all.splice(insert_at..insert_at, routed);
                 root.publish_launcher_provider_results(query.clone(), all, false, cx);
@@ -831,6 +925,10 @@ impl RootWindow {
                         let row = matches.next()?;
                         matches.next().is_none().then(|| (index, row.clone()))
                     }).collect();
+                if let Some(index) = retained_refresh_selection(selected.as_ref(), &root.launcher_results.actions,
+                    &root.window_search.rows, request.is_some() || capture_gesture) {
+                    root.launcher_results.selected = Some(index);
+                }
                 cx.notify();
                 #[cfg(windows)]
                 if let Some(execution) = request.as_ref().and_then(|request|
@@ -981,6 +1079,68 @@ mod tests {
     use super::{SnapshotPlugin, action_is_operation, enabled, publication_current, query_is_windows, row_matches_action};
     use multi_launcher::actions::Action;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn refresh_restores_only_the_unique_unchanged_selection() {
+        use super::super::{LauncherResultOrigin, LauncherSearchResult};
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let descriptor = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7,
+            executable: None, process_path: None, class_name: None };
+        let row = WindowOperationRow {
+            operation: WindowOperation::Switch,
+            action: Action { label: "Switch to Editor".into(), desc: "Windows".into(), action: "window:switch:42".into(), args: None },
+            identity: WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+                descriptor: WindowTargetIdentity::from_descriptor(&descriptor) },
+            published_title: descriptor.title,
+        };
+        let selected = LauncherSearchResult { action: row.action.clone(), origin: LauncherResultOrigin::Provider("windows".into()),
+            display_label: None, hide_description: false };
+        let old_rows = HashMap::from([(0, row.clone())]);
+        let receipt = super::capture_refresh_selection(0, std::slice::from_ref(&selected), Some(&old_rows)).unwrap();
+        assert!(super::capture_refresh_selection(0, std::slice::from_ref(&selected), None).is_none());
+        let other = LauncherSearchResult { origin: LauncherResultOrigin::Saved, ..selected.clone() };
+        let results = [other.clone(), selected.clone()];
+        let new_rows = HashMap::from([(1, row.clone())]);
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &results, &new_rows, false), Some(1));
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &results, &new_rows, true), None);
+        let mut reused = row.clone();
+        reused.identity.native.tid += 1;
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &results, &HashMap::from([(1, reused)]), false), None);
+        let mut changed = row.clone();
+        changed.identity.descriptor.class_name = Some("Other".into());
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &results, &HashMap::from([(1, changed)]), false), None);
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &results, &HashMap::from([(0, row.clone()), (1, row.clone())]), false), None);
+        assert_eq!(super::retained_refresh_selection(Some(&receipt), &[selected.clone(), selected.clone()], &new_rows, false), None);
+        assert!(super::capture_refresh_selection(0, &[selected.clone(), selected], Some(&old_rows)).is_none());
+
+        let saved = super::capture_refresh_selection(0, std::slice::from_ref(&other), None).unwrap();
+        assert_eq!(super::retained_refresh_selection(Some(&saved), &results, &new_rows, false), Some(0));
+        assert_eq!(super::retained_refresh_selection(Some(&saved), &results, &new_rows, true), None);
+    }
+
+    #[test]
+    fn retirement_keeps_only_the_matching_publication_rows() {
+        use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow};
+        use multi_launcher::window_catalog::{WindowDescriptor, WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+        let descriptor = WindowDescriptor { title: "Editor".into(), hwnd: 42, pid: 7,
+            executable: None, process_path: None, class_name: None };
+        let row = WindowOperationRow { operation: WindowOperation::Close,
+            action: Action { label: "Close Editor".into(), desc: "Windows".into(), action: "window:close:42".into(), args: None },
+            identity: WindowSwitchIdentity { native: WindowNativeIdentity { hwnd: 42, pid: 7, tid: 8 },
+                descriptor: WindowTargetIdentity::from_descriptor(&descriptor) }, published_title: descriptor.title };
+        let mut owner = super::Owner::default();
+        owner.generation = 9;
+        owner.rows.insert(0, row.clone());
+        owner.retire();
+        owner.retire();
+        assert!(owner.rows.is_empty());
+        let (generation, rows) = owner.retired_rows.as_ref().unwrap();
+        assert_eq!(*generation, 9);
+        assert_eq!(rows.get(&0), Some(&row));
+        owner.retire_membership();
+        assert!(owner.retired_rows.is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn context_window_review_blocks_held_activation_and_escape() {

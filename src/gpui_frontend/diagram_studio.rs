@@ -67,15 +67,20 @@ fn diagram_gesture_restore_current<T: PartialEq>(owner: T, current: Option<T>, p
     current == Some(owner) && !popup && retired
 }
 
+fn diagram_gesture_popup_allowed(mounted: bool, native: bool, idle: bool, modal: bool, prompt: bool, menu: bool) -> bool {
+    mounted && native && idle && !modal && !prompt && !menu
+}
+
 fn diagram_gesture_popup_current(view: &DiagramStudio, mount: &utility_mount::MountReceipt, native: NativeWindow,
     window: &mut Window, cx: &mut Context<DiagramStudio>) -> bool {
     let contexts = window.context_stack();
-    mount.is_current() && mount.matches(&view.mount) && !view.rehosting && view.gesture_idle(cx)
-        && view.mounted(window.window_handle().window_id(), true) && view.native == Some(native)
-        && checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native)
-        && !window.has_active_dialog(cx) && !window.has_active_prompt()
-        && !context_stack_has_primary(&contexts, "PopupMenu") && !context_stack_has_primary(&contexts, "Dialog")
-        && !context_stack_has_primary(&contexts, "AlertDialog")
+    diagram_gesture_popup_allowed(
+        mount.is_current() && mount.matches(&view.mount) && !view.rehosting && view.mounted(window.window_handle().window_id(), true),
+        view.native == Some(native) && checked_native_window(window).ok().flatten() == Some(native) && checked_hash_popup_visible(native),
+        view.gesture_idle(cx),
+        window.has_active_dialog(cx) || context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog"),
+        window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"),
+    )
 }
 pub(super) const CLOSE_REQUIRED: &str =
     "Save or close Diagram Studio before quitting or restarting Multi Launcher.";
@@ -1576,6 +1581,23 @@ mod tests {
         assert!(!diagram_gesture_restore_current(1, None, false, true));
     }
 
+    #[test]
+    fn retained_diagram_popup_requires_current_unblocked_target() {
+        use super::{diagram_gesture_popup_allowed, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let current = mount.clone();
+        assert!(diagram_gesture_popup_allowed(mount.is_current() && mount.matches(&current), true, true, false, false, false));
+        for flags in [(false, true, true, false, false, false), (true, false, true, false, false, false),
+            (true, true, false, false, false, false), (true, true, true, true, false, false),
+            (true, true, true, false, true, false), (true, true, true, false, false, true)] {
+            assert!(!diagram_gesture_popup_allowed(flags.0, flags.1, flags.2, flags.3, flags.4, flags.5));
+        }
+        let replacement = owner.attach();
+        assert!(!mount.matches(&replacement));
+        assert!(!diagram_gesture_popup_allowed(mount.is_current() && mount.matches(&replacement), true, true, false, false, false));
+    }
+
     use super::{DiagramDocumentController, MermaidFile, PreparedMermaidImport, TransitionDecision, TransitionOutcome, accept_prepared_mermaid_import, mermaid_import_target};
     use super::{PreviewMode, ViewAction, ViewMode};
     use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
@@ -1711,42 +1733,34 @@ impl RootWindow {
         if let Some(popup) = &self.diagram_studio_popup {
             let (Some(view), Some(target)) = (existing, popup.native) else { return; };
             let state = view.read(cx);
-            if state.rehosting || !state.gesture_idle(cx) || !state.mounted(popup.window.window_id(), true) { return; }
+            if state.rehosting || !state.gesture_idle(cx) || !state.mounted(popup.window.window_id(), true)
+                || state.native != Some(target) || !checked_hash_popup_visible(target) { return; }
             let mount = state.mount.clone();
             let popup_window = popup.window;
-            let target_current = update_kit_window_content(popup_window, &view, cx, |view, window, cx|
-                diagram_gesture_popup_current(view, &mount, target, window, cx)).unwrap_or(false);
-            if !target_current || !receipt.current(self, cx)
-                || !self.diagram_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                || !self.diagram_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target))
-                || self.native_window != Some(native) || checked_native_window(window).ok().flatten() != Some(native)
-                || current_foreground_identity() != Some(native.identity) || !window.is_window_active()
-                || window.has_active_dialog(cx) || window.has_active_prompt() || self.root_menu_or_dialog_open(&window.context_stack())
-                || !focus.is_focused(window) || !self.external_owner_is_current(Some(&focus), window, cx) { return; }
-            let Some(permit) = self.restart_admission.admit() else { return; };
+            let owner = view.entity_id();
+            if !receipt.current(self, cx) { return; }
             if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
                 && receipt.claim_admitted()) != Some(true) { return; }
-            let guard = Arc::new(AtomicU64::new(1));
-            let source_dialog_clear = !window.has_active_dialog(cx);
-            let source_window: &Window = &*window;
-            let app: &App = &*cx;
-            if !source_dialog_clear || !activate_for_secondary_window_if(&guard, 1, target, Some(native.identity), &||
-                mount.is_current() && receipt.current(self, app) && !source_window.has_active_prompt()
-                    && !self.root_menu_or_dialog_open(&source_window.context_stack()) && focus.is_focused(source_window)
-                    && self.external_owner_is_current(Some(&focus), source_window, app)) { return; }
-            let root = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let _permit = permit;
-                let current = root.update(cx, |root, cx| receipt.current(root, cx) && root.diagram_studio_source_retained(&source, cx)
-                    && root.diagram_studio.as_ref().is_some_and(|v| v.entity_id() == view.entity_id())
-                    && root.diagram_studio_popup.as_ref().is_some_and(|p| p.window.window_id() == popup_window.window_id() && p.native == Some(target)))
-                    .unwrap_or(false);
-                if !current || !mount.is_current() || current_foreground_identity() != Some(target.identity) { return; }
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if diagram_gesture_popup_current(view, &mount, target, window, cx) && window.is_window_active()
-                        && current_foreground_identity() == Some(target.identity) { view.focus_host(window, cx); }
+            let live_mount = mount.clone();
+            let origin = source.clone();
+            let _ = self.reveal_hosted_popup_if_with_guard::<DiagramStudio>(window, cx, true, None,
+                move |root, app| {
+                    receipt.current(root, app) && root.native_window == Some(origin.native)
+                        && json_utility::native_host_current(&root.root_visibility, origin.revision, Some(origin.native), false)
+                        && root.diagram_studio.as_ref().is_some_and(|view| {
+                            let state = view.read(app);
+                            view.entity_id() == owner && state.gesture_idle(app) && state.mounted(popup_window.window_id(), true)
+                            && state.native == Some(target) && live_mount.matches(&state.mount)
+                        })
+                        && root.diagram_studio_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == popup_window.window_id() && popup.native == Some(target)
+                        })
+                },
+                move |view, window, cx| {
+                    if diagram_gesture_popup_current(view, &mount, target, window, cx) {
+                        view.focus_host(window, cx);
+                    }
                 });
-            }).detach();
             return;
         }
         if existing.as_ref().is_some_and(|view| {

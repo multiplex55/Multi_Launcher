@@ -3328,6 +3328,7 @@ struct RootWindow {
     settings_footer: settings_footer::FooterState,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
     settings_navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
+    pending_settings_delivery: Option<utility_host::ForegroundDelivery>,
     settings_hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
     hotkey_reconciliation: Arc<AtomicBool>,
     omni_reconciliation: bool,
@@ -3741,6 +3742,16 @@ struct ContextFavoritePopup {
     menu: Option<Entity<PopupMenu>>,
     subscription: Option<Subscription>,
 }
+
+// A detached tool can leave Search without a focused control. A menu
+// selection may return to Search only while the menu still owns dismissal.
+fn result_menu_return_focus<T>(
+    previous: Option<T>, selected: bool, owns_dismissal: bool, search: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !owns_dismissal { return None; }
+    previous.or_else(|| if selected { search() } else { None })
+}
+
 impl ContextFavoriteReceipt {
     fn matches(&self, results: &LauncherSearchResults, query: &str, revision: u64) -> bool {
         self.visibility_revision == revision
@@ -14944,7 +14955,7 @@ impl RootWindow {
                         let root = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
                             let _ = root.update(cx, |this, cx| {
-                                let receipt = popup.receipt;
+                                let mut receipt = popup.receipt;
                                 if this.context_favorite_serial != receipt.serial
                                     || !this.context_favorite_is_live(&receipt, window, cx)
                                 {
@@ -14958,8 +14969,18 @@ impl RootWindow {
                                     this.open_result_favorites(action.clone(), receipt.previous_focus, window, cx);
                                     return;
                                 }
-                                if !restore_focus || !window.focused(cx).is_none_or(|focus| menu_focus.contains(&focus, window)) { return; }
-                                let Some(focus) = receipt.previous_focus.clone().filter(|focus| this.focus_handle.contains(focus, window)) else { return; };
+                                let owns_dismissal = restore_focus && window.focused(cx)
+                                    .is_none_or(|focus| menu_focus.contains(&focus, window));
+                                let Some(focus) = result_menu_return_focus(
+                                    receipt.previous_focus.clone().filter(|focus| this.focus_handle.contains(focus, window)),
+                                    choice.is_some(), owns_dismissal,
+                                    || {
+                                        let query = this.query.focus_handle(cx);
+                                        (!window.has_active_prompt() && !window.has_active_dialog(cx)
+                                            && this.focus_handle.contains(&query, window)).then_some(query)
+                                    },
+                                ) else { return; };
+                                receipt.previous_focus = Some(focus.clone());
                                 focus.focus(window, cx);
                                 let Some(choice) = choice else { return; };
                                 let root = cx.entity().downgrade();
@@ -15764,7 +15785,7 @@ impl RootWindow {
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.file_search_membership_enabled() { return; }
         let Some(_permit) = self.restart_admission.admit() else { return; };
-        if self.file_search_popup.is_some() { self.reveal_file_search_popup(None, cx); return; }
+        if self.file_search_popup.is_some() { self.reveal_file_search_popup(None, window, cx); return; }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return; }
         let was_open = self.file_search.as_ref().is_some_and(|view| view.read(cx).open);
         let view = if let Some(view) = &self.file_search {
@@ -25804,6 +25825,7 @@ pub(crate) fn run_foundation_window(
                 settings_footer: Default::default(),
                 settings_search: None,
                 settings_navigation: None,
+                pending_settings_delivery: None,
                 settings_hotkey: None,
                 hotkey_reconciliation: Arc::new(AtomicBool::new(false)),
                 omni_reconciliation: false,
@@ -34292,6 +34314,16 @@ mod tests {
     #[test]
     fn linking_guide_keeps_the_egui_filter_seed() {
         assert_eq!(super::LINKING_GUIDE_FILTER, "todo note cal @note: @todo:");
+    }
+
+    #[test]
+    fn context_favorite_returns_to_search_only_for_owned_selection_after_detach() {
+        use super::result_menu_return_focus;
+        assert_eq!(result_menu_return_focus(None, true, true, || Some("search")), Some("search"));
+        assert_eq!(result_menu_return_focus(Some("prior"), true, true, || None), Some("prior"));
+        assert_eq!(result_menu_return_focus(None, false, true, || Some("search")), None);
+        assert_eq!(result_menu_return_focus(Some("prior"), true, false, || Some("search")), None);
+        assert_eq!(result_menu_return_focus(None, true, true, || None::<u8>), None);
     }
 
     #[test]
