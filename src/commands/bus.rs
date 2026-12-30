@@ -218,6 +218,34 @@ impl CommandBus {
         handle_checked_headless_effect(preferences, &invocation, result)
     }
 
+    /// The reviewed typed row owns the command. Parsing the legacy display
+    /// action again could reinterpret a literal command as an editor action.
+    pub fn complete_checked_shell_search_action(
+        &self,
+        row: &crate::plugins::shell::ShellSearchRow,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        use super::ShellCommand;
+        if !matches!(source, ActivationSource::Click | ActivationSource::Enter)
+            || !matches!(row.command(), ShellCommand::Run { .. } | ShellCommand::Add { .. } | ShellCommand::Remove { .. })
+        {
+            return Err(CommandError::new("launcher", "Invalid checked Shell Search action"));
+        }
+        let invocation = CommandInvocation {
+            command: Command::Shell(row.command().clone()), original_action: row.action().clone(),
+            query_override: None, source,
+        };
+        let mut outcome = handle_checked_headless_effect(preferences, &invocation, result)?;
+        // History replays the legacy action without the typed receipt. Only
+        // persist it if replay would still mean the same operation.
+        if super::parse_action(row.action()).as_ref().ok() != Some(&invocation.command) {
+            outcome.history = super::HistoryPolicy::Skip;
+        }
+        Ok(outcome)
+    }
+
     /// Settle the exact stock Task Manager Search action after its effect.
     pub fn complete_checked_task_manager_search_action(
         &self,

@@ -467,6 +467,7 @@ impl RootWindow {
                             native,
                             _subscription: subscription,
                             geometry: None,
+                            pending_reveal: None,
                         });
                         cx.notify();
                         true

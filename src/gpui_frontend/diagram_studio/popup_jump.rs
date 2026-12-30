@@ -21,6 +21,20 @@ pub(super) enum Menu {
     GraphTo,
     ColorPreset,
     Export,
+    VisualObject,
+    VisualPreset,
+    VisualFrame,
+    VisualOrientation,
+    VisualFromObject,
+    VisualFromAnchor,
+    VisualToObject,
+    VisualToAnchor,
+    VisualRoute,
+    VisualDirection,
+    VisualLayer,
+    VisualFont,
+    VisualLine,
+    VisualLabelFont,
 }
 
 impl Menu {
@@ -38,6 +52,20 @@ impl Menu {
             Self::GraphTo => 9,
             Self::ColorPreset => 10,
             Self::Export => 11,
+            Self::VisualObject => 12,
+            Self::VisualPreset => 13,
+            Self::VisualFrame => 14,
+            Self::VisualOrientation => 15,
+            Self::VisualFromObject => 16,
+            Self::VisualFromAnchor => 17,
+            Self::VisualToObject => 18,
+            Self::VisualToAnchor => 19,
+            Self::VisualRoute => 20,
+            Self::VisualDirection => 21,
+            Self::VisualLayer => 22,
+            Self::VisualFont => 23,
+            Self::VisualLine => 24,
+            Self::VisualLabelFont => 25,
         }
     }
 
@@ -55,6 +83,20 @@ impl Menu {
             Self::GraphTo => "diagram-mermaid-edge-to",
             Self::ColorPreset => "diagram-mermaid-color-preset",
             Self::Export => "export-image",
+            Self::VisualObject => "diagram-visual-object-select",
+            Self::VisualPreset => "diagram-visual-preset-select",
+            Self::VisualFrame => "diagram-visual-frame-membership",
+            Self::VisualOrientation => "diagram-visual-swimlane-orientation",
+            Self::VisualFromObject => "diagram-visual-connector-from-object",
+            Self::VisualFromAnchor => "diagram-visual-connector-from-anchor",
+            Self::VisualToObject => "diagram-visual-connector-to-object",
+            Self::VisualToAnchor => "diagram-visual-connector-to-anchor",
+            Self::VisualRoute => "diagram-visual-connector-route",
+            Self::VisualDirection => "diagram-visual-connector-direction",
+            Self::VisualLayer => "diagram-visual-object-layer",
+            Self::VisualFont => "diagram-visual-object-font",
+            Self::VisualLine => "diagram-visual-object-line",
+            Self::VisualLabelFont => "diagram-visual-label-font",
         }
     }
 
@@ -72,6 +114,20 @@ impl Menu {
             Self::GraphTo => "To",
             Self::ColorPreset => "Color preset",
             Self::Export => "Export image",
+            Self::VisualObject => "Object",
+            Self::VisualPreset => "Preset",
+            Self::VisualFrame => "Parent frame",
+            Self::VisualOrientation => "Lane orientation",
+            Self::VisualFromObject => "From object",
+            Self::VisualFromAnchor => "From anchor",
+            Self::VisualToObject => "To object",
+            Self::VisualToAnchor => "To anchor",
+            Self::VisualRoute => "Route",
+            Self::VisualDirection => "Arrows",
+            Self::VisualLayer => "Layer",
+            Self::VisualFont => "Font family",
+            Self::VisualLine => "Line style",
+            Self::VisualLabelFont => "Label font",
         }
     }
 }
@@ -96,6 +152,7 @@ pub(super) enum Command {
         theme: Option<multi_launcher::diagram::MermaidTheme>,
     },
     Export(visual_export::Choice, visual_export::ExportReceipt),
+    Visual(visual_canvas::VisualMenuChoice),
 }
 
 #[derive(Clone)]
@@ -162,7 +219,7 @@ impl Open {
 }
 
 pub(super) struct PopupState {
-    triggers: [Trigger; 12],
+    triggers: [Trigger; 26],
     serial: u64,
     open: Option<Open>,
 }
@@ -269,6 +326,20 @@ impl DiagramStudio {
             Menu::GraphGroup | Menu::GraphTo => 111,
             Menu::ColorPreset => 120,
             Menu::Export => 20,
+            Menu::VisualObject => 100,
+            Menu::VisualPreset => 101,
+            Menu::VisualFrame => 102,
+            Menu::VisualOrientation => 103,
+            Menu::VisualFromObject => 104,
+            Menu::VisualFromAnchor => 105,
+            Menu::VisualToObject => 106,
+            Menu::VisualToAnchor => 107,
+            Menu::VisualRoute => 108,
+            Menu::VisualDirection => 109,
+            Menu::VisualLayer => 110,
+            Menu::VisualFont => 111,
+            Menu::VisualLine => 112,
+            Menu::VisualLabelFont => 113,
             _ => unreachable!(),
         };
         let button = self.jump.bind_focus(
@@ -602,6 +673,7 @@ impl DiagramStudio {
                                 Command::Export(choice, receipt) => {
                                     studio.apply_export_choice(choice, &receipt, window, cx);
                                 }
+                                Command::Visual(choice) => studio.apply_visual_menu_choice(choice, window, cx),
                             }
                         });
                     });
@@ -1038,6 +1110,10 @@ mod tests {
             Menu::File, Menu::View, Menu::Edit, Menu::Templates,
             Menu::GraphDirection, Menu::GraphSelection, Menu::GraphShape, Menu::GraphGroup,
             Menu::GraphFrom, Menu::GraphTo, Menu::ColorPreset, Menu::Export,
+            Menu::VisualObject, Menu::VisualPreset, Menu::VisualFrame, Menu::VisualOrientation,
+            Menu::VisualFromObject, Menu::VisualFromAnchor, Menu::VisualToObject, Menu::VisualToAnchor,
+            Menu::VisualRoute, Menu::VisualDirection, Menu::VisualLayer, Menu::VisualFont,
+            Menu::VisualLine, Menu::VisualLabelFont,
         ];
         let mut names = std::collections::HashSet::new();
         for (index, menu) in menus.into_iter().enumerate() {

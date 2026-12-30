@@ -75,6 +75,18 @@ pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<S
         && multi_launcher::settings::provider_search_capability_enabled(caps, "todo")
 }
 
+// Direct links belong to Link Search. Reading the checked Todo catalog does not
+// admit Todo Search or any Todo mutation.
+fn direct_link_admitted(
+    plugins: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+    uncertain: bool,
+    pending_membership: Option<&str>,
+) -> bool {
+    !uncertain && !matches!(pending_membership, Some("link" | "todo"))
+        && link_search::provider_enabled(plugins, caps)
+}
+
 pub(super) struct Request {
     query: String,
     membership: Option<(Arc<AtomicU64>, u64)>,
@@ -204,8 +216,10 @@ impl Source {
     }
 
     fn admitted(&self, root: &RootWindow, query: &str) -> bool {
-        self.request.query == query && root.todo_edit_search_enabled() && self.current()
-            && (!self.direct || root.direct_todo_link_enabled())
+        self.request.query == query
+            && (if self.direct { root.direct_todo_link_enabled() } else { root.todo_edit_search_enabled() })
+            && self.current()
+            && self.request.membership.as_ref().is_none_or(|(epoch, _)| Arc::ptr_eq(epoch, &root.todo_membership_epoch))
             && root.todo_owner.lock().ok().is_some_and(|slot| matches!(slot.as_ref(),
                 Some(Ok(owner)) if Arc::ptr_eq(owner, &self.request.owner)))
     }
@@ -224,6 +238,10 @@ impl Receipt {
     pub(super) fn radial_note_version(&self) -> u64 { self.source.version }
 
     pub(super) fn query(&self) -> &str { &self.source.request.query }
+
+    pub(super) fn provider(&self) -> &'static str {
+        if self.source.direct { "link" } else { "todo" }
+    }
 
     pub(super) fn durable_current(&self, current: impl Fn() -> bool) -> bool {
         let request = &self.source.request;
@@ -304,18 +322,23 @@ impl RootWindow {
         }).detach();
     }
 
-    fn direct_todo_link_enabled(&self) -> bool {
-        self.plugin_membership_pending.is_none_or(|plugin| plugin.id() != "link")
-            && link_search::provider_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+    pub(super) fn direct_todo_link_enabled(&self) -> bool {
+        direct_link_admitted(
+            self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            self.plugin_membership_uncertain, self.plugin_membership_pending.map(|plugin| plugin.id()),
+        ) && !self.pending_search_save.pending_for("link") && !self.pending_search_save.pending_for("todo")
     }
 
     pub(super) fn todo_links_request(&self, query: &str) -> Option<Request> {
-        if !self.todo_edit_search_enabled()
+        let direct = direct_query(query);
+        let admitted = if direct { self.direct_todo_link_enabled() }
+            else { is_query(query) && self.todo_edit_search_enabled() };
+        if !admitted
             || self.todo_links.as_ref().is_some_and(|projection| projection.source.admitted(self, query))
         { return None; }
-        if is_query(query) {
+        if !direct {
             if self.search_catalog.providers.notes_owner().lock().ok()?.is_none() { return None; }
-        } else if !direct_query(query) || !self.direct_todo_link_enabled() { return None; }
+        }
         let owner = self.todo_owner.lock().ok()?.as_ref()?.as_ref().ok()?.clone();
         let snapshot = owner.snapshot();
         snapshot.actionable.then(|| Request { query: query.to_owned(), owner, snapshot, membership: Some((self.todo_membership_epoch.clone(), self.todo_membership_epoch.load(Ordering::Acquire))) })
@@ -401,6 +424,22 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn direct_todo_link_admission_uses_link_search_without_enabling_todo_search() {
+        let plugins = HashSet::from(["link".to_owned()]);
+        let caps = HashMap::from([("todo".to_owned(), Vec::new()),
+            ("link".to_owned(), vec!["search".to_owned()])]);
+        assert!(!enabled(Some(&plugins), Some(&caps)));
+        assert!(direct_link_admitted(Some(&plugins), Some(&caps), false, None));
+        assert!(!direct_link_admitted(Some(&plugins), Some(&caps), true, None));
+        for pending in ["link", "todo"] {
+            assert!(!direct_link_admitted(Some(&plugins), Some(&caps), false, Some(pending)));
+        }
+        assert!(!direct_link_admitted(Some(&HashSet::from(["todo".to_owned()])), Some(&caps), false, None));
+        let disabled_link = HashMap::from([("link".to_owned(), Vec::new())]);
+        assert!(!direct_link_admitted(Some(&plugins), Some(&disabled_link), false, None));
+    }
+
+    #[::core::prelude::v1::test]
     fn direct_todo_link_uses_stock_rows_and_hands_off_query_guidance() {
         use multi_launcher::platform::app_data::AppDataRoot;
         let dir = tempfile::tempdir().unwrap();
@@ -424,11 +463,31 @@ mod tests {
         let projection = request(query).project_for_launcher().unwrap();
         assert_eq!(projection.rows.len(), 1);
         let row = &projection.rows[0];
+        assert_eq!(row.provider(), "link");
         assert_eq!(row.action.action, "link:open:link://todo/other%20task");
         assert_eq!(row.action.label, "Open link://todo/other%20task");
         assert!(matches!(&row.destination, Destination::Set(query) if query == "todo links id:other task"));
         assert!(row.durable_current(|| true));
         assert!(!row.durable_current(|| false));
+        let plugins = HashSet::from(["link".to_owned()]);
+        let caps = HashMap::from([("link".to_owned(), vec!["search".to_owned()]),
+            ("todo".to_owned(), Vec::new())]);
+        assert!(direct_link_admitted(Some(&plugins), Some(&caps), false, None));
+        assert!(!enabled(Some(&plugins), Some(&caps)));
+        let catalog = super::super::tests::completion_catalog(Vec::new(), true, Some(&plugins));
+        let composed = catalog.compose_with_relationships(query,
+            vec![(row.provider().to_owned(), row.action.clone())], false, None, None, &projection.rows);
+        assert_eq!(composed.len(), 1);
+        assert_eq!(composed[0].action, row.action);
+        assert!(matches!(&composed[0].origin, LauncherResultOrigin::TodoLink(receipt) if Arc::ptr_eq(receipt, row)));
+        let mut published = LauncherSearchResults::default();
+        published.replace(query.into(), composed, Default::default(), 2);
+        assert!(row.published(&published, published.generation, 0));
+        for (other_query, provider) in [(query, "todo"), ("link link://todo/missing", "link")] {
+            let rows = catalog.compose_with_relationships(other_query,
+                vec![(provider.to_owned(), row.action.clone())], false, None, None, &projection.rows);
+            assert!(!rows.iter().any(|result| matches!(&result.origin, LauncherResultOrigin::TodoLink(_))));
+        }
         let filtered = request("link link://todo/other%20task !kind:link").project_for_launcher().unwrap();
         assert!(filtered.rows.is_empty());
         let duplicate = request("link link://todo/duplicate").project_for_launcher().unwrap();
@@ -525,6 +584,7 @@ mod tests {
         assert!(!guarded.radial_rows()[0].durable_current(|| true));
         assert!(owner.snapshot().actionable);
         let before = project(query).unwrap();
+        assert!(before.rows.iter().all(|row| row.provider() == "todo"));
         let targets: Vec<_> = before.rows.iter().filter(|row|
             matches!(row.destination, Destination::Set(_))).collect();
         assert_eq!(targets.len(), 3);

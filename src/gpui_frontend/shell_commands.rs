@@ -4,16 +4,9 @@ use multi_launcher::plugins::shell::{self, ShellCmdBaseline, ShellCmdEntry, Shel
 use multi_launcher::settings::PluginMembershipTarget;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
+pub(super) fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
     pending != Some(PluginMembershipTarget::Shell)
         && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::Shell.id()))
-}
-
-impl RootWindow {
-    pub(super) fn shell_direct_current(&self, query: &str, action: &Action) -> bool {
-        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
-            && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-    }
 }
 
 // The modal and its background work can outlive each other. Keep both in
@@ -44,7 +37,7 @@ impl Host {
         Some(ModalLease { host: self.clone(), epoch })
     }
 
-    fn worker(&self) -> WorkerLease {
+    pub(super) fn worker(&self) -> WorkerLease {
         self.workers.fetch_add(1, Ordering::AcqRel);
         WorkerLease(self.clone())
     }
@@ -62,20 +55,11 @@ impl Drop for ModalLease {
     }
 }
 
-struct WorkerLease(Host);
+pub(super) struct WorkerLease(Host);
 impl Drop for WorkerLease {
     fn drop(&mut self) {
         self.0.workers.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-pub(super) fn current_provider(
-    query: &str,
-    action: &Action,
-    enabled: Option<&HashSet<String>>,
-    caps: Option<&HashMap<String, Vec<String>>>,
-) -> bool {
-    search_providers::shell_rows(query, enabled, caps).contains(action)
 }
 
 // Text inputs may normalize line endings. Keep the stored text when the

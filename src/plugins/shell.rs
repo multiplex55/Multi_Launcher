@@ -188,7 +188,17 @@ pub fn apply_shell_cmd_edit_checked(
         authorized(),
         "The shell command editor is no longer active."
     );
-    let mut current = load_shell_cmd_snapshot(path)?;
+    let current = load_shell_cmd_snapshot(path)?;
+    edit_locked(path, current, baseline, replacement, authorized)
+}
+
+fn edit_locked(
+    path: &str,
+    mut current: ShellCmdSnapshot,
+    baseline: Option<&ShellCmdBaseline>,
+    replacement: Option<ShellCmdEntry>,
+    authorized: impl Fn() -> bool,
+) -> anyhow::Result<ShellCmdSnapshot> {
     match (baseline, replacement) {
         (Some(baseline), Some(entry)) => {
             let index = baseline.locate(&current)?;
@@ -277,121 +287,194 @@ pub fn remove_shell_cmd(path: &str, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The display action is a legacy wire format. Keep the operation separate so
+/// command text such as "dialog" or "remove:foo" stays literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellSearchRow {
+    action: Action,
+    command: crate::commands::ShellCommand,
+}
+
+impl ShellSearchRow {
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+    pub fn command(&self) -> &crate::commands::ShellCommand {
+        &self.command
+    }
+
+    fn new(label: String, action: String, command: crate::commands::ShellCommand) -> Self {
+        Self {
+            action: Action {
+                label,
+                desc: "Shell".into(),
+                action,
+                args: None,
+            },
+            command,
+        }
+    }
+
+    fn run(label: String, command: &str, keep_open: bool) -> Self {
+        let prefix = if keep_open { "shell_keep:" } else { "shell:" };
+        Self::new(
+            label,
+            format!("{prefix}{command}"),
+            crate::commands::ShellCommand::Run {
+                command: command.to_owned(),
+                keep_open,
+            },
+        )
+    }
+}
+
+/// Pure projection for worker-loaded snapshots and the synchronous plugin.
+pub fn project_shell_search(query: &str, entries: &[ShellCmdEntry]) -> Vec<ShellSearchRow> {
+    shell_rows(query, || Some(entries))
+}
+
+fn shell_rows<T: AsRef<[ShellCmdEntry]>>(
+    query: &str,
+    load: impl FnOnce() -> Option<T>,
+) -> Vec<ShellSearchRow> {
+    use crate::commands::ShellCommand;
+    use crate::common::strip_prefix_ci;
+    let trimmed = query.trim();
+    if trimmed.eq_ignore_ascii_case("sh") {
+        return vec![ShellSearchRow::new(
+            "sh: edit saved commands".into(),
+            "shell:dialog".into(),
+            ShellCommand::Dialog,
+        )];
+    }
+    let Some(cmd) = strip_prefix_ci(trimmed, "sh ") else {
+        return Vec::new();
+    };
+    if let Some(rest) = strip_prefix_ci(trimmed, "sh add ")
+        && let Some((name, args)) = rest.trim().split_once(' ')
+    {
+        let (name, args) = (name.trim(), args.trim());
+        if !name.is_empty() && !args.is_empty() {
+            return vec![ShellSearchRow::new(
+                format!("Add shell command {name}"),
+                format!("shell:add:{name}|{args}"),
+                ShellCommand::Add {
+                    name: name.into(),
+                    args: args.into(),
+                },
+            )];
+        }
+    }
+    let arg = cmd.trim();
+    if arg.is_empty() {
+        return Vec::new();
+    }
+    if let Some(list) = load() {
+        let list = list.as_ref();
+        let matcher = SkimMatcherV2::default();
+        let removing = strip_prefix_ci(trimmed, "sh rm");
+        if let Some(rest) = removing.or_else(|| strip_prefix_ci(trimmed, "sh list")) {
+            let filter = rest.trim();
+            return list
+                .iter()
+                .filter(|entry| {
+                    (removing.is_some() && filter.is_empty())
+                        || matcher.fuzzy_match(&entry.name, filter).is_some()
+                        || matcher.fuzzy_match(&entry.args, filter).is_some()
+                })
+                .map(|entry| {
+                    if removing.is_some() {
+                        ShellSearchRow::new(
+                            format!("Remove shell command {}", entry.name),
+                            format!("shell:remove:{}", entry.name),
+                            ShellCommand::Remove {
+                                name: entry.name.clone(),
+                            },
+                        )
+                    } else {
+                        ShellSearchRow::run(entry.name.clone(), &entry.args, entry.keep_open)
+                    }
+                })
+                .collect();
+        }
+        let mut best: Option<(&ShellCmdEntry, i64)> = None;
+        for entry in list.iter().filter(|e| e.autocomplete) {
+            if let Some(score) = matcher.fuzzy_match(&entry.name, arg)
+                && best.is_none_or(|(_, previous)| score > previous)
+            {
+                best = Some((entry, score));
+            }
+        }
+        if let Some((entry, _)) = best {
+            return vec![ShellSearchRow::run(
+                format!("Run {}", entry.name),
+                &entry.args,
+                entry.keep_open,
+            )];
+        }
+    }
+    vec![ShellSearchRow::run(format!("Run `{arg}`"), arg, false)]
+}
+
+/// Bind a Search effect to its reviewed projection, including the original
+/// JSON. In particular a deleted autocomplete result must never become a raw
+/// command, and two identical legacy remove rows still mean the first name.
+pub fn execute_shell_search_checked(
+    path: &str,
+    query: &str,
+    snapshot: &ShellCmdSnapshot,
+    row: &ShellSearchRow,
+    current: impl Fn() -> bool,
+    claim: impl FnOnce() -> bool,
+    launch: impl FnOnce(&str, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use crate::commands::ShellCommand;
+    let _transaction = shell_transaction_guard();
+    anyhow::ensure!(current(), "Shell request superseded.");
+    let disk = load_shell_cmd_snapshot(path)?;
+    anyhow::ensure!(
+        snapshot.raw == disk.raw && project_shell_search(query, disk.entries()).contains(row),
+        "Saved shell commands changed. Review the results again."
+    );
+    anyhow::ensure!(
+        current() && claim() && current(),
+        "Shell request superseded."
+    );
+    match row.command() {
+        ShellCommand::Run { command, keep_open } => launch(command, *keep_open),
+        ShellCommand::Add { name, args } => {
+            if disk.entries.iter().any(|entry| entry.name == *name) {
+                return Ok(());
+            }
+            let entry = ShellCmdEntry {
+                name: name.clone(),
+                args: args.clone(),
+                autocomplete: true,
+                keep_open: false,
+            };
+            edit_locked(path, disk, None, Some(entry), current).map(drop)
+        }
+        ShellCommand::Remove { name } => {
+            let baseline = snapshot
+                .entries
+                .iter()
+                .position(|entry| entry.name == *name)
+                .and_then(|index| ShellCmdBaseline::new(snapshot, index))
+                .ok_or_else(|| anyhow::anyhow!("Saved shell command missing."))?;
+            edit_locked(path, disk, Some(&baseline), None, current).map(drop)
+        }
+        _ => anyhow::bail!("Unsupported shell search operation."),
+    }
+}
+
 pub struct ShellPlugin;
 
 impl Plugin for ShellPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        let trimmed = query.trim();
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "sh")
-            && rest.is_empty()
-        {
-            return vec![Action {
-                label: "sh: edit saved commands".into(),
-                desc: "Shell".into(),
-                action: "shell:dialog".into(),
-                args: None,
-            }];
-        }
-
-        const ADD_PREFIX: &str = "sh add ";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, ADD_PREFIX) {
-            let mut parts = rest.trim().splitn(2, ' ');
-            let name = parts.next().unwrap_or("").trim();
-            let args = parts.next().unwrap_or("").trim();
-            if !name.is_empty() && !args.is_empty() {
-                return vec![Action {
-                    label: format!("Add shell command {name}"),
-                    desc: "Shell".into(),
-                    action: format!("shell:add:{name}|{args}"),
-                    args: None,
-                }];
-            }
-        }
-
-        const RM_PREFIX: &str = "sh rm";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, RM_PREFIX) {
-            let filter = rest.trim();
-            if let Ok(list) = load_shell_cmds(SHELL_CMDS_FILE) {
-                let matcher = SkimMatcherV2::default();
-                return list
-                    .into_iter()
-                    .filter(|c| {
-                        filter.is_empty()
-                            || matcher.fuzzy_match(&c.name, filter).is_some()
-                            || matcher.fuzzy_match(&c.args, filter).is_some()
-                    })
-                    .map(|c| Action {
-                        label: format!("Remove shell command {}", c.name),
-                        desc: "Shell".into(),
-                        action: format!("shell:remove:{}", c.name),
-                        args: None,
-                    })
-                    .collect();
-            }
-        }
-
-        const LIST_PREFIX: &str = "sh list";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, LIST_PREFIX) {
-            let filter = rest.trim();
-            if let Ok(list) = load_shell_cmds(SHELL_CMDS_FILE) {
-                let matcher = SkimMatcherV2::default();
-                return list
-                    .into_iter()
-                    .filter(|c| {
-                        matcher.fuzzy_match(&c.name, filter).is_some()
-                            || matcher.fuzzy_match(&c.args, filter).is_some()
-                    })
-                    .map(|c| {
-                        let prefix = if c.keep_open { "shell_keep:" } else { "shell:" };
-                        Action {
-                            label: c.name,
-                            desc: "Shell".into(),
-                            action: format!("{}{}", prefix, c.args),
-                            args: None,
-                        }
-                    })
-                    .collect();
-            }
-        }
-
-        const CMD_PREFIX: &str = "sh ";
-        if let Some(cmd) = crate::common::strip_prefix_ci(trimmed, CMD_PREFIX) {
-            let arg = cmd.trim();
-            if arg.is_empty() {
-                return Vec::new();
-            }
-            if let Ok(list) = load_shell_cmds(SHELL_CMDS_FILE) {
-                let matcher = SkimMatcherV2::default();
-                let mut best: Option<(ShellCmdEntry, i64)> = None;
-                for entry in list.into_iter().filter(|e| e.autocomplete) {
-                    if let Some(score) = matcher.fuzzy_match(&entry.name, arg)
-                        && best.as_ref().map(|(_, s)| score > *s).unwrap_or(true)
-                    {
-                        best = Some((entry, score));
-                    }
-                }
-                if let Some((entry, _)) = best {
-                    let prefix = if entry.keep_open {
-                        "shell_keep:"
-                    } else {
-                        "shell:"
-                    };
-                    return vec![Action {
-                        label: format!("Run {}", entry.name),
-                        desc: "Shell".into(),
-                        action: format!("{}{}", prefix, entry.args),
-                        args: None,
-                    }];
-                }
-            }
-            return vec![Action {
-                label: format!("Run `{}`", arg),
-                desc: "Shell".into(),
-                action: format!("shell:{}", arg),
-                args: None,
-            }];
-        }
-        Vec::new()
+        shell_rows(query, || load_shell_cmds(SHELL_CMDS_FILE).ok())
+            .into_iter()
+            .map(|row| row.action)
+            .collect()
     }
 
     fn name(&self) -> &str {
@@ -477,6 +560,196 @@ mod persistence_tests {
             autocomplete: true,
             keep_open: false,
         }
+    }
+
+    #[test]
+    fn shell_search_preserves_order_filters_and_literal_operations() {
+        use crate::commands::ShellCommand;
+        let mut first = command("same");
+        first.args = "dialog".into();
+        first.keep_open = true;
+        let mut last = command("hidden");
+        last.autocomplete = false;
+        last.args = "remove:other".into();
+        let entries = [first, command("same"), last];
+        let project = |q| project_shell_search(q, &entries);
+        assert_eq!(project(" SH ")[0].command(), &ShellCommand::Dialog);
+        assert_eq!(
+            project("sh list")
+                .iter()
+                .map(|row| row.action().label.as_str())
+                .collect::<Vec<_>>(),
+            ["same", "same", "hidden"]
+        );
+        assert_eq!(
+            project("sh list dlg")[0].action().action,
+            "shell_keep:dialog"
+        );
+        assert_eq!(
+            project("sh rm other")[0].action().action,
+            "shell:remove:hidden"
+        );
+        assert_eq!(
+            project("sh same")[0].command(),
+            &ShellCommand::Run {
+                command: "dialog".into(),
+                keep_open: true
+            }
+        );
+        assert_eq!(
+            project("sh hidden")[0].command(),
+            &ShellCommand::Run {
+                command: "hidden".into(),
+                keep_open: false
+            }
+        );
+        assert_eq!(
+            project("sh list hidden")[0].command(),
+            &ShellCommand::Run {
+                command: "remove:other".into(),
+                keep_open: false
+            }
+        );
+        assert_eq!(
+            project("sh add a|b one|two")[0].command(),
+            &ShellCommand::Add {
+                name: "a|b".into(),
+                args: "one|two".into()
+            }
+        );
+        for literal in ["dialog", "taskmgr", "remove:x", "add:a|b"] {
+            let row = project_shell_search(&format!("sh {literal}"), &[]).remove(0);
+            assert_eq!(
+                row.command(),
+                &ShellCommand::Run {
+                    command: literal.into(),
+                    keep_open: false
+                }
+            );
+        }
+        assert!(project("shfoo").is_empty());
+    }
+
+    #[test]
+    fn shell_search_checked_mutations_preserve_extensions_and_duplicate_semantics() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(
+            path,
+            r#"[{"name":"a","args":"first"},{"name":"a","args":"second","unknown":2}]"#,
+        )
+        .unwrap();
+        let apply = |query| {
+            let snapshot = load_shell_cmd_snapshot(path).unwrap();
+            let row = project_shell_search(query, snapshot.entries()).remove(0);
+            execute_shell_search_checked(
+                path,
+                query,
+                &snapshot,
+                &row,
+                || true,
+                || true,
+                |_, _| panic!("unexpected launch"),
+            )
+            .unwrap();
+            load_shell_cmd_snapshot(path).unwrap()
+        };
+        let before = std::fs::read(path).unwrap();
+        assert_eq!(apply("sh add a other").entries().len(), 2);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let added = apply("sh add new one|two");
+        assert_eq!(
+            added.entries()[2],
+            ShellCmdEntry {
+                name: "new".into(),
+                args: "one|two".into(),
+                autocomplete: true,
+                keep_open: false
+            }
+        );
+        let removed = apply("sh rm a");
+        assert_eq!(removed.entries().len(), 2);
+        assert_eq!(removed.entries()[0].args, "second");
+        assert_eq!(removed.raw[0]["unknown"], 2);
+    }
+
+    #[test]
+    fn shell_search_rechecks_claim_snapshot_and_write_authority() {
+        use std::cell::Cell;
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.json");
+        let path = path.to_str().unwrap();
+        let original = r#"[{"name":"one","args":"dialog","keep_open":true}]"#;
+        std::fs::write(path, original).unwrap();
+        let snapshot = load_shell_cmd_snapshot(path).unwrap();
+        let row = project_shell_search("sh one", snapshot.entries()).remove(0);
+        let claimed = Cell::new(false);
+        let calls = Cell::new(0);
+        let run = |query: &str| {
+            execute_shell_search_checked(
+                path,
+                query,
+                &snapshot,
+                &row,
+                || true,
+                || !claimed.replace(true),
+                |text, keep| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(text, "dialog");
+                    assert!(keep);
+                    Ok(())
+                },
+            )
+        };
+        assert!(run("sh another").is_err());
+        assert!(run("sh one").is_ok());
+        assert!(run("sh one").is_err());
+        let remove = project_shell_search("sh rm one", snapshot.entries()).remove(0);
+        let checks = Cell::new(0);
+        assert!(
+            execute_shell_search_checked(
+                path,
+                "sh rm one",
+                &snapshot,
+                &remove,
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() < 4
+                },
+                || true,
+                |_, _| panic!("unexpected launch")
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        for changed in [
+            "[]",
+            r#"[{"name":"one","args":"changed"}]"#,
+            r#"[{"name":"one","args":"dialog","keep_open":true,"extension":true}]"#,
+            "broken",
+        ] {
+            std::fs::write(path, changed).unwrap();
+            claimed.set(false);
+            assert!(run("sh one").is_err());
+            assert!(!claimed.get());
+            assert!(
+                execute_shell_search_checked(
+                    path,
+                    "sh rm one",
+                    &snapshot,
+                    &remove,
+                    || true,
+                    || true,
+                    |_, _| panic!("unexpected launch")
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+        }
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

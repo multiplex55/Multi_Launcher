@@ -2,6 +2,8 @@
 
 use super::pinboard_capture::{Exclusion, Mount, PinMount};
 use super::*;
+use gpui_kit::base::slider::SliderScale;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use multi_launcher::{
     activity::ActivityCenter,
     gui::mkmacro_dialog::visual_capture_workflow::PinboardSelection,
@@ -99,6 +101,10 @@ impl NativeControls {
             Control::ClickThrough => self.click_through = !self.click_through,
             Control::Recover => self.click_through = false,
             Control::Opacity(delta) => self.opacity = next_opacity(self.opacity, delta),
+            Control::SetOpacity(value) => self.opacity = value.clamp(
+                multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT,
+                multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT,
+            ),
             Control::ResetOpacity => self.opacity = 100,
             _ => {}
         }
@@ -115,15 +121,18 @@ fn acknowledge_native(
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Control {
     Fit,
     Actual,
+    Custom,
     Zoom(i16),
+    SetZoom(f32),
     Topmost,
     ClickThrough,
     Recover,
     Opacity(i16),
+    SetOpacity(u8),
     ResetOpacity,
     Copy,
     Save,
@@ -131,11 +140,21 @@ enum Control {
     ResumeLive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinScaleMode {
+    Fit,
+    Actual,
+    Custom,
+}
+
 struct PinView {
     owner: WeakEntity<RootWindow>,
     dimensions: (u32, u32),
-    actual: bool,
+    mode: PinScaleMode,
     zoom: f32,
+    zoom_slider: Entity<SliderState>,
+    opacity_slider: Entity<SliderState>,
+    _slider_subscriptions: [Subscription; 2],
     controls: NativeControls,
     native_confirmed: bool,
     image: Option<Arc<RenderImage>>,
@@ -144,6 +163,43 @@ struct PinView {
 }
 
 impl PinView {
+    fn new(owner: WeakEntity<RootWindow>, dimensions: (u32, u32), live_status: Option<PinLiveStatus>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
+        let zoom_slider = cx.new(|_| SliderState::new().min(MIN_PIN_ZOOM).max(MAX_PIN_ZOOM)
+            .step(0.01).scale(SliderScale::Logarithmic).default_value(1.0));
+        let opacity_slider = cx.new(|_| SliderState::new()
+            .min(f32::from(multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT))
+            .max(f32::from(multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT))
+            .step(1.0).default_value(100.0));
+        let zoom_subscription = cx.subscribe_in(&zoom_slider, window,
+            |view, state, event: &SliderEvent, window, cx| {
+                let SliderEvent::Change(SliderValue::Single(value)) = event else { return; };
+                if view.zoom_slider != *state || view.mode != PinScaleMode::Custom { return; }
+                if let Some(value) = valid_pin_zoom(*value) {
+                    if view.zoom != value { view.control(Control::SetZoom(value), window, cx); }
+                }
+                cx.notify();
+            });
+        let opacity_subscription = cx.subscribe_in(&opacity_slider, window,
+            |view, state, event: &SliderEvent, window, cx| {
+                let SliderEvent::Change(SliderValue::Single(value)) = event else { return; };
+                if view.opacity_slider != *state { return; }
+                if let Some(value) = valid_pin_opacity(*value) {
+                    if view.controls.opacity != value || !view.native_confirmed {
+                        view.control(Control::SetOpacity(value), window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        Self {
+            owner, dimensions, mode: PinScaleMode::Fit, zoom: 1.0,
+            zoom_slider, opacity_slider, _slider_subscriptions: [zoom_subscription, opacity_subscription],
+            controls: NativeControls { topmost: true, click_through: false, opacity: 100 },
+            native_confirmed: true, image: None, mount: None, live_status,
+        }
+    }
+
     fn control(&mut self, action: Control, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mount) = self.mount else { return };
         if window.window_handle().window_id() != mount.mount.0
@@ -151,23 +207,26 @@ impl PinView {
         {
             return;
         }
+        let action = match action {
+            Control::Zoom(delta) => {
+                let base = if self.mode == PinScaleMode::Custom { self.zoom } else { 1.0 };
+                Control::SetZoom(next_zoom(base, delta))
+            }
+            Control::SetZoom(value) if self.mode != PinScaleMode::Custom || valid_pin_zoom(value).is_none() => return,
+            other => other,
+        };
         if let Ok(Some((controls, confirmed))) = self.owner.update(cx, |root, cx| {
             root.apply_pin_control(mount, action, None, Some(window), cx)
         }) {
             self.controls = controls;
             self.native_confirmed = confirmed;
             match action {
-                Control::Fit => {
-                    self.actual = false;
-                    self.zoom = 1.0;
-                }
-                Control::Actual => {
-                    self.actual = true;
-                    self.zoom = 1.0;
-                }
-                Control::Zoom(delta) => {
-                    self.actual = true;
-                    self.zoom = next_zoom(self.zoom, delta);
+                Control::Fit => self.mode = PinScaleMode::Fit,
+                Control::Actual => self.mode = PinScaleMode::Actual,
+                Control::Custom => self.mode = PinScaleMode::Custom,
+                Control::SetZoom(value) => {
+                    self.mode = PinScaleMode::Custom;
+                    self.zoom = value;
                 }
                 _ => {}
             }
@@ -178,6 +237,13 @@ impl PinView {
 
 impl Render for PinView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.zoom_slider.read(cx).value() != SliderValue::Single(self.zoom) {
+            self.zoom_slider.update(cx, |slider, cx| slider.set_value(self.zoom, window, cx));
+        }
+        let opacity = f32::from(self.controls.opacity);
+        if self.opacity_slider.read(cx).value() != SliderValue::Single(opacity) {
+            self.opacity_slider.update(cx, |slider, cx| slider.set_value(opacity, window, cx));
+        }
         let button =
             |name: &'static str, label: &'static str, action: Control, cx: &mut Context<Self>| {
                 Button::new(name)
@@ -192,8 +258,13 @@ impl Render for PinView {
             .flex_wrap()
             .gap_1()
             .p_1()
-            .child(button("pin-fit", "Fit", Control::Fit, cx))
-            .child(button("pin-actual", "1:1", Control::Actual, cx))
+            .child(button("pin-fit", if self.mode == PinScaleMode::Fit { "Fit ✓" } else { "Fit" }, Control::Fit, cx))
+            .child(button("pin-actual", if self.mode == PinScaleMode::Actual { "1:1 ✓" } else { "1:1" }, Control::Actual, cx))
+            .child(button("pin-custom", if self.mode == PinScaleMode::Custom { "Custom ✓" } else { "Custom" }, Control::Custom, cx))
+            .children((self.mode == PinScaleMode::Custom).then(|| div().flex().items_center().gap_1()
+                .child(format!("Zoom {:.0}%", self.zoom * 100.0))
+                .child(Slider::new(&self.zoom_slider).accessibility_label("Pin zoom")
+                    .disabled(self.mount.is_none()).w(px(150.)).h(px(24.)))))
             .child(button("pin-zoom-out", "Zoom −", Control::Zoom(-10), cx))
             .child(button("pin-zoom-in", "Zoom +", Control::Zoom(10), cx))
             .child(button("pin-copy", "Copy Image", Control::Copy, cx))
@@ -246,7 +317,9 @@ impl Render for PinView {
                 cx,
             ))
             .child(button("pin-opacity-down", "−", Control::Opacity(-10), cx))
-            .child(format!("{}%", controls.opacity))
+            .child(format!("Opacity {}%", controls.opacity))
+            .child(Slider::new(&self.opacity_slider).accessibility_label("Pin opacity")
+                .disabled(self.mount.is_none()).w(px(150.)).h(px(24.)))
             .child(button("pin-opacity-up", "+", Control::Opacity(10), cx))
             .child(button(
                 "pin-opacity-reset",
@@ -283,11 +356,11 @@ impl Render for PinView {
                     })),
             );
         let image = self.image.as_ref().map(|image| {
-            if self.actual {
+            if let Some(zoom) = displayed_pin_zoom(self.mode, self.zoom) {
                 let scale = window.scale_factor().max(f32::EPSILON);
                 img(image.clone())
-                    .w(px(self.dimensions.0 as f32 * self.zoom / scale))
-                    .h(px(self.dimensions.1 as f32 * self.zoom / scale))
+                    .w(px(self.dimensions.0 as f32 * zoom / scale))
+                    .h(px(self.dimensions.1 as f32 * zoom / scale))
                     .flex_shrink_0()
             } else {
                 img(image.clone()).size_full()
@@ -671,22 +744,8 @@ impl PinWindow {
             focus: false,
             ..Default::default()
         };
-        let (window, view) = gpui_kit::open_window(options, app, |_, app| {
-            app.new(|_| PinView {
-                owner: root.clone(),
-                dimensions: source.pixels().dimensions(),
-                actual: false,
-                zoom: 1.0,
-                controls: NativeControls {
-                    topmost: true,
-                    click_through: false,
-                    opacity: 100,
-                },
-                native_confirmed: true,
-                image: None,
-                mount: None,
-                live_status: pin.live_status(),
-            })
+        let (window, view) = gpui_kit::open_window(options, app, |window, app| {
+            app.new(|cx| PinView::new(root.clone(), source.pixels().dimensions(), pin.live_status(), window, cx))
         })
         .map_err(|error| format!("Could not open the screenshot pin: {error}"))?;
         let admitted = window
@@ -1201,8 +1260,30 @@ fn next_opacity(current: u8, delta: i16) -> u8 {
     ) as u8
 }
 
+const MIN_PIN_ZOOM: f32 = 0.1;
+const MAX_PIN_ZOOM: f32 = 8.0;
+
+fn valid_pin_zoom(value: f32) -> Option<f32> {
+    value.is_finite().then(|| value.clamp(MIN_PIN_ZOOM, MAX_PIN_ZOOM))
+}
+
+fn displayed_pin_zoom(mode: PinScaleMode, custom: f32) -> Option<f32> {
+    match mode {
+        PinScaleMode::Fit => None,
+        PinScaleMode::Actual => Some(1.0),
+        PinScaleMode::Custom => Some(valid_pin_zoom(custom).unwrap_or(1.0)),
+    }
+}
+
+fn valid_pin_opacity(value: f32) -> Option<u8> {
+    value.is_finite().then(|| value.round().clamp(
+        f32::from(multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT),
+        f32::from(multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT),
+    ) as u8)
+}
+
 fn next_zoom(current: f32, delta: i16) -> f32 {
-    (current + f32::from(delta) / 100.0).clamp(0.1, 8.0)
+    valid_pin_zoom(current + f32::from(delta) / 100.0).unwrap_or(1.0)
 }
 
 struct ExportAuthority {
@@ -1306,6 +1387,9 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Option<(NativeControls, bool)> {
         if self.pinboard_host.is_busy() || self.pinboard_host.windows.get(&mount.id)?.mount != mount
+            || matches!(action, Control::SetZoom(value) if valid_pin_zoom(value) != Some(value))
+            || matches!(action, Control::SetOpacity(value) if !(multi_launcher::pinboard::MIN_PIN_OPACITY_PERCENT
+                ..=multi_launcher::pinboard::MAX_PIN_OPACITY_PERCENT).contains(&value))
         {
             return None;
         }
@@ -1381,16 +1465,16 @@ impl RootWindow {
                 pin.set_always_on_top(desired.topmost);
                 pin.set_click_through(desired.click_through);
                 let _ = pin.set_opacity_percent(desired.opacity);
-                if matches!(action, Control::Fit | Control::Actual) {
-                    let _ = pin.set_zoom(1.0);
-                } else if let Control::Zoom(delta) = action {
-                    let _ = pin.set_zoom(next_zoom(pin.zoom(), delta));
+                match action {
+                    Control::SetZoom(value) => { let _ = pin.set_zoom(value); }
+                    Control::Zoom(delta) => { let _ = pin.set_zoom(next_zoom(pin.zoom(), delta)); }
+                    _ => {}
                 }
                 cx.notify();
             }
         });
         let host = self.pinboard_host.windows.get_mut(&mount.id)?;
-        if !matches!(action, Control::Fit | Control::Actual | Control::Zoom(_)) {
+        if !matches!(action, Control::Fit | Control::Actual | Control::Custom | Control::Zoom(_) | Control::SetZoom(_)) {
             if let Err(error) = acknowledge_native(
                 &mut host.native_controls,
                 desired,
@@ -1962,6 +2046,30 @@ mod tests {
         assert_eq!(next_opacity(99, i16::MAX), 100);
         assert_eq!(next_zoom(0.1, -10), 0.1);
         assert_eq!(next_zoom(8.0, 10), 8.0);
+    }
+
+    #[test]
+    fn pin_scale_modes_and_slider_bounds_preserve_physical_zoom() {
+        use super::{PinScaleMode, displayed_pin_zoom, valid_pin_opacity, valid_pin_zoom};
+        assert_eq!(displayed_pin_zoom(PinScaleMode::Fit, 3.0), None);
+        assert_eq!(displayed_pin_zoom(PinScaleMode::Actual, 3.0), Some(1.0));
+        assert_eq!(displayed_pin_zoom(PinScaleMode::Custom, 3.0), Some(3.0));
+        assert_eq!(valid_pin_zoom(0.01), Some(0.1));
+        assert_eq!(valid_pin_zoom(12.0), Some(8.0));
+        assert_eq!(valid_pin_zoom(f32::NAN), None);
+        assert_eq!(valid_pin_zoom(f32::INFINITY), None);
+        assert_eq!(valid_pin_opacity(9.0), Some(10));
+        assert_eq!(valid_pin_opacity(101.0), Some(100));
+        assert_eq!(valid_pin_opacity(42.6), Some(43));
+        assert_eq!(valid_pin_opacity(f32::NAN), None);
+    }
+
+    #[test]
+    fn pin_opacity_slider_changes_only_the_requested_native_control() {
+        let original = NativeControls { topmost: false, click_through: true, opacity: 80 };
+        assert_eq!(original.changed(Control::SetOpacity(37)), NativeControls { opacity: 37, ..original });
+        assert_eq!(original.changed(Control::SetOpacity(0)).opacity, 10);
+        assert_eq!(original.changed(Control::SetOpacity(255)).opacity, 100);
     }
 
     #[test]

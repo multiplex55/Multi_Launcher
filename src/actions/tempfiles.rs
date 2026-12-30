@@ -166,6 +166,18 @@ impl ListedTempFile {
         matches!(self.operation, ListedOperation::Open) && self.action == crate::plugins::tempfile::list_action(&self.path)
     }
 
+    /// Derive the stock Remove action from this exact observed Search file.
+    /// The native file and directory identities remain bound to the receipt.
+    pub fn search_remove(&self) -> Option<Self> {
+        if !self.is_search_open() {
+            return None;
+        }
+        let mut row = self.clone();
+        row.action = crate::plugins::tempfile::remove_action(&row.path);
+        row.operation = ListedOperation::Remove;
+        Some(row)
+    }
+
     pub(crate) fn is_dashboard_open(&self) -> bool {
         matches!(self.operation, ListedOperation::Open)
             && self.action == dashboard_open_action(
@@ -863,6 +875,24 @@ mod checked_creation_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, crate::plugins::tempfile::list_action(&root.path().join("Café.txt")));
         assert!(list_checked_in(root.path(), "tmp list", || false).is_err());
+    }
+
+    #[test]
+    fn search_remove_retains_the_observed_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observed.txt");
+        std::fs::write(&path, b"fixture").unwrap();
+        let open = list_checked_in(dir.path(), "tmp list observed", || true).unwrap().remove(0);
+        let remove = open.search_remove().unwrap();
+        assert_eq!(remove.action, crate::plugins::tempfile::remove_action(&path));
+        assert_eq!(remove.path, open.path);
+        assert_eq!(remove.file_identity, open.file_identity);
+        assert_eq!(remove.root_identity, open.root_identity);
+        assert_eq!(remove.root_resolved, open.root_resolved);
+        assert!(matches!(remove.operation, ListedOperation::Remove));
+        assert!(remove.search_remove().is_none());
+        assert!(open.is_search_open());
+        assert!(path.exists());
     }
 
     #[test]

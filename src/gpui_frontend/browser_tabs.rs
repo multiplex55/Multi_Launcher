@@ -6,6 +6,7 @@ use multi_launcher::actions::Action;
 use multi_launcher::commands::{BrowserTabCommand, Command, parse_action};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::browser_tabs::{BrowserTabReceipt, BrowserTabsPlugin, SelectionError};
+use multi_launcher::universal_actions::{ActionSafety, ActionTarget, UniversalAction, action_ids};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -380,6 +381,46 @@ impl Plugin for Owner {
     }
 }
 
+/// The selected publication, retained without extending the provider lifetime.
+#[derive(Clone)]
+pub(super) struct ContextTarget(BrowserTabReceipt, Option<String>);
+
+impl PartialEq for ContextTarget {
+    fn eq(&self, other: &Self) -> bool { self.0.same_source(&other.0) && self.1 == other.1 }
+}
+impl Eq for ContextTarget {}
+impl std::fmt::Debug for ContextTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrowserTabContextTarget")
+    }
+}
+
+fn context_activate_matches(item: &UniversalAction, action: &Action) -> bool {
+    if !item.is_available() || !item.effective_presentation(ActionSurface::ContextMenu).visible
+        || item.safety != ActionSafety::Normal || action.args.is_some()
+        || item.id != action_ids::BROWSER_TAB_ACTIVATE { return false; }
+    let ActionTarget::BrowserTab { runtime_id, .. } = &item.target else { return false; };
+    let UniversalActionOperation::Command { command: Command::BrowserTab(BrowserTabCommand::Switch(id)), original_action } = &item.operation
+        else { return false; };
+    original_action == action && runtime_id == id
+        && matches!(parse_action(action), Ok(Command::BrowserTab(BrowserTabCommand::Switch(parsed))) if &parsed == id)
+}
+
+fn context_copy_url(item: &UniversalAction, action: &Action) -> Option<String> {
+    use multi_launcher::commands::ClipboardCommand;
+    if !item.is_available() || !item.effective_presentation(ActionSurface::ContextMenu).visible
+        || item.safety != ActionSafety::Normal || item.id != action_ids::BROWSER_TAB_COPY_URL || action.args.is_some() { return None; }
+    let ActionTarget::BrowserTab { runtime_id, url: Some(url) } = &item.target else { return None; };
+    let UniversalActionOperation::Command { command: Command::Clipboard(ClipboardCommand::SetText { text }), original_action } = &item.operation
+        else { return None; };
+    let description = action.desc.trim();
+    if original_action != action || text != url || url != &action.desc || description.is_empty()
+        || description.eq_ignore_ascii_case("Browser Tab") || description.eq_ignore_ascii_case("Browser tabs")
+        || !matches!(parse_action(action), Ok(Command::BrowserTab(BrowserTabCommand::Switch(id))) if id == *runtime_id)
+    { return None; }
+    Some(url.clone())
+}
+
 #[derive(Clone)]
 struct Issued {
     generation: u64,
@@ -590,6 +631,98 @@ impl Delivery {
 }
 
 impl RootWindow {
+    fn context_browser_receipt(&self, source: &ContextFavoriteReceipt, cx: &App) -> Option<BrowserTabReceipt> {
+        let membership = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        let query = self.query.read(cx).value();
+        if self.restart_admission.is_fenced() || self.plugin_membership_uncertain
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || !enabled(membership.as_deref(), self.enabled_capabilities.as_ref())
+            || !source.matches(&self.launcher_results, query.as_str(), self.root_visibility.request_revision.load(Ordering::Acquire))
+            || self.root_window.is_none_or(|host| host.window_id() != source.host) || self.native_window != source.native
+            || !matches!(&source.result.origin, LauncherResultOrigin::Provider(name) if name == ID)
+        { return None; }
+        let session = self.search_catalog.providers.browser_tabs.session.as_ref()?;
+        if session.raw != query.as_str() { return None; }
+        let action = &source.result.action;
+        let mut matching = session.projected.iter().filter(|(row, receipt)|
+            row == action && receipt.action() == *action && receipt.is_current());
+        let (_, receipt) = matching.next()?;
+        if matching.next().is_some() { return None; }
+        Some(receipt.clone())
+    }
+
+    pub(super) fn context_browser_choice(&self, item: &UniversalAction, source: &ContextFavoriteReceipt, cx: &App)
+        -> Option<context_authoring::Choice> {
+        if self.context_favorite_serial != source.serial { return None; }
+        let copy = if context_activate_matches(item, &source.result.action) { None }
+            else { Some(context_copy_url(item, &source.result.action)?) };
+        self.context_browser_receipt(source, cx).map(|receipt| context_authoring::Choice::Browser(ContextTarget(receipt, copy)))
+    }
+
+    pub(super) fn start_context_browser(&mut self, source: ContextFavoriteReceipt, target: ContextTarget,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_favorite_serial != source.serial || !self.context_favorite_is_live(&source, window, cx)
+            || window.has_active_dialog(cx) || window.has_active_prompt() || self.external_launch.operation_pending()
+            || !self.external_owner_is_current(source.previous_focus.as_ref(), window, cx)
+            || self.context_browser_receipt(&source, cx).is_none_or(|current| !target.0.same_source(&current))
+        { return; }
+        let (Some(session), Some(native)) = (self.search_catalog.providers.browser_tabs.session.as_ref(), self.native_window) else { return; };
+        if let Some(url) = target.1 {
+            if url != source.result.action.desc { return; }
+            self.copy_context_browser_url(target.0, url, source.serial, window, cx);
+            return;
+        }
+        let issued = Issued { generation: source.generation, index: source.row, epoch: self.search_command_epoch,
+            query: source.invocation.history_query.clone(), action: source.result.action.clone(), source: source.invocation.source,
+            signal: session.wake.clone(), native, revision: source.visibility_revision };
+        if !issued.current(self, window, cx) { return; }
+        let guard = external_launch::OmniGuard { catalog: session.alive.clone(), lease: Arc::new(AtomicBool::new(true)),
+            effect_gate: Arc::new(external_launch::EffectGate::default()), visibility: self.root_visibility.clone(),
+            revision: issued.revision, native, admission: self.restart_admission.clone() };
+        let delivery = Delivery { issued: issued.clone(), receipt: target.0,
+            generation: self.launcher_results.generation_signal.clone(), epoch: self.search_command_epoch_signal.clone(),
+            handoff: Arc::new(external_launch::EffectGate::default()), gesture: None };
+        self.start_checked_browser_switch(issued.action, delivery, guard, issued.query, issued.source, window, cx);
+    }
+
+    fn copy_context_browser_url(&mut self, receipt: BrowserTabReceipt, url: String, serial: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(focus), Some(native), Some(permit)) = (window.focused(cx), self.native_window, self.restart_admission.admit()) else { return; };
+        if self.clipboard_modify_startup.pending || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return; }
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        if !json_utility::native_host_current(&visibility, revision, Some(native), false)
+            || current_foreground_identity() != Some(native.identity) { return; }
+        let lease = Arc::new(AtomicBool::new(true));
+        if !self.external_launch.begin_auxiliary_effect(lease.clone(), true) { return; }
+        let epoch = self.claim_search_command_epoch();
+        let epoch_signal = self.search_command_epoch_signal.clone();
+        let context_epoch = self.context_favorite_epoch.clone();
+        let generation = self.launcher_results.generation;
+        let generation_signal = self.launcher_results.generation_signal.clone();
+        let admission = self.restart_admission.clone();
+        let blurred = lease.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| { blurred.store(false, Ordering::Release); });
+        let inactive = lease.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+        });
+        let worker = lease.clone();
+        let task = cx.background_executor().spawn(async move {
+            external_launch::copy_if_current(&multi_launcher::clipboard_modify::ArboardClipboardBackend, &url, &|| {
+                worker.load(Ordering::Acquire) && !admission.is_fenced() && receipt.is_current()
+                    && context_epoch.load(Ordering::Acquire) == serial
+                    && epoch_signal.load(Ordering::Acquire) == epoch && generation_signal.load(Ordering::Acquire) == generation
+                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                    && current_foreground_identity() == Some(native.identity) && worker.load(Ordering::Acquire)
+            })
+        });
+        cx.spawn(async move |root, cx| {
+            let _guards = (permit, blur, activation);
+            let _result = task.await;
+            let _ = root.update(cx, |root, cx| { root.external_launch.finish_auxiliary_effect(&lease); cx.notify(); });
+        }).detach();
+    }
+
     #[cfg(windows)]
     pub(super) fn gesture_browser_switch_current(&self, query: &str, row: &LauncherSearchResult,
         generation: u64, cx: &App) -> Option<BrowserTabReceipt> {
@@ -898,6 +1031,52 @@ mod tests {
     use multi_launcher::plugin::Plugin as _;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[::core::prelude::v1::test]
+    fn context_activate_requires_exact_visible_available_command_and_source() {
+        use super::{context_activate_matches, Action, ActionSafety, ActionTarget, ActionSurface, action_ids};
+        use multi_launcher::universal_actions::{ActionResolutionContext, ResolvedActionTarget, UniversalActionRegistry};
+        let action = Action { label: "Switch to Docs".into(), desc: "https://example.test".into(),
+            action: "tab:switch:1_2".into(), args: None };
+        let resolved = ResolvedActionTarget { target: ActionTarget::BrowserTab {
+            runtime_id: vec![1, 2], url: Some(action.desc.clone()) }, selected_action: action.clone(), custom_action_index: None };
+        let choices = UniversalActionRegistry.resolve(&resolved, &ActionResolutionContext::new(ActionSurface::ContextMenu, "tab docs"));
+        let activate = choices.iter().find(|item| item.id == action_ids::BROWSER_TAB_ACTIVATE).unwrap();
+        assert!(context_activate_matches(activate, &action));
+        let mut changed = action.clone(); changed.label.push('!');
+        assert!(!context_activate_matches(activate, &changed));
+        let mut forged = activate.clone(); forged.safety = ActionSafety::Destructive;
+        assert!(!context_activate_matches(&forged, &action));
+        forged = activate.clone(); forged.target = ActionTarget::BrowserTab { runtime_id: vec![2, 1], url: None };
+        assert!(!context_activate_matches(&forged, &action));
+        let copy = choices.iter().find(|item| item.id == action_ids::BROWSER_TAB_COPY_URL).unwrap();
+        assert!(!context_activate_matches(copy, &action));
+        assert_eq!(super::context_copy_url(copy, &action).as_deref(), Some("https://example.test"));
+        assert!(super::context_copy_url(copy, &changed).is_none());
+        forged = copy.clone(); forged.target = ActionTarget::BrowserTab { runtime_id: vec![1, 2], url: None };
+        assert!(super::context_copy_url(&forged, &action).is_none());
+        forged = copy.clone(); forged.safety = ActionSafety::Destructive;
+        assert!(super::context_copy_url(&forged, &action).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn browser_copy_checks_authority_at_fake_writer_boundary() {
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use std::sync::atomic::AtomicUsize;
+        struct Fake(AtomicUsize);
+        impl ClipboardBackend for Fake {
+            fn read_text(&self) -> Result<String, ClipboardError> { panic!("unexpected read") }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { self.0.fetch_add(1, Ordering::Relaxed); Ok(()) }
+            fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                self.write_text_if(text, current)
+            }
+        }
+        let backend = Fake(AtomicUsize::new(0));
+        assert!(super::external_launch::copy_if_current(&backend, "https://example.test", &|| false).is_err());
+        assert_eq!(backend.0.load(Ordering::Relaxed), 0);
+        assert!(super::external_launch::copy_if_current(&backend, "https://example.test", &|| true).is_ok());
+        assert_eq!(backend.0.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn foreground_handoff_requires_current_authority_and_exact_identity_once() {

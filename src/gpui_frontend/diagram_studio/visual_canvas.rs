@@ -3,7 +3,7 @@ use super::*;
 use multi_launcher::diagram::{
     CanvasConnectorEnd, CanvasHandleKind, CanvasHit, CanvasMapping, ScenePoint, SceneRect, VisualObject, VisualObjectDraft,
     CanvasGuide, CanvasGuideAxis,
-    VisualLayerId, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
+    VisualLayerId, VisualLineStyle, VisualObjectId, VisualObjectKind, VisualOperation, VisualPrimitiveShape, VisualScene,
     VisualStyle, VisualSwimlaneOrientation, VisualTransform, VisualTransformMode, DEFAULT_LAYER_ID,
     preview_visual_transforms, project_visual_scene, visual_canvas_hit_test, visual_canvas_selection_handles,
     visual_canvas_connector_target_hit_test, visual_canvas_selection_bounds,
@@ -17,7 +17,6 @@ use multi_launcher::diagram::{
     VisualClipboardFragment,
     MAX_VISUAL_CONNECTOR_POINTS, MAX_VISUAL_COORDINATE_ABS, MAX_VISUAL_LAYERS, TITLE_OBJECT_ID,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::clipboard_modify::clipboard::{ArboardClipboardBackend, ClipboardBackend};
 use std::{cell::{Cell, RefCell}, collections::BTreeSet, rc::Rc};
 mod assets;
@@ -424,6 +423,66 @@ struct Properties {
     initial: Vec<String>,
     orientation: Option<SwimlaneOrientationDraft>,
     endpoints: Option<ConnectorEndpointDraft>,
+    appearance: VisualAppearanceDraft,
+}
+
+#[derive(Clone, PartialEq)]
+struct VisualAppearance {
+    layer: VisualLayerId,
+    font: String,
+    line: VisualLineStyle,
+    label_font: Option<String>,
+}
+
+impl VisualAppearance {
+    fn from_object(object: &VisualObject) -> Self {
+        Self {
+            layer: object.layer_id, font: object.style.font_family.clone(), line: object.style.line_style,
+            label_font: object.owned_label.as_ref().map(|label| label.style.font_family.clone()),
+        }
+    }
+
+    fn apply(&self, object: &mut VisualObject) {
+        object.layer_id = self.layer;
+        object.style.font_family = self.font.clone();
+        object.style.line_style = self.line;
+        if let (Some(label), Some(font)) = (object.owned_label.as_mut(), self.label_font.as_ref()) {
+            label.style.font_family = font.clone();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VisualAppearanceDraft {
+    initial: VisualAppearance,
+    current: VisualAppearance,
+}
+
+#[derive(Clone)]
+pub(super) struct VisualMenuChoice {
+    mount: utility_mount::MountReceipt,
+    identity: RenderDocumentIdentity,
+    revision: Option<u64>,
+    action: VisualMenuAction,
+}
+
+#[derive(Clone)]
+enum VisualMenuAction {
+    Object { id: VisualObjectId, selection: BTreeSet<VisualObjectId>, primary: Option<VisualObjectId> },
+    Preset { id: VisualPresetId, expected: Option<VisualPresetId> },
+    Frame(FrameMembershipRequest),
+    Endpoint { object: VisualObjectId, token: Rc<()>, index: usize, expected: VisualConnectorEndpoint, choice: VisualConnectorEndpoint },
+    Orientation { object: VisualObjectId, token: Rc<()>, expected: VisualSwimlaneOrientation, choice: VisualSwimlaneOrientation },
+    Field { object: VisualObjectId, token: Rc<()>, index: usize, expected: String, value: &'static str },
+    Appearance { object: VisualObjectId, token: Rc<()>, expected: VisualAppearance, choice: AppearanceChoice },
+}
+
+#[derive(Clone, Copy)]
+enum AppearanceChoice {
+    Layer(VisualLayerId),
+    Font(&'static str),
+    Line(VisualLineStyle),
+    LabelFont(&'static str),
 }
 
 struct VisualInspectorReceipt {
@@ -1345,6 +1404,7 @@ impl DiagramStudio {
         self.visual.properties.as_ref().is_some_and(|properties| {
             properties.orientation.is_some_and(SwimlaneOrientationDraft::is_dirty)
                 || properties.endpoints.is_some_and(ConnectorEndpointDraft::is_dirty)
+                || properties.appearance.initial != properties.appearance.current
                 || properties.fields.iter().zip(&properties.initial).any(|(field, initial)| {
                 let field = field.read(cx);
                 property_changed(field.value().as_str(), initial, field.has_active_composition())
@@ -1451,12 +1511,14 @@ impl DiagramStudio {
         let initial = properties.initial.clone();
         let orientation = properties.orientation;
         let endpoints = properties.endpoints;
+        let appearance = properties.appearance.clone();
         let values: Vec<_> = properties.fields.iter().map(|field| field.read(cx).value()).collect();
         self.open_visual_properties(id, window, cx);
         if let Some(properties) = self.visual.properties.as_mut().filter(|p| p.id == id && p.revision == revision) {
             properties.initial = initial;
             properties.orientation = orientation;
             properties.endpoints = endpoints;
+            properties.appearance = appearance;
             for (field, value) in properties.fields.iter().zip(values) {
                 field.update(cx, |field, cx| field.set_value(value, window, cx));
             }
@@ -1477,8 +1539,8 @@ impl DiagramStudio {
             .unwrap_or_default();
         let mut controls = div().flex().flex_wrap().gap_1();
         for (index, end, object_menu, anchor_menu) in [
-            (0, "From", "diagram-visual-connector-from-object", "diagram-visual-connector-from-anchor"),
-            (1, "To", "diagram-visual-connector-to-object", "diagram-visual-connector-to-anchor"),
+            (0, "From", super::popup_jump::Menu::VisualFromObject, super::popup_jump::Menu::VisualFromAnchor),
+            (1, "To", super::popup_jump::Menu::VisualToObject, super::popup_jump::Menu::VisualToAnchor),
         ] {
             let endpoint = endpoints.current[index];
             let object_rows = targets.iter().map(|(id, label)| {
@@ -1501,50 +1563,73 @@ impl DiagramStudio {
     }
 
     fn connector_endpoint_picker(&self, properties: &Properties, index: usize, expected: VisualConnectorEndpoint,
-        id: &'static str, label: String, rows: Vec<(VisualConnectorEndpoint, String)>, locked: bool, cx: &Context<Self>,
+        menu: super::popup_jump::Menu, label: String, rows: Vec<(VisualConnectorEndpoint, String)>, locked: bool, cx: &Context<Self>,
     ) -> impl IntoElement {
-        let owner = cx.weak_entity();
-        let mount = self.mount.clone();
-        let identity = self.identity.clone();
-        let token = properties.token.clone();
-        let revision = properties.revision;
-        let object = properties.id;
-        Button::new(id).label(label.clone()).tooltip(label).disabled(locked || rows.is_empty())
-            .dropdown_menu(move |mut menu, _, _| {
-                for (choice, label) in &rows {
-                    let choice = *choice;
-                    let owner = owner.clone();
-                    let mount = mount.clone();
-                    let identity = identity.clone();
-                    let token = token.clone();
-                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(expected == choice)
-                        .on_click(move |_, window, app| {
-                            let owner = owner.clone();
-                            let mount = mount.clone();
-                            let identity = identity.clone();
-                            let token = token.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |studio, cx| {
-                                    if window.has_active_prompt()
-                                        || !studio.visual_current(&mount, &identity, Some(revision), window, cx)
-                                        || !studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
-                                            .is_some_and(|scene| connector_endpoint_target_exists(scene, choice.object_id))
-                                    {
-                                        return;
-                                    }
-                                    let Some(draft) = studio.visual.properties.as_mut().filter(|draft| {
-                                        draft.id == object && draft.revision == revision && Rc::ptr_eq(&draft.token, &token)
-                                    }).and_then(|draft| draft.endpoints.as_mut()) else { return; };
-                                    if draft.current[index] == expected && expected != choice {
-                                        draft.current[index] = choice;
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                        }));
-                }
-                menu
-            })
+        let disabled = locked || rows.is_empty();
+        let items = rows.into_iter().map(|(choice, label)| {
+            self.visual_menu_item(Some(properties.revision), VisualMenuAction::Endpoint {
+                object: properties.id, token: properties.token.clone(), index, expected, choice,
+            }, label, expected == choice)
+        }).collect();
+        self.diagram_picker_button(menu, label, items, disabled, cx)
+    }
+
+    fn visual_field_picker(&self, properties: &Properties, index: usize, menu: super::popup_jump::Menu,
+        caption: &str, choices: &[(&'static str, &'static str)], locked: bool, cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(field) = properties.fields.get(index) else { return div().into_any_element(); };
+        let current = field.read(cx).value().to_string();
+        let items = choices.iter().map(|(value, label)| {
+            self.visual_menu_item(Some(properties.revision), VisualMenuAction::Field {
+                object: properties.id, token: properties.token.clone(), index, expected: current.clone(), value: *value,
+            }, *label, current.trim().eq_ignore_ascii_case(value))
+        }).collect();
+        self.diagram_picker_button(menu, format!("{caption}: {current}"), items, locked, cx)
+    }
+
+    fn visual_property_choices(&self, properties: &Properties, locked: bool, cx: &Context<Self>) -> impl IntoElement {
+        use super::popup_jump::Menu;
+        let mut controls = div().flex().flex_wrap().gap_1();
+        let Some(scene) = self.document.as_ref().and_then(DiagramDocumentController::visual_scene) else { return controls; };
+        let Some(object) = scene.objects.iter().find(|object| object.id == properties.id) else { return controls; };
+        let appearance = &properties.appearance.current;
+        let appearance_item = |choice, label: String, checked| {
+            self.visual_menu_item(Some(properties.revision), VisualMenuAction::Appearance {
+                object: properties.id, token: properties.token.clone(), expected: appearance.clone(), choice,
+            }, label, checked)
+        };
+        if let Some(layer) = scene.layers.iter().find(|layer| layer.id == appearance.layer) {
+            let items = scene.layers.iter().map(|candidate| {
+                appearance_item(AppearanceChoice::Layer(candidate.id), candidate.name.clone(), candidate.id == appearance.layer)
+            }).collect();
+            controls = controls.child(self.diagram_picker_button(Menu::VisualLayer, format!("Layer: {}", layer.name), items, locked, cx));
+        }
+        if matches!(object.kind, VisualObjectKind::Primitive { .. } | VisualObjectKind::ImageReference { .. } | VisualObjectKind::Connector { .. }) {
+            let items = [
+                (VisualLineStyle::Solid, "Solid"), (VisualLineStyle::Dashed, "Dashed"), (VisualLineStyle::Dotted, "Dotted"),
+            ].into_iter().map(|(line, label)| appearance_item(AppearanceChoice::Line(line), label.to_owned(), line == appearance.line)).collect();
+            let line = match appearance.line { VisualLineStyle::Solid => "Solid", VisualLineStyle::Dashed => "Dashed", VisualLineStyle::Dotted => "Dotted" };
+            controls = controls.child(self.diagram_picker_button(Menu::VisualLine, format!("Line style: {line}"), items, locked, cx));
+        }
+        if matches!(object.kind, VisualObjectKind::Text { .. } | VisualObjectKind::Connector { .. }) {
+            let items = [("sans-serif", "Sans serif"), ("monospace", "Monospace")].into_iter().map(|(font, label)| {
+                appearance_item(AppearanceChoice::Font(font), label.to_owned(), appearance.font.eq_ignore_ascii_case(font))
+            }).collect();
+            controls = controls.child(self.diagram_picker_button(Menu::VisualFont, format!("Font: {}", appearance.font), items, locked, cx));
+        }
+        if let Some(current) = appearance.label_font.as_ref() {
+            let items = [("sans-serif", "Sans serif"), ("monospace", "Monospace")].into_iter().map(|(font, label)| {
+                appearance_item(AppearanceChoice::LabelFont(font), label.to_owned(), current.eq_ignore_ascii_case(font))
+            }).collect();
+            controls = controls.child(self.diagram_picker_button(Menu::VisualLabelFont, format!("Label font: {current}"), items, locked, cx));
+        }
+        if properties.endpoints.is_some() {
+            controls = controls.child(self.visual_field_picker(properties, 10, Menu::VisualRoute, "Route",
+                &[("straight", "Straight"), ("elbow", "Elbow"), ("curved", "Curved")], locked, cx));
+            controls = controls.child(self.visual_field_picker(properties, 11, Menu::VisualDirection, "Arrows",
+                &[("none", "None"), ("forward", "Forward"), ("reverse", "Reverse"), ("both", "Both")], locked, cx));
+        }
+        controls
     }
 
     fn visual_properties_view(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1554,7 +1639,7 @@ impl DiagramStudio {
         let order: Vec<usize> = if properties.id == TITLE_OBJECT_ID {
             std::iter::once(7).chain((0..properties.fields.len()).filter(|index| *index != 7)).collect()
         } else { (0..properties.fields.len()).collect() };
-        for index in order {
+        for index in order.into_iter().filter(|index| *index < 10) {
             let label = labels[index];
             let field = &properties.fields[index];
             form = form.child(div().id(("diagram-visual-property-row", index)).flex().gap_1()
@@ -1569,42 +1654,15 @@ impl DiagramStudio {
         if let Some(endpoints) = properties.endpoints {
             form = form.child(self.connector_endpoint_controls(properties, endpoints, locked, cx));
         }
+        form = form.child(self.visual_property_choices(properties, locked, cx));
         if let Some(orientation) = properties.orientation {
-            let owner = cx.weak_entity();
-            let menu_mount = mount.clone();
-            let menu_identity = identity.clone();
-            let menu_token = token.clone();
-            form = form.child(Button::new("diagram-visual-swimlane-orientation")
-                .label(format!("Lane orientation: {}", swimlane_orientation_label(orientation.current)))
-                .disabled(locked)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for choice in [VisualSwimlaneOrientation::Horizontal, VisualSwimlaneOrientation::Vertical] {
-                        let owner = owner.clone();
-                        let mount = menu_mount.clone();
-                        let identity = menu_identity.clone();
-                        let token = menu_token.clone();
-                        menu = menu.item(PopupMenuItem::new(swimlane_orientation_label(choice))
-                            .checked(orientation.current == choice)
-                            .on_click(move |_, window, app| {
-                                let owner = owner.clone();
-                                let mount = mount.clone();
-                                let identity = identity.clone();
-                                let token = token.clone();
-                                window.defer(app, move |window, app| {
-                                    let _ = owner.update(app, |studio, cx| {
-                                        if window.has_active_prompt() || !studio.visual_current(&mount, &identity, Some(revision), window, cx) { return; }
-                                        let Some(draft) = studio.visual.properties.as_mut().filter(|draft| {
-                                            draft.id == id && draft.revision == revision && Rc::ptr_eq(&draft.token, &token)
-                                        }).and_then(|draft| draft.orientation.as_mut()) else { return; };
-                                        if draft.current != orientation.current { return; }
-                                        draft.current = choice;
-                                        cx.notify();
-                                    });
-                                });
-                            }));
-                    }
-                    menu
-                }));
+            let items = [VisualSwimlaneOrientation::Horizontal, VisualSwimlaneOrientation::Vertical].into_iter().map(|choice| {
+                self.visual_menu_item(Some(revision), VisualMenuAction::Orientation {
+                    object: id, token: token.clone(), expected: orientation.current, choice,
+                }, swimlane_orientation_label(choice), orientation.current == choice)
+            }).collect();
+            form = form.child(self.diagram_picker_button(super::popup_jump::Menu::VisualOrientation,
+                format!("Lane orientation: {}", swimlane_orientation_label(orientation.current)), items, locked, cx));
         }
         Some(form.child(Button::new("diagram-visual-apply-properties").label("Apply properties").disabled(locked)
             .on_click(cx.listener(move |studio, _, window, cx| {
@@ -1683,7 +1741,87 @@ impl DiagramStudio {
             field.update(cx, |field, cx| field.set_value(value.clone(), window, cx));
             field
         }).collect();
-        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values, orientation, endpoints });
+        let appearance = VisualAppearance::from_object(object);
+        let appearance = VisualAppearanceDraft { initial: appearance.clone(), current: appearance };
+        self.visual.properties = Some(Properties { token: Rc::new(()), id, revision, fields, initial: values, orientation, endpoints, appearance });
+    }
+
+    fn visual_menu_item(&self, revision: Option<u64>, action: VisualMenuAction, label: impl Into<String>, checked: bool) -> super::popup_jump::Item {
+        let choice = VisualMenuChoice { mount: self.mount.clone(), identity: self.identity.clone(), revision, action };
+        super::popup_jump::Item::action(label, super::popup_jump::Command::Visual(choice), true, checked)
+    }
+
+    pub(super) fn apply_visual_menu_choice(&mut self, choice: VisualMenuChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let VisualMenuChoice { mount, identity, revision, action } = choice;
+        if window.has_active_prompt() || !self.visual_current(&mount, &identity, revision, window, cx) {
+            return;
+        }
+        match action {
+            VisualMenuAction::Object { id, selection, primary } => {
+                if self.visual.template_interaction_blocked() || self.visual.selected != selection || self.visual.primary != primary
+                    || !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                        .is_some_and(|scene| scene.objects.iter().any(|object| object.id == id))
+                { return; }
+                self.visual.selected = BTreeSet::from([id]);
+                self.visual.set_primary(Some(id));
+                self.reveal_visual_properties(id, window, cx);
+            }
+            VisualMenuAction::Preset { id, expected } => {
+                if self.visual.selected_preset != expected || self.visual.drag.is_some() || !self.settle_visual_properties(cx)
+                    || !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                        .is_some_and(|scene| scene.presets.iter().any(|preset| preset.id == id))
+                { return; }
+                self.visual.selected_preset = Some(id);
+            }
+            VisualMenuAction::Frame(request) => {
+                if self.current_frame_operation(&request, window, cx).is_none() { return; }
+                self.visual.frame_target = Some(request);
+            }
+            VisualMenuAction::Endpoint { object, token, index, expected, choice } => {
+                if index >= 2 || !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                    .is_some_and(|scene| connector_endpoint_target_exists(scene, choice.object_id)) { return; }
+                let Some(draft) = self.visual.properties.as_mut().filter(|draft| {
+                    draft.id == object && Some(draft.revision) == revision
+                        && Rc::ptr_eq(&draft.token, &token)
+                }).and_then(|draft| draft.endpoints.as_mut()) else { return; };
+                if draft.current[index] != expected { return; }
+                draft.current[index] = choice;
+            }
+            VisualMenuAction::Orientation { object, token, expected, choice } => {
+                let Some(draft) = self.visual.properties.as_mut().filter(|draft| {
+                    draft.id == object && Some(draft.revision) == revision && Rc::ptr_eq(&draft.token, &token)
+                }).and_then(|draft| draft.orientation.as_mut()) else { return; };
+                if draft.current != expected { return; }
+                draft.current = choice;
+            }
+            VisualMenuAction::Field { object, token, index, expected, value } => {
+                let Some(field) = self.visual.properties.as_ref().filter(|draft| {
+                    draft.id == object && Some(draft.revision) == revision && Rc::ptr_eq(&draft.token, &token)
+                }).and_then(|draft| draft.fields.get(index)).cloned() else { return; };
+                if field.read(cx).has_active_composition() || field.read(cx).value().as_str() != expected { return; }
+                field.update(cx, |field, cx| field.set_value(value, window, cx));
+            }
+            VisualMenuAction::Appearance { object, token, expected, choice: appearance } => {
+                if let AppearanceChoice::Layer(id) = appearance
+                    && !self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+                        .is_some_and(|scene| scene.layers.iter().any(|layer| layer.id == id))
+                { return; }
+                let Some(draft) = self.visual.properties.as_mut().filter(|draft| {
+                    draft.id == object && Some(draft.revision) == revision && Rc::ptr_eq(&draft.token, &token)
+                        && draft.appearance.current == expected
+                }) else { return; };
+                match appearance {
+                    AppearanceChoice::Layer(id) => draft.appearance.current.layer = id,
+                    AppearanceChoice::Font(font) => draft.appearance.current.font = font.to_owned(),
+                    AppearanceChoice::Line(line) => draft.appearance.current.line = line,
+                    AppearanceChoice::LabelFont(font) => {
+                        let Some(current) = draft.appearance.current.label_font.as_mut() else { return; };
+                        *current = font.to_owned();
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn current_frame_operation(&self, request: &FrameMembershipRequest, window: &mut Window, cx: &mut Context<Self>) -> Option<VisualOperation> {
@@ -1725,31 +1863,14 @@ impl DiagramStudio {
         let target_label = staged.as_ref().and_then(|candidate| candidate.target)
             .map_or_else(|| "Choose parent frame".to_owned(), |id| format!("Parent target: #{}", id.get()));
         let blocked = locked || self.visual.template_interaction_blocked();
-        let owner = cx.weak_entity();
-        let menu_request = request.clone();
         let selected_target = staged.as_ref().and_then(|candidate| candidate.target);
-        let picker = Button::new("diagram-visual-frame-membership").label(target_label)
-            .disabled(blocked || rows.is_empty())
-            .dropdown_menu(move |mut menu, _, _| {
-                for (id, label) in &rows {
-                    let candidate = FrameMembershipRequest { target: Some(*id), ..menu_request.clone() };
-                    let owner = owner.clone();
-                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(Some(*id) == selected_target)
-                        .on_click(move |_, window, app| {
-                            let owner = owner.clone();
-                            let candidate = candidate.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = owner.update(app, |studio, cx| {
-                                    if studio.current_frame_operation(&candidate, window, cx).is_some() {
-                                        studio.visual.frame_target = Some(candidate);
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                        }));
-                }
-                menu
-            });
+        let disabled = blocked || rows.is_empty();
+        let items = rows.into_iter().map(|(id, label)| {
+            let candidate = FrameMembershipRequest { target: Some(id), ..request.clone() };
+            self.visual_menu_item(revision, VisualMenuAction::Frame(candidate), label, selected_target == Some(id))
+        }).collect();
+        let picker = self.diagram_picker_button(super::popup_jump::Menu::VisualFrame,
+            target_label, items, disabled, cx);
         Some(div().flex().items_center().gap_1().child(label).child(picker)
             .child(Button::new("diagram-visual-frame-assign").label("Assign / reparent")
                 .disabled(blocked || staged.is_none())
@@ -1775,52 +1896,19 @@ impl DiagramStudio {
                 }))))
     }
 
-    fn visual_object_picker(&self, locked: bool, mount: &utility_mount::MountReceipt, identity: &RenderDocumentIdentity, revision: Option<u64>, cx: &Context<Self>) -> impl IntoElement {
+    fn visual_object_picker(&self, locked: bool, revision: Option<u64>, cx: &Context<Self>) -> impl IntoElement {
         let rows = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.objects.iter().map(|object| (object.id, object_picker_label(object))).collect::<Vec<_>>())
             .unwrap_or_default();
         let primary = self.visual.primary;
         let selection = self.visual.selected.clone();
         let label = primary.map_or_else(|| "Object: None".to_owned(), |id| format!("Object: #{}", id.get()));
-        let owner = cx.weak_entity();
-        let mount = mount.clone();
-        let identity = identity.clone();
-        Button::new("diagram-visual-object-select").label(label)
-            .disabled(locked || rows.is_empty() || self.visual.template_interaction_blocked())
-            .dropdown_menu(move |mut menu, _, _| {
-                for (id, label) in &rows {
-                    let id = *id;
-                    let owner = owner.clone();
-                    let mount = mount.clone();
-                    let identity = identity.clone();
-                    let selection = selection.clone();
-                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(primary == Some(id)).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let mount = mount.clone();
-                        let identity = identity.clone();
-                        let selection = selection.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if window.has_active_prompt()
-                                    || !studio.visual_current(&mount, &identity, revision, window, cx)
-                                    || studio.visual.template_interaction_blocked()
-                                    || studio.visual.selected != selection || studio.visual.primary != primary
-                                {
-                                    return;
-                                }
-                                let exists = studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
-                                    .is_some_and(|scene| scene.objects.iter().any(|object| object.id == id));
-                                if !exists { return; }
-                                studio.visual.selected = BTreeSet::from([id]);
-                                studio.visual.set_primary(Some(id));
-                                studio.reveal_visual_properties(id, window, cx);
-                                cx.notify();
-                            });
-                        });
-                    }));
-                }
-                menu
-            })
+        let disabled = locked || rows.is_empty() || self.visual.template_interaction_blocked();
+        let items = rows.into_iter().map(|(id, label)| {
+            self.visual_menu_item(revision, VisualMenuAction::Object { id, selection: selection.clone(), primary },
+                label, primary == Some(id))
+        }).collect();
+        self.diagram_picker_button(super::popup_jump::Menu::VisualObject, label, items, disabled, cx)
     }
 
     fn apply_visual_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1845,6 +1933,7 @@ impl DiagramStudio {
             self.message = Some("Enter a finite opacity.".into()); cx.notify(); return;
         };
         let Some(mut object) = document.visual_scene().and_then(|scene| scene.objects.iter().find(|object| object.id == properties.id)).cloned() else { return; };
+        if properties.appearance.initial != VisualAppearance::from_object(&object) { return; }
         object.transform = VisualTransform {
             x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3], rotation_degrees: numbers[4],
         };
@@ -1885,6 +1974,7 @@ impl DiagramStudio {
             }
             _ => {}
         }
+        properties.appearance.current.apply(&mut object);
         let id = properties.id;
         self.visual_apply(&[VisualOperation::ReplaceObject(object)], cx);
         if self.visual.properties.is_none() && self.visual.primary == Some(id) {
@@ -2480,7 +2570,7 @@ impl DiagramStudio {
                 cx.notify();
             })));
         }
-        tools = tools.child(self.visual_object_picker(locked, &mount, &identity, revision, cx))
+        tools = tools.child(self.visual_object_picker(locked, revision, cx))
             .when_some(self.visual_frame_membership(locked, &mount, &identity, revision, cx), |tools, menu| tools.child(menu));
         let presets = self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
             .map(|scene| scene.presets.iter().map(|preset| (preset.id, preset.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
@@ -2506,37 +2596,15 @@ impl DiagramStudio {
                 }
                 cx.notify();
             })));
-        let owner = cx.weak_entity();
-        let menu_mount = mount.clone();
-        let menu_identity = identity.clone();
-        let preset_name = presets.iter().find(|(id, _)| Some(*id) == selected_preset).map_or_else(|| "No preset".to_owned(), |(_, name)| name.clone());
-        tools = tools.child(Button::new("diagram-visual-preset-select").label(format!("Preset: {preset_name}"))
-            .disabled(preset_locked || presets.is_empty()).dropdown_menu(move |mut menu, _, _| {
-                for (id, name) in &presets {
-                    let id = *id;
-                    let owner = owner.clone();
-                    let mount = menu_mount.clone();
-                    let identity = menu_identity.clone();
-                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, app| {
-                        let owner = owner.clone();
-                        let mount = mount.clone();
-                        let identity = identity.clone();
-                        window.defer(app, move |window, app| {
-                            let _ = owner.update(app, |studio, cx| {
-                                if !studio.visual_current(&mount, &identity, revision, window, cx)
-                                    || studio.visual.selected_preset != selected_preset || studio.visual.drag.is_some()
-                                    || !studio.settle_visual_properties(cx) { return; }
-                                if studio.document.as_ref().and_then(DiagramDocumentController::visual_scene)
-                                    .is_some_and(|scene| scene.presets.iter().any(|preset| preset.id == id)) {
-                                    studio.visual.selected_preset = Some(id);
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }));
-                }
-                menu
-            }));
+        let preset_name = presets.iter().find(|(id, _)| Some(*id) == selected_preset)
+            .map_or_else(|| "No preset".to_owned(), |(_, name)| name.clone());
+        let preset_disabled = preset_locked || presets.is_empty();
+        let items = presets.into_iter().map(|(id, name)| {
+            self.visual_menu_item(revision, VisualMenuAction::Preset { id, expected: selected_preset },
+                name, selected_preset == Some(id))
+        }).collect();
+        tools = tools.child(self.diagram_picker_button(super::popup_jump::Menu::VisualPreset,
+            format!("Preset: {preset_name}"), items, preset_disabled, cx));
         let instance_mount = mount.clone();
         let instance_identity = identity.clone();
         let instance_request = revision.zip(selected_preset).map(|(revision, id)| PresetRequest {
@@ -3402,6 +3470,46 @@ mod tests {
         let connector = connector_draft(document.visual_scene().unwrap(), &selected).unwrap();
         let id = document.apply_visual_transaction(&[VisualOperation::AddObject(connector)]).unwrap().created_objects[0];
         (document, id)
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_appearance_choices_preserve_object_data_and_undo_as_one_edit() {
+        let (mut document, _) = route_test_document();
+        let original = document.visual_scene().unwrap().objects.iter()
+            .find(|object| matches!(object.kind, VisualObjectKind::Primitive { .. })).unwrap().clone();
+        let mut updated = original.clone();
+        updated.owned_label = Some(VisualOwnedLabel { text: "Label".into(), style: VisualStyle::default() });
+        let mut appearance = VisualAppearance::from_object(&updated);
+        appearance.font = "monospace".into();
+        appearance.label_font = Some("monospace".into());
+        appearance.line = VisualLineStyle::Dashed;
+        appearance.apply(&mut updated);
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.kind, original.kind);
+        assert_eq!(updated.transform, original.transform);
+        assert_eq!(updated.style.font_family, "monospace");
+        assert_eq!(updated.style.line_style, VisualLineStyle::Dashed);
+        assert_eq!(updated.owned_label.as_ref().unwrap().style.font_family, "monospace");
+        assert_eq!(updated.owned_label.as_ref().unwrap().text, "Label");
+        document.apply_visual_transaction(&[VisualOperation::ReplaceObject(updated.clone())]).unwrap();
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == original.id), Some(&updated));
+        assert!(document.undo().unwrap());
+        assert_eq!(document.visual_scene().unwrap().objects.iter().find(|object| object.id == original.id), Some(&original));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_appearance_draft_keeps_original_values_until_applied() {
+        let (document, id) = route_test_document();
+        let object = document.visual_scene().unwrap().objects.iter().find(|object| object.id == id).unwrap();
+        let original = VisualAppearance::from_object(object);
+        let mut draft = VisualAppearanceDraft { initial: original.clone(), current: original.clone() };
+        assert!(draft.initial == draft.current);
+        draft.current.line = match original.line {
+            VisualLineStyle::Solid => VisualLineStyle::Dashed,
+            _ => VisualLineStyle::Solid,
+        };
+        assert!(draft.initial != draft.current);
+        assert!(VisualAppearance::from_object(object) == original);
     }
 
     fn point_test_drag(

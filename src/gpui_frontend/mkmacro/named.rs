@@ -198,6 +198,21 @@ impl multi_launcher::plugin::Plugin for Provider {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn context_mkmacro_publication(
+        &self, source: &ContextFavoriteReceipt, id: u64, cx: &App,
+    ) -> Option<Arc<MkMacroDocument>> {
+        let action = &source.result.action;
+        if id == 0 || !self.mkmacro_search_enabled() || !self.context_editor_transfer_current(source, cx)
+            || !matches!(parse_action(action).ok(), Some(Command::Macro(MacroCommand::MkRun(found))) if found == id)
+        { return None; }
+        let projection = self.search_catalog.providers.mkmacro.projection.as_ref()?;
+        if !projection.owns_row(&self.launcher_results, source.generation, source.row, action)
+            || projection.query != source.invocation.history_query
+            || projection.snapshot.macros.iter().filter(|item| item.id == id).count() != 1
+        { return None; }
+        Some(projection.snapshot.clone())
+    }
+
     pub(in crate::gpui_frontend) fn apply_mkmacro_search_preference(
         &mut self, enabled: bool, cx: &mut Context<Self>,
     ) {
@@ -664,6 +679,10 @@ mod tests {
         results.actions[0].origin = LauncherResultOrigin::Provider(KEY.into());
         assert!(projection.owns_row(&results, generation, 0, &rows[0]));
         assert!(!projection.owns_row(&results, generation, 1, &rows[0]));
+        results.selected = Some(0);
+        results.actions[1].origin = LauncherResultOrigin::Provider(KEY.into());
+        assert!(projection.owns_row(&results, generation, 1, &rows[1]));
+        assert!(!projection.owns_row(&results, generation, 0, &rows[1]));
         assert!(!projection.owns_row(&results, generation + 1, 0, &rows[0]));
         assert!(!projection.owns_row(&results, generation, 0, &forged));
         let mut replacement = store.snapshot().as_ref().clone();

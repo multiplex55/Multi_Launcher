@@ -1443,6 +1443,7 @@ pub(super) enum RunCommand {
         row: multi_launcher::actions::tempfiles::ListedTempFile,
         guard: OmniGuard,
         dashboard: Option<super::dashboard::TempfilesMutationOrigin>,
+        context: Option<(Arc<AtomicU64>, u64)>,
     },
     TempfileClear {
         receipt: Arc<std::sync::Mutex<Option<multi_launcher::actions::tempfiles::CheckedTempClear>>>,
@@ -3554,11 +3555,13 @@ fn execute_request_with_password_copy(
                     hide_after_run: request.settings.hide_after_run, refocus: true,
                 }, effect)
         }
-        RunCommand::TempfileMutation { command, row, guard, dashboard } => {
+        RunCommand::TempfileMutation { command, row, guard, dashboard, context } => {
             let effect = if row.action == request.action {
                 let layout_current = || dashboard.as_ref().is_none_or(|origin| origin.current());
+                let context_current = || context.as_ref().is_none_or(|(epoch, serial)| epoch.load(Ordering::Acquire) == *serial);
                 multi_launcher::actions::tempfiles::mutate_listed_with_effect(
-                    row, || layout_current() && guard.current(), || layout_current() && guard.effect_current(),
+                    row, || layout_current() && context_current() && guard.current(),
+                    || layout_current() && context_current() && guard.effect_current(),
                 )
             } else { Err(anyhow::anyhow!("Temporary file result changed")) };
             CommandBus.complete_checked_tempfile_mutation(command.clone(), &request.action, request.source, effect,
@@ -6188,7 +6191,19 @@ impl RootWindow {
     pub(super) fn start_tempfile_mutation(&mut self, action: Action, command: multi_launcher::commands::StorageCommand,
         row: multi_launcher::actions::tempfiles::ListedTempFile, guard: OmniGuard, query: String, source: ActivationSource,
         window: &mut Window, cx: &mut Context<Self>) {
-        self.start_run(action, RunCommand::TempfileMutation { command, row, guard, dashboard: None }, query, source, None, window, cx);
+        self.start_run(action, RunCommand::TempfileMutation { command, row, guard, dashboard: None, context: None }, query, source, None, window, cx);
+    }
+
+    pub(super) fn start_context_tempfile_mutation(
+        &mut self, row: multi_launcher::actions::tempfiles::ListedTempFile,
+        guard: OmniGuard, context: (Arc<AtomicU64>, u64), query: String,
+        source: ActivationSource, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        use multi_launcher::commands::{Command, StorageCommand, parse_action};
+        let Ok(Command::Storage(command @ StorageCommand::TempfileRemove(_))) = parse_action(&row.action) else { return; };
+        self.start_run(row.action.clone(), RunCommand::TempfileMutation {
+            command, row, guard, dashboard: None, context: Some(context),
+        }, query, source, None, window, cx);
     }
 
     pub(super) fn start_dashboard_tempfile_remove(
@@ -6207,7 +6222,7 @@ impl RootWindow {
         let origin = self.dashboard_source.tempfile_mutation_origin(card);
         let query = self.query.read(cx).value().to_string();
         self.start_run(row.action.clone(), RunCommand::TempfileMutation {
-            command, row, guard, dashboard: Some(origin),
+            command, row, guard, dashboard: Some(origin), context: None,
         }, query, ActivationSource::Dashboard, None, window, cx);
     }
     pub(super) fn start_checked_browser_switch(
@@ -6318,6 +6333,7 @@ impl RootWindow {
         };
         let search_focus_lease = match &request.command {
             RunCommand::GestureSaved { guard, .. } => Some(&guard.lease),
+            RunCommand::TempfileMutation { guard, context: Some(_), .. } => Some(&guard.lease),
             RunCommand::ClipboardExecute { lease, gesture: Some(_), .. } => Some(lease),
             RunCommand::ClipboardUndo(_, lease, Some(_)) => Some(lease),
             RunCommand::WindowSwitch(_, invocation) | RunCommand::WindowClose(_, invocation) => invocation.focus_lease(),
@@ -8176,7 +8192,7 @@ impl RootWindow {
         );
     }
 
-    fn present_notification<Id: 'static>(
+    pub(super) fn present_notification<Id: 'static>(
         &self,
         ticket: u64,
         index: usize,

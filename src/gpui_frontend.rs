@@ -137,6 +137,7 @@ mod ocr_selection;
 mod color_pick;
 mod coordinate_commands;
 mod shell_commands;
+mod shell_search;
 mod screenshot_countdown;
 mod regex_substitution;
 mod regex_cases;
@@ -912,6 +913,18 @@ impl LauncherSearchCatalog {
         history_projection: Option<&history_search::Projection>,
         relationship: Option<&search_providers::NoteRelationshipProjection>,
     ) -> Vec<LauncherSearchResult> {
+        self.compose_with_relationships(raw_query, provider_actions, raw_provider_results_empty, history_projection, relationship, &[])
+    }
+
+    fn compose_with_relationships(
+        &self,
+        raw_query: &str,
+        provider_actions: Vec<(String, Action)>,
+        raw_provider_results_empty: bool,
+        history_projection: Option<&history_search::Projection>,
+        relationship: Option<&search_providers::NoteRelationshipProjection>,
+        todo_links: &[Arc<todo_links::Receipt>],
+    ) -> Vec<LauncherSearchResult> {
         if raw_query.trim().is_empty() {
             use multi_launcher::actions::search::{EmptyBrowseKind, empty_browse_rows};
             let mut local_index = 0;
@@ -984,7 +997,9 @@ impl LauncherSearchCatalog {
                 let omni_note = (omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note))
                     .then(|| omni_projection.as_ref().and_then(|projection| projection.note_for(&action))).flatten();
                 if omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note) && omni_note.is_none() { return None; }
-                let link_note = if provider == "link" {
+                let todo_link = todo_links.iter().find(|row| row.provider() == provider
+                    && row.query() == raw_query && row.action == action);
+                let link_note = if provider == "link" && todo_link.is_none() {
                     match self.providers.link.current_row(raw_query, &action, None, None)? {
                         link_search::Row::Query => None,
                         link_search::Row::Note(receipt) => Some(Arc::new(receipt)),
@@ -1081,6 +1096,7 @@ impl LauncherSearchCatalog {
                     0.0
                 };
                 let origin = history.map(|receipt| LauncherResultOrigin::History(Arc::new(receipt)))
+                    .or_else(|| todo_link.cloned().map(LauncherResultOrigin::TodoLink))
                     .or_else(|| omni_note.map(|(version, note)| LauncherResultOrigin::OmniNote { version, note }))
                     .or_else(|| omni_source.map(LauncherResultOrigin::Omni))
                     .or_else(|| link_note.map(LauncherResultOrigin::LinkNote))
@@ -2411,7 +2427,7 @@ fn provider_action_is_publishable(
     } else if provider == "virtual_desktop" {
         providers.virtual_desktop.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "shell" {
-        shell_commands::current_provider(query, action, enabled_plugins, enabled_capabilities)
+        providers.shell.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "media" {
         media_search::provider_is_current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "timestamp" {
@@ -3280,6 +3296,7 @@ struct RootWindow {
     context_favorite_popup: Option<ContextFavoritePopup>,
     context_timer_review: Option<ContextFavoriteReceipt>,
     context_favorite_serial: u64,
+    context_favorite_epoch: Arc<AtomicU64>,
     result_favorites: ResultFavorites,
     panel_stack: Vec<Panel>,
     hash_pin: hash_pin::HashPinState,
@@ -3727,8 +3744,12 @@ struct ContextFavoritePopup {
 impl ContextFavoriteReceipt {
     fn matches(&self, results: &LauncherSearchResults, query: &str, revision: u64) -> bool {
         self.visibility_revision == revision
-            && self.invocation.surface == ActionSurface::ContextMenu
-            && self.invocation.source == ActivationSource::Click
+            && match (self.invocation.surface, self.invocation.source) {
+                (ActionSurface::ContextMenu, ActivationSource::Click) => true,
+                (ActionSurface::ActionSheet, ActivationSource::Click | ActivationSource::Enter) =>
+                    results.enter_target(query) == Some((self.generation, self.row)),
+                _ => false,
+            }
             && self.invocation.history_query == query
             && results.resolve_result(self.generation, self.row, query).as_ref() == Some(&self.result)
     }
@@ -13827,6 +13848,9 @@ impl RootWindow {
         if self.start_virtual_desktop_search(&query, scroll_to_search, cx) {
             return false;
         }
+        if self.prepare_shell_search(&query, scroll_to_search, cx) {
+            return false;
+        }
         if self.prepare_named_mkmacro_search(&query, scroll_to_search, cx) {
             return false;
         }
@@ -13970,9 +13994,9 @@ impl RootWindow {
                 raw_provider_actions.push(("todo".to_owned(), row.clone()));
                 (row.action.clone(), row)
             }).collect();
-        // Both command spellings use the checked Todo owner. Direct links already
-        // passed the Link router and retain both providers' admission checks.
-        raw_provider_actions.extend(todo_links.iter().map(|row| ("todo".to_owned(), row.action.clone())));
+        // Both spellings use the checked Todo owner. Direct links are published
+        // by Link even when ordinary Todo Search is disabled.
+        raw_provider_actions.extend(todo_links.iter().map(|row| (row.provider().to_owned(), row.action.clone())));
         let timer_mutations: HashMap<_, _> = self.timer_search_rows_for_publication(&query)
             .into_iter().map(|entry| {
                 raw_provider_actions.push(("timer".into(), entry.action.clone()));
@@ -14061,7 +14085,9 @@ impl RootWindow {
                         || todo_mutations.get(&action.action).is_some_and(|(row, _)| row == action)
                         || todo_navigation.get(&action.action) == Some(action)
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
-                        || todo_links.iter().any(|row| &row.action == action)
+                        || todo_links.iter().any(|row| row.provider() == "todo" && &row.action == action)
+                } else if provider == "link" && todo_links.iter().any(|row| row.provider() == "link" && &row.action == action) {
+                    true
                 } else if provider == "calendar" {
                     self.calendar_direct_current(&query, action)
                 } else if provider == "media" {
@@ -14167,14 +14193,10 @@ impl RootWindow {
             .collect();
         let mut actions =
             self.search_catalog
-                .compose_with_history(&query, provider_actions, raw_provider_results_empty, history_projection.as_deref());
+                .compose_with_relationships(&query, provider_actions, raw_provider_results_empty, history_projection.as_deref(), None, &todo_links);
         for result in &mut actions {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
                 result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action), epoch: self.missing_search.epoch() };
-            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
-                && let Some(row) = todo_links.iter().find(|row| row.action == result.action)
-            {
-                result.origin = LauncherResultOrigin::TodoLink(row.clone());
             } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
                 && let Some((_, receipt)) = todo_add_rows.iter().find(|(action, _)| action == &result.action)
             {
@@ -14692,6 +14714,7 @@ impl RootWindow {
         self.context_favorite_popup = None;
         self.context_timer_review = None;
         self.context_favorite_serial = self.context_favorite_serial.wrapping_add(1);
+        self.context_favorite_epoch.store(self.context_favorite_serial, Ordering::Release);
     }
 
     fn context_favorite_is_live(
@@ -14843,7 +14866,14 @@ impl RootWindow {
                     context_authoring::Choice::RecomputePins,
                 operation => context_authoring::app_choice(operation, saved.as_ref())
                     .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))
-                    .or_else(|| self.context_editor_choice(&item, &receipt, cx))?,
+                    .or_else(|| self.context_editor_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_note_external_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_note_remove_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_window_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_browser_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_temp_delete_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_snippet_remove_choice(&item, &receipt, cx))
+                    .or_else(|| self.context_named_edit_choice(&item, &receipt, cx))?,
                 }
             };
             if association.is_some() && matches!(choice, context_authoring::Choice::FolderRepair) {
@@ -14958,6 +14988,22 @@ impl RootWindow {
                                             root.start_context_app_action(receipt, target, true, focus, window, cx),
                                         choice @ (context_authoring::Choice::EditNote { .. } | context_authoring::Choice::EditTodo(_)) =>
                                             root.open_context_editor(receipt, choice, window, cx),
+                                        choice @ (context_authoring::Choice::EditSnippet(_) | context_authoring::Choice::EditMkMacro(_)) =>
+                                            root.open_context_named_edit(receipt, choice, window, cx),
+                                        context_authoring::Choice::OpenNoteExternal(target) =>
+                                            root.open_context_note_external(receipt, target, window, cx),
+                                        context_authoring::Choice::RemoveNote =>
+                                            root.start_context_note_remove(receipt, window, cx),
+                                        context_authoring::Choice::Window(target) =>
+                                            root.start_context_window(receipt, target, window, cx),
+                                        context_authoring::Choice::Browser(target) =>
+                                            root.start_context_browser(receipt, target, window, cx),
+                                        context_authoring::Choice::RunMkMacro(target) =>
+                                            root.run_context_macro(receipt, target, window, cx),
+                                        context_authoring::Choice::DeleteTemp(target) =>
+                                            root.start_context_temp_delete(receipt, target, window, cx),
+                                        context_authoring::Choice::RemoveSnippet(target) =>
+                                            root.start_context_snippet_remove(receipt, target, window, cx),
                                         context_authoring::Choice::TimerWatch(choice) =>
                                             root.open_context_timer(receipt, choice, window, cx),
                                         context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
@@ -16310,16 +16356,7 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "shell") {
-            if self.shell_direct_current(&query, &result.action)
-                && !self.restart_admission.is_fenced()
-                && !window.has_active_dialog(cx)
-                && !window.has_active_prompt()
-                && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                && let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity))
-            {
-                self.claim_search_command_epoch();
-                shell_commands::open(native, self.root_visibility.clone(), self.restart_admission.clone(), self.shell_editor.clone(), self.query.focus_handle(cx), window, cx);
-            }
+            self.activate_shell_search(generation, index, source, origin, query, result.action, window, cx);
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "media") {
@@ -25098,6 +25135,7 @@ pub(crate) fn run_foundation_window(
     launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
     launcher_search_catalog.providers.browser_tabs.configure(startup_settings.plugin_settings.get("browser_tabs"));
     launcher_search_catalog.providers.mkmacro.configure(startup_settings.plugin_settings.get("mkmacro"));
+    launcher_search_catalog.providers.shell.configure(startup_settings.plugin_settings.get("shell"));
     if let Some(settings) = startup_settings.plugin_settings.get("stopwatch") {
         multi_launcher::plugin::Plugin::apply_settings(
             &mut launcher_search_catalog.providers.stopwatch,
@@ -25733,6 +25771,7 @@ pub(crate) fn run_foundation_window(
                 context_favorite_popup: None,
                 context_timer_review: None,
                 context_favorite_serial: 0,
+                context_favorite_epoch: Arc::new(AtomicU64::new(0)),
                 result_favorites: ResultFavorites::new(saved_pinned_panels.contains(&Panel::FavDialog)),
                 panel_stack: Vec::new(),
                 hash_pin: hash_pin::HashPinState::new(&saved_pinned_panels),

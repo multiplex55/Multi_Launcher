@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::windows::{WindowOperation, WindowOperationRow, WindowSwitchCatalog};
-use multi_launcher::universal_actions::{ActionSafety, ActionTarget, UniversalAction, action_ids};
+use multi_launcher::universal_actions::{ActionSafety, ActionSurface, ActionTarget, UniversalAction, action_ids};
 
 #[derive(Clone, Copy)]
 pub(super) enum SheetRole {
@@ -29,12 +29,51 @@ impl WindowInvocation {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct SheetWindow {
     generation: u64,
     index: usize,
     epoch: u64,
     owner: Arc<AtomicU64>,
     row: WindowOperationRow,
+}
+
+/// A context choice remains bound to the clicked row and its publication owner.
+#[derive(Clone, Debug)]
+pub(super) struct ContextTarget {
+    sheet: SheetWindow,
+    choice: UniversalAction,
+    serial: u64,
+}
+
+impl PartialEq for ContextTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial && self.sheet.generation == other.sheet.generation && self.sheet.index == other.sheet.index
+            && self.sheet.epoch == other.sheet.epoch && Arc::ptr_eq(&self.sheet.owner, &other.sheet.owner)
+            && self.sheet.row == other.sheet.row && self.choice == other.choice
+    }
+}
+
+impl Eq for ContextTarget {}
+
+impl ContextTarget {
+    fn new(sheet: SheetWindow, choice: &UniversalAction, serial: u64) -> Option<Self> {
+        if !choice.is_available() || !choice.effective_presentation(ActionSurface::ContextMenu).visible
+            || (choice.id != action_ids::WINDOW_ACTIVATE && choice.id != action_ids::WINDOW_CLOSE)
+            || sheet.operation(choice).is_none()
+        {
+            return None;
+        }
+        Some(Self { sheet, choice: choice.clone(), serial })
+    }
+
+    fn closes(&self) -> bool {
+        self.sheet.operation(&self.choice) == Some(WindowOperation::Close)
+    }
+}
+
+fn context_review_blocks_repeat(key: &str, held: bool) -> bool {
+    held && matches!(key, "enter" | "space" | "escape")
 }
 
 impl SheetWindow {
@@ -99,14 +138,14 @@ impl SheetWindow {
     fn dispatch_row(&self, choice: &UniversalAction) -> Option<WindowOperationRow> {
         let mut row = self.row.clone();
         row.operation = self.operation(choice)?;
-        if choice.id == action_ids::WINDOW_ACTIVATE {
-            // The registry preserves the source action, which may be Close.
-            row.action = Action {
-                label: format!("Switch to {}", row.published_title),
-                desc: "Windows".into(),
-                action: format!("window:switch:{}", row.identity.native.hwnd),
-                args: None,
+        if choice.id == action_ids::WINDOW_ACTIVATE || choice.id == action_ids::WINDOW_CLOSE {
+            // The registry retains the source action, which can be either operation.
+            let (label, operation) = match row.operation {
+                WindowOperation::Switch => ("Switch to", "switch"),
+                WindowOperation::Close => ("Close", "close"),
             };
+            row.action = Action { label: format!("{label} {}", row.published_title), desc: "Windows".into(),
+                action: format!("window:{operation}:{}", row.identity.native.hwnd), args: None };
         }
         Some(row)
     }
@@ -511,6 +550,145 @@ impl Plugin for SnapshotPlugin<'_> {
 }
 
 impl RootWindow {
+    pub(super) fn context_window_choice(&self, item: &UniversalAction, receipt: &ContextFavoriteReceipt,
+        cx: &App) -> Option<super::context_authoring::Choice>
+    {
+        if self.context_favorite_serial != receipt.serial || !self.window_search_membership_enabled()
+            || !receipt.matches(&self.launcher_results, self.query.read(cx).value().as_str(),
+                self.root_visibility.request_revision.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let sheet = self.window_search.sheet_window(receipt.generation, receipt.row, &receipt.result)?;
+        ContextTarget::new(sheet, item, receipt.serial).map(super::context_authoring::Choice::Window)
+    }
+
+    fn context_window_target_current(&self, receipt: &ContextFavoriteReceipt, target: &ContextTarget, cx: &App) -> bool {
+        self.context_favorite_serial == receipt.serial && target.serial == receipt.serial && !self.restart_admission.is_fenced()
+            && self.window_search_membership_enabled() && !self.pending_search_save.blocks_result(&receipt.result)
+            && receipt.matches(&self.launcher_results, self.query.read(cx).value().as_str(),
+                self.root_visibility.request_revision.load(Ordering::Acquire))
+            && self.window_search.sheet_window_current(&target.sheet, receipt.generation, receipt.row)
+            && matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "windows")
+            && target.sheet.row.action == receipt.result.action
+            && ContextTarget::new(target.sheet.clone(), &target.choice, target.serial).is_some()
+    }
+
+    fn context_window_ready(&self, receipt: &ContextFavoriteReceipt, target: &ContextTarget,
+        window: &mut Window, cx: &mut Context<Self>) -> bool
+    {
+        self.context_window_target_current(receipt, target, cx)
+            && self.context_favorite_is_live(receipt, window, cx)
+            && self.native_window.is_some() && self.native_window == receipt.native
+            && checked_native_window(window).ok().flatten() == receipt.native
+            && !window.has_active_dialog(cx) && !window.has_active_prompt()
+            && !self.external_launch.operation_pending()
+            && receipt.previous_focus.as_ref().is_some_and(|focus|
+                focus.is_focused(window) && self.external_owner_is_current(Some(focus), window, cx))
+            && {
+                #[cfg(windows)]
+                { receipt.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) }
+                #[cfg(not(windows))]
+                { false }
+            }
+    }
+
+    pub(super) fn start_context_window(&mut self, receipt: ContextFavoriteReceipt, target: ContextTarget,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if !self.context_window_ready(&receipt, &target, window, cx) { return; }
+        if target.closes() && self.require_confirm_destructive {
+            let root = cx.weak_entity();
+            let label = target.sheet.row.published_title.clone();
+            let cancel_focus = cx.focus_handle();
+            let confirm_focus = cx.focus_handle();
+            let dialog_focus = cx.focus_handle();
+            let first = Cell::new(true);
+            let decided = Rc::new(Cell::new(false));
+            window.open_dialog(cx, move |dialog, window, cx| {
+                if first.replace(false) { cancel_focus.focus(window, cx); }
+                let valid = root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.require_confirm_destructive && root.context_window_target_current(&receipt, &target, cx)
+                });
+                let cancel_decided = decided.clone();
+                let key_decided = decided.clone();
+                let confirm_decided = decided.clone();
+                let key_owner = dialog_focus.clone();
+                let confirm_owner = dialog_focus.clone();
+                let root = root.clone();
+                let receipt = receipt.clone();
+                let target = target.clone();
+                let body = div().track_focus(&dialog_focus).flex().flex_col().gap_2()
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if !key_owner.contains_focused(window, cx) { return; }
+                        let key = event.keystroke.key.as_str();
+                        if context_review_blocks_repeat(key, event.is_held) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        } else if key == "escape" && event.keystroke.modifiers == Modifiers::default() {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            key_decided.set(true);
+                            window.close_dialog(cx);
+                        }
+                    })
+                    .child(Label::new(if valid { format!("Close window “{label}”? This action cannot be undone.") }
+                        else { "The window result changed. Cancel and search again.".into() }))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("context-window-cancel").label("Cancel").track_focus(&cancel_focus).tab_stop(true)
+                            .on_click(move |_, window, cx| {
+                                cancel_decided.set(true);
+                                window.close_dialog(cx);
+                            }))
+                        .child(Button::new("context-window-confirm").label("Confirm").track_focus(&confirm_focus).tab_stop(true).disabled(!valid)
+                            .on_click(move |_, window, cx| {
+                                if !confirm_owner.contains_focused(window, cx)
+                                    || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                                    || confirm_decided.replace(true)
+                                { return; }
+                                let dialog_focus = window.focused(cx);
+                                window.close_dialog(cx);
+                                let root = root.clone();
+                                let receipt = receipt.clone();
+                                let target = target.clone();
+                                // Recheck after the dialog is dismissed and restore only its own focus.
+                                window.on_next_frame(move |window, app| {
+                                    let _ = root.update(app, |root, cx| {
+                                        if !root.require_confirm_destructive
+                                            || !root.context_window_target_current(&receipt, &target, cx)
+                                            || window.has_active_dialog(cx) || window.has_active_prompt()
+                                            || !window.is_window_active()
+                                        { return; }
+                                        let current = window.focused(cx);
+                                        let query_focus = root.query.focus_handle(cx);
+                                        if !current.as_ref().is_none_or(|focus| Some(focus) == dialog_focus.as_ref()
+                                            || Some(focus) == receipt.previous_focus.as_ref() || *focus == query_focus)
+                                        { return; }
+                                        let Some(focus) = receipt.previous_focus.as_ref().filter(|focus| root.focus_handle.contains(focus, window)) else { return; };
+                                        focus.focus(window, cx);
+                                        root.dispatch_context_window(receipt, target, window, cx);
+                                    });
+                                });
+                            })));
+                dialog.title("Confirm destructive action").keyboard(false).close_button(false).overlay_closable(false).child(body)
+            });
+        } else {
+            self.dispatch_context_window(receipt, target, window, cx);
+        }
+    }
+
+    fn dispatch_context_window(&mut self, receipt: ContextFavoriteReceipt, target: ContextTarget,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if !self.context_window_ready(&receipt, &target, window, cx) { return; }
+        let Some(row) = target.sheet.dispatch_row(&target.choice) else { return; };
+        // The checked secondary runner owns query focus and revokes on query or host changes.
+        self.query.focus_handle(cx).focus(window, cx);
+        self.run_window_operation(row, WindowInvocation::sheet(SheetRole::Secondary),
+            receipt.invocation.history_query, ActivationSource::Click, window, cx);
+    }
+
     pub(super) fn window_search_membership_enabled(&self) -> bool {
         let effective = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
@@ -803,6 +981,15 @@ mod tests {
     use super::{SnapshotPlugin, action_is_operation, enabled, publication_current, query_is_windows, row_matches_action};
     use multi_launcher::actions::Action;
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn context_window_review_blocks_held_activation_and_escape() {
+        for key in ["enter", "space", "escape"] {
+            assert!(super::context_review_blocks_repeat(key, true));
+            assert!(!super::context_review_blocks_repeat(key, false));
+        }
+        assert!(!super::context_review_blocks_repeat("tab", true));
+    }
 
     #[::core::prelude::v1::test]
     fn rejected_publication_discards_only_its_own_gesture_and_wake() {
@@ -1113,6 +1300,29 @@ mod tests {
             let unavailable = disabled.iter().find(|choice| choice.id == action_ids::RESULT_PIN).unwrap();
             assert!(receipt.matches_pin_choice(unavailable, query, false));
             assert!(!owner.sheet_pin_current(&receipt, 11, 1, unavailable, query, false));
+            let context_choices = UniversalActionRegistry.resolve(
+                &target, &ActionResolutionContext::new(ActionSurface::ContextMenu, query),
+            );
+            for (id, expected, command) in [
+                (action_ids::WINDOW_ACTIVATE, WindowOperation::Switch, "window:switch:42"),
+                (action_ids::WINDOW_CLOSE, WindowOperation::Close, "window:close:42"),
+            ] {
+                let choice = context_choices.iter().find(|choice| choice.id == id).unwrap();
+                let context = super::ContextTarget::new(receipt.clone(), choice, 17).unwrap();
+                assert_eq!(context.closes(), expected == WindowOperation::Close);
+                assert_eq!(context, super::ContextTarget::new(receipt.clone(), choice, 17).unwrap());
+                assert_ne!(context, super::ContextTarget::new(receipt.clone(), choice, 18).unwrap());
+                let row = context.sheet.dispatch_row(&context.choice).unwrap();
+                assert_eq!(row.operation, expected);
+                assert_eq!(row.action.action, command);
+                assert!(super::row_matches_action(&row, &row.action));
+                let mut wrong = choice.clone();
+                wrong.target = ActionTarget::Window { hwnd: 43 };
+                assert!(super::ContextTarget::new(receipt.clone(), &wrong, 17).is_none());
+                wrong = choice.clone();
+                wrong.availability = multi_launcher::universal_actions::ActionAvailability::Disabled { reason: "fixture".into() };
+                assert!(super::ContextTarget::new(receipt.clone(), &wrong, 17).is_none());
+            }
             let choices = UniversalActionRegistry.resolve(
                 &target, &ActionResolutionContext::new(ActionSurface::ActionSheet, "win Editor"),
             );

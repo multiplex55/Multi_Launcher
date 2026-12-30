@@ -70,6 +70,7 @@ pub(super) struct UtilityPopup {
     pub native: Option<super::NativeWindow>,
     pub _subscription: super::Subscription,
     pub geometry: Option<super::utility_host::ShellGeometry>,
+    pub pending_reveal: Option<super::utility_host::PopupReveal>,
 }
 
 pub(super) fn transfer_source_is_owned<T: PartialEq>(

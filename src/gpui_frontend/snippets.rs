@@ -6,6 +6,8 @@ use multi_launcher::common::persistence::LoadState;
 use multi_launcher::plugins::snippets::{self, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SnippetEntry};
 mod host;
 mod jump;
+mod context_remove;
+pub(in crate::gpui_frontend) use context_remove::ContextSnippetRemoveTarget;
 
 fn matching_selection(selected: Option<(u64, usize)>, generation: u64, rows: &[SnippetEntry],
     filter: &str, tags: &[String]) -> Option<(u64, usize)> {
@@ -402,6 +404,27 @@ impl NamedEditWitness {
     }
 }
 
+impl RootWindow {
+    pub(super) fn context_snippet_witness(&self, receipt: &ContextFavoriteReceipt, alias: &str, cx: &App) -> Option<NamedEditWitness> {
+        let query = &receipt.invocation.history_query;
+        if self.context_favorite_serial != receipt.serial
+            || !receipt.matches(&self.launcher_results, self.query.read(cx).value().as_str(), self.root_visibility.request_revision.load(Ordering::Acquire))
+            || !matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
+            || multi_launcher::plugins::snippets::decode_snippet_run_action(&receipt.result.action.action).as_deref() != Some(alias)
+        { return None; }
+        let (entry, snapshot, owner) = self.named_snippet_run_current(query, &receipt.result.action, receipt.generation)?;
+        Some(NamedEditWitness { entry, snapshot, owner })
+    }
+
+    pub(super) fn start_context_named_snippet(&mut self, receipt: ContextFavoriteReceipt, witness: NamedEditWitness,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if !self.context_snippet_witness(&receipt, &witness.entry.alias, cx).is_some_and(|current| witness.same(&current)) { return; }
+        self.start_named_snippet_checked(witness.entry.alias, receipt.invocation.history_query.clone(), receipt.generation,
+            witness.snapshot, None, Some(receipt), window, cx);
+    }
+}
+
 fn gesture_edit_index(
     results: &LauncherSearchResults, query: &str, action: &Action, generation: u64, entries: &[SnippetEntry],
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
@@ -503,6 +526,7 @@ struct NamedOpen {
     generation: u64,
     epoch: u64,
     gesture: Option<gesture_query::GestureSnippetsOpenReceipt>,
+    context: Option<ContextFavoriteReceipt>,
     focus: FocusHandle,
     lease: Arc<AtomicBool>,
     _focus_guard: Subscription,
@@ -677,6 +701,7 @@ impl SnippetsView {
                 && root.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("snippets"))
                 && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "snippets")
                 && search_snapshot_current(&named.owner, &named.snapshot)
+                && named.context.as_ref().is_none_or(|source| root.context_editor_transfer_current(source, cx))
                 && named.gesture.as_ref().is_none_or(|gesture| gesture.current(root, cx))
                 && (named.gesture.is_none() || self.provisional_open.as_ref().is_none_or(|provisional|
                     root.snippets_view.as_ref().is_some_and(|view| view.entity_id() == provisional.owner)))
@@ -941,6 +966,7 @@ impl SnippetsView {
                 && root.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("snippets"))
                 && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "snippets")
                 && search_snapshot_current(&named.owner, &named.snapshot)
+                && named.context.as_ref().is_none_or(|source| root.context_editor_transfer_current(source, cx))
                 && named.gesture.as_ref().is_none_or(|gesture| gesture.current(root, cx))
         });
         let contexts = window.context_stack();
@@ -2778,6 +2804,24 @@ impl RootWindow {
         if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting { return; }
         if named.as_ref().is_some_and(|named| !named.lease.load(Ordering::Acquire)
             || window.has_active_dialog(cx) || !self.external_owner_is_current(Some(&named.focus), window, cx)) { return; }
+        if named.as_ref().is_some_and(|named| named.context.is_some()) {
+            let Some(named) = named else { return; };
+            let Some(source) = named.context.clone() else { return; };
+            let snapshot = named.snapshot.clone();
+            let owner = named.owner.clone();
+            let epoch = named.epoch;
+            let authority = self.snippets_search.request_epoch.clone();
+            let worker_authority = authority.clone();
+            let worker_owner = owner.clone();
+            let worker_snapshot = snapshot.clone();
+            let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move ||
+                worker_authority.load(Ordering::Acquire) == epoch && search_snapshot_current(&worker_owner, &worker_snapshot));
+            self.reveal_hosted_popup_if_with_guard::<SnippetsView>(window, cx, false, Some(guard), move |root, cx| {
+                authority.load(Ordering::Acquire) == epoch && search_snapshot_current(&owner, &snapshot)
+                    && root.context_editor_transfer_current(&source, cx)
+            }, move |view, window, cx| { view.install_named(named, window, cx); });
+            return;
+        }
         if named.as_ref().and_then(|named| named.gesture.as_ref()).is_some_and(|gesture|
             !gesture.current(self, cx) || window.has_active_prompt() || !window.is_window_active()
                 || !self.query.focus_handle(cx).is_focused(window)
@@ -2903,7 +2947,7 @@ impl RootWindow {
 
     pub(super) fn start_named_snippet(&mut self, alias: String, query: String, generation: u64,
         snapshot: snippets::SnippetSearchSnapshot, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_named_snippet_checked(alias, query, generation, snapshot, None, window, cx);
+        self.start_named_snippet_checked(alias, query, generation, snapshot, None, None, window, cx);
     }
 
     pub(super) fn start_gesture_named_snippet(&mut self, witness: NamedEditWitness, query: String, generation: u64,
@@ -2915,11 +2959,12 @@ impl RootWindow {
             || !self.query.focus_handle(cx).is_focused(window) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.root_visibility.is_current_visible_revision(gesture.revision(), native) { return; }
         if self.root_visibility.claim_without_visibility_request(|| gesture.claim_admitted()) != Some(true) { return; }
-        self.start_named_snippet_checked(witness.entry.alias, query, generation, witness.snapshot, Some(gesture), window, cx);
+        self.start_named_snippet_checked(witness.entry.alias, query, generation, witness.snapshot, Some(gesture), None, window, cx);
     }
 
     fn start_named_snippet_checked(&mut self, alias: String, query: String, generation: u64,
         snapshot: snippets::SnippetSearchSnapshot, gesture: Option<gesture_query::GestureSnippetsOpenReceipt>,
+        context: Option<ContextFavoriteReceipt>,
         window: &mut Window, cx: &mut Context<Self>) {
         if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "snippets")
             || window.has_active_dialog(cx) || !window.is_window_active()
@@ -2929,7 +2974,7 @@ impl RootWindow {
             || self.snippets_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.loading || view.pending || view.rehosting || view.preview_pending || view.preview_child.is_some() || view.edit.is_some() || view.removal.is_some()
-                    || (gesture.is_some() && (view.pending_named.is_some() || view.cold_origin.is_some() || view.gesture_open.is_some()
+                    || ((gesture.is_some() || context.is_some()) && (view.pending_named.is_some() || view.cold_origin.is_some() || view.gesture_open.is_some()
                         || view.cold_popout || (view.open && !view.is_mounted_in(window.window_handle().window_id(), false) && self.snippets_popup.is_none())))
             }) { return; }
         let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
@@ -2988,12 +3033,14 @@ impl RootWindow {
                         && root.native_window == Some(native) && window.is_window_active()
                         && !window.has_active_dialog(cx) && root.external_owner_is_current(Some(&focus), window, cx)
                         && source_lease.load(Ordering::Acquire)
+                        && context.as_ref().is_none_or(|source| root.context_favorite_serial == source.serial
+                            && source.matches(&root.launcher_results, root.query.read(cx).value().as_str(), root.root_visibility.request_revision.load(Ordering::Acquire)))
                         && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false)
                         && gesture.as_ref().is_none_or(|gesture| gesture.current(root, cx) && !window.has_active_prompt()
                             && checked_native_window(window).ok().flatten() == Some(native) && root.query.focus_handle(cx).is_focused(window))
                         && current_foreground_identity() == Some(native.identity) && search_snapshot_current(&owner, &snapshot);
                     if !valid { return; }
-                    if gesture.is_some() && root.snippets_view.as_ref().is_some_and(|view| {
+                    if (gesture.is_some() || context.is_some()) && root.snippets_view.as_ref().is_some_and(|view| {
                         let view = view.read(cx);
                         view.loading || view.pending || view.rehosting || view.cold_popout || view.pending_named.is_some()
                             || view.cold_origin.is_some() || view.gesture_open.is_some() || view.edit.is_some()
@@ -3004,7 +3051,7 @@ impl RootWindow {
                         root.launcher_search_error = Some("Snippet is unavailable or changed. Refresh and try again.".into()); cx.notify(); return;
                     };
                     if root.snippets_popup.is_some() {
-                        root.activate_snippets_popup(Some(NamedOpen { rows, index, snapshot: snapshot.clone(), owner: owner.clone(), query: query.clone(), generation, epoch, gesture: gesture.clone(), focus, lease: source_lease, _focus_guard: focus_guard }), window, cx);
+                        root.activate_snippets_popup(Some(NamedOpen { rows, index, snapshot: snapshot.clone(), owner: owner.clone(), query: query.clone(), generation, epoch, gesture: gesture.clone(), context: context.clone(), focus, lease: source_lease, _focus_guard: focus_guard }), window, cx);
                         return;
                     }
                     let weak = cx.entity().downgrade();
@@ -3028,7 +3075,7 @@ impl RootWindow {
                                 view.provisional_open = Some(ProvisionalSnippetsOpen { owner: cx.entity().entity_id(), previous,
                                     origin, source: view.mount.clone(), current: view.mount.clone() });
                             }
-                            view.pending_named = Some(NamedOpen { rows, index, snapshot: snapshot.clone(), owner: owner.clone(), query: query.clone(), generation, epoch, gesture: gesture.clone(), focus, lease: source_lease, _focus_guard: focus_guard });
+                            view.pending_named = Some(NamedOpen { rows, index, snapshot: snapshot.clone(), owner: owner.clone(), query: query.clone(), generation, epoch, gesture: gesture.clone(), context: context.clone(), focus, lease: source_lease, _focus_guard: focus_guard });
                             return true;
                         }
                         view.rows = Arc::new(rows);

@@ -89,9 +89,8 @@ impl Plugin for LinkSearch {
         let request = classify_link_search_query(query);
         match request {
             LinkSearchRequest::Unmatched => Vec::new(),
-            LinkSearchRequest::Usage => {
-                project_link_search_actions(request, &LinkResolverCatalog::default())
-            }
+            LinkSearchRequest::Usage => guidance(request),
+            LinkSearchRequest::Resolve(id) if outside_stock_catalog(id) => guidance(request),
             LinkSearchRequest::Resolve(link_id) if non_note_target(link_id) => Vec::new(),
             LinkSearchRequest::Resolve(_) => self.search_resolved(query, request),
         }
@@ -167,13 +166,11 @@ impl LinkSearch {
         ) {
             return None;
         }
-        if classify_link_search_query(&effective_query) == LinkSearchRequest::Usage {
-            return project_link_search_actions(
-                LinkSearchRequest::Usage,
-                &LinkResolverCatalog::default(),
-            )
-            .contains(action)
-            .then_some(Row::Query);
+        let request = classify_link_search_query(&effective_query);
+        if request == LinkSearchRequest::Usage
+            || matches!(request, LinkSearchRequest::Resolve(id) if outside_stock_catalog(id))
+        {
+            return guidance(request).contains(action).then_some(Row::Query);
         }
         let snapshot = self.snapshots.current()?;
         if note::note_version() != snapshot.version {
@@ -230,6 +227,24 @@ impl LinkSearch {
             state.projection = None;
         }
     }
+}
+
+// Stock Link Search indexes Notes and Todos only. Other parsed targets get
+// retry guidance without consulting a Note snapshot or opening a destination.
+fn outside_stock_catalog(id: &str) -> bool {
+    parse_link_id(id).is_ok_and(|link| {
+        matches!(
+            link.target_type,
+            LinkTarget::Bookmark | LinkTarget::Layout | LinkTarget::File
+        )
+    })
+}
+
+fn guidance(request: LinkSearchRequest<'_>) -> Vec<Action> {
+    project_link_search_actions(request, &LinkResolverCatalog::default())
+        .into_iter()
+        .filter(|action| action.action == "query:link " && action.args.is_none())
+        .collect()
 }
 
 fn non_note_target(link_id: &str) -> bool {
@@ -440,7 +455,10 @@ mod tests {
             composed
         };
 
-        for query in ["link", "link link://note/parity-link-note#missing"] {
+        for query in [
+            "link", "link link://note/parity-link-note#missing",
+            "link link://bookmark/b1", "link link://layout/l1", "link link://file/file-a",
+        ] {
             let rows = published(query);
             assert_eq!(rows[0].action.action, "query:link ");
             assert_eq!(
@@ -491,6 +509,23 @@ mod tests {
         // A replacement publication with identical visible text still revokes the old Arc.
         providers.install_test_link_note(fixture);
         assert!(!current(generation, query, None));
+    }
+
+    #[test]
+    fn unsupported_targets_need_no_note_snapshot_and_bind_the_exact_retry() {
+        use super::{LinkSearch, NoteSnapshots, Row, needs_note_snapshot};
+        use multi_launcher::plugin::Plugin;
+
+        let provider = LinkSearch::new(Arc::new(NoteSnapshots::default()));
+        for id in ["link://bookmark/b1", "link://layout/l1", "link://file/file-a"] {
+            let query = format!("link {id}");
+            assert!(!needs_note_snapshot(&query));
+            let rows = provider.search(&query);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, format!("Invalid or broken link id: {id}"));
+            assert!(matches!(provider.current_row(&query, &rows[0], None, None), Some(Row::Query)));
+            assert!(provider.current_row("link", &rows[0], None, None).is_none());
+        }
     }
 
     #[test]

@@ -3,8 +3,23 @@ use super::*;
 
 pub(super) struct Request {
     id: u64,
-    origin: notification_inbox::related::Origin,
+    origin: Origin,
     publication: Arc<MkMacroDocument>,
+}
+
+enum Origin {
+    Inbox(notification_inbox::related::Origin),
+    Context(ContextFavoriteReceipt),
+}
+
+impl Request {
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        match &self.origin {
+            Origin::Inbox(origin) => origin.current(root, cx),
+            Origin::Context(source) => root.context_mkmacro_publication(source, self.id, cx)
+                .is_some_and(|current| Arc::ptr_eq(&current, &self.publication)),
+        }
+    }
 }
 
 fn unique_macro(document: &MkMacroDocument, id: u64) -> bool {
@@ -53,7 +68,7 @@ impl RootWindow {
         }
         let request = Request {
             id,
-            origin,
+            origin: Origin::Inbox(origin),
             publication,
         };
         if let Some(view) = &self.mkmacro {
@@ -62,6 +77,26 @@ impl RootWindow {
                 return false;
             }
         }
+        self.open_mkmacro_destination(Some(request), window, cx)
+    }
+
+    pub(in crate::gpui_frontend) fn open_context_macro(
+        &mut self, id: u64, publication: Arc<MkMacroDocument>, source: ContextFavoriteReceipt,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mkmacro_open_allowed() || self.context_favorite_serial != source.serial
+            || !self.context_favorite_is_live(&source, window, cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || self.native_window.is_none_or(|host| current_foreground_identity() != Some(host.identity))
+            || window.has_active_prompt() || window.has_active_dialog(cx)
+        { return false; }
+        let request = Request { id, origin: Origin::Context(source), publication };
+        if !request.current(self, cx) || !unique_macro(&request.publication, id)
+            || self.mkmacro.as_ref().is_some_and(|view| {
+                let manager = view.read(cx);
+                manager.open && !manager.inbox_target_current(&request, cx)
+            })
+        { return false; }
         self.open_mkmacro_destination(Some(request), window, cx)
     }
 }
@@ -99,7 +134,7 @@ impl Manager {
         };
         let root = root.read(cx);
         if !root.mkmacro_open_allowed()
-            || !request.origin.current(root, cx)
+            || !request.current(root, cx)
             || root
                 .mkmacro
                 .as_ref()

@@ -905,27 +905,8 @@ impl multi_launcher::plugin::Plugin for ClipboardModifyBare {
     fn commands(&self) -> Vec<Action> { multi_launcher::plugins::clipboard_modify::admitted_modify_commands() }
 }
 
-struct ShellBare;
-impl multi_launcher::plugin::Plugin for ShellBare {
-    fn name(&self) -> &str { "shell" }
-    fn description(&self) -> &str { "Edit saved shell commands" }
-    fn capabilities(&self) -> &[&str] { &["search"] }
-    fn query_prefixes(&self) -> &[&str] { &["sh"] }
-    fn search(&self, query: &str) -> Vec<Action> {
-        if !query.trim().eq_ignore_ascii_case("sh") { return Vec::new(); }
-        multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::shell::ShellPlugin, query)
-            .into_iter().filter(|action| action.action == "shell:dialog").collect()
-    }
-    fn commands(&self) -> Vec<Action> {
-        multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::shell::ShellPlugin)
-            .into_iter().filter(|action| action.action == "query:sh").collect()
-    }
-}
-
-pub(super) fn shell_rows(query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> Vec<Action> {
-    search_routed([&ShellBare as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
-        .into_iter().map(|(_, action)| action).collect()
-}
+// Shell Search reads its store on the shared projection worker.
+use super::shell_search::ShellSearch;
 
 struct TempfileBare;
 impl multi_launcher::plugin::Plugin for TempfileBare {
@@ -1153,7 +1134,7 @@ pub(super) struct InstalledLauncherProviders {
     mouse_gestures: MouseGestureEdit,
     clipboard: ClipboardBare,
     snippets: SnippetsBare,
-    shell: ShellBare,
+    pub(super) shell: ShellSearch,
     tempfile: TempfileBare,
     clipboard_modify: ClipboardModifyBare,
     paste_sequences: PasteSequenceCatalogProvider,
@@ -1694,7 +1675,7 @@ impl InstalledLauncherProviders {
             mouse_gestures: MouseGestureEdit,
             clipboard: ClipboardBare,
             snippets: SnippetsBare::default(),
-            shell: ShellBare,
+            shell: ShellSearch::default(),
             tempfile: TempfileBare,
             clipboard_modify: ClipboardModifyBare {
                 catalog: multi_launcher::clipboard_modify::runtime::shared_default_catalog(),
@@ -1985,7 +1966,7 @@ impl InstalledLauncherProviders {
             .into_iter()
             .filter(|provider| {
                 enabled_plugins.is_none_or(|enabled| enabled.contains(provider.name()))
-                    && (!matches!(provider.name(), "notes" | "timer" | "date_arithmetic" | "diff" | "screenshot" | "browser_tabs")
+                    && (!matches!(provider.name(), "notes" | "timer" | "date_arithmetic" | "diff" | "screenshot" | "browser_tabs" | "shell")
                         || multi_launcher::settings::provider_search_capability_enabled(capabilities, provider.name()))
             })
             .flat_map(admitted_commands)
@@ -2974,24 +2955,34 @@ mod tests {
     }
 
     #[test]
-    fn shell_bare_provider_admits_only_stock_dialog_with_search_capability() {
+    fn shell_provider_requires_snapshot_for_effects_and_gates_stock_catalog() {
         use multi_launcher::plugin::Plugin;
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let shell_rows = |query: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+            super::search_routed([&providers.shell as &dyn Plugin], query, enabled, caps)
+                .into_iter().map(|(_, action)| action).collect::<Vec<_>>()
+        };
         let enabled = HashSet::from(["shell".to_owned()]);
         for query in ["sh", " SH "] {
-            let rows = super::shell_rows(query, Some(&enabled), None);
+            let rows = shell_rows(query, Some(&enabled), None);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].action, "shell:dialog");
             assert_eq!(rows, multi_launcher::plugins::shell::ShellPlugin.search(query));
         }
         for query in ["sh echo hello", "sh add name echo", "sh rm name", "shfoo"] {
-            assert!(super::shell_rows(query, Some(&enabled), None).is_empty());
+            assert!(shell_rows(query, Some(&enabled), None).is_empty());
         }
-        assert!(super::shell_rows("sh", Some(&HashSet::new()), None).is_empty());
+        assert!(shell_rows("sh", Some(&HashSet::new()), None).is_empty());
         let no_search = HashMap::from([("shell".to_owned(), Vec::new())]);
-        assert!(super::shell_rows("sh", Some(&enabled), Some(&no_search)).is_empty());
-        let commands = super::ShellBare.commands();
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].action, "query:sh");
+        assert!(shell_rows("sh", Some(&enabled), Some(&no_search)).is_empty());
+        let stock = multi_launcher::plugins::shell::ShellPlugin.commands();
+        assert_eq!(providers.shell.commands(), stock);
+        assert_eq!(stock.len(), 4);
+        let commands = providers.cached_commands(Some(&enabled));
+        assert_eq!(commands.len(), stock.len());
+        assert!(stock.iter().all(|row| commands.contains(row)));
+        assert!(providers.cached_commands_for_search(Some(&enabled), Some(&no_search)).is_empty());
+        assert!(providers.cached_commands(Some(&HashSet::new())).is_empty());
     }
 
     #[test]

@@ -4,6 +4,8 @@ use multi_launcher::gui::action_sheet::ActionSheetChoices;
 use multi_launcher::history::{self, HistoryPin};
 use multi_launcher::universal_actions::{PinCapability, UniversalAction};
 
+mod secondary;
+
 #[derive(Clone)]
 pub(super) enum SheetTimerWatch {
     Timer(timer_search::SheetTarget),
@@ -368,6 +370,7 @@ pub(super) struct Sheet {
     filter_focus: FocusHandle,
     shell: Option<FocusHandle>,
     choices: ActionSheetChoices,
+    secondary: Option<secondary::Targets>,
     window_target: Option<window_search::SheetWindow>,
     timer_watch: Option<SheetTimerWatch>,
     close_review: Option<(UniversalAction, ActivationSource)>,
@@ -988,10 +991,11 @@ impl RootWindow {
 
     pub(super) fn open_action_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dashboard_body_owned(cx) { return; }
-        self.folder_authoring.revoke(); self.bookmark_authoring.revoke(); self.external_drop.revoke();
         if self.search_input_operation(window, cx).is_none()
             || self.action_sheet.is_some()
             || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || self.context_favorite_popup.is_some()
             || self.file_menu_open
             || self.settings_menu_open
@@ -1125,6 +1129,9 @@ impl RootWindow {
                     && !actions.iter().any(|current| current.id == choice.id) { actions.push(choice); }
             }
         }
+        let secondary = secondary::Targets::capture(
+            self, &actions, &result, generation, row, &query, window, cx,
+        );
         actions.retain(|choice| match &choice.operation {
             _ if let Some(target) = &window_target => target.admits(choice)
                 || target.matches_pin_choice(choice, &query, pin.is_some()),
@@ -1159,8 +1166,11 @@ impl RootWindow {
                 folder_provider && !saved_folder && candidate == action,
             UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } =>
                 folder_provider && *path == action.action,
-            _ => false,
+            _ => secondary.as_ref().is_some_and(|targets| targets.get(choice).is_some()),
         });
+        self.folder_authoring.revoke();
+        self.bookmark_authoring.revoke();
+        self.external_drop.revoke();
         let choices = ActionSheetChoices::new(actions, &self.search_catalog.matcher);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter actions"));
         let owner = cx.focus_handle();
@@ -1208,6 +1218,7 @@ impl RootWindow {
             filter_focus: filter.focus_handle(cx),
             shell: None,
             choices,
+            secondary,
             window_target,
             timer_watch,
             close_review: None,
@@ -1575,6 +1586,12 @@ impl RootWindow {
                         );
                         return;
                     }
+                }
+                if let Some(targets) = &sheet.secondary
+                    && let Some(choice) = targets.get(&selected)
+                {
+                    targets.dispatch(root, &selected, choice, source, window, cx);
+                    return;
                 }
                 match selected.operation {
                     UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => {

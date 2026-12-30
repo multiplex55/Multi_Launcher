@@ -278,6 +278,7 @@ enum EditorScope {
     Hotkeys,
     MarkdownStudio,
     ImageCompare,
+    Recorder,
     HotFolder,
     Dependencies,
     Charts,
@@ -391,6 +392,8 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::Hotkeys)
     } else if has("MarkdownStudioPane") {
         Some(EditorScope::MarkdownStudio)
+    } else if has("ScreenRecorderSetupPane") {
+        Some(EditorScope::Recorder)
     } else if has("ImageComparePane") {
         Some(EditorScope::ImageCompare)
     } else if has("HotFolderPane") {
@@ -643,6 +646,7 @@ pub(super) fn dispatch(
     let mut hotkey_directory = None;
     let mut markdown = None;
     let mut image_compare = None;
+    let mut recorder = None;
     let mut hotfolder = None;
     let mut dependencies = None;
     let mut charts = None;
@@ -836,6 +840,10 @@ pub(super) fn dispatch(
                 EditorScope::Hotkeys => hotkey_directory = hosted_jump_view(root, root.hotkey_directory.clone(), contexts, receipt, window, cx),
                 EditorScope::MarkdownStudio => markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx),
                 EditorScope::ImageCompare => image_compare = hosted_jump_view(root, root.image_compare.view.clone(), contexts, receipt, window, cx),
+                EditorScope::Recorder => {
+                    recorder = hosted_jump_view(root, root.screen_recorder.view.clone(), contexts, receipt, window, cx)
+                        .filter(|view| !view.read(cx).resize_focus.is_focused(window));
+                }
                 EditorScope::HotFolder => {
                     if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
                         hotfolder = root.hotfolder_view.clone();
@@ -1031,6 +1039,9 @@ pub(super) fn dispatch(
             return view.update(app, |view, cx| view.handle_popup_jump(receipt, window, cx));
         }
         return view.update(app, |view, cx| view.handle_markdown_jump(receipt, window, cx));
+    }
+    if let Some(view) = recorder {
+        return view.update(app, |view, cx| view.handle_recorder_jump(receipt, window, cx));
     }
     if let Some(view) = image_compare {
         return view.update(app, |view, cx| view.handle_image_compare_jump(receipt, window, cx));
@@ -1234,6 +1245,7 @@ mod tests {
         assert_eq!(route(&["HotkeyDirectoryPane"]), Some(Hotkeys));
         assert_eq!(route(&["MarkdownStudioPane", "Input"]), Some(MarkdownStudio));
         assert_eq!(route(&["ImageComparePane"]), Some(ImageCompare));
+        assert_eq!(route(&["ScreenRecorderSetupPane", "Input"]), Some(Recorder));
         assert_eq!(route(&["HotFolderPane"]), Some(HotFolder));
         assert_eq!(route(&["CalculationPadWindow", "CalculationDependencies"]), Some(Dependencies));
         assert_eq!(route(&["CalculationPadWindow", "CalculationCharts"]), Some(Charts));

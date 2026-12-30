@@ -2153,7 +2153,8 @@ impl RootWindow {
                                 &multi_launcher::common::query::split_action_filters(&query).0,
                             );
                         if direct_edit || mentions || (root.todo_edit_search_enabled()
-                            && (super::todo_links::is_query(&query) || super::todo_links::direct_query(&query)))
+                            && super::todo_links::is_query(&query))
+                            || (root.direct_todo_link_enabled() && super::todo_links::direct_query(&query))
                             || (omni_search::is_omni_query(&query)
                             && root.omni_search_enabled()
                             && root.search_catalog.providers.omni.settings().include_todos

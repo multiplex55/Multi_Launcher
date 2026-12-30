@@ -9,6 +9,9 @@ use multi_launcher::settings::{
     RememberedPresentation, SavedWindowPosition, UtilitySizeRevision, UtilityToolKey,
 };
 
+mod popup_reveal;
+pub(super) use popup_reveal::PopupReveal;
+
 pub(super) enum InheritedOrigin {
     FileSearch(super::file_search_handoff::FileSearchOrigin),
     #[cfg(windows)]
@@ -4927,49 +4930,7 @@ impl RootWindow {
         origin_current: impl Fn(&RootWindow, &App) -> bool + 'static,
         apply: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> bool {
-        let (Some(popup), Some(view), Some(source)) = (T::popup(self), T::workspace(self), self.native_window) else { return false; };
-        let Some(native) = popup.native else { return false; };
-        let generator = matches!(T::KIND, utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator);
-        if view.read(cx).rehosting() || !view.read(cx).mounted(popup.window.window_id(), true)
-            || !(checked_hash_popup_visible(native)
-                || (generator && checked_hash_popup_state(native) == Some((true, true))))
-            || current_foreground_identity() != Some(source.identity) { return false; }
-        let Some(permit) = self.restart_admission.admit() else { return false; };
-        let Some(focus) = window.focused(cx) else { return false; }; let origin_host = window.window_handle();
-        let host = popup.window; let mount = view.read(cx).receipt();
-        let worker_mount = mount.clone(); let visibility = self.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire); let admission = self.restart_admission.clone();
-        let root = cx.entity().downgrade(); let guard = Arc::new(AtomicU64::new(1));
-        cx.spawn(async move |_, cx| {
-            let _permit = permit;
-            let current = root.update(cx, |root, cx| {
-                origin_current(root, cx) && root.utility_reveal_origin_current(&focus, origin_host, true, strict_gesture, cx)
-            }).unwrap_or(false);
-            if !current || current_foreground_identity() != Some(source.identity) { return; }
-            if generator && (!worker_mount.is_current() || admission.is_fenced()
-                || !json_utility::native_host_current(&visibility, revision, Some(source), false)
-                || !effect_guard.as_ref().is_none_or(|current| current())
-                || !restore_direct_hash_popup(false, checked_hash_popup_state(native), ||
-                    set_native_window_visible(native, true).is_ok())
-                || !checked_hash_popup_visible(native))
-            {
-                return;
-            }
-            let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
-                worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false)
-                    && effect_guard.as_ref().is_none_or(|current| current()));
-            if !accepted || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(native.identity)
-                || !mount.is_current() || !json_utility::native_host_current(&visibility, revision, Some(source), false) { return; }
-            let current = root.update(cx, |root, cx| T::popup(root).is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
-                && T::workspace(root).as_ref().is_some_and(|v| v.entity_id() == view.entity_id()) && !root.restart_admission.is_fenced()
-                && view.read(cx).mounted(host.window_id(), true) && origin_current(root, cx)
-                && root.utility_reveal_origin_current(&focus, origin_host, false, strict_gesture, cx)).unwrap_or(false);
-            if current { let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                if mount.is_current() && view.mounted(window.window_handle().window_id(), true)
-                    && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) { apply(view, window, cx); cx.notify(); }
-            }); }
-        }).detach();
-        true
+        popup_reveal::start::<T>(self, window, cx, strict_gesture, effect_guard, origin_current, apply)
     }
 
     pub(super) fn drain_duplicate_finder_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::duplicate_finder::DuplicateFinderView>(cx, detach); }
@@ -6169,6 +6130,7 @@ impl RootWindow {
                             native,
                             _subscription: subscription,
                             geometry: None,
+                            pending_reveal: None,
                         });
                         cx.notify();
                         true

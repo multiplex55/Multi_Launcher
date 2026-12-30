@@ -601,7 +601,7 @@ impl RootWindow {
             && self.recording_membership_available()
     }
 
-    fn recorder_screen_available(&self, cx: &App) -> bool {
+    pub(super) fn recorder_screen_available(&self, cx: &App) -> bool {
         self.recording.can_start()
             && !self.screen_draw_host.is_busy()
             && !self.pinboard_host.is_busy()
@@ -626,7 +626,7 @@ impl RootWindow {
     ) {
         use ScreenRecorderSetupEvent::*;
         let ticket = match event {
-            PickRegion { ticket } | RefreshWindows { ticket } | ChooseOutputAndRecord { ticket, .. } => ticket,
+            PickRegion { ticket } | ShowRegion { ticket } | RefreshWindows { ticket } | ChooseOutputAndRecord { ticket, .. } => ticket,
         };
         if self.screen_recorder.picker.is_some() || self.screen_recorder.refreshing {
             return;
@@ -638,6 +638,7 @@ impl RootWindow {
                     RefreshWindows { .. } => view.set_catalog_error(ticket, message, cx),
                     PickRegion { .. } => view.set_picker(ticket, false, message, cx),
                     ChooseOutputAndRecord { .. } => view.set_picker(ticket, false, message, cx),
+                    ShowRegion { .. } => false,
                 }
             });
         };
@@ -652,6 +653,17 @@ impl RootWindow {
         };
         if !self.recorder_setup_current(view.entity_id(), ticket, window, cx) {
             reject(cx);
+            return;
+        }
+        if let ShowRegion { ticket } = event {
+            let Some((target, region)) = view.read(cx).region_preview_selection(ticket) else { return; };
+            let visibility = self.root_visibility.request_revision.load(Ordering::Acquire);
+            let result = if self.recorder_screen_available(cx) {
+                validate_display_selection(&target, Some(region)).map(|()| region)
+            } else {
+                Err("Finish the current screen operation before showing a region.".into())
+            };
+            view.update(cx, |view, cx| view.show_region_preview(ticket, visibility, result, cx));
             return;
         }
         if let PickRegion { ticket } = event {

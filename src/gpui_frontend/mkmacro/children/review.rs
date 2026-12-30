@@ -363,7 +363,7 @@ impl Host {
             let lane = &mut root.mkmacro_children.editor;
             lane.view = Some(cx.new(|cx| NativeChild::<true>::new(child.clone(), review.admission.clone(), cx)));
             lane.popup = Some(utility_mount::UtilityPopup {
-                window, native: Some(native), _subscription: closed, geometry,
+                window, native: Some(native), _subscription: closed, geometry, pending_reveal: None,
             });
             cx.notify();
         });

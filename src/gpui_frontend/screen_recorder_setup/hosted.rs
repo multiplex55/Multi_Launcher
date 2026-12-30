@@ -46,6 +46,7 @@ impl ScreenRecorderSetup {
         let target = !self.popout;
         let receipt = self.mount.clone();
         self.rehosting = true;
+        self.cancel_region_preview();
         self.transfer_source = Some((self.host, gesture, self.popout));
         self.host_error = None;
         cx.spawn(async move |_, cx| {
@@ -163,6 +164,9 @@ impl utility_host::HostedUtility for ScreenRecorderSetup {
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_start(window, cx); }
-    fn shutdown(&mut self, _: &mut Context<Self>) { self.owner.retire(); }
+    fn shutdown(&mut self, _: &mut Context<Self>) {
+        self.cancel_region_preview();
+        self.owner.retire();
+    }
     fn pinned(_: &RootWindow) -> bool { false }
 }

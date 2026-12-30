@@ -17,6 +17,9 @@ use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
 use std::sync::Arc;
 
 mod hosted;
+mod jump;
+
+use multi_launcher::gui::mkmacro_dialog::visual_capture_workflow::RecordingRegionPreview;
 
 const BODY_ID: &str = "screen-recorder-setup-body";
 const WINDOW_ID: &str = "screen-recorder-setup-window";
@@ -125,6 +128,7 @@ impl SetupTicket {
 #[derive(Clone)]
 pub(super) enum ScreenRecorderSetupEvent {
     PickRegion { ticket: SetupTicket },
+    ShowRegion { ticket: SetupTicket },
     RefreshWindows {
         ticket: SetupTicket,
     },
@@ -212,6 +216,10 @@ pub(super) struct ScreenRecorderSetup {
     refresh_pending: bool,
     picker_ticket: Option<SetupTicket>,
     picker_message: Option<String>,
+    region_preview: Option<RecordingRegionPreview>,
+    preview_revision: u64,
+    scroll: ScrollHandle,
+    jump: Option<std::rc::Rc<std::cell::RefCell<jump::Panel>>>,
     run_active: bool,
     run_message: Option<String>,
     catalog_error: Option<String>,
@@ -421,6 +429,10 @@ impl ScreenRecorderSetup {
             refresh_pending: false,
             picker_ticket: None,
             picker_message: None,
+            region_preview: None,
+            preview_revision: 0,
+            scroll: ScrollHandle::new(),
+            jump: None,
             run_active: false,
             run_message: None,
             catalog_error: None,
@@ -656,6 +668,7 @@ impl ScreenRecorderSetup {
         cx: &mut Context<Self>,
     ) {
         self.run_active = active;
+        if active { self.cancel_region_preview(); }
         self.run_message = message;
         cx.notify();
     }
@@ -736,6 +749,62 @@ impl ScreenRecorderSetup {
     fn selection_changed(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.picker_message = None;
+        self.cancel_region_preview();
+    }
+
+    fn cancel_region_preview(&mut self) {
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.region_preview = None;
+    }
+
+    pub(super) fn region_preview_selection(&self, ticket: &SetupTicket) -> Option<(CaptureTarget, ScreenRect)> {
+        preview_selection(self.accepts(ticket), self.is_busy(), self.run_active, self.selected_target())
+    }
+
+    pub(super) fn show_region_preview(&mut self, ticket: &SetupTicket, visibility: u64, result: Result<ScreenRect, String>, cx: &mut Context<Self>) {
+        let Some((target, selected)) = self.region_preview_selection(ticket) else { return; };
+        self.cancel_region_preview();
+        let preview = result.and_then(|rect| {
+            if rect != selected { return Err("The selected region changed.".into()); }
+            let options = self.options().map_err(str::to_owned)?;
+            multi_launcher::recording::RecordingRequest::new_with_scale(target, rect, options, self.draft.scale)
+                .map_err(|error| error.to_string())?;
+            RecordingRegionPreview::show(rect)
+        });
+        match preview {
+            Ok(preview) => {
+                self.region_preview = Some(preview);
+                self.picker_message = None;
+                let revision = self.preview_revision;
+                cx.spawn(async move |view, cx| {
+                    loop {
+                        let state = view.update(cx, |view, cx| {
+                            if view.preview_revision != revision { return false; }
+                            let current = view.mount.is_current() && !view.rehosting && !view.run_active
+                                && view.root.upgrade().is_some_and(|root| {
+                                    let root = root.read(cx);
+                                    root.screen_recorder.view.as_ref().is_some_and(|owner| owner.entity_id() == cx.entity_id())
+                                        && !root.restart_admission.is_fenced()
+                                        && json_utility::native_host_current(&root.root_visibility, visibility, view.native, view.popout)
+                                        && root.recorder_screen_available(cx)
+                                });
+                            if !current { view.cancel_region_preview(); cx.notify(); return false; }
+                            let Some(preview) = view.region_preview.as_ref() else { return false; };
+                            if let Some(result) = preview.poll() {
+                                view.cancel_region_preview();
+                                view.picker_message = result.err().map(|error| format!("Region preview unavailable: {error}"));
+                                cx.notify();
+                                false
+                            } else { true }
+                        }).unwrap_or(false);
+                        if !state { break; }
+                        cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    }
+                }).detach();
+            }
+            Err(error) => self.picker_message = Some(format!("Region preview unavailable: {error}")),
+        }
+        cx.notify();
     }
 
     fn edit_numeric(
@@ -893,6 +962,12 @@ impl ScreenRecorderSetup {
         cx.notify();
     }
 
+    fn request_show_region(&mut self, ticket: &SetupTicket, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) || self.has_active_composition(cx)
+            || self.region_preview_selection(ticket).is_none() { return; }
+        cx.emit(ScreenRecorderSetupEvent::ShowRegion { ticket: ticket.clone() });
+    }
+
     fn request_refresh(
         &mut self,
         ticket: &SetupTicket,
@@ -907,8 +982,7 @@ impl ScreenRecorderSetup {
         {
             return;
         }
-        self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.picker_message = None;
+        self.selection_changed();
         self.refresh_pending = true;
         self.catalog_error = None;
         let ticket = self.ticket();
@@ -949,7 +1023,7 @@ impl ScreenRecorderSetup {
 }
 
 impl Render for ScreenRecorderSetup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.mount.is_current() {
             return Empty.into_any_element();
         }
@@ -957,20 +1031,25 @@ impl Render for ScreenRecorderSetup {
         let ticket = self.ticket();
         let validation = self.validation_error();
         let can_choose = !busy && !self.run_active && validation.is_none();
+        let (jump, publisher) = self.prepare_jump(window, cx);
 
         let refresh_ticket = ticket.clone();
         let refresh = Button::new(REFRESH_ID)
             .label("Refresh")
             .small()
             .compact()
-            .disabled(busy)
+            .disabled(busy || self.run_active)
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.request_refresh(&refresh_ticket, window, cx);
             }));
+        let refresh = jump.button(refresh, "refresh", "Refresh", 2, !busy && !self.run_active, cx);
 
         let duration_disabled = busy || parse_duration(&self.draft.duration_seconds).is_err();
-        let duration_button = |id: &'static str, label: &'static str, action: StepAction| {
-            Button::new(id)
+        let [duration_minus, duration_plus] = [
+            ("duration-minus", "−", StepAction::Decrement),
+            ("duration-plus", "+", StepAction::Increment),
+        ].map(|(id, label, action)| {
+            let button = Button::new(id)
                 .label(label)
                 .accessibility_label(match action {
                     StepAction::Decrement => "Decrement duration",
@@ -979,16 +1058,20 @@ impl Render for ScreenRecorderSetup {
                 .small()
                 .compact()
                 .disabled(duration_disabled)
-                .on_click(cx.listener(move |view, _, window, cx| view.step_duration(action, window, cx)))
-        };
+                .on_click(cx.listener(move |view, _, window, cx| view.step_duration(action, window, cx)));
+            match action {
+                StepAction::Decrement => jump.button(button, "duration-minus", "Decrement duration", 7, !duration_disabled, cx),
+                StepAction::Increment => jump.button(button, "duration-plus", "Increment duration", 9, !duration_disabled, cx),
+            }
+        });
         let duration_editor = div()
             .w(px(56.0))
             .child(
-                NumberInput::new(&self.duration_input)
+                jump.input(NumberInput::new(&self.duration_input)
                     .stepper(false)
                     .small()
                     .accessibility_label("Duration in seconds; zero is unlimited")
-                    .disabled(busy),
+                    .disabled(busy), &self.duration_input, "input/duration", "Duration", 8, !busy, cx),
             )
             .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, window, cx| {
                 let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
@@ -1017,13 +1100,15 @@ impl Render for ScreenRecorderSetup {
             .min_w(px(0.0))
             .p_2()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .child(
-                Button::new("screen-recorder-setup-presentation")
+                jump.button(Button::new("screen-recorder-setup-presentation")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .small()
                     .compact()
                     .disabled(self.blocks_escape(cx))
                     .on_click(cx.listener(|view, _, window, cx| view.request_rehost(window, cx))),
+                    "presentation", "Dock or pop out", 0, !self.blocks_escape(cx), cx),
             )
             .children(self.host_error.clone().map(|text| Label::new(text).id("recorder-host-error")))
             .children(self.geometry_error.clone().map(|text| Label::new(text).id("recorder-geometry-error")))
@@ -1035,12 +1120,12 @@ impl Render for ScreenRecorderSetup {
                     .gap_2()
                     .child(div().w(px(72.0)).child(Label::new("Source")))
                     .child(
-                        Select::new(&self.source_select)
+                        jump.selector(Select::new(&self.source_select)
                             .id("screen-recorder-setup-source")
                             .accessibility_label("Source")
                             .w(px(156.0))
                             .small()
-                            .disabled(busy),
+                            .disabled(busy), self.source_select.focus_handle(cx), "source", "Source", 1, !busy, cx),
                     )
                     .child(refresh),
             )
@@ -1048,11 +1133,13 @@ impl Render for ScreenRecorderSetup {
                 div().id("screen-recorder-setup-source-target").flex().items_center().gap_2()
                     .child(div().w(px(72.0)).child(Label::new(if self.draft.source == SourceKind::Window { "Window" } else { "Display" })))
                     .child(if self.draft.source == SourceKind::Window {
-                        Select::new(&self.window_select).id(WINDOW_ID).accessibility_label("Window")
-                            .placeholder("Select window").w(px(276.0)).small().disabled(busy).into_any_element()
+                        jump.selector(Select::new(&self.window_select).id(WINDOW_ID).accessibility_label("Window")
+                            .placeholder("Select window").w(px(276.0)).small().disabled(busy),
+                            self.window_select.focus_handle(cx), "window", "Window", 3, !busy, cx)
                     } else {
-                        Select::new(&self.display_select).id("screen-recorder-setup-display").accessibility_label("Display")
-                            .placeholder("Select display").w(px(276.0)).small().disabled(busy).into_any_element()
+                        jump.selector(Select::new(&self.display_select).id("screen-recorder-setup-display").accessibility_label("Display")
+                            .placeholder("Select display").w(px(276.0)).small().disabled(busy),
+                            self.display_select.focus_handle(cx), "display", "Display", 3, !busy, cx)
                     }),
             )
             .child(
@@ -1062,8 +1149,9 @@ impl Render for ScreenRecorderSetup {
                     .items_center()
                     .gap_2()
                     .child(div().w(px(72.0)).child(Label::new("Format")))
-                    .child(Select::new(&self.format_select).id(FORMAT_ID)
-                        .accessibility_label("Format").w(px(156.0)).small().disabled(busy)),
+                    .child(jump.selector(Select::new(&self.format_select).id(FORMAT_ID)
+                        .accessibility_label("Format").w(px(156.0)).small().disabled(busy),
+                        self.format_select.focus_handle(cx), "format", "Format", 4, !busy, cx)),
             )
             .child(
                 div()
@@ -1074,10 +1162,10 @@ impl Render for ScreenRecorderSetup {
                     .child(div().w(px(72.0)).child(Label::new("FPS")))
                     .child(
                         div().w(px(156.0)).child(
-                            NumberInput::new(&self.fps_input)
+                            jump.input(NumberInput::new(&self.fps_input)
                                 .small()
                                 .accessibility_label("Frames per second")
-                                .disabled(busy),
+                                .disabled(busy), &self.fps_input, "input/fps", "Frames per second", 5, !busy, cx),
                         ),
                     ),
             )
@@ -1089,12 +1177,12 @@ impl Render for ScreenRecorderSetup {
                     .gap_2()
                     .child(div().w(px(72.0)).child(Label::new("Output scale")))
                     .child(
-                        Select::new(&self.scale_select)
+                        jump.selector(Select::new(&self.scale_select)
                             .id(SCALE_ID)
                             .accessibility_label("Output scale")
                             .w(px(156.0))
                             .small()
-                            .disabled(busy),
+                            .disabled(busy), self.scale_select.focus_handle(cx), "scale", "Output scale", 6, !busy, cx),
                     ),
             )
             .child(
@@ -1108,30 +1196,39 @@ impl Render for ScreenRecorderSetup {
                             .w(px(186.0))
                             .child(Label::new("Duration (seconds; 0 = Unlimited)")),
                     )
-                    .child(duration_button("duration-minus", "−", StepAction::Decrement))
+                    .child(duration_minus)
                     .child(duration_editor)
-                    .child(duration_button("duration-plus", "+", StepAction::Increment)),
+                    .child(duration_plus),
             );
 
         if self.draft.source == SourceKind::Display {
             let region_ticket = ticket.clone();
+            let region_enabled = !busy && !self.run_active && !self.displays.is_empty();
             body = body.child(
-                Button::new("screen-recorder-select-region").label("Select region…").small()
-                    .disabled(busy || self.run_active || self.displays.is_empty())
+                jump.button(Button::new("screen-recorder-select-region").label("Select region…").small()
+                    .disabled(!region_enabled)
                     .on_click(cx.listener(move |view, _, window, cx| view.request_region(&region_ticket, window, cx))),
+                    "select-region", "Select region", 10, region_enabled, cx),
             );
             if let Some(region) = self.draft.region {
                 let full_ticket = ticket.clone();
+                let show_ticket = ticket.clone();
                 body = body.child(Label::new(format!("Region: {} × {} at {}, {}", region.width, region.height, region.x, region.y)));
                 body = body.child(
-                    Button::new("screen-recorder-full-display").label("Use full display").small().disabled(busy)
+                    jump.button(Button::new("screen-recorder-show-region").label("Show region").small()
+                        .disabled(busy || self.run_active || self.region_preview_selection(&ticket).is_none())
+                        .on_click(cx.listener(move |view, _, window, cx| view.request_show_region(&show_ticket, window, cx))),
+                        "show-region", "Show region", 11, self.region_preview_selection(&ticket).is_some() && !busy, cx),
+                );
+                body = body.child(
+                    jump.button(Button::new("screen-recorder-full-display").label("Use full display").small().disabled(busy)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.accepts(&full_ticket) && view.current(window, cx) && !view.is_busy() {
                                 view.draft.region = None;
                                 view.selection_changed();
                                 cx.notify();
                             }
-                        })),
+                        })), "full-display", "Use full display", 12, !busy, cx),
                 );
             }
         }
@@ -1172,7 +1269,7 @@ impl Render for ScreenRecorderSetup {
                     )
                     .child(Label::new("Include cursor").id("screen-recorder-setup-cursor-label")),
             );
-        body = body.child(cursor);
+        body = body.child(jump.checkbox(cursor, "cursor", "Include cursor", 13, !busy, cx));
 
         if self.refresh_pending {
             body = body.child(Label::new("Refreshing windows…").id(STATUS_ID));
@@ -1211,14 +1308,14 @@ impl Render for ScreenRecorderSetup {
             body = body.child(Label::new(message.clone()).id("screen-recorder-setup-outcome"));
         }
         body = body.child(
-            Button::new(START_ID)
+            jump.button(Button::new(START_ID)
                 .label("Choose output and record…")
                 .small()
                 .compact()
                 .disabled(!can_choose)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.request_output(&ticket, window, cx);
-                })),
+                })), "record", "Choose output and record", 14, can_choose, cx),
         );
 
         if self.picker_ticket.is_some() {
@@ -1226,12 +1323,20 @@ impl Render for ScreenRecorderSetup {
                 Label::new("Choose an output location…").id("screen-recorder-setup-picker-busy"),
             );
         }
-        body.into_any_element()
+        body.children(publisher).into_any_element()
     }
 }
 
 fn setup_host_busy(rehosting: bool, refreshing: bool, picking: bool, composing: bool) -> bool {
     rehosting || refreshing || picking || composing
+}
+
+fn preview_selection(current: bool, busy: bool, running: bool, target: Option<SetupTarget>) -> Option<(CaptureTarget, ScreenRect)> {
+    if !current || busy || running { return None; }
+    match target? {
+        SetupTarget::Display { target, region: Some(region) } => Some((target, region)),
+        _ => None,
+    }
 }
 
 fn scale_choices() -> Vec<ScaleChoice> {
@@ -1316,6 +1421,21 @@ mod tests {
     };
     use multi_launcher::mkmacro::ScreenRect;
     use multi_launcher::window_catalog::{WindowDescriptor, WindowTargetIdentity};
+
+    #[test]
+    fn region_preview_requires_a_current_idle_display_region() {
+        use super::{preview_selection, SetupTarget};
+        let bounds = ScreenRect::new(-100, 0, 100, 100);
+        let region = ScreenRect::new(-80, 10, 20, 30);
+        let target = CaptureTarget::display(1, "display-1".into(), bounds).unwrap();
+        let selected = SetupTarget::Display { target: target.clone(), region: Some(region) };
+        assert_eq!(preview_selection(true, false, false, Some(selected.clone())), Some((target.clone(), region)));
+        assert!(preview_selection(false, false, false, Some(selected.clone())).is_none());
+        assert!(preview_selection(true, true, false, Some(selected.clone())).is_none());
+        assert!(preview_selection(true, false, true, Some(selected)).is_none());
+        assert!(preview_selection(true, false, false, Some(SetupTarget::Display { target, region: None })).is_none());
+        assert!(preview_selection(true, false, false, None).is_none());
+    }
 
     #[test]
     fn setup_transfer_and_close_wait_for_every_in_flight_owner() {

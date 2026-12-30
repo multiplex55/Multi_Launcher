@@ -56,6 +56,42 @@ fn note_removal_success_message(note: &Note) -> String {
     )
 }
 
+fn context_remove_slug(
+    item: &multi_launcher::universal_actions::UniversalAction,
+    action: &Action,
+) -> Option<String> {
+    use multi_launcher::commands::NoteCommand;
+    use multi_launcher::universal_actions::{
+        ActionSafety, ActionTarget, UniversalActionOperation, action_ids,
+    };
+    if !item.is_available()
+        || !item.effective_presentation(ActionSurface::ContextMenu).visible
+        || item.safety != ActionSafety::Destructive
+        || item.id != action_ids::NOTE_REMOVE
+    {
+        return None;
+    }
+    match (&item.target, &item.operation) {
+        (
+            ActionTarget::Note { slug: target },
+            UniversalActionOperation::Command {
+                command: Command::Note(NoteCommand::Remove { slug }),
+                original_action,
+            },
+        ) if !slug.is_empty() && slug == target && original_action == action => Some(slug.clone()),
+        _ => None,
+    }
+}
+
+fn context_source_note(receipt: &ContextFavoriteReceipt) -> Option<(u64, Arc<Note>)> {
+    match &receipt.result.origin {
+        LauncherResultOrigin::Note { version, note }
+        | LauncherResultOrigin::OmniNote { version, note } => Some((*version, note.clone())),
+        LauncherResultOrigin::LinkNote(link) => Some((link.version, link.note.clone())),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct SearchBinding {
     serial: u64,
@@ -66,6 +102,27 @@ struct SearchBinding {
     action: Action,
     version: u64,
     note: Arc<Note>,
+    context: Option<ContextSource>,
+}
+
+#[derive(Clone)]
+struct ContextSource {
+    receipt: ContextFavoriteReceipt,
+    epoch: Arc<AtomicU64>,
+}
+
+impl ContextSource {
+    fn current(&self, root: &RootWindow) -> bool {
+        self.current_in(
+            &root.launcher_results,
+            root.root_visibility.request_revision.load(Ordering::Acquire),
+        )
+    }
+
+    fn current_in(&self, results: &LauncherSearchResults, revision: u64) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.receipt.serial
+            && self.receipt.matches(results, results.query.as_str(), revision)
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +249,7 @@ struct Request {
     focus: FocusHandle,
     require_confirm_destructive: bool,
     browse: Option<BrowseSource>,
+    context: Option<ContextSource>,
 }
 
 #[derive(Clone)]
@@ -200,6 +258,7 @@ struct WorkerAuthority {
     native: NativeWindow,
     revision: u64,
     browse: Option<(utility_mount::MountReceipt, Arc<AtomicU64>, u64, bool)>,
+    context: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl From<&Request> for WorkerAuthority {
@@ -211,6 +270,7 @@ impl From<&Request> for WorkerAuthority {
             browse: request.browse.as_ref().map(|browse| (
                 browse.receipt.mount.clone(), browse.generation.clone(), browse.expected_generation, browse.popout,
             )),
+            context: request.context.as_ref().map(|context| (context.epoch.clone(), context.receipt.serial)),
         }
     }
 }
@@ -222,6 +282,7 @@ fn worker_authority_current(
     admission: &RestartAdmission,
 ) -> bool {
     lease.load(Ordering::Acquire)
+        && authority.context.as_ref().is_none_or(|(epoch, expected)| epoch.load(Ordering::Acquire) == *expected)
         && authority.browse.as_ref().is_none_or(|(mount, generation, expected, _)| {
             mount.is_current() && generation.load(Ordering::Acquire) == *expected
         })
@@ -252,6 +313,15 @@ impl RootWindow {
     }
 
     fn note_remove_projection_is_current(&self, binding: &SearchBinding) -> bool {
+        if let Some(context) = &binding.context {
+            return context.current(self)
+                && self.notes_membership_enabled()
+                && !self.plugin_membership_uncertain
+                && binding.version == note::note_version()
+                && context_source_note(&context.receipt).is_some_and(|(version, note)|
+                    version == binding.version && Arc::ptr_eq(&note, &binding.note))
+                && binding.action == note::note_remove_action(&binding.note);
+        }
         current_provider(
             &binding.query,
             &binding.action,
@@ -290,6 +360,11 @@ impl RootWindow {
         }
         if !self.note_remove_projection_is_current(&binding) {
             self.note_remove.revoke_stale_result();
+            return;
+        }
+        // Context removal stays bound to the clicked publication. A refresh
+        // retires its menu authority, even if the same row appears again.
+        if binding.context.is_some() {
             return;
         }
         let matching = self
@@ -381,9 +456,15 @@ impl RootWindow {
                 .launcher_results
                 .resolve_result(binding.generation, binding.index, &request.query)
                 .is_some_and(|row| {
-                    row.action == request.action
-                        && matches!(&row.origin, LauncherResultOrigin::NoteRemove { version, note }
-                            if *version == request.version && Arc::ptr_eq(note, &request.note))
+                    if let Some(context) = &request.context {
+                        context.current(self)
+                            && row == context.receipt.result
+                            && self.context_note_current(&context.receipt, &request.note.slug, cx)
+                    } else {
+                        row.action == request.action
+                            && matches!(&row.origin, LauncherResultOrigin::NoteRemove { version, note }
+                                if *version == request.version && Arc::ptr_eq(note, &request.note))
+                    }
                 })
             && self.note_remove_projection_is_current(binding)
             && !self.note_remove_target_is_draft_owned(&request.note, cx)
@@ -417,13 +498,13 @@ impl RootWindow {
         lease.load(Ordering::Acquire)
             && self.note_remove.active
             && self.note_remove.serial == request.serial
-            && current_route(
-                &request.query,
-                &request.action,
-                &request.note,
-                self.enabled_plugins.as_ref(),
-                self.enabled_capabilities.as_ref(),
-            )
+            && (request.context.is_some() || current_route(
+                    &request.query,
+                    &request.action,
+                    &request.note,
+                    self.enabled_plugins.as_ref(),
+                    self.enabled_capabilities.as_ref(),
+                ))
             && !self
                 .plugin_membership_pending
                 .is_some_and(|plugin| plugin.id() == "notes")
@@ -516,6 +597,73 @@ impl RootWindow {
             focus: focus.clone(),
             require_confirm_destructive: self.require_confirm_destructive,
             browse: None,
+            context: None,
+        };
+        self.prepare_remove(request, permit, window, cx);
+    }
+
+    pub(super) fn context_note_remove_choice(
+        &self,
+        item: &multi_launcher::universal_actions::UniversalAction,
+        receipt: &ContextFavoriteReceipt,
+        cx: &App,
+    ) -> Option<context_authoring::Choice> {
+        let slug = context_remove_slug(item, &receipt.result.action)?;
+        let (_, note) = context_source_note(receipt)?;
+        (self.notes_membership_enabled()
+            && self.context_note_current(receipt, &slug, cx)
+            && note.slug == slug
+            && !self.note_remove_target_is_draft_owned(&note, cx))
+            .then_some(context_authoring::Choice::RemoveNote)
+    }
+
+    pub(super) fn start_context_note_remove(
+        &mut self,
+        receipt: ContextFavoriteReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((version, note)) = context_source_note(&receipt) else { return; };
+        if !self.context_favorite_is_live(&receipt, window, cx)
+            || !self.notes_membership_enabled()
+            || !self.context_note_current(&receipt, &note.slug, cx)
+            || self.note_remove_target_is_draft_owned(&note, cx)
+            || self.note_remove.active
+            || self.external_launch.operation_pending()
+            || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        let (Some(native), Some(focus), Some(permit)) =
+            (self.native_window, window.focused(cx), self.restart_admission.admit())
+        else { return; };
+        if receipt.native != Some(native)
+            || checked_native_window(window) != Ok(Some(native))
+            || current_foreground_identity() != Some(native.identity)
+        {
+            return;
+        }
+        let query = receipt.invocation.history_query.clone();
+        let request = Request {
+            serial: self.note_remove.serial.wrapping_add(1).max(1),
+            generation: receipt.generation,
+            index: receipt.row,
+            effective_query: multi_launcher::common::query::split_action_filters(&query).0,
+            query,
+            action: note::note_remove_action(&note),
+            version,
+            note,
+            native,
+            host: window.window_handle().window_id(),
+            revision: receipt.visibility_revision,
+            focus,
+            require_confirm_destructive: self.require_confirm_destructive,
+            browse: None,
+            context: Some(ContextSource { receipt, epoch: self.context_favorite_epoch.clone() }),
         };
         self.prepare_remove(request, permit, window, cx);
     }
@@ -560,6 +708,7 @@ impl RootWindow {
             focus,
             require_confirm_destructive: self.require_confirm_destructive,
             browse: Some(BrowseSource { view, receipt, generation, expected_generation, popout }),
+            context: None,
         };
         self.prepare_remove(request, permit, window, cx);
     }
@@ -588,6 +737,7 @@ impl RootWindow {
             action: request.action.clone(),
             version: request.version,
             note: request.note.clone(),
+            context: request.context.clone(),
         });
         self.note_remove.lease = Some(lease.clone());
         self.note_remove.effect_gate = Some(effect_gate.clone());
@@ -1096,10 +1246,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Owner, current_provider, external_launch, note, target_owned_by_draft};
+    use super::{
+        ContextSource, Owner, context_remove_slug, context_source_note, current_provider,
+        external_launch, note, target_owned_by_draft,
+    };
+    use super::super::{
+        ActivationSource, ActionSurface, ContextFavoriteReceipt, LauncherResultOrigin,
+        LauncherSearchResults, UniversalActionInvocationContext, WindowId,
+    };
     use multi_launcher::{actions::Action, plugins::note::Note};
+    use multi_launcher::universal_actions::{
+        ActionAvailability, ActionPresentationOverride, ActionResolutionContext, ActionSafety,
+        ActionTarget, ActionTargetResolver, ActionTargetResolverContext, UniversalActionRegistry,
+        action_ids,
+    };
     use std::collections::{HashMap, HashSet};
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 
     fn note(slug: &str) -> Note {
         Note {
@@ -1117,6 +1279,73 @@ mod tests {
 
     fn action(note: &Note) -> Action {
         note::note_remove_action(note)
+    }
+
+    #[::core::prelude::v1::test]
+    fn context_remove_requires_the_visible_destructive_action_for_the_exact_row() {
+        let row = Action {
+            label: "Alpha".into(), desc: "Note".into(),
+            action: "note:open:alpha".into(), args: None,
+        };
+        let aliases = HashMap::new();
+        let resolver = ActionTargetResolverContext::new(&aliases, &aliases, &[]);
+        let resolved = ActionTargetResolver.resolve(&row, &resolver);
+        let context = ActionResolutionContext::new(ActionSurface::ContextMenu, "note");
+        let items = UniversalActionRegistry.resolve(&resolved, &context);
+        let item = items.iter().find(|item| item.id == action_ids::NOTE_REMOVE).unwrap();
+        assert_eq!(context_remove_slug(item, &row).as_deref(), Some("alpha"));
+        for other in items.iter().filter(|other| other.id != action_ids::NOTE_REMOVE) {
+            assert!(context_remove_slug(other, &row).is_none());
+        }
+        let mut changed = row.clone();
+        changed.action = "note:open:beta".into();
+        assert!(context_remove_slug(item, &changed).is_none());
+        let mut forged = item.clone();
+        forged.target = ActionTarget::Note { slug: "beta".into() };
+        assert!(context_remove_slug(&forged, &row).is_none());
+        forged = item.clone();
+        forged.safety = ActionSafety::Normal;
+        assert!(context_remove_slug(&forged, &row).is_none());
+        forged = item.clone();
+        forged.availability = ActionAvailability::Disabled { reason: "Unavailable".into() };
+        assert!(context_remove_slug(&forged, &row).is_none());
+        forged = item.clone();
+        forged.presentation.surface_overrides.insert(ActionSurface::ContextMenu,
+            ActionPresentationOverride { visible: Some(false), ..Default::default() });
+        assert!(context_remove_slug(&forged, &row).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn context_remove_binds_clicked_row_and_retires_on_refresh_or_menu_change() {
+        let first = Action { label: "First".into(), desc: "Note".into(),
+            action: "note:open:first".into(), args: None };
+        let clicked = Action { label: "Clicked".into(), desc: "Note".into(),
+            action: "note:open:alpha".into(), args: None };
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("note".into(), vec![first, clicked], Default::default(), 5);
+        results.selected = Some(0);
+        let target = Arc::new(note("alpha"));
+        let version = note::note_version();
+        results.actions[1].origin = LauncherResultOrigin::Note { version, note: target.clone() };
+        let receipt = ContextFavoriteReceipt {
+            serial: 7, generation: results.generation, row: 1,
+            invocation: UniversalActionInvocationContext { history_query: "note".into(),
+                ..UniversalActionInvocationContext::legacy(ActionSurface::ContextMenu, ActivationSource::Click) },
+            result: results.actions[1].clone(), host: WindowId::from(1), native: None,
+            visibility_revision: 3, previous_focus: None, initiating_focus: None, timer_watch: None,
+        };
+        let epoch = Arc::new(AtomicU64::new(7));
+        let source = ContextSource { receipt, epoch: epoch.clone() };
+        assert!(source.current_in(&results, 3));
+        let (_, bound) = context_source_note(&source.receipt).unwrap();
+        assert!(Arc::ptr_eq(&bound, &target));
+        assert!(!source.current_in(&results, 4));
+        epoch.store(8, Ordering::Release);
+        assert!(!source.current_in(&results, 3));
+        epoch.store(7, Ordering::Release);
+        let rows = results.actions.clone();
+        results.replace("note".into(), rows, Default::default(), 5);
+        assert!(!source.current_in(&results, 3));
     }
 
     #[test]
@@ -1239,6 +1468,7 @@ mod tests {
                 action: action(&target),
                 version: note::note_version(),
                 note: target,
+                context: None,
             }),
             lease: Some(lease.clone()),
             effect_gate: Some(Arc::new(external_launch::EffectGate::default())),

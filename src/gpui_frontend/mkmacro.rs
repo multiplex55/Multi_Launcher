@@ -3367,7 +3367,15 @@ impl RootWindow {
             .cloned()
         {
             if view.read(cx).popout {
-                return self.reveal_mkmacro_popup(&view, inbox, cx);
+                if let Some(request) = inbox {
+                    let request = Rc::new(request);
+                    let origin = request.clone();
+                    return self.reveal_hosted_popup_if_with_guard::<Manager>(window, cx, false, None,
+                        move |root, cx| origin.current(root, cx), move |view, window, cx| {
+                            if view.finish_inbox_open(&request, window, cx) { view.focus_host(window, cx); }
+                        });
+                }
+                return self.reveal_mkmacro_popup(&view, cx);
             } else if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
                 self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
                 return inbox.is_none_or(|request| {
@@ -3400,7 +3408,7 @@ impl RootWindow {
         view.read(cx).pending.is_some() && self.floating_workspace.focused_window() == Some(FLOATING_KEY)
     }
 
-    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, inbox: Option<inbox::Request>, cx: &mut Context<Self>) -> bool {
+    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, cx: &mut Context<Self>) -> bool {
         let (Some(popup), Some(source)) = (&self.mkmacro_popup, self.native_window) else {
             return false;
         };
@@ -3450,7 +3458,6 @@ impl RootWindow {
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if view.live(&mount, window)
                         && current_foreground_identity() == Some(native.identity)
-                        && inbox.as_ref().is_none_or(|request| view.finish_inbox_open(request, window, cx))
                     {
                         view.focus_host(window, cx);
                     }
@@ -3473,7 +3480,7 @@ impl RootWindow {
                 let _ = view.allow_close(cx);
             });
             if view.read(cx).popout {
-                self.reveal_mkmacro_popup(&view, None, cx);
+                self.reveal_mkmacro_popup(&view, cx);
             } else if self.sync_mkmacro_workspace_mount(cx).is_some() {
                 self.floating_workspace.raise(FLOATING_KEY);
             }

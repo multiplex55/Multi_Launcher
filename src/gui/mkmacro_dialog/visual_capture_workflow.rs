@@ -34,6 +34,51 @@ pub struct SharedVisualOverlayController(Arc<SharedOverlayClient>);
 /// Launcher-owned GPUI access to the production rectangle authoring worker.
 pub struct RegionAuthoringOverlay(SharedVisualOverlayController);
 
+/// A passive recorder outline. It never acquires a selector or captures pixels.
+pub struct RecordingRegionPreview {
+    service: NativeVisualOverlayService,
+}
+
+impl RecordingRegionPreview {
+    pub fn show(rect: ScreenRect) -> Result<Self, String> {
+        let command = recording_region_preview_command(rect)?;
+        let service = NativeVisualOverlayService::start()
+            .map_err(|error| format!("Could not start recording outline: {error}"))?;
+        let preview = Self { service };
+        preview.service.commands.send(command)
+            .map_err(|error| format!("Could not show recording outline: {error}"))?;
+        Ok(preview)
+    }
+
+    /// Drain only already-produced events. Native shutdown never blocks the UI.
+    pub fn poll(&self) -> Option<Result<(), String>> {
+        let event = match self.service.events.try_recv() {
+            Ok(event) => event,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Some(Err("The recording outline service stopped.".into()));
+            }
+        };
+        Some(match event {
+            VisualOverlayEvent::Expired { operation_id: 1 }
+            | VisualOverlayEvent::Cancelled { operation_id: 1 } => Ok(()),
+            VisualOverlayEvent::Error { operation_id: 1, error } => Err(error.message),
+            _ => Err("The recording outline returned an unexpected response.".into()),
+        })
+    }
+}
+
+fn recording_region_preview_command(rect: ScreenRect) -> Result<VisualOverlayCommand, String> {
+    rect.validate_capture().map_err(|error| error.to_string())?;
+    Ok(VisualOverlayCommand::RecordingRectangle { operation_id: 1, rect, persistent: false })
+}
+
+impl Drop for RecordingRegionPreview {
+    fn drop(&mut self) {
+        self.service.request_shutdown();
+    }
+}
+
 /// Operation-scoped recorder selector on the shared native overlay worker.
 pub struct RecordingRegionOperation {
     overlay: SharedVisualOverlayController,
@@ -1994,6 +2039,14 @@ impl Drop for VisualCaptureWorkflow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_preview_is_validated_passive_and_temporary() {
+        let rect = ScreenRect::new(-20, 10, 12, 15);
+        assert!(matches!(recording_region_preview_command(rect),
+            Ok(VisualOverlayCommand::RecordingRectangle { operation_id: 1, rect: actual, persistent: false }) if actual == rect));
+        assert!(recording_region_preview_command(ScreenRect::new(0, 0, 0, 10)).is_err());
+    }
     use image::{Rgba, RgbaImage};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};

@@ -1,6 +1,11 @@
 //! Exact launcher result context actions.
 use super::*;
 
+mod named_edit;
+mod note_external;
+mod temp_delete;
+pub(super) use named_edit::{MacroEditTarget, SnippetEditTarget};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SavedTarget {
     pub(super) revision: u64,
@@ -150,7 +155,16 @@ pub(super) enum Choice {
     AppEdit(SavedTarget),
     AppRepair(SavedTarget),
     EditNote { slug: String },
+    OpenNoteExternal(note_external::Target),
+    RemoveNote,
+    DeleteTemp(temp_delete::Target),
+    RemoveSnippet(snippets::ContextSnippetRemoveTarget),
     EditTodo(TodoEditTarget),
+    EditSnippet(SnippetEditTarget),
+    EditMkMacro(MacroEditTarget),
+    RunMkMacro(MacroEditTarget),
+    Window(window_search::ContextTarget),
+    Browser(browser_tabs::ContextTarget),
     TimerWatch(TimerWatchChoice),
     Favorite(Action),
     Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
@@ -372,7 +386,7 @@ impl RootWindow {
         self.start_sheet_timer_watch(target, choice.0, query, generation, index, ActivationSource::Click, window, cx);
     }
 
-    fn context_note_current(&self, receipt: &ContextFavoriteReceipt, slug: &str, cx: &App) -> bool {
+    pub(super) fn context_note_current(&self, receipt: &ContextFavoriteReceipt, slug: &str, cx: &App) -> bool {
         use multi_launcher::plugins::omni_search::OmniSource;
         if self.plugin_membership_uncertain { return false; }
         let query = &receipt.invocation.history_query;
