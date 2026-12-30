@@ -279,6 +279,7 @@ impl FileSearchView {
             .flex()
             .flex_col()
             .items_start()
+            .when(!state.open, |panel| panel.flex_row().flex_wrap().items_center())
             .gap(px(4.0))
             .child(
                 div()

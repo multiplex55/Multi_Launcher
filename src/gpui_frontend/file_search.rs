@@ -447,6 +447,8 @@ pub(super) struct FileSearchView {
     host: AnyWindowHandle,
     native: Option<NativeWindow>,
     pub(super) outer_scroll: ScrollHandle,
+    form_scroll: ScrollHandle,
+    form_focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
     collapsed: bool,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -578,6 +580,8 @@ impl FileSearchView {
             popout: false, rehosting: false, presentation_error: None, host_rehost_error: None, manual_rehost: false, manual_destination_focus: None, geometry_error: None,
             activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, gesture_cold: None, mount_owner, mount_receipt, host, native,
             outer_scroll: ScrollHandle::new(),
+            form_scroll: ScrollHandle::new(),
+            form_focus: Default::default(),
             collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             root,
             admission,
@@ -2715,6 +2719,39 @@ impl FileSearchView {
 
     // Keep builders on separate frames to bound stack use when mounting the pane.
     #[inline(never)]
+    /// Reveal a focused section when the form has its own scroll viewport.
+    /// Scrolling remains free while focus stays on the same control.
+    fn form_section(&self, content: impl IntoElement, cx: &App) -> AnyElement {
+        if self.refinement.count(self.row_count()) == 0 {
+            return content.into_any_element();
+        }
+        let section = cx.focus_handle();
+        let focus = section.clone();
+        let scroll = self.form_scroll.clone();
+        let last_focus = self.form_focus.clone();
+        div().flex_shrink_0().track_focus(&section).child(content)
+            .on_children_prepainted(move |bounds, window, app| {
+                if !focus.contains_focused(window, app) { return; }
+                let Some(focused) = window.focused(app) else { return; };
+                if last_focus.borrow().as_ref() == Some(&focused) { return; }
+                *last_focus.borrow_mut() = Some(focused.clone());
+                let Some(bounds) = bounds.first().copied() else { return; };
+                let scroll = scroll.clone();
+                window.defer(app, move |window, _| {
+                    if !focused.is_focused(window) { return; }
+                    let clip = scroll.bounds();
+                    let delta = result_navigation::vertical_reveal_delta(clip, bounds.top(), bounds.bottom());
+                    let offset = scroll.offset();
+                    let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.0));
+                    if y != offset.y {
+                        scroll.set_offset(point(offset.x, y));
+                        window.refresh();
+                    }
+                });
+            })
+            .into_any_element()
+    }
+
     fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
         div().flex().gap(px(6.0))
                 .child(self.jump_button(Self::search_choice("file-search-filename-mode", self.kind == SearchKind::Filename, cx).label("Filename")
@@ -3114,12 +3151,14 @@ impl FileSearchView {
                     .into_any_element()
             }).collect::<Vec<_>>()
         };
+        let has_rows = !rows.is_empty();
         let viewport = self.attach_arrow_outer_reveal(div(), cx)
             .id("file-search-results")
             .flex()
             .flex_col()
             .w_full()
             .min_w(px(0.0))
+            .when(has_rows, |viewport| viewport.h_full().min_h(px(0.0)))
             .max_h(px(300.0))
             .track_scroll(&self.results_scroll);
         if let Some(layout) = &filename_layout {
@@ -3127,8 +3166,7 @@ impl FileSearchView {
             // the header and every row the same extent without nesting them.
             let viewport = viewport.overflow_scroll()
                 .when(show_filename_header, |table| {
-                    table.child(
-                        div()
+                    let header = div()
                             .id("file-search-filename-columns")
                             .flex_shrink_0()
                             .w(px(layout.width()))
@@ -3137,14 +3175,17 @@ impl FileSearchView {
                             .py_1()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.render_filename_column_header(layout, cx)),
-                    )
+                            .child(self.render_filename_column_header(layout, cx));
+                    #[cfg(debug_assertions)]
+                    let header = header.debug_selector(|| "file-search-filename-header".into());
+                    table.child(header)
                 })
                 .children(rows);
             // The scrollbar overlay stays fixed outside the translated content.
             let bars = gpui_kit::component::scroll::Scrollbar::new(&self.results_scroll)
                 .viewport_from_layout();
             div().relative().w_full().min_w(px(0.0))
+                .when(has_rows, |table| table.h_full().min_h(px(0.0)))
                 .child(viewport)
                 .child(div().absolute().inset_0().child(bars))
                 .into_any_element()
@@ -3179,6 +3220,9 @@ impl Render for FileSearchView {
         let start = visible.start;
         let end = visible.end;
         let shown = self.refinement.count(self.row_count());
+        if shown == 0 {
+            self.form_focus.borrow_mut().take();
+        }
         let page_revision = self.page_revision();
         for position in visible.clone() {
             let index = self.refinement.original_index(position);
@@ -3263,83 +3307,119 @@ impl Render for FileSearchView {
             .flex_col()
             .gap_2()
             .w_full()
+            .when(shown > 0, |pane| pane.h_full().min_h(px(0.0)))
             .p_2().gap(px(6.0))
-            .child(div().flex().child(self.render_search_rehost(cx)))
             .child({
-                let metrics = appearance::current(cx).metrics;
-                div().flex().flex_col().gap(px(3.0))
-                    .child(Label::new("Search").text_size(px(metrics.heading_text_size)))
-                    .child(Label::new("Choose what to search and where to look.")
-                        .text_size(px(metrics.small_text_size)))
-            })
-            .child(div().flex().items_center().flex_wrap().gap(px(8.0))
-                .child(self.render_search_modes(cx))
-                .child(div().w(px(1.0)).h(px(28.0))
-                    .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
-                .child(self.render_scope_controls(cx)))
-            .child(self.render_search_fields(cx))
-            .child(self.render_scope_roots(cx))
-            .child(self.render_action_toolbar(selected_receipt, cx))
-            .child(self.render_result_refinement(cx))
-            .child(self.render_matching_filters(cx))
-            .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
-            .when_some(self.host_rehost_error.clone(), |pane, error| {
-                pane.child(Label::new(error).id("file-search-host-rehost-error"))
-            })
-            .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
-            .child(self.render_search_diagnostics(cx))
-            .when(self.pending_launch.is_some() || !self.status.is_empty(), |pane| {
-                let message = self.pending_launch.as_ref()
-                    .filter(|_| self.launch_authority.load(Ordering::Acquire))
-                    .map(|launch| launch.pending_message().to_owned())
-                    .unwrap_or_else(|| self.status.clone());
-                pane.child(Label::new(message).id("file-search-feedback"))
-            })
-            .when(self.refinement.active(), |pane| pane.child(Label::new(
-                format!("Filter shows {shown} of {} returned {}", self.row_count(),
-                    if self.kind == SearchKind::Filename { "results" } else { "matches" }),
-            ).id("file-search-refinement-count")))
-            .when(shown > MOUNTED_ROWS, |pane| {
-                pane.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            self.jump_button(Button::new("file-search-previous-page")
-                                .tab_stop(true)
-                                .label("Previous page")
-                                .disabled(self.page == 0)
-                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision || this.page == 0 { return; }
-                                    this.set_page(this.page.saturating_sub(1), cx);
-                                    cx.notify();
-                                }) }), "previous-page", "Previous page", self.page != 0, cx),
+                let controls = div().flex().flex_col().gap(px(6.0)).flex_shrink_0()
+                    .child(self.form_section({
+                        let metrics = appearance::current(cx).metrics;
+                        div().flex().flex_wrap().items_center().gap_2()
+                            .child(Label::new("Search").text_size(px(metrics.heading_text_size)))
+                            .child(Label::new("Choose what to search and where to look.")
+                                .text_size(px(metrics.small_text_size)))
+                            .child(self.render_search_rehost(cx))
+                    }, cx))
+                    .child(self.form_section(div().flex().items_center().flex_wrap().gap(px(8.0))
+                        .child(self.render_search_modes(cx))
+                        .child(div().w(px(1.0)).h(px(28.0))
+                            .bg(appearance::to_hsla(appearance::current(cx).palette.control_border)))
+                        .child(self.render_scope_controls(cx)), cx))
+                    .child(self.form_section(self.render_search_fields(cx), cx))
+                    .child(self.form_section(self.render_scope_roots(cx), cx))
+                    .child(self.form_section(self.render_action_toolbar(selected_receipt, cx), cx))
+                    .child(self.form_section(self.render_result_refinement(cx), cx))
+                    .child(self.form_section(self.render_matching_filters(cx), cx))
+                    .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
+                    .when_some(self.host_rehost_error.clone(), |pane, error| {
+                        pane.child(Label::new(error).id("file-search-host-rehost-error"))
+                    })
+                    .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
+                    .child(self.form_section(self.render_search_diagnostics(cx), cx))
+                    .when(self.pending_launch.is_some() || !self.status.is_empty(), |pane| {
+                        let message = self.pending_launch.as_ref()
+                            .filter(|_| self.launch_authority.load(Ordering::Acquire))
+                            .map(|launch| launch.pending_message().to_owned())
+                            .unwrap_or_else(|| self.status.clone());
+                        pane.child(Label::new(message).id("file-search-feedback"))
+                    })
+                    .when(self.refinement.active(), |pane| pane.child(Label::new(
+                        format!("Filter shows {shown} of {} returned {}", self.row_count(),
+                            if self.kind == SearchKind::Filename { "results" } else { "matches" }),
+                    ).id("file-search-refinement-count")))
+                    .when(shown > MOUNTED_ROWS, |pane| {
+                        pane.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    self.jump_button(Button::new("file-search-previous-page")
+                                        .tab_stop(true)
+                                        .label("Previous page")
+                                        .disabled(self.page == 0)
+                                        .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision || this.page == 0 { return; }
+                                            this.set_page(this.page.saturating_sub(1), cx);
+                                            cx.notify();
+                                        }) }), "previous-page", "Previous page", self.page != 0, cx),
+                                )
+                                .child(Label::new(format!(
+                                    "Results {}–{} of {}",
+                                    start + 1,
+                                    end,
+                                    shown
+                                )))
+                                .child(
+                                    self.jump_button(Button::new("file-search-next-page")
+                                        .tab_stop(true)
+                                        .label("Next page")
+                                        .disabled(end >= shown)
+                                        .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision { return; }
+                                            if (this.page + 1) * MOUNTED_ROWS < this.refinement.count(this.row_count()) {
+                                                this.set_page(this.page + 1, cx);
+                                                cx.notify();
+                                            }
+                                        }) }), "next-page", "Next page", end < shown, cx),
+                                ),
                         )
-                        .child(Label::new(format!(
-                            "Results {}–{} of {}",
-                            start + 1,
-                            end,
-                            shown
-                        )))
-                        .child(
-                            self.jump_button(Button::new("file-search-next-page")
-                                .tab_stop(true)
-                                .label("Next page")
-                                .disabled(end >= shown)
-                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision { return; }
-                                    if (this.page + 1) * MOUNTED_ROWS < this.refinement.count(this.row_count()) {
-                                        this.set_page(this.page + 1, cx);
-                                        cx.notify();
-                                    }
-                                }) }), "next-page", "Next page", end < shown, cx),
-                        ),
-                )
+                    })
+                    .when(self.kind == SearchKind::Filename, |pane| pane.child(
+                        self.form_section(self.render_filename_columns_menu(cx), cx)
+                    ));
+                if shown > 0 {
+                    let group = cx.focus_handle();
+                    let focus = group.clone();
+                    let last_focus = self.form_focus.clone();
+                    let controls = controls.track_focus(&group)
+                        .on_children_prepainted(move |_, window, app| {
+                            if !focus.contains_focused(window, app) {
+                                last_focus.borrow_mut().take();
+                            }
+                        });
+                    div().id("file-search-controls").flex().flex_col().min_h(px(0.0))
+                        .flex_shrink_1().overflow_y_scroll().track_scroll(&self.form_scroll)
+                        .vertical_scrollbar(&self.form_scroll).child(controls).into_any_element()
+                } else {
+                    controls.into_any_element()
+                }
             })
-            .when(self.kind == SearchKind::Filename, |pane| pane.child(self.render_filename_columns_menu(cx)))
-            .child(self.render_search_results(visible, cx))
+            .child({
+                let results = self.render_search_results(visible, cx);
+                if shown > 0 {
+                    // Keep a usable result area visible even when the form is tall.
+                    let region = div().flex_1().min_h(px(112.0)).max_h(px(300.0));
+                    #[cfg(debug_assertions)]
+                    let region = region.debug_selector(|| "file-search-results-viewport".into());
+                    region.child(results)
+                } else {
+                    div().child(results)
+                }
+            })
             .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
             .when_some(selected_path, |pane, path| {
-                pane.child(Label::new("Selected result"))
-                    .child(Label::new(path).id("file-search-selected-path"))
+                pane.child(div().flex().items_center().gap_2().min_w(px(0.0))
+                    .child(Label::new("Selected result").flex_shrink_0())
+                    .child(div().flex_1().min_w(px(0.0)).h(px(28.0)).overflow_x_scrollbar()
+                        .child(Label::new(path).id("file-search-selected-path")
+                            .whitespace_nowrap().flex_shrink_0())))
             })
             .children(self.row_menu_feedback(cx))
             .when_some(self.export_state.feedback.clone(), |pane, message| {
@@ -4031,6 +4111,87 @@ impl RootWindow {
         if !radial { self.query_history.reset(); }
         cx.notify();
         started
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod layout_tests {
+    use super::*;
+    use multi_launcher::file_search::model::FilenameRank;
+
+    struct AttachedHost(Entity<FileSearchView>);
+
+    impl Render for AttachedHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let scroll = self.0.read(cx).outer_scroll.clone();
+            div().size_full().relative().child(
+                div().absolute().left(px(120.0)).top(px(100.0)).w(px(760.0)).h(px(560.0))
+                    .flex().flex_col()
+                    .child(div().h(px(43.0)).flex_shrink_0())
+                    .child(div().id("test-file-search-attached-scroll").flex_1().min_h(px(0.0))
+                        .overflow_y_scroll().track_scroll(&scroll).child(self.0.clone())),
+            )
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn attached_filename_results_are_visible_at_saved_size_with_long_path() {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(
+            &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+        ));
+        let handle = app.open_window(size(px(1518.0), px(970.0)), |window, cx| {
+            AttachedHost(cx.new(|cx| FileSearchView::new(
+                window, cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()),
+                FileSearchSettings::default(), None,
+            )))
+        });
+        let view = handle.update(&mut app, |host, _, _| host.0.clone()).unwrap();
+        handle.update(&mut app, |host, window, cx| {
+            let term = host.0.read(cx).term.clone();
+            term.update(cx, |input, cx| input.set_value("marker", window, cx));
+        }).unwrap();
+        handle.update(&mut app, |host, window, cx| {
+            host.0.update(cx, |view, cx| {
+                let directory = PathBuf::from(format!("C:\\{}", "long directory name\\".repeat(12)));
+                view.form.scope = RootScope::Directory;
+                view.restore_directory_rows(vec![directory.clone()], window, cx);
+                let path = directory.join("marker.txt");
+                view.active = Some(SearchId(1));
+                view.results.push(FilenameResult {
+                    path, file_name: "marker.txt".into(), parent_directory: Some(directory),
+                    kind: FileKind::File, size: None, modified: None,
+                    rank: FilenameRank::ExactFilename, match_quality: FilenameRank::ExactFilename,
+                    filename_match_ranges: Vec::new(), path_match_ranges: Vec::new(), arrival_index: 0,
+                });
+                view.selected = Some(0);
+                view.status = "Search completed".into();
+                cx.notify();
+            });
+        }).unwrap();
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let viewport = visual.debug_bounds("file-search-results-viewport").unwrap();
+        let header = visual.debug_bounds("file-search-filename-header").unwrap();
+        let row = visual.debug_bounds("file-search-first-filename-row").unwrap();
+        assert!(viewport.size.height >= px(112.0));
+        assert!(header.top() >= viewport.top() && row.top() >= header.bottom());
+        assert!(row.bottom() <= viewport.bottom());
+        assert!(row.top() >= px(143.0) && row.bottom() <= px(660.0));
+        assert!(row.left() >= px(120.0) && row.right() <= px(880.0));
+
+        // Focusing a form control remains possible after independently scrolling it.
+        visual.update(|window, cx| {
+            let search = view.read(cx);
+            search.form_scroll.set_offset(point(px(0.0), -search.form_scroll.max_offset().y));
+            search.term.focus_handle(cx).focus(window, cx);
+            window.refresh();
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let row = visual.debug_bounds("file-search-first-filename-row").unwrap();
+        let viewport = visual.debug_bounds("file-search-results-viewport").unwrap();
+        assert!(row.bottom() <= viewport.bottom());
     }
 }
 

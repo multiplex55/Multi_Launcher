@@ -68,7 +68,7 @@ fn adjacent_position(direction: Direction, selected: Option<usize>, count: usize
     })
 }
 
-fn vertical_reveal_delta(clip: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
+pub(super) fn vertical_reveal_delta(clip: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
     if top < clip.top() || bottom - top > clip.size.height {
         clip.top() - top
     } else if bottom > clip.bottom() {

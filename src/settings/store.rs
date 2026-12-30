@@ -1,5 +1,7 @@
 #[path = "scoped_preferences.rs"]
 mod scoped_preferences;
+#[path = "store/full_write.rs"]
+mod full_write;
 pub use scoped_preferences::{
     JumpPreferences, FileSearchConfiguration, ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement,
     ScopedSettingsError, MainPreferencesAcknowledgement, ScreenshotPreference, ScreenshotPreferencesAcknowledgement,
@@ -547,7 +549,9 @@ impl Settings {
 
     pub(crate) fn save_typed(&self, path: impl AsRef<Path>) -> Result<(), PersistenceError> {
         let _transaction = transaction_guard();
-        save_json_atomic(path, self)
+        let path = path.as_ref();
+        let (_, source) = full_write::Source::read(path)?;
+        source.save(path, self)
     }
 
     /// Serialize a complete settings read-modify-write transaction.
@@ -559,9 +563,10 @@ impl Settings {
         mutate: impl FnOnce(&mut Self) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
         let _transaction = transaction_guard();
-        let mut settings = load_effective(path)?;
+        let path = Path::new(path);
+        let (mut settings, source) = full_write::Source::read(path)?;
         mutate(&mut settings)?;
-        save_json_atomic(path, &settings)?;
+        source.save(path, &settings)?;
         Ok(settings)
     }
 
@@ -573,16 +578,15 @@ impl Settings {
         mutate: impl FnOnce(&mut Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<(bool, T)> {
         let _transaction = transaction_guard();
-        let mut settings = load_effective(path)?;
-        let before = serde_json::to_value(&settings)
-            .context("failed to serialize settings before update")?;
+        let path = Path::new(path);
+        let (mut settings, source) = full_write::Source::read(path)?;
         let result = mutate(&mut settings)?;
         let after =
             serde_json::to_value(&settings).context("failed to serialize settings after update")?;
-        if before == after {
+        if source.baseline == after {
             return Ok((false, result));
         }
-        save_json_atomic(path, &settings)?;
+        source.save(path, &settings)?;
         Ok((true, result))
     }
 
@@ -967,15 +971,9 @@ impl Settings {
             source_sha256 == expected_sha256,
             "settings changed since the checked update was prepared"
         );
-        let mut settings = if source_bytes.iter().all(u8::is_ascii_whitespace) {
-            Self::default()
-        } else {
-            serde_json::from_slice(&source_bytes)
-                .map_err(|error| anyhow::anyhow!("failed to parse settings: {error}"))?
-        };
+        let (mut settings, source) = full_write::Source::decode(path, source_bytes)?;
         mutate(&mut settings)?;
-        let bytes = serde_json::to_vec_pretty(&settings)
-            .map_err(|error| anyhow::anyhow!("failed to serialize settings: {error}"))?;
+        let bytes = source.encode(path, &settings)?;
         crate::common::atomic_file::save_atomic(path, &bytes)
             .map_err(|error| anyhow::anyhow!("failed to atomically save settings: {error}"))?;
         let saved = std::fs::read(path)

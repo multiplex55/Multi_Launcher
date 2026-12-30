@@ -324,6 +324,7 @@ impl FileSearchView {
         let mut filters = div()
             .flex()
             .flex_col()
+            .when(!expanded, |panel| panel.flex_row().flex_wrap().items_center())
             .gap(px(5.0))
             .child(self.render_metadata_summary(cx))
             .child(
@@ -356,11 +357,11 @@ impl FileSearchView {
         if expanded {
             let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
             let divider = || div().ml(px(17.0)).h(px(1.0)).flex_shrink_0().bg(border);
-            filters = filters.child(self.render_matching_choices(cx))
+            filters = filters.child(self.form_section(self.render_matching_choices(cx), cx))
                 .child(divider())
-                .child(self.render_result_sort_choices(cx))
+                .child(self.form_section(self.render_result_sort_choices(cx), cx))
                 .child(divider())
-                .child(self.render_request_filters(cx));
+                .child(self.form_section(self.render_request_filters(cx), cx));
         }
         if self
             .applied_matching_modes

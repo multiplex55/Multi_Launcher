@@ -22,6 +22,7 @@ struct Scope {
     query: String,
     filter: String,
     outer: Point<Pixels>,
+    form: Point<Pixels>,
     results: Point<Pixels>,
 }
 
@@ -145,6 +146,7 @@ impl FileSearchView {
             query: self.term.read(cx).value().to_string(),
             filter: self.filter.read(cx).value().to_string(),
             outer: self.outer_scroll.offset(),
+            form: self.form_scroll.offset(),
             results: self.results_scroll.offset(),
         })
     }

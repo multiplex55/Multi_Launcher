@@ -599,6 +599,7 @@ impl FileSearchView {
             .id("file-search-directory-roots")
             .flex()
             .flex_col()
+            .when(self.form.roots.len() == 1, |panel| panel.flex_row().flex_wrap().items_center())
             .gap_1()
             .child(
                 div().flex().child(
@@ -638,6 +639,7 @@ impl FileSearchView {
         div()
             .id(("file-search-root", id))
             .flex()
+            .when(self.form.roots.len() == 1, |row| row.flex_1().min_w(px(300.0)))
             .gap_2()
             .items_center()
             .child(Label::new("Root"))

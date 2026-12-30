@@ -331,8 +331,8 @@ impl FileSearchView {
     #[inline(never)]
     pub(super) fn render_metadata_sections(&self, cx: &mut Context<Self>) -> AnyElement {
         div().flex().flex_col().gap(px(4.0))
-            .child(self.render_date_section(cx))
-            .child(self.render_size_section(cx))
+            .child(self.form_section(self.render_date_section(cx), cx))
+            .child(self.form_section(self.render_size_section(cx), cx))
             .child(Label::new("When Everything would otherwise be used, date or size filters use filesystem-backed WalkDir instead; this may be slower. Content reads retain their independent size limit.")
                 .id("file-search-metadata-expanded-hint").text_sm())
             .into_any_element()

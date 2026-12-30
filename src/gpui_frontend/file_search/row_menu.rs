@@ -418,10 +418,15 @@ impl FileSearchView {
         let Some(rendered) = self.raw_row_receipt(cx.entity_id(), index) else {
             return button.into_any_element();
         };
-        div()
+        let row = div()
             .flex_shrink_0()
             .when_some(table_width, |row, width| row.w(px(width)).min_w_full())
-            .child(self.jump_row(button, position, &rendered, cx))
+            .child(self.jump_row(button, position, &rendered, cx));
+        #[cfg(debug_assertions)]
+        let row = if position == 0 && table_width.is_some() {
+            row.debug_selector(|| "file-search-first-filename-row".into())
+        } else { row };
+        row
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {

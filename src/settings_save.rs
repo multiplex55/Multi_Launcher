@@ -4648,6 +4648,68 @@ mod tests {
     }
 
     #[test]
+    fn general_editor_save_preserves_unknown_settings_and_deletes_owned_map_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = save_path(directory.path());
+        let mut initial = Settings::default();
+        initial.paste_sequence.next_hotkey = None;
+        initial.paste_sequence.cancel_hotkey = None;
+        initial.clear_query_after_run = false;
+        initial.hide_after_run = true;
+        initial.theme.mode = crate::settings::ThemeMode::Light;
+        initial.show_examples = false;
+        initial.plugin_settings.insert("fixture-keep".into(), serde_json::json!({"value": 2}));
+        initial.plugin_settings.insert("fixture-remove".into(), serde_json::json!({"value": 1}));
+        let mut raw = serde_json::to_value(&initial).unwrap();
+        raw["future_top_level_probe"] = serde_json::json!({"flag": true});
+        raw["paste_sequence"]["future_nested_probe"] = serde_json::json!({"value": 42});
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let baseline = Settings::read_current(&path).unwrap();
+        let mut editor = crate::settings_editor::SettingsEditor::from_settings(&baseline);
+        editor.clear_query_after_run = true;
+        editor.plugin_settings.remove("fixture-remove");
+        let desired = editor.to_settings(&baseline).unwrap();
+        let intent = SettingsSaveIntent::general(desired, &baseline);
+        // A separate preference owner changes the theme after the editor opens.
+        raw["theme"]["mode"] = serde_json::to_value(crate::settings::ThemeMode::Dark).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let (client, owner, _wake) = crate::hotkey::reconfiguration::test_reconfiguration_runtime();
+        let (worker, _messages) = spawn_save(
+            path.clone(), intent, SettingsSaveSource::General,
+            move |candidate| client.prepare(candidate),
+            Duration::from_secs(2), Duration::from_secs(2),
+        );
+        let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&owner) else {
+            panic!("expected prepare")
+        };
+        complete_prepare(request, 1);
+        let HotkeyRuntimeMessage::Apply(application) = next_runtime_message(&owner) else {
+            panic!("expected apply")
+        };
+        assert!(application.settings().clear_query_after_run);
+        let applied = AppliedHotkeyReconfiguration {
+            request_id: application.request_id(),
+            generation: application.generation(),
+        };
+        application.complete_applied(applied).unwrap();
+        let (result, reconciliation) = worker.join().unwrap();
+        assert!(result.is_ok());
+        assert!(!reconciliation);
+
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_top_level_probe"], raw["future_top_level_probe"]);
+        assert_eq!(saved["paste_sequence"]["future_nested_probe"], raw["paste_sequence"]["future_nested_probe"]);
+        assert_eq!(saved["clear_query_after_run"], true);
+        assert!(saved["plugin_settings"].get("fixture-remove").is_none());
+        assert_eq!(saved["plugin_settings"]["fixture-keep"], raw["plugin_settings"]["fixture-keep"]);
+        let committed = Settings::read_current(&path).unwrap();
+        assert!(committed.hide_after_run);
+        assert_eq!(committed.theme.mode, crate::settings::ThemeMode::Dark);
+        assert!(!committed.show_examples);
+    }
+
+    #[test]
     fn general_intent_changes_only_editor_owned_fields_and_plugin_keys() {
         let mut baseline = Settings::default();
         baseline.theme.mode = crate::settings::ThemeMode::Light;

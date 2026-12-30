@@ -693,14 +693,14 @@ impl FileSearchView {
                         .id("file-search-type-size-hint").text_size(px(12.5)).line_height(px(16.0))
                         .max_w_full()
                 )))
-            .child(metadata)
-            .child(extension_row("Include extensions", &inputs.include))
-            .child(extension_row("Exclude extensions", &inputs.exclude))
+            .child(self.form_section(metadata, cx))
+            .child(self.form_section(extension_row("Include extensions", &inputs.include), cx))
+            .child(self.form_section(extension_row("Exclude extensions", &inputs.exclude), cx))
             .child(Label::new("Excluded directories"));
         for (index, input) in inputs.directories.iter().enumerate() {
             let mount = self.mount_receipt.clone();
             let input_id = input.entity_id();
-            panel = panel.child(
+            panel = panel.child(self.form_section(
                 div()
                     .flex()
                     .items_center()
@@ -738,8 +738,8 @@ impl FileSearchView {
                                 view.reset_filter_inputs();
                                 view.author_request_filters(desired, cx);
                             })), &format!("exclusion/{index}/remove"), "Remove exclusion", !blocked, cx),
-                    ),
-            );
+                    ), cx,
+            ));
         }
         let mut actions = div().flex().flex_wrap().gap(px(6.0));
         for (index, label) in ["Add exclusion", "Restore defaults", "Clear"]

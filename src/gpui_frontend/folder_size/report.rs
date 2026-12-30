@@ -4,6 +4,7 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::folder_size::report::{FolderSizeProjection, FolderSizeReport, KindFilter, ProjectionKey, SortColumn, SortDirection};
 use multi_launcher::folder_size::{FolderSizeEntryKind, FolderSizeIssueKind, FolderSizeStatus};
+use multi_launcher::folder_size::report::{TreemapLayout, TreemapTile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { Table, Treemap, Both }
@@ -144,6 +145,70 @@ mod tests {
         assert_eq!(super::unmounted_tiles(550, 540), 38);
         assert_eq!(super::unmounted_tiles(550, 500), 50);
         assert_eq!(super::unmounted_tiles(550, 0), 550);
+    }
+
+    #[test]
+    fn table_and_map_empty_messages_distinguish_filters_and_measured_zeroes() {
+        assert_eq!(super::empty_table_message(KindFilter::All), "No measured entries in this folder yet.");
+        for filter in [KindFilter::Files, KindFilter::Folders] {
+            assert_eq!(super::empty_table_message(filter), "No entries match this filter.");
+        }
+        let mut layout = super::TreemapLayout { unknown_count: 1, ..Default::default() };
+        assert!(super::empty_map_message(&layout).unwrap().contains("Include subfolders and Refresh"));
+        layout.zero_count = 1;
+        assert_eq!(super::empty_map_message(&layout), None);
+    }
+
+    #[test]
+    fn map_summary_uses_exact_layout_total_and_label_thresholds() {
+        use multi_launcher::folder_size::report::{TreemapLayout, TreemapRect, TreemapTile};
+        let tile = |row, width, height| TreemapTile {
+            row, bytes: u64::MAX, provisional: row == 0,
+            rect: TreemapRect { x: 0., y: 0., width, height },
+        };
+        let layout = TreemapLayout {
+            total: u128::from(u64::MAX) * 4,
+            tiles: vec![tile(0, 80., 32.), tile(1, 2., 32.), tile(2, 80., 31.), tile(3, 1., 32.)],
+            zero_count: 0, unknown_count: 3, omitted_count: 4, provisional_count: 1,
+        };
+        assert_eq!(super::empty_map_message(&layout), None);
+        let (summary, hidden) = super::map_summary(&layout);
+        assert_eq!(hidden, 1);
+        assert_eq!(summary.join(" · "), format!("Displayed measured total: {} bytes · 1 tiny · 2 with clipped labels · 0 zero · 3 unknown · 4 skipped · 1 provisional · 1 not shown", layout.total));
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn both_panes_fit_at_stock_breakpoint_and_footer_spans_both() {
+        use super::*;
+        struct Both;
+        impl Render for Both {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let table = table_pane(div())
+                    .h(px(BOTH_HEIGHT)).debug_selector(|| "table".into());
+                let map = map_pane(div())
+                    .h(px(BOTH_HEIGHT)).debug_selector(|| "map".into());
+                let (values, _) = map_summary(&TreemapLayout::default());
+                div().flex().flex_col().w(px(850.))
+                    .child(report_outputs().child(table).child(map))
+                    .child(map_footer(values).debug_selector(|| "footer".into()))
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let host = app.open_window(size(px(900.), px(620.)), |_, _| Both);
+        let mut visual = gpui_test::VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let table = visual.debug_bounds("table").unwrap();
+        let map = visual.debug_bounds("map").unwrap();
+        let footer = visual.debug_bounds("footer").unwrap();
+        assert_eq!(table.top(), map.top());
+        assert!(table.size.width >= px(TABLE_WIDTH));
+        assert_eq!(footer.left(), table.left());
+        assert_eq!(footer.right(), map.right());
+        assert!(footer.top() >= map.bottom());
+        assert!(footer.size.height > px(0.));
+        assert!(footer.bottom() <= px(280.));
     }
 
     #[test]
@@ -320,17 +385,46 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
         .child(path_label("folder-size-directory", directory));
     let menu = render_row_menu(view, window, cx);
     let both = view.report_ui.mode == Mode::Both;
-    let mut outputs = div().flex().flex_wrap().items_start().gap_3().w_full().min_w(px(0.0));
+    let mut outputs = report_outputs();
+    let mut footer = None;
     if matches!(view.report_ui.mode, Mode::Table | Mode::Both) {
         outputs = outputs.child(render_table(view, cx, &receipt, selected, both));
     }
     if matches!(view.report_ui.mode, Mode::Treemap | Mode::Both) {
-        outputs = outputs.child(render_treemap(view, window, cx, &receipt, selected, both));
+        let (map, summary) = render_treemap(view, window, cx, &receipt, selected, both);
+        outputs = outputs.child(map);
+        footer = summary.map(map_footer);
     } else {
         view.report_ui.tile_focus.clear();
     }
     let details = render_details(view, cx, &receipt);
-    panel.child(details).child(outputs).children(menu).into_any_element()
+    panel.child(details).child(outputs).children(footer).children(menu).into_any_element()
+}
+
+// Wrap the two panes together at the stock 850px breakpoint. The summary
+// spans the report so its height does not depend on the narrower map column.
+const TABLE_WIDTH: f32 = 580.;
+const MAP_WIDTH: f32 = 258.;
+const BOTH_HEIGHT: f32 = 192.;
+const STATUS_WIDTH: f32 = 132.;
+
+fn table_pane<T: gpui::Styled>(pane: T) -> T {
+    pane.min_w(px(0.)).flex_basis(px(TABLE_WIDTH)).flex_grow(3.)
+}
+
+fn map_pane<T: gpui::Styled>(pane: T) -> T {
+    pane.min_w(px(0.)).flex_basis(px(MAP_WIDTH)).flex_grow(2.)
+}
+
+fn report_outputs() -> gpui::Div {
+    div().flex().flex_wrap().items_start().gap(px(12.)).w_full().min_w(px(0.)).flex_shrink_0()
+}
+
+type MapSummary = [String; 8];
+
+fn map_footer(summary: MapSummary) -> gpui::Div {
+    div().flex().flex_wrap().gap_x(px(12.)).w_full().min_w(px(0.)).flex_shrink_0()
+        .children(summary.map(|part| div().max_w_full().child(part)))
 }
 
 fn issue_label(kind: FolderSizeIssueKind) -> &'static str {
@@ -452,6 +546,13 @@ impl ReportUi {
     }
 }
 
+fn empty_table_message(filter: KindFilter) -> &'static str {
+    match filter {
+        KindFilter::All => "No measured entries in this folder yet.",
+        KindFilter::Files | KindFilter::Folders => "No entries match this filter.",
+    }
+}
+
 #[inline(never)]
 fn render_table(
     view: &FolderSizeView,
@@ -476,7 +577,7 @@ fn render_table(
             SortColumn::Type => cell.w(px(80.0)),
             SortColumn::Size => cell.w(px(112.0)),
             SortColumn::Share => cell.w(px(75.0)),
-            SortColumn::Status => cell.w(px(170.0)),
+            SortColumn::Status => cell.w(px(STATUS_WIDTH)),
         });
     }
     let rows = view.report_ui.report.visible_rows().cloned().unwrap_or_default();
@@ -490,11 +591,15 @@ fn render_table(
         scroll.scroll_to(offset);
     }
     let paint = view.paint.clone();
-    let list = gpui_kit::list(scroll.clone(), move |position, _, app| {
-        rows.get(position)
-            .and_then(|&index| render_table_row(&projection, &owner, &issued, selected, index, &paint, position, app))
-            .unwrap_or_else(|| Empty.into_any_element())
-    }).h(px(260.0)).w_full();
+    let list = if rows.is_empty() {
+        div().child(empty_table_message(view.report_ui.report.filter())).into_any_element()
+    } else {
+        gpui_kit::list(scroll.clone(), move |position, _, app| {
+            rows.get(position)
+                .and_then(|&index| render_table_row(&projection, &owner, &issued, selected, index, &paint, position, app))
+                .unwrap_or_else(|| Empty.into_any_element())
+        }).h(px(if both { BOTH_HEIGHT - 32. } else { 260. })).w_full().into_any_element()
+    };
     let keyboard = receipt.clone();
     div().id("folder-size-table-scroll").min_w(px(0.0)).max_w_full().overflow_x_scroll()
         .track_focus(&view.table_focus).tab_stop(true)
@@ -520,9 +625,9 @@ fn render_table(
                 cx.notify();
             }
         }))
-        .when(both, |table| table.flex_basis(px(380.0)).flex_grow(3.0))
+        .when(both, table_pane)
         .when(!both, |table| table.w_full())
-        .child(div().min_w(px(650.0)).w_full().flex().flex_col().child(headings).child(list))
+        .child(div().min_w(px(TABLE_WIDTH)).w_full().flex().flex_col().child(headings).child(list))
         .into_any_element()
 }
 
@@ -573,7 +678,7 @@ fn render_table_row(
         .child(div().w(px(80.0)).overflow_hidden().child(Label::new(kind)))
         .child(div().w(px(112.0)).overflow_hidden().child(Label::new(bytes.map_or_else(|| "—".into(), format_bytes))))
         .child(div().w(px(75.0)).overflow_hidden().child(Label::new(share.map_or_else(|| "—".into(), |n| format!("{n:.1}%")))))
-        .child(div().w(px(170.0)).overflow_hidden().child(Label::new(row_status(row))))
+        .child(div().w(px(STATUS_WIDTH)).overflow_hidden().child(Label::new(row_status(row))))
         .into_any_element())
 }
 
@@ -597,6 +702,44 @@ fn unmounted_tiles(total: usize, eligible: usize) -> usize {
     total.saturating_sub(eligible.min(MAX_TILES))
 }
 
+fn empty_map_message(layout: &TreemapLayout) -> Option<&'static str> {
+    (layout.tiles.is_empty() && layout.zero_count == 0).then_some(
+        "No retained measured children here. For an unscanned folder, enable Include subfolders and Refresh, or choose this folder as the scan root."
+    )
+}
+
+fn tile_eligible(tile: &TreemapTile) -> bool {
+    tile.rect.width >= 2.0 && tile.rect.height >= 2.0
+}
+
+fn tile_label_visible(tile: &TreemapTile) -> bool {
+    tile.rect.width >= 80.0 && tile.rect.height >= 32.0
+}
+
+fn map_summary(layout: &TreemapLayout) -> (MapSummary, usize) {
+    let mut tiny = 0;
+    let mut clipped = 0;
+    for tile in &layout.tiles {
+        if !tile_eligible(tile) {
+            tiny += 1;
+        } else if !tile_label_visible(tile) {
+            clipped += 1;
+        }
+    }
+    let hidden = unmounted_tiles(layout.tiles.len(), layout.tiles.len() - tiny);
+    let summary = [
+        format!("Displayed measured total: {} bytes", layout.total),
+        format!("{tiny} tiny"),
+        format!("{clipped} with clipped labels"),
+        format!("{} zero", layout.zero_count),
+        format!("{} unknown", layout.unknown_count),
+        format!("{} skipped", layout.omitted_count),
+        format!("{} provisional", layout.provisional_count),
+        format!("{hidden} not shown"),
+    ];
+    (summary, hidden)
+}
+
 #[inline(never)]
 fn render_treemap(
     view: &mut FolderSizeView,
@@ -605,28 +748,28 @@ fn render_treemap(
     receipt: &Receipt,
     selected: Option<(u64, usize)>,
     both: bool,
-) -> AnyElement {
+) -> (AnyElement, Option<MapSummary>) {
     let width = view.report_ui.width;
-    let height = 260.0f32;
+    let height = if both { BOTH_HEIGHT } else { 260. };
     let layout = (width > 0.0).then(|| view.report_ui.report.treemap(width as f64, height as f64)).flatten();
     let mut area = div().id("folder-size-treemap").relative().w_full().h(px(height)).overflow_hidden();
-    let mut summary = String::new();
+    let mut summary = None;
     let mut offer_table = false;
     if let Some(layout) = layout {
         if view.report_ui.tile_generation != Some(receipt.key.generation()) {
             view.report_ui.tile_generation = Some(receipt.key.generation());
             view.report_ui.tile_focus.clear();
         }
-        let eligible = layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0).count();
-        let mounted = layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0)
+        if let Some(message) = empty_map_message(&layout) {
+            area = area.child(div().w_full().child(message));
+        }
+        let mounted = layout.tiles.iter().filter(|tile| tile_eligible(tile))
             .take(MAX_TILES).map(|tile| tile.row).collect::<HashSet<_>>();
         retain_mounted_focus(&mut view.report_ui.tile_focus, &mounted);
-        let hidden = unmounted_tiles(layout.tiles.len(), eligible);
+        let (text, hidden) = map_summary(&layout);
+        summary = Some(text);
         offer_table = !both && (hidden > 0 || layout.zero_count + layout.unknown_count + layout.omitted_count > 0);
-        summary = format!("{} zero · {} unknown · {} skipped · {} incomplete · {} not shown",
-            layout.zero_count, layout.unknown_count, layout.omitted_count, layout.provisional_count,
-            hidden);
-        for (position, tile) in layout.tiles.iter().filter(|tile| tile.rect.width >= 2.0 && tile.rect.height >= 2.0).take(MAX_TILES).enumerate() {
+        for (position, tile) in layout.tiles.iter().filter(|tile| tile_eligible(tile)).take(MAX_TILES).enumerate() {
             let index = tile.row;
             let Some(projection) = view.report_ui.report.projection().cloned() else { continue; };
             let Some(row) = projection.row(index) else { continue; };
@@ -640,7 +783,7 @@ fn render_treemap(
             let fallback = label.clone();
             let tile_name = label.clone();
             let color = if selected == Some((issued.key.generation(), index)) { 0x3979a5 } else { 0x466273 };
-            let label_visible = tile.rect.width >= 80.0 && tile.rect.height >= 32.0;
+            let label_visible = tile_label_visible(tile);
             let focus = view.report_ui.tile_focus.entry(index).or_insert_with(|| cx.focus_handle()).clone();
             let focused = focus.is_focused(window);
             let click_focus = focus.clone();
@@ -698,12 +841,11 @@ fn render_treemap(
             }); });
         }
     }, |_, _, _, _| {}).absolute().size_full());
-    div().id("folder-size-treemap-pane").flex().flex_col().gap_1()
+    let pane = div().id("folder-size-treemap-pane").flex().flex_col().gap_1()
         .min_w(px(0.0)).max_w_full()
-        .when(both, |treemap| treemap.flex_basis(px(240.0)).flex_grow(2.0))
+        .when(both, map_pane)
         .when(!both, |treemap| treemap.w_full())
         .child(area)
-        .child(Label::new(summary))
         .when(offer_table, |pane| {
             let issued = receipt.clone();
             let button = Button::new("folder-size-show-table").label("Show all entries in table")
@@ -716,5 +858,6 @@ fn render_treemap(
                 }));
             pane.child(view.paint.button(button, "show-table", "Show all entries in table", 2_000_000_000, true, cx))
         })
-        .into_any_element()
+        .into_any_element();
+    (pane, summary)
 }
