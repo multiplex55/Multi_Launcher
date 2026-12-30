@@ -123,6 +123,9 @@ commits and pushes. Keep at most one heavy Cargo invocation and one native
 Windows desktop controller active at a time. Follow the
 [batching policy](docs/FUNCTIONALITY_FIRST_POLICY.md#4-concurrency-and-throughput)
 across screens before committing to a costly build.
+Continue independent implementation across package boundaries until a genuine
+verification dependency or acceptance gate requires a build. Collect accessible
+native findings across screens before ordinary corrections and consolidated replay.
 For Codex, the active profile in `.codex/config.toml` and
 `.codex/agents/*.toml` governs model assignments, reasoning effort, service
 tier and concurrency. Select roles by responsibility and risk. Use their
