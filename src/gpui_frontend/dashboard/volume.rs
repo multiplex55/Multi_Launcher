@@ -391,7 +391,9 @@ impl RootWindow {
         self.prepare_volume_sliders(&id, (generation, epoch, revision), window, cx);
         let card = self.dashboard_ui.volume.slots.get(&id);
         let refresh_id = id.clone();
-        let mut tile = div().flex().flex_col().gap_1().child(Label::new("System volume"))
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)))
             .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh").disabled(card.is_none_or(|card| card.busy || card.editing()))
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if window.has_active_dialog(cx) || !root.dashboard_action_current(generation, &refresh_id, epoch, revision, window, cx) { return; }
@@ -464,7 +466,9 @@ impl RootWindow {
         self.prepare_volume_sliders(&id, (generation, epoch, revision), window, cx);
         let card = self.dashboard_ui.volume.slots.get(&id);
         let refresh_id = id.clone();
-        let mut tile = div().flex().flex_col().gap_1().child(Label::new("System controls"))
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)))
             .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh")
                 .disabled(card.is_none_or(|card| card.busy || card.editing()))
                 .on_click(cx.listener(move |root, _, window, cx| {

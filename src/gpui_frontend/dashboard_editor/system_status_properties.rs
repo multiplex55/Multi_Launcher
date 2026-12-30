@@ -74,10 +74,12 @@ impl Editor {
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
             weak.update(app, |view, cx| {
-                view.selected == Some(token)
+                let accepted = view.selected == Some(token)
                     && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
                     && view.review_is_current(&authority, revision, window, cx)
-                    && view.set_system_controls_property(token, SystemControlsProperty::Reset, cx)
+                    && view.set_system_controls_property(token, SystemControlsProperty::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
             }).unwrap_or(false)
         });
     }
@@ -100,39 +102,45 @@ impl Editor {
             .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-controls-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.reset_system_controls(token, window, cx);
                     }
                 })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Controls settings.")).into_any_element());
         };
-        panel = panel.child(Label::new(format!("Refresh interval: {} s · Mode: {} · Minimum interval: {} s",
-            config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs)));
-        let mut controls = vec![
-            ("Interval −".to_owned(), Prop::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
-            ("Interval +".to_owned(), Prop::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
-        ];
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, 0, &jump, disabled, cx) {
+            panel = panel.child(row);
+        }
+        let mut controls = Vec::new();
         for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            controls.push((format!("Mode: {mode}"), Prop::Mode(mode)));
+            controls.push((format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), Prop::Mode(mode)));
         }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push(("Minimum interval −".into(), Prop::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
-            controls.push(("Minimum interval +".into(), Prop::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
-        }
-        controls.push((format!("Manual refresh only: {}", config.manual_refresh_only), Prop::ManualOnly(!config.manual_refresh_only)));
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-controls-property-{index}")))
+            panel = panel.child(jump.button(index + 1, Button::new(SharedString::from(format!("system-controls-property-{index}")))
                 .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount)
-                        && view.revision == revision && view.current(window, cx)
-                        && !window.has_active_dialog(cx) {
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.set_system_controls_property(token, property, cx);
                     }
                 })), cx));
         }
+        let mut index = 4;
+        if config.refresh_mode == RefreshMode::Throttled {
+            if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, index, &jump, disabled, cx) {
+                panel = panel.child(row);
+            }
+            index += 1;
+        }
+        let property = Prop::Mode(refresh_selection::select_manual(config.refresh_mode, !config.manual_refresh_only).0);
+        let mount = mount.clone();
+        panel = panel.child(jump.button(index, Button::new("system-controls-manual").small().label(format!("Manual refresh only: {}", config.manual_refresh_only))
+            .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                    view.set_system_controls_property(token, property, cx);
+                }
+            })), cx));
         Some(panel.into_any_element())
     }
 
@@ -167,10 +175,12 @@ impl Editor {
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
             weak.update(app, |view, cx| {
-                view.selected == Some(token)
+                let accepted = view.selected == Some(token)
                     && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
                     && view.review_is_current(&authority, revision, window, cx)
-                    && view.set_system_actions_property(token, SystemActionsProperty::Reset, cx)
+                    && view.set_system_actions_property(token, SystemActionsProperty::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
             }).unwrap_or(false)
         });
     }
@@ -193,39 +203,45 @@ impl Editor {
             .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-actions-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.reset_system_actions(token, window, cx);
                     }
                 })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Controls settings.")).into_any_element());
         };
-        panel = panel.child(Label::new(format!("Refresh interval: {} s · Mode: {} · Minimum interval: {} s",
-            config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs)));
-        let mut controls = vec![
-            ("Interval −".to_owned(), Prop::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
-            ("Interval +".to_owned(), Prop::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
-        ];
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, 0, &jump, disabled, cx) {
+            panel = panel.child(row);
+        }
+        let mut controls = Vec::new();
         for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            controls.push((format!("Mode: {mode}"), Prop::Mode(mode)));
+            controls.push((format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), Prop::Mode(mode)));
         }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push(("Minimum interval −".into(), Prop::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
-            controls.push(("Minimum interval +".into(), Prop::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
-        }
-        controls.push((format!("Manual refresh only: {}", config.manual_refresh_only), Prop::ManualOnly(!config.manual_refresh_only)));
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-actions-property-{index}")))
+            panel = panel.child(jump.button(index + 1, Button::new(SharedString::from(format!("system-actions-property-{index}")))
                 .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount)
-                        && view.revision == revision && view.current(window, cx)
-                        && !window.has_active_dialog(cx) {
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.set_system_actions_property(token, property, cx);
                     }
                 })), cx));
         }
+        let mut index = 4;
+        if config.refresh_mode == RefreshMode::Throttled {
+            if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, index, &jump, disabled, cx) {
+                panel = panel.child(row);
+            }
+            index += 1;
+        }
+        let property = Prop::Mode(refresh_selection::select_manual(config.refresh_mode, !config.manual_refresh_only).0);
+        let mount = mount.clone();
+        panel = panel.child(jump.button(index, Button::new("system-actions-manual").small().label(format!("Manual refresh only: {}", config.manual_refresh_only))
+            .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                    view.set_system_actions_property(token, property, cx);
+                }
+            })), cx));
         Some(panel.into_any_element())
     }
 
@@ -265,10 +281,12 @@ impl Editor {
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
             weak.update(app, |view, cx| {
-                view.selected == Some(token)
+                let accepted = view.selected == Some(token)
                     && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
                     && view.review_is_current(&authority, revision, window, cx)
-                    && view.set_system_status_property(token, Property::Reset, cx)
+                    && view.set_system_status_property(token, Property::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
             }).unwrap_or(false)
         });
     }
@@ -293,27 +311,23 @@ impl Editor {
             .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-status-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.reset_system_status(token, window, cx);
                     }
                 })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Status settings.")).into_any_element());
         };
-        panel = panel.child(Label::new(format!("Refresh interval: {} s · Mode: {} · Minimum interval: {} s",
-            config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs)));
-        let mut controls = vec![
-            ("Interval −".to_owned(), Property::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
-            ("Interval +".to_owned(), Property::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
-        ];
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, 0, &jump, disabled, cx) {
+            panel = panel.child(row);
+        }
+        let mut controls = Vec::new();
         for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            controls.push((format!("Mode: {mode}"), Property::Mode(mode)));
+            controls.push((format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), Property::Mode(mode)));
         }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push(("Minimum interval −".into(), Property::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
-            controls.push(("Minimum interval +".into(), Property::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
-        }
-        controls.push((format!("Manual refresh only: {}", config.manual_refresh_only), Property::ManualOnly(!config.manual_refresh_only)));
+        let throttle = config.refresh_mode == RefreshMode::Throttled;
+        controls.push((format!("Manual refresh only: {}", config.manual_refresh_only),
+            Property::Mode(refresh_selection::select_manual(config.refresh_mode, !config.manual_refresh_only).0)));
         for (label, show, property) in [
             ("CPU usage", config.show_cpu, Property::Cpu(!config.show_cpu)),
             ("Memory usage", config.show_memory, Property::Memory(!config.show_memory)),
@@ -326,13 +340,16 @@ impl Editor {
         }
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-status-property-{index}")))
+            let target = index + 1 + usize::from(throttle && index >= 3);
+            if throttle && index == 3 {
+                if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, 4, &jump, disabled, cx) {
+                    panel = panel.child(row);
+                }
+            }
+            panel = panel.child(jump.button(target, Button::new(SharedString::from(format!("system-status-property-{index}")))
                 .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount)
-                        && view.revision == revision && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                    {
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.set_system_status_property(token, property, cx);
                     }
                 })), cx));

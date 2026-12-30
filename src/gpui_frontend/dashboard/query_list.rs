@@ -2,19 +2,25 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list for folders, bm list for bookmarks and o list for saved documents and Calendar searches.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions and todo edit.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
 const UNAVAILABLE: &str = "Folders search is unavailable.";
 const OMNI_DISABLED: &str = "Omni Search is disabled in plugin settings.";
 const OMNI_UNAVAILABLE: &str = "Omni Search results are unavailable.";
+const NOTES_DISABLED: &str = "Notes search is disabled in plugin settings.";
+const NOTES_UNAVAILABLE: &str = "Notes search is unavailable.";
+const TODOS_DISABLED: &str = "Todo search is disabled in plugin settings.";
+const TODOS_UNAVAILABLE: &str = "Todo search is unavailable.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Bookmarks,
     Folders,
     Omni,
+    Notes,
+    Todos,
 }
 
 impl Route {
@@ -23,6 +29,8 @@ impl Route {
             Self::Bookmarks => "bookmarks",
             Self::Folders => "folders",
             Self::Omni => "omni_search",
+            Self::Notes => "notes",
+            Self::Todos => "todo",
         }
     }
 
@@ -31,6 +39,8 @@ impl Route {
             Self::Bookmarks => BOOKMARKS_DISABLED,
             Self::Folders => DISABLED,
             Self::Omni => OMNI_DISABLED,
+            Self::Notes => NOTES_DISABLED,
+            Self::Todos => TODOS_DISABLED,
         }
     }
 
@@ -39,6 +49,8 @@ impl Route {
             Self::Bookmarks => BOOKMARKS_UNAVAILABLE,
             Self::Folders => UNAVAILABLE,
             Self::Omni => OMNI_UNAVAILABLE,
+            Self::Notes => NOTES_UNAVAILABLE,
+            Self::Todos => TODOS_UNAVAILABLE,
         }
     }
 }
@@ -46,19 +58,25 @@ impl Route {
 fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
     let mut tokens = clean.split_whitespace();
-    let (route, prefix) = match tokens.next()? {
-        token if token.eq_ignore_ascii_case("bm") => (Route::Bookmarks, "bm list"),
-        "f" | "F" => (Route::Folders, "f list"),
-        "o" | "O" => (Route::Omni, "o list"),
+    let provider = tokens.next()?;
+    let verb = tokens.next()?;
+    let (route, prefix) = match (provider.to_ascii_lowercase().as_str(), verb.to_ascii_lowercase().as_str()) {
+        ("bm", "list") => (Route::Bookmarks, "bm list"),
+        ("f", "list") => (Route::Folders, "f list"),
+        ("o", "list") => (Route::Omni, "o list"),
+        ("note" | "notes", "list") => (Route::Notes, "note list"),
+        ("note" | "notes", "open") => (Route::Notes, "note open"),
+        ("note" | "notes", "search") => (Route::Notes, "note search"),
+        ("note" | "notes", "backlinks") => (Route::Notes, "note backlinks"),
+        ("note" | "notes", "mentions") => (Route::Notes, "note mentions"),
+        ("todo", "edit") => (Route::Todos, "todo edit"),
         _ => return None,
     };
-    if !tokens.next()?.eq_ignore_ascii_case("list") {
-        return None;
-    }
     // split_action_filters joins the original raw tokens with one space.
     // Normalize just the prefix so quoted search terms remain byte-exact.
+    let original_prefix_len = provider.len() + 1 + verb.len();
     let mut wire = clean;
-    wire.replace_range(..prefix.len(), prefix);
+    wire.replace_range(..original_prefix_len, prefix);
     Some((route, wire, filters))
 }
 
@@ -366,6 +384,39 @@ mod tests {
             Ok((Vec::new(), ()))
         })
         .unwrap();
+    }
+
+    #[test]
+    fn query_list_notes_and_todo_edit_use_checked_read_routes() {
+        let row = |label: &str, kind: &str| Action {
+            label: label.into(),
+            action: label.into(),
+            desc: kind.into(),
+            args: None,
+        };
+        for (query, engine, wire) in [
+            (" NoTeS\tLiSt  #Work kind:note ", "notes", "note list #Work"),
+            ("NOTE open Café", "notes", "note open Café"),
+            ("note search \"Café Alpha\"", "notes", "note search \"Café Alpha\""),
+            ("notes backlinks Source", "notes", "note backlinks Source"),
+            ("note mentions Source", "notes", "note mentions Source"),
+            (" ToDo  EDIT  Review kind:todo ", "todo", "todo edit Review"),
+        ] {
+            let config = QueryListConfig { query: query.into(), ..Default::default() };
+            let (rows, ()) = read(&config, true, |provider, query| {
+                assert_eq!((provider, query), (engine, wire));
+                Ok((vec![row("result", if engine == "notes" { "Note" } else { "Todo" })], ()))
+            }).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(config.query, query);
+            assert!(read::<()>(&config, false, |_, _| panic!("disabled provider")).is_err());
+            assert!(read::<()>(&config, true, |_, _| Err("missing")).is_err());
+        }
+        for query in ["note new title", "note rm title", "note reload", "note tags",
+            "todo add title", "todo rm 0", "todo list", "todo editX title", "notes listX"] {
+            let config = QueryListConfig { query: query.into(), ..Default::default() };
+            assert_eq!(read::<()>(&config, true, |_, _| panic!("unsafe route {query}")).unwrap_err(), UNSUPPORTED);
+        }
     }
 
     #[test]

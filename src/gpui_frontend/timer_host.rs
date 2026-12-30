@@ -36,9 +36,23 @@ pub(super) enum FocusTarget {
     Hours,
     Minutes,
     Seconds,
+    Host,
+    Sound,
+    Play,
+    Start,
+    Cancel,
     Panel,
     Title,
     Resize,
+}
+
+impl FocusTarget {
+    pub(super) fn in_popout(self) -> Self {
+        match self {
+            Self::Title | Self::Resize => Self::Panel,
+            target => target,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -317,11 +331,25 @@ pub(super) fn positive_dock_ack_current(
 #[cfg(test)]
 mod tests {
     use super::{
-        HostReceipt, OperationReceipt, native_fresh_open_current, operation_settlement_current,
+        FocusTarget, HostReceipt, OperationReceipt, native_fresh_open_current, operation_settlement_current,
         positive_dock_ack_current,
     };
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::WindowId;
+
+    #[test]
+    fn timer_popout_preserves_authoring_focus_and_drops_docked_frame_focus() {
+        for target in [
+            FocusTarget::Duration, FocusTarget::Label, FocusTarget::Hours,
+            FocusTarget::Minutes, FocusTarget::Seconds, FocusTarget::Host,
+            FocusTarget::Sound, FocusTarget::Play, FocusTarget::Start,
+            FocusTarget::Cancel, FocusTarget::Panel,
+        ] {
+            assert_eq!(target.in_popout(), target);
+        }
+        assert_eq!(FocusTarget::Title.in_popout(), FocusTarget::Panel);
+        assert_eq!(FocusTarget::Resize.in_popout(), FocusTarget::Panel);
+    }
 
     #[test]
     fn timer_work_settles_for_exact_retained_mount_after_host_loss_or_deactivation() {

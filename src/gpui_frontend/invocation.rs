@@ -32,6 +32,8 @@ pub(super) struct Owner {
     playback_candidates: Vec<PlaybackShortcutRoute>,
     playback_edit: std::sync::atomic::AtomicU8,
     #[cfg(windows)]
+    combined_playback_edit: Mutex<Option<std::sync::Weak<()>>>,
+    #[cfg(windows)]
     passive: Mutex<PassiveObserver>,
     #[cfg(windows)]
     shared_launcher: AtomicBool,
@@ -154,11 +156,29 @@ pub(super) struct PlaybackRouteEdit {
 #[cfg(windows)]
 impl PlaybackRouteEdit {
     pub(super) fn mark_uncertain(&mut self) { self.uncertain = true; }
+
+    /// Bind a main-route transaction to this specific idle edit lease. A later
+    /// holder of the playback lock must not authorize an earlier queued request.
+    pub(super) fn combined_authority(&mut self) -> Result<Arc<()>, String> {
+        let mut slot = self.owner.combined_playback_edit.lock()
+            .map_err(|_| "Playback edit ownership is unavailable.")?;
+        if self.uncertain || slot.is_some() {
+            return Err("Playback edit ownership changed.".into());
+        }
+        let key = Arc::new(());
+        *slot = Some(Arc::downgrade(&key));
+        Ok(key)
+    }
 }
 
 #[cfg(windows)]
 impl Drop for PlaybackRouteEdit {
-    fn drop(&mut self) { self.owner.playback_edit.store(if self.uncertain { 2 } else { 0 }, Ordering::Release); }
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.owner.combined_playback_edit.lock() {
+            *slot = None;
+        }
+        self.owner.playback_edit.store(if self.uncertain { 2 } else { 0 }, Ordering::Release);
+    }
 }
 
 const STARTUP_PLAYBACK_ROUTES: u64 = 1;
@@ -401,11 +421,13 @@ impl Owner {
     #[cfg(windows)]
     pub(super) fn begin_stock_handoff(
         &self, settings: &Settings, sequences: &[crate::PasteSequenceHotkeyRoute],
+        playback_target: Option<&[NativePlaybackRoute]>,
     ) -> Result<Option<(multi_launcher::hotkey::launcher_invocation::RouteHandoff, ObserverRoutes, ObserverRoutes)>, String> {
         let routes = self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")?;
         let previous = routes.as_ref().ok_or("Observer routes unavailable.")?;
         let installed = self.playback_installation().map(|(_, installation)| installation.routes).unwrap_or_default();
-        let next = candidate_observer_routes(previous, settings, sequences, &installed, self.shared_launcher())?;
+        let next = candidate_observer_routes(previous, settings, sequences,
+            playback_target.unwrap_or(&installed), self.shared_launcher())?;
         let handoff = self.with_service(|service| service.begin_route_handoff(
             next.config.clone(), next.related.clone(), multi_launcher::radial::invocation::LifecycleCancellation::SettingsReload,
         )).ok_or("Observer unavailable.")??;
@@ -468,6 +490,14 @@ impl Owner {
         let _ = self.directory_pending.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
     }
     pub(super) fn playback_edit_blocked(&self) -> bool { self.playback_edit.load(Ordering::Acquire) != 0 }
+
+    #[cfg(windows)]
+    pub(super) fn owns_combined_playback_edit(&self, key: &Arc<()>) -> bool {
+        self.combined_playback_edit.lock().is_ok_and(|slot| {
+            slot.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|live| Arc::ptr_eq(&live, key))
+                && self.playback_edit.load(Ordering::Acquire) == 1
+        })
+    }
 
     #[cfg(windows)]
     pub(super) fn reserve_playback_edit(self: &Arc<Self>) -> Option<PlaybackRouteEdit> {
@@ -996,6 +1026,28 @@ mod tests {
     use super::{Owner, Turn, retire_workers};
     use multi_launcher::hotkey::{parse_hotkey, runtime::HotkeyTrigger};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn settings_footer_route_playback_authority_expires_with_its_own_lease() {
+        let owner = Arc::new(Owner::default());
+        let mut lease = owner.claim_playback_edit().unwrap();
+        let key = lease.combined_authority().unwrap();
+        assert!(owner.owns_combined_playback_edit(&key));
+        assert!(!owner.owns_combined_playback_edit(&Arc::new(())));
+        assert!(lease.combined_authority().is_err());
+        assert!(owner.claim_playback_edit().is_none());
+        drop(lease);
+        assert!(!owner.owns_combined_playback_edit(&key));
+        let mut next = owner.claim_playback_edit().unwrap();
+        let fresh = next.combined_authority().unwrap();
+        assert!(!owner.owns_combined_playback_edit(&key));
+        assert!(owner.owns_combined_playback_edit(&fresh));
+        next.mark_uncertain();
+        drop(next);
+        assert!(!owner.owns_combined_playback_edit(&fresh));
+        assert!(owner.claim_playback_edit().is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn prepared_polling_drain_preserves_real_edges_and_excludes_other_owners() {

@@ -530,10 +530,10 @@ enum GraphChoice {
 impl DiagramStudio {
     pub(super) fn mermaid_structure_panel(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
         let mut panel = div().flex().flex_col().gap_1().min_w_0()
-            .child(Label::new("Structure"))
-            .child(Label::new("Click list entries or nodes to inspect them.").whitespace_normal());
+            .child(Label::new("Structure").id("diagram-structure-heading"))
+            .child(Label::new("Click list entries or nodes to inspect them.").id("diagram-structure-hint").whitespace_normal());
         let (Some((key, _, _, _)), Some(graph)) = (self.preview.structural_view(), self.preview.structural_graph()) else {
-            return panel.child(Label::new("No valid graph preview."));
+            return panel.child(Label::new("No valid graph preview.").id("diagram-structure-no-preview"));
         };
         let current = self.native_graph().filter(|(revision, _)| {
             canvas_frame_is_current(self.mermaid_preview_key(*revision).as_ref(), key)
@@ -796,15 +796,15 @@ impl DiagramStudio {
         let current = self.native_graph();
         let stale = current.is_none_or(|(revision, _)| revision != draft.revision);
         let mut panel = div().id("diagram-mermaid-graph-properties").flex().flex_col().gap_1()
-            .child(Label::new(draft.element.label()));
+            .child(Label::new(draft.element.label()).id("diagram-graph-property-selection"));
         let Some((revision, graph)) = current else {
-            return Some(panel.child(Label::new("Resolve the current Mermaid source before editing graph properties.")));
+            return Some(panel.child(Label::new("Resolve the current Mermaid source before editing graph properties.").id("diagram-graph-properties-invalid")));
         };
         let receipt = self.graph_receipt(revision);
         let token = draft.receipt.clone();
         let actions_locked = locked || !self.mermaid_graph_rehost_ready(cx) || self.source.read(cx).has_active_composition();
         if stale {
-            return Some(panel.child(Label::new("Source changed. Reload properties before applying."))
+            return Some(panel.child(Label::new("Source changed. Reload properties before applying.").id("diagram-graph-properties-stale"))
                 .child(Button::new("diagram-mermaid-graph-reload").label("Reload properties").disabled(actions_locked)
                     .on_click(cx.listener(move |studio, _, window, cx| {
                         if receipt.current(studio, window, cx) && studio.mermaid_graph.draft.as_ref().is_some_and(|draft| Rc::ptr_eq(&draft.receipt, &token)) {
@@ -814,13 +814,14 @@ impl DiagramStudio {
                     }))));
         }
         let label = if matches!(draft.element, GraphElement::Edge(_)) { "Label (blank removes label)" } else { "Label" };
-        panel = panel.child(div().flex().items_center().gap_1().child(Label::new(label)).child(Input::new(&draft.label).disabled(locked)));
+        panel = panel.child(div().flex().items_center().gap_1().child(Label::new(label).id("diagram-graph-property-label")).child(Input::new(&draft.label).disabled(locked)));
         let mut controls = div().flex().flex_wrap().gap_1();
         match &draft.fields {
             DraftFields::Node { colors, shape, group } => {
-                panel = panel.child(Label::new("Node colors use #RGB or #RRGGBB. Blank inherits."));
-                for (label, input) in COLORS.into_iter().zip(colors) {
-                    panel = panel.child(div().flex().items_center().gap_1().child(Label::new(label)).child(Input::new(input).disabled(locked)));
+                panel = panel.child(Label::new("Node colors use #RGB or #RRGGBB. Blank inherits.").id("diagram-graph-colors-hint"));
+                for (index, (label, input)) in COLORS.into_iter().zip(colors).enumerate() {
+                    panel = panel.child(div().id(("diagram-graph-color-row", index)).flex().items_center().gap_1()
+                        .child(Label::new(label).id("diagram-graph-color-label")).child(Input::new(input).disabled(locked)));
                 }
                 let shape_label = SHAPES.iter().find(|(item, _)| item == shape).map_or("Rectangle", |(_, label)| *label);
                 let shapes = SHAPES.into_iter().map(|(item, label)| (GraphChoice::Shape(item), label.to_owned(), &item == shape)).collect();

@@ -51,28 +51,17 @@ impl Identity {
     }
 
     fn rows(&self) -> Vec<(&'static str, &'static str)> {
-        let mut rows = vec![
-            ("interval-down", "Interval −"),
-            ("interval-up", "Interval +"),
-        ];
+        let mut rows = vec![("interval", "Refresh interval")];
         let manual = ("manual-only", "Manual refresh only");
-        if self.widget == "stopwatch" {
-            rows.push(manual);
-        }
         rows.extend([
             ("auto", "Auto"),
             ("manual", "Manual"),
             ("throttled", "Throttled"),
         ]);
         if self.mode == RefreshMode::Throttled {
-            rows.extend([
-                ("throttle-down", "Minimum interval −"),
-                ("throttle-up", "Minimum interval +"),
-            ]);
+            rows.push(("throttle", "Refresh throttle"));
         }
-        if self.widget != "stopwatch" {
-            rows.push(manual);
-        }
+        rows.push(manual);
         if self.widget == "system_status" {
             rows.extend([
                 ("cpu", "CPU usage"),
@@ -110,9 +99,15 @@ impl Targets {
                     Target {
                         name: identity.name(path),
                         label,
-                        kind: TargetKind::Button,
+                        kind: if matches!(path, "interval" | "throttle") {
+                            TargetKind::Slider
+                        } else { TargetKind::Button },
                         order: orders.at(index),
-                        focus: cx.focus_handle(),
+                        focus: match path {
+                            "interval" => editor.refresh_number_focus(refresh_fields::Number::Interval, cx),
+                            "throttle" => editor.refresh_number_focus(refresh_fields::Number::Throttle, cx),
+                            _ => None,
+                        }.unwrap_or_else(|| cx.focus_handle()),
                     },
                 )
             })
@@ -224,14 +219,11 @@ mod tests {
             assert_ne!(base, throttled);
             assert_ne!(base.name("manual"), other.name("manual"));
             let rows = base.rows();
-            assert_eq!(rows.len(), if widget == "system_status" { 12 } else { 6 });
-            assert_eq!(
-                rows[if widget == "stopwatch" { 2 } else { 5 }].0,
-                "manual-only"
-            );
+            assert_eq!(rows.len(), if widget == "system_status" { 11 } else { 5 });
+            assert_eq!(rows[4].0, "manual-only");
             let mut expanded = throttled.rows();
-            assert_eq!(expanded.len(), rows.len() + 2);
-            expanded.retain(|(path, _)| !path.starts_with("throttle-"));
+            assert_eq!(expanded.len(), rows.len() + 1);
+            expanded.retain(|(path, _)| *path != "throttle");
             assert_eq!(expanded, rows);
         }
     }

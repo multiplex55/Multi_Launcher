@@ -23079,13 +23079,21 @@ fn set_native_window_visible(window: NativeWindow, visible: bool) -> Result<(), 
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            IsWindowVisible, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+            IsIconic, IsWindowVisible, IsZoomed, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
         },
     };
     if !native_window_is_valid(window) {
         return Err("the GPUI window handle is stale".to_owned());
     }
     let hwnd = HWND(window.identity.hwnd as *mut c_void);
+    // SW_SHOWNOACTIVATE restores normal bounds. A dock or source return to an
+    // already visible maximized host must leave its geometry and focus intact.
+    // SAFETY: the HWND above belongs to this process and the current UI thread.
+    if visible && unsafe {
+        IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    } {
+        return Ok(());
+    }
     let command: SHOW_WINDOW_CMD = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
     // SAFETY: the HWND was captured from GPUI and revalidated against this process and thread.
     unsafe {

@@ -512,10 +512,7 @@ impl RootWindow {
             card_state.priority = priority::Priority::new(&origin, card_state.config.min_priority, window, cx);
         }
         let config = card_state.config.clone();
-        let title = match &slot.identity {
-            SlotIdentity::Id { id, .. } => id.clone(),
-            _ => format!("todo ({}, {})", slot.row, slot.col),
-        };
+        let title = super::slot_heading(&slot.identity);
         let mut card = div()
             .id("dashboard-todo")
             .track_focus(&card_state.focus)
@@ -523,7 +520,7 @@ impl RootWindow {
             .flex_col()
             .gap_1()
             .min_h(px(0.0))
-            .child(Label::new(title));
+            .child(Label::new(title).text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let state = self.todo_owner.lock().ok().and_then(|slot| slot.clone());
         let (owner, owner_status) = match state {
             Some(Ok(owner)) => (Some(owner), None),

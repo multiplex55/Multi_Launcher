@@ -26,6 +26,47 @@ fn stack_studio_panes(host_width: f32, rem: f32) -> bool {
     host_width - rem < 880.
 }
 
+fn stacked_studio_split(mode: ViewMode, host_width: f32, rem: f32) -> bool {
+    mode == ViewMode::Split && stack_studio_panes(host_width, rem)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioShortcut {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Close,
+    Undo,
+    Redo,
+}
+
+fn studio_shortcut(key: &str, modifiers: Modifiers, source_focused: bool) -> Option<StudioShortcut> {
+    let primary = if cfg!(target_os = "macos") {
+        modifiers.platform && !modifiers.control
+    } else {
+        modifiers.control && !modifiers.platform
+    };
+    if !primary || modifiers.alt || modifiers.function {
+        return None;
+    }
+    match (key, modifiers.shift, source_focused) {
+        ("w", false, _) => Some(StudioShortcut::Close),
+        ("n", false, true) => Some(StudioShortcut::New),
+        ("o", false, true) => Some(StudioShortcut::Open),
+        ("s", false, true) => Some(StudioShortcut::Save),
+        ("s", true, true) => Some(StudioShortcut::SaveAs),
+        ("z", false, true) => Some(StudioShortcut::Undo),
+        ("z", true, true) | ("y", false, true) => Some(StudioShortcut::Redo),
+        _ => None,
+    }
+}
+
+fn studio_popup_owns_keyboard(window: &Window) -> bool {
+    window.has_active_prompt()
+        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+}
+
 mod authoring;
 mod export;
 pub(super) mod fence;
@@ -108,7 +149,7 @@ fn markdown_gesture_popup_current(view: &Studio, mount: &utility_mount::MountRec
         window.has_active_prompt(), context_stack_has_primary(&contexts, "PopupMenu"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
     Edit,
     Preview,
@@ -187,6 +228,8 @@ pub(super) struct Studio {
     outline_moves: outline::Moves,
     outline_expanded: bool,
     outline_scroll: ScrollHandle,
+    workspace_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
     mode: ViewMode,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -233,6 +276,8 @@ impl Studio {
             outline_moves: outline::Moves::default(),
             outline_expanded: false,
             outline_scroll: ScrollHandle::new(),
+            workspace_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
             link_revision: Arc::new(AtomicU64::new(0)),
             preview_images: Arc::default(),
@@ -1336,25 +1381,31 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modifiers = event.keystroke.modifiers;
-        let command = if cfg!(target_os = "macos") {
-            modifiers.platform && !modifiers.control
-        } else {
-            modifiers.control && !modifiers.platform
-        };
-        if !command || modifiers.alt || modifiers.function {
+        let source = self.source.read(cx);
+        let source_focused = source.focus_handle(cx).is_focused(window);
+        if studio_popup_owns_keyboard(window)
+            || (source_focused && source.has_active_composition())
+        {
             return;
         }
-        match (event.keystroke.key.as_str(), modifiers.shift) {
-            ("n", false) => self.new_document(window, cx),
-            ("o", false) if !self.pending() => self.file_action(FileAction::Open, window, cx),
-            ("s", false) if !self.pending() => self.file_action(FileAction::Save, window, cx),
-            ("s", true) if !self.pending() => self.file_action(FileAction::SaveAs, window, cx),
-            ("w", false) => self.close(window, cx),
-            ("z", false) => self.edit_history(false, window, cx),
-            ("z", true) | ("y", false) => self.edit_history(true, window, cx),
+        let Some(shortcut) = studio_shortcut(
+            event.keystroke.key.as_str(),
+            event.keystroke.modifiers,
+            source_focused,
+        ) else {
+            return;
+        };
+        match shortcut {
+            StudioShortcut::New => self.new_document(window, cx),
+            StudioShortcut::Open if !self.pending() => self.file_action(FileAction::Open, window, cx),
+            StudioShortcut::Save if !self.pending() => self.file_action(FileAction::Save, window, cx),
+            StudioShortcut::SaveAs if !self.pending() => self.file_action(FileAction::SaveAs, window, cx),
+            StudioShortcut::Close => self.close(window, cx),
+            StudioShortcut::Undo => self.edit_history(false, window, cx),
+            StudioShortcut::Redo => self.edit_history(true, window, cx),
             _ => return,
         }
+        window.prevent_default();
         cx.stop_propagation();
     }
 
@@ -1870,14 +1921,17 @@ impl Render for Studio {
         } else {
             self.attached_width
         };
+        let rem = f32::from(window.rem_size());
+        let stacked = stacked_studio_split(self.mode, available, rem);
         let panes = div()
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .overflow_hidden()
-            .when(stack_studio_panes(available, f32::from(window.rem_size())), |panes| panes.flex_col())
+            .when(!stacked, |panes| panes.overflow_hidden())
+            // Give each stacked pane usable space and let the workspace scroll.
+            .when(stacked, |panes| panes.flex_col().flex_none())
             .when(self.mode != ViewMode::Preview, |panes| {
                 let mut source = div()
                     .flex()
@@ -1885,6 +1939,10 @@ impl Render for Studio {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    .when(stacked, |pane| {
+                        let outline_space = if self.outline_expanded { 10.0 * rem } else { 0.0 };
+                        pane.h(px(20.0 * rem + outline_space)).flex_none()
+                    })
                     .child(Label::new("Markdown source").font_semibold())
                     .child(
                         self.jump.source(Textarea::new(&self.source).flex_1().min_h_0().disabled(locked),
@@ -1906,25 +1964,17 @@ impl Render for Studio {
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
+                        .when(stacked, |pane| pane.h(px(20.0 * rem)).flex_none())
                         .track_focus(&self.preview_focus)
                         .tab_index(0)
                         .child(Label::new("Preview"))
-                        .children(self.preview_fences.iter().flat_map(|preview| {
-                            preview.mermaid_fences().iter().enumerate().map(|(index, _)| {
-                                let preview = preview.clone();
-                                self.jump.button(Button::new(("studio-open-diagram", index))
-                                    .label(format!("Open Diagram {}", index + 1))
-                                    .on_click(cx.listener(move |studio, _, window, cx| {
-                                        studio.open_diagram_fence(preview.clone(), index, window, cx);
-                                    })), &format!("diagram/{index}"), "Open Diagram", !locked, cx)
-                            })
-                        }))
                         .child(
                             div()
                                 .id("studio-preview-scroll")
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.preview_scroll)
                                 .child(
                                     TextView::new(&self.preview)
                                         .selectable(true)
@@ -1958,17 +2008,31 @@ impl Render for Studio {
                                                 });
                                             }
                                         }),
-                                ),
+                                )
+                                .children(self.preview_fences.iter().flat_map(|preview| {
+                                    preview.mermaid_fences().iter().enumerate().map(|(index, _)| {
+                                        let preview = preview.clone();
+                                        self.jump.button(Button::new(("studio-open-diagram", index))
+                                            .label(format!("Open Diagram {}", index + 1))
+                                            .disabled(locked)
+                                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                                studio.open_diagram_fence(preview.clone(), index, window, cx);
+                                            })), &format!("diagram/{index}"), "Open Diagram", !locked, cx)
+                                    })
+                                })),
                         ),
                 )
             });
         let authoring_menu = self.render_authoring_menu();
         div()
+            .id("studio-workspace-scroll")
             .size_full()
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.workspace_scroll)
             .track_focus(&self.focus)
             .key_context("MarkdownStudioPane")
             .capture_key_down(cx.listener(|studio, event: &KeyDownEvent, window, cx| {
@@ -1976,18 +2040,35 @@ impl Render for Studio {
             }))
             .capture_action(
                 cx.listener(|studio, _: &gpui_kit::base::input::Undo, window, cx| {
+                    let source = studio.source.read(cx);
+                    if studio_popup_owns_keyboard(window)
+                        || !source.focus_handle(cx).is_focused(window)
+                        || source.has_active_composition()
+                    {
+                        return;
+                    }
                     studio.edit_history(false, window, cx);
                     cx.stop_propagation();
                 }),
             )
             .capture_action(
                 cx.listener(|studio, _: &gpui_kit::base::input::Redo, window, cx| {
+                    let source = studio.source.read(cx);
+                    if studio_popup_owns_keyboard(window)
+                        || !source.focus_handle(cx).is_focused(window)
+                        || source.has_active_composition()
+                    {
+                        return;
+                    }
                     studio.edit_history(true, window, cx);
                     cx.stop_propagation();
                 }),
             )
             .capture_action(
                 cx.listener(|studio, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if studio_popup_owns_keyboard(window) {
+                        return;
+                    }
                     if studio.pending() {
                         studio.file_action(
                             FileAction::Resolve(MarkdownTransitionDecision::Cancel),
@@ -2068,6 +2149,39 @@ mod tests {
         assert!(!super::stack_studio_panes(896., 16.));
         assert!(super::stack_studio_panes(896., 20.));
         assert!(!super::stack_studio_panes(1180., 20.));
+        for mode in [super::ViewMode::Edit, super::ViewMode::Preview] {
+            assert!(!super::stacked_studio_split(mode, 460., 16.));
+        }
+        assert!(super::stacked_studio_split(super::ViewMode::Split, 460., 16.));
+        assert!(!super::stacked_studio_split(super::ViewMode::Split, 1180., 16.));
+    }
+
+    #[test]
+    fn markdown_studio_shortcuts_respect_editor_focus_and_modifiers() {
+        use super::{studio_shortcut, Modifiers, StudioShortcut};
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::command()
+        } else {
+            Modifiers::control()
+        };
+        let shifted = Modifiers { shift: true, ..primary };
+        for (key, modifiers, expected) in [
+            ("n", primary, StudioShortcut::New),
+            ("o", primary, StudioShortcut::Open),
+            ("s", primary, StudioShortcut::Save),
+            ("s", shifted, StudioShortcut::SaveAs),
+            ("z", primary, StudioShortcut::Undo),
+            ("z", shifted, StudioShortcut::Redo),
+            ("y", primary, StudioShortcut::Redo),
+        ] {
+            assert_eq!(studio_shortcut(key, modifiers, true), Some(expected));
+            assert_eq!(studio_shortcut(key, modifiers, false), None);
+            assert_eq!(studio_shortcut(key, Modifiers { alt: true, ..modifiers }, true), None);
+        }
+        assert_eq!(studio_shortcut("w", primary, true), Some(StudioShortcut::Close));
+        assert_eq!(studio_shortcut("w", primary, false), Some(StudioShortcut::Close));
+        assert_eq!(studio_shortcut("w", shifted, false), None);
+        assert_eq!(studio_shortcut("s", Modifiers::default(), true), None);
     }
 
     use super::{

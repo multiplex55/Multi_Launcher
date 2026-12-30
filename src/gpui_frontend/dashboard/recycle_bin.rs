@@ -166,7 +166,9 @@ impl RootWindow {
 
     pub(super) fn dashboard_recycle_bin_tile(&mut self, slot: &Slot, valid: bool, generation: u64,
         epoch: u64, revision: u64, jump: Option<DashboardJumpDraft>, cx: &mut Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         if !valid { return tile.child(Label::new("Invalid Recycle Bin settings.")).into_any_element(); }
         let identity = slot.identity.clone();
         let refresh = Button::new("recycle-bin-refresh").small().label("Refresh")

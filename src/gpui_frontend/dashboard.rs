@@ -255,6 +255,13 @@ impl RecentNoteOrigin {
 
 }
 
+fn slot_heading(identity: &SlotIdentity) -> String {
+    match identity {
+        SlotIdentity::Id { id, .. } => id.clone(),
+        SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
+    }
+}
+
 fn matching_recent_note(snapshot: &RecentNotesSnapshot, origin: &RecentNoteOrigin) -> bool {
     snapshot.layout == origin.layout
         && snapshot.version == origin.version
@@ -1223,12 +1230,8 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
-        let heading = match &slot.identity {
-            SlotIdentity::Id { id, .. } => id.as_str(),
-            SlotIdentity::Position { widget, .. } => widget.as_str(),
-        };
         let mut tile = div().flex().flex_col().gap_1().min_h(px(0.0)).flex_1()
-            .child(Label::new(heading.to_owned()));
+            .child(Label::new(slot_heading(&slot.identity)));
         let Some(notes) = self.dashboard_ui.recent_notes.as_ref().filter(|notes| {
             notes.layout == generation && notes.request == self.dashboard_ui.recent_notes_request
         }) else {
@@ -1709,12 +1712,7 @@ impl RootWindow {
                     | Widget::PinnedResults(_) | Widget::QueryList(_) | Widget::Scratchpad { .. } | Widget::Calendar(_) | Widget::ContextLinks
                     | Widget::GestureCheatSheet { .. } | Widget::GestureRecent { .. }
             );
-            let card_heading = framed_card.then(|| match &slot.identity {
-                SlotIdentity::Id { id, .. } => id.clone(),
-                SlotIdentity::Position { widget, row, col, .. } => {
-                    format!("{widget} ({row}, {col})")
-                }
-            });
+            let card_heading = framed_card.then(|| slot_heading(&slot.identity));
             let mut card = div()
                 .id(SharedString::from(format!(
                     "dashboard-slot-{}-{slot_index}",
@@ -1760,7 +1758,7 @@ impl RootWindow {
             });
             match &slot.widget {
                 Widget::Diagnostics => {
-                    card = card.child(self.dashboard_ui.diagnostics.tile());
+                    card = card.child(self.dashboard_ui.diagnostics.tile(&slot.identity));
                 }
                 Widget::Calendar(config) => {
                     live_slots.insert(slot.identity.clone());
@@ -1812,7 +1810,7 @@ impl RootWindow {
                     let refresh = self.dashboard_ui.pinned_commands.wrap_card_control(
                         refresh, &slot.identity, pinned_commands::CardControl::Refresh, jump.clone(), cx);
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(system_snapshot::status_tile(config, system_snapshot.as_deref(), refresh)));
+                        .child(system_snapshot::status_tile(&slot.identity, config, system_snapshot.as_deref(), refresh)));
                 }
                 Widget::PluginHome { config, valid } => {
                     live_slots.insert(slot.identity.clone());
@@ -1867,7 +1865,7 @@ impl RootWindow {
                     let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
                     let add_available = self.dashboard_gesture_add_available(cx);
                     card = card.child(command_viewport(slot.overflow, &scroll, slot_index)
-                        .child(gesture_health::tile(system_snapshot.as_deref(), |target| {
+                        .child(gesture_health::tile(&slot.identity, system_snapshot.as_deref(), |target| {
                             let identity = slot.identity.clone();
                             Button::new(SharedString::from(format!("dashboard-gesture-{slot_index}-{}", target.label())))
                                 .label(target.label()).small().disabled(target == gesture_health::Target::Add && !add_available)
@@ -2006,10 +2004,7 @@ impl RootWindow {
                 Widget::Timers(config) => {
                     let identity = slot.identity.clone();
                     let generation = snapshot.generation;
-                    let heading = match &identity {
-                        SlotIdentity::Id { id, .. } => id.clone(),
-                        SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
-                    };
+                    let heading = slot_heading(&identity);
                     let new_timer = Button::new(SharedString::from(format!(
                             "dashboard-new-timer-{slot_index}"
                         )))
@@ -2322,7 +2317,7 @@ mod tests {
     use super::{
         Note, NoteOpenMode, RecentNoteOrigin, RecentNoteRow, RecentNotesSnapshot, SlotIdentity,
         Snapshot, Source, Widget, body_visible, current_slot, format_remaining, manual_outcome,
-        matching_recent_note, matching_tool, project, running_rows,
+        matching_recent_note, matching_tool, project, running_rows, slot_heading,
     };
     use multi_launcher::dashboard::{DashboardLayout, WidgetRegistry};
     use std::sync::Arc;
@@ -2400,6 +2395,7 @@ mod tests {
         let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
         let slots = project(&layout);
         assert_eq!(slots.len(), 2);
+        assert_eq!(slot_heading(&slots[0].identity), "tools");
         assert_eq!(
             slots[0].identity,
             SlotIdentity::Id {
@@ -2431,6 +2427,7 @@ mod tests {
         assert!(
             matches!(slots[1].identity, SlotIdentity::Position { ref widget, row: 1, col: 0, occurrence: 0 } if widget == "timers")
         );
+        assert_eq!(slot_heading(&slots[1].identity), "timers (1, 0)");
         assert!(matches!(&slots[1].widget, Widget::Timers(_)));
         let identity = slots[0].identity.clone();
         let snapshot = Snapshot {

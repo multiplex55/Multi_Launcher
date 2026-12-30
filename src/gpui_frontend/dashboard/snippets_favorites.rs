@@ -222,8 +222,7 @@ impl RootWindow {
         let metrics = theme.metrics;
         let mut card = div().id("dashboard-favorite-snippets").flex_shrink_0().flex().flex_col()
             .items_start().gap(px(metrics.item_spacing_y)).pt(px(metrics.item_spacing_y))
-            .border_t_1().border_color(appearance::to_hsla(theme.palette.control_border))
-            .child(Label::new("Favorite snippets").text_size(px(metrics.body_text_size)));
+            .border_t_1().border_color(appearance::to_hsla(theme.palette.control_border));
         if config.count == 0 {
             return card.child(Label::new("No favorite snippets yet.")).into_any_element();
         }

@@ -51,6 +51,11 @@ enum Owner {
     ),
 }
 
+enum ReturnOwner {
+    Studio(Entity<Studio>),
+    Note(Entity<crate::gpui_frontend::note_editor::NoteEditor>),
+}
+
 impl Origin {
     pub(in crate::gpui_frontend) fn authorizes_open(&self, window: &Window) -> bool {
         window.window_handle() == self.host
@@ -135,6 +140,162 @@ impl Origin {
                 .unwrap_or_else(|_| Err("The original Note is no longer open.".into())),
         }
     }
+
+    // The edit changes the fence revision, so the original source receipt can
+    // no longer establish ownership here. Retain the host and mount checks.
+    fn return_owner(&self, root: &RootWindow, cx: &App) -> Option<ReturnOwner> {
+        if !self.mount.is_current() || root.restart_admission.is_fenced() {
+            return None;
+        }
+        if !self.popout
+            && (!root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+                || root.native_window != Some(self.native))
+        {
+            return None;
+        }
+        match &self.owner {
+            Owner::Studio(owner) => {
+                let studio = owner.upgrade()?;
+                let view = studio.read(cx);
+                (root.markdown_studio.as_ref() == Some(&studio)
+                    && view.mounted(self.host.window_id(), self.popout)
+                    && view.mount.matches(&self.mount)
+                    && view.native == Some(self.native))
+                    .then_some(ReturnOwner::Studio(studio))
+            }
+            Owner::Note(owner, _) => {
+                let note = owner.upgrade()?;
+                let view = note.read(cx);
+                let key = view.floating_key();
+                let mount = view.floating_mount_identity();
+                let registered = root.note_editors.editor_by_window_key(key, cx).as_ref() == Some(&note);
+                let presentation = view.presentation() == note_editor_host::Presentation::Popout;
+                (registered
+                    && presentation == self.popout
+                    && view.host_window() == self.host
+                    && view.native_window() == Some(self.native)
+                    && (self.popout || root.floating_workspace.is_mounted(key, mount)))
+                    .then_some(ReturnOwner::Note(note))
+            }
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn reveal_after_apply(
+        &self,
+        root: &WeakEntity<RootWindow>,
+        source: NativeWindow,
+        app: &mut App,
+    ) {
+        #[cfg(not(windows))]
+        {
+            let _ = (root, source, app);
+            return;
+        }
+        #[cfg(windows)]
+        {
+        let origin = self.clone();
+        let _ = root.update(app, |root, cx| {
+            if origin.return_owner(root, cx).is_none()
+                || current_foreground_identity() != Some(source.identity)
+            {
+                return;
+            }
+            let visibility = root.root_visibility.clone();
+            let admission = root.restart_admission.clone();
+            let expected = visibility.request_revision.load(Ordering::Acquire);
+            let mut revision = expected;
+            let mut was_visible = true;
+            let mut shown = origin.popout;
+            if !origin.popout {
+                let _ = visibility.claim_without_visibility_request(|| {
+                    if visibility.request_revision.load(Ordering::Acquire) != expected
+                        || current_foreground_identity() != Some(source.identity)
+                        || !origin.mount.is_current()
+                    {
+                        return 0;
+                    }
+                    was_visible = visibility.visible.load(Ordering::Acquire);
+                    revision = if was_visible { expected } else { visibility.set_visible(true).0 };
+                    shown = set_native_window_visible(origin.native, true).is_ok();
+                    if !shown && !was_visible {
+                        visibility.set_visible(false);
+                        let _ = set_native_window_visible(origin.native, false);
+                    }
+                    revision
+                });
+            }
+            if !shown {
+                return;
+            }
+            let guard = AtomicU64::new(1);
+            let activated = current_foreground_identity() == Some(origin.native.identity)
+                || activate_for_secondary_window_if(&guard, 1, origin.native, Some(source.identity), &|| {
+                origin.mount.is_current() && !admission.is_fenced()
+                    && visibility.request_revision.load(Ordering::Acquire) == revision
+                    && (origin.popout || visibility.is_current(revision, true))
+                });
+            if !activated {
+                if !origin.popout && !was_visible {
+                    let _ = visibility.claim_without_visibility_request(|| {
+                        if visibility.is_current(revision, true) {
+                            visibility.set_visible(false);
+                            let _ = set_native_window_visible(origin.native, false);
+                        }
+                        revision
+                    });
+                }
+                return;
+            }
+            cx.spawn(async move |root, cx| {
+                if current_foreground_identity() != Some(origin.native.identity)
+                    || !origin.mount.is_current() || admission.is_fenced()
+                {
+                    if !origin.popout && !was_visible {
+                        let _ = visibility.claim_without_visibility_request(|| {
+                            if visibility.is_current(revision, true)
+                                && current_foreground_identity() == Some(source.identity)
+                            {
+                                visibility.set_visible(false);
+                                let _ = set_native_window_visible(origin.native, false);
+                            }
+                        });
+                    }
+                    return;
+                }
+                let _ = origin.host.update(cx, |_, window, app| {
+                    if (!origin.popout && !visibility.is_current(revision, true))
+                        || checked_native_window(window).ok().flatten() != Some(origin.native)
+                        || !window.is_window_active() || window.has_active_dialog(app) || window.has_active_prompt()
+                        || current_foreground_identity() != Some(origin.native.identity)
+                    {
+                        return;
+                    }
+                    let Ok(owner) = root.update(app, |root, cx| {
+                        let owner = origin.return_owner(root, cx)?;
+                        if !origin.popout {
+                            match &owner {
+                                ReturnOwner::Studio(_) => root.raise_markdown_studio_workspace(window, cx),
+                                ReturnOwner::Note(note) => {
+                                    let view = note.read(cx);
+                                    root.raise_floating_workspace_window(
+                                        view.floating_key(), view.floating_mount_identity(), window, cx,
+                                    );
+                                }
+                            }
+                        }
+                        Some(owner)
+                    }) else { return; };
+                    match owner {
+                        Some(ReturnOwner::Studio(studio)) => studio.update(app, |studio, cx| studio.focus_host(window, cx)),
+                        Some(ReturnOwner::Note(note)) => note.update(app, |note, cx| note.focus_content(window, cx)),
+                        None => {}
+                    }
+                });
+            }).detach();
+        });
+        }
+    }
+
     pub(in crate::gpui_frontend) fn copy(&self) -> Result<DiagramSourceCopy, DiagramDocumentError> {
         self.fence
             .preview

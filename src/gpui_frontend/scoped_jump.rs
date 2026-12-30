@@ -411,6 +411,16 @@ pub(super) fn dispatch(
         });
     }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
+    if context_stack_has_primary(contexts, "NotificationInboxPane") {
+        return root.update(app, |root, cx| {
+            let Some(view) = root.notification_inbox_view.clone() else { return false; };
+            let popout = utility_host::HostedUtility::popout(view.read(cx));
+            let allowed = !dialog && !popup
+                && exact_host(root, root.notification_inbox_popup.as_ref(), popout, receipt, window)
+                && (popout || !root.root_menu_or_dialog_open(contexts));
+            view.update(cx, |view, cx| view.handle_inbox_jump(root, allowed, receipt, window, cx))
+        }).unwrap_or(false);
+    }
     if context_stack_has_primary(contexts, "PluginEditorPane") {
         return root.update(app, |root, cx| {
             let Some(view) = root.plugin_editor.clone() else { return false; };

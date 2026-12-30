@@ -7,6 +7,14 @@ pub(super) fn duration_warning(text: &str, alarm: bool, submitted: bool) -> bool
     !alarm && (submitted || !text.trim().is_empty()) && timer::parse_duration(text).is_none()
 }
 
+pub(super) fn submission_error(text: &str, alarm: bool) -> Option<&'static str> {
+    if alarm {
+        timer::parse_alarm_spec(text).is_err().then_some("Enter a valid alarm date and time.")
+    } else {
+        duration_warning(text, false, true).then_some(DURATION_WARNING)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Parts { pub hours: u64, pub minutes: u32, pub seconds: u32 }
 
@@ -86,6 +94,16 @@ mod tests {
         for text in ["1s", " 12m ", "2:30", "1:00:00"] {
             assert!(!duration_warning(text, false, true));
         }
+    }
+
+    #[test]
+    fn submission_validation_matches_the_timer_and_alarm_forms() {
+        assert_eq!(submission_error("", false), Some(DURATION_WARNING));
+        assert_eq!(submission_error("0s", false), Some(DURATION_WARNING));
+        assert_eq!(submission_error("1:30", false), None);
+        assert_eq!(submission_error("", true), Some("Enter a valid alarm date and time."));
+        assert_eq!(submission_error("24:00", true), Some("Enter a valid alarm date and time."));
+        assert_eq!(submission_error("2d 19:23", true), None);
     }
 
     #[test]

@@ -47,10 +47,14 @@ impl Editor {
         let revision = self.revision;
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
-            weak.update(app, |view, cx| view.selected == Some(token)
-                && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
-                && view.review_is_current(&authority, revision, window, cx)
-                && view.set_layouts_property(token, Prop::Reset, cx)).unwrap_or(false)
+            weak.update(app, |view, cx| {
+                let accepted = view.selected == Some(token)
+                    && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
+                    && view.review_is_current(&authority, revision, window, cx)
+                    && view.set_layouts_property(token, Prop::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
+            }).unwrap_or(false)
         });
     }
     fn layouts_properties(&self, disabled: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -67,31 +71,30 @@ impl Editor {
             .child(self.jump_reset(token, "layouts", disabled, Button::new("dashboard-layouts-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision { view.reset_layouts(token, window, cx); }
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) { view.reset_layouts(token, window, cx); }
                 })), cx));
         let Ok(config) = config else { return Some(panel.child(Label::new("Invalid Layouts settings.")).into_any_element()); };
         let jump = self.media_bindings(token, "layouts", disabled);
-        panel = panel.child(Label::new(format!("Refresh interval: {} s · Mode: {}", config.refresh_interval_secs, config.refresh_mode)));
-        let mut controls = vec![
-            (Role::IntervalDown, "Interval −".to_owned(), Prop::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
-            (Role::IntervalUp, "Interval +".to_owned(), Prop::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
-        ];
-        for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            controls.push((Role::mode(mode), format!("Mode: {mode}"), Prop::Mode(mode)));
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, Role::Interval, &jump, disabled, cx) {
+            panel = panel.child(row);
         }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push((Role::ThrottleDown, "Minimum interval −".into(), Prop::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
-            controls.push((Role::ThrottleUp, "Minimum interval +".into(), Prop::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
+        let mut controls = Vec::new();
+        for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
+            controls.push((Role::mode(mode), format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), Prop::Mode(mode)));
         }
         controls.push((Role::Health, format!("Show health indicator: {}", config.show_health_indicator), Prop::Health(!config.show_health_indicator)));
         controls.push((Role::Autosave, format!("Autosave on change: {}", config.autosave_on_change), Prop::Autosave(!config.autosave_on_change)));
         for (index, (role, label, property)) in controls.into_iter().enumerate() {
+            if index == 3 {
+                if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, Role::Throttle, &jump, disabled, cx) {
+                    panel = panel.child(row);
+                }
+            }
             let mount = mount.clone();
             panel = panel.child(jump.button(role, Button::new(SharedString::from(format!("layouts-property-{index}")))
                 .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount) && view.revision == revision
-                        && view.current(window, cx) && !window.has_active_dialog(cx) {
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.set_layouts_property(token, property, cx);
                     }
                 })), cx));

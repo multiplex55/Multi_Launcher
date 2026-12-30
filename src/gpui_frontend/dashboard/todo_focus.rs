@@ -27,12 +27,10 @@ pub(super) fn build(
     card.focus_config = Some(config.clone());
     let focus = card.focus.clone();
     let feedback = card.feedback.clone();
-    let title = match &slot.identity {
-        SlotIdentity::Id { id, .. } => id.clone(),
-        _ => format!("todo focus ({}, {})", slot.row, slot.col),
-    };
+    let title = super::super::slot_heading(&slot.identity);
     let mut panel = div().id("dashboard-todo-focus").track_focus(&focus)
-        .flex().flex_col().gap_1().min_h(px(0.)).child(Label::new(title));
+        .flex().flex_col().gap_1().min_h(px(0.))
+        .child(Label::new(title).text_size(px(appearance::current(cx).metrics.heading_text_size)));
     if let Some(feedback) = feedback {
         panel = panel.child(Label::new(feedback));
     }

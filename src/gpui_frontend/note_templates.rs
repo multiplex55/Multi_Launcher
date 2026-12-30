@@ -11,6 +11,7 @@ pub(super) struct Origin {
     pub(super) visibility: RootVisibility,
     pub(super) mount: utility_mount::MountReceipt,
     pub(super) admission: Arc<RestartAdmission>,
+    pub(super) notes_wake: Arc<HashWakeSignal>,
     pub(super) popout: bool,
 }
 
@@ -130,6 +131,19 @@ fn execute(action: TemplateAction, selected: Option<&str>) -> anyhow::Result<Tem
             }
         }
     })
+}
+
+fn execute_and_notify(
+    action: TemplateAction,
+    selected: Option<&str>,
+    wake: &HashWakeSignal,
+) -> anyhow::Result<TemplateResult> {
+    let result = execute(action, selected);
+    // A completed mutation must refresh other note consumers even if this dialog closed.
+    if matches!(&result, Ok(TemplateResult::Saved { .. } | TemplateResult::Deleted { .. })) {
+        wake.notify();
+    }
+    result
 }
 
 struct Templates {
@@ -430,7 +444,7 @@ impl Templates {
                 !needs_authority || origin.current(revision),
                 "The template editor is no longer active."
             );
-            execute(action, selected.as_deref())
+            execute_and_notify(action, selected.as_deref(), &origin.notes_wake)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -711,6 +725,12 @@ impl Templates {
 mod tests {
     use super::*;
 
+    fn poll_wake(wake: &Arc<HashWakeSignal>) -> std::task::Poll<bool> {
+        let mut future = wake.wait();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::Pin::new(&mut future), &mut cx)
+    }
+
     #[::core::prelude::v1::test]
     fn note_templates_refresh_retry_cancel_and_trimmed_save_use_scratch_storage() {
         const CHILD: &str = "ML_TEMPLATE_DECISION_CHILD";
@@ -733,19 +753,25 @@ mod tests {
 
         let dir = std::env::current_dir().unwrap().join("templates");
         assert_eq!(note::template_dir(), dir);
+        let wake = Arc::new(HashWakeSignal::default());
+        assert!(poll_wake(&wake).is_pending());
         let TemplateResult::Saved {
             name, refreshed, ..
-        } = execute(
+        } = execute_and_notify(
             TemplateAction::Save {
                 name: "  Alpha  ".into(),
                 content: "first".into(),
             },
             None,
+            &wake,
         )
         .unwrap()
         else {
             panic!("expected a saved template")
         };
+        assert_eq!(poll_wake(&wake), std::task::Poll::Ready(true));
+        assert!(matches!(execute_and_notify(TemplateAction::Refresh, Some("Alpha"), &wake), Ok(TemplateResult::List(_))));
+        assert!(poll_wake(&wake).is_pending());
         assert_eq!(name, "Alpha");
         assert_eq!(
             refreshed.unwrap().draft,
@@ -788,18 +814,20 @@ mod tests {
         note::save_template("Beta", "other").unwrap();
         assert!(retry.matches(active.as_ref()));
         let TemplateResult::ReviewExpired(refreshed) =
-            execute(TemplateAction::Delete(retry), Some("Beta")).unwrap()
+            execute_and_notify(TemplateAction::Delete(retry), Some("Beta"), &wake).unwrap()
         else {
             panic!("replacement must require another review")
         };
+        assert!(poll_wake(&wake).is_pending());
         assert_eq!(refreshed.unwrap().draft, DraftChange::Preserve);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "restored");
         let retry = issue(&note::get_template("Alpha").unwrap());
         let TemplateResult::Deleted { name, refreshed } =
-            execute(TemplateAction::Delete(retry.clone()), Some("Beta")).unwrap()
+            execute_and_notify(TemplateAction::Delete(retry.clone()), Some("Beta"), &wake).unwrap()
         else {
             panic!("expected deletion")
         };
+        assert_eq!(poll_wake(&wake), std::task::Poll::Ready(true));
         assert_eq!(name, "Alpha");
         assert!(!path.exists());
         assert_eq!(refreshed.unwrap().draft, DraftChange::Preserve);

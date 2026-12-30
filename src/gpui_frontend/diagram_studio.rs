@@ -4,7 +4,7 @@ use super::markdown_studio::fence::{Links, Origin};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::diagram::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, RasterSize,
-    MermaidFile, PreparedMermaidImport, PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
+    DiagramSourceCopyOrigin, MermaidFile, PreparedMermaidImport, PublishedDrawioFile, RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
 };
 use preview::{Preview, PreviewKey, Request};
 use std::path::Path;
@@ -103,6 +103,25 @@ enum ViewAction {
 
 fn history_available(locked: bool, dirty_properties: bool, available: bool) -> bool {
     available && !locked && !dirty_properties
+}
+
+fn source_return_current(
+    document: &DiagramDocumentController,
+    origin: &DiagramSourceCopyOrigin,
+    revision: u64,
+    draft: &str,
+) -> bool {
+    document.source_copy_origin() == Some(origin)
+        && document.session().is_some_and(|session| session.revision() == revision && session.draft() == draft)
+}
+
+fn diagram_notices(message: Option<String>, geometry_error: Option<String>) -> impl Iterator<Item = (&'static str, String)> {
+    [
+        ("diagram-status-message", message),
+        ("diagram-geometry-error", geometry_error),
+    ]
+    .into_iter()
+    .filter_map(|(id, text)| text.map(|text| (id, text)))
 }
 
 fn menu_owns_escape(key: &str, popup: bool) -> bool {
@@ -248,14 +267,16 @@ impl DiagramStudio {
         let draft = session.draft().to_owned();
         let revision = session.revision();
         let mount = self.mount.clone();
+        let root = self.root.clone();
+        let source_native = self.native;
         let owner = cx.weak_entity();
         window.defer(cx, move |window, app| {
             let current = owner.update(app, |view, cx| {
                 view.mount.matches(&mount) && view.input_owner_current(window, cx)
                     && !view.busy() && !view.pending()
                     && view.links.active().is_some_and(|active| active.token == origin.token)
-                    && view.document.as_ref().and_then(DiagramDocumentController::session)
-                        .is_some_and(|session| session.revision() == revision && session.draft() == draft)
+                    && view.document.as_ref()
+                        .is_some_and(|document| source_return_current(document, &origin.token, revision, &draft))
                     && !view.source.read(cx).has_active_composition()
                     && view.source.read(cx).value().as_str() == draft
             }).unwrap_or(false);
@@ -269,6 +290,9 @@ impl DiagramStudio {
                 origin.host.update(app, |_, target, app| apply(target, app))
                     .unwrap_or_else(|_| Err("The original Mermaid block host is unavailable.".into()))
             };
+            if matches!(outcome, Ok(true)) && let Some(source_native) = source_native {
+                origin.reveal_after_apply(&root, source_native, app);
+            }
             let _ = owner.update(app, |studio, cx| {
                 studio.message = match outcome {
                     Ok(true) => {
@@ -1473,7 +1497,7 @@ impl Render for DiagramStudio {
                     .min_h_0()
                     .min_w_0()
                     .gap_1()
-                    .child(Label::new(name))
+                    .child(Label::new(name).id("diagram-visual-document-name"))
                     .child(self.visual_canvas_view(locked, visual_layout, visual_frame, cx)),
             );
         }
@@ -1493,7 +1517,7 @@ impl Render for DiagramStudio {
                     .min_h_0()
                     .when_some(split_panes, |pane, split| pane.w(px(split.source)).flex_shrink_0())
                     .when(split_panes.is_none(), |pane| pane.flex_1())
-                    .child(Label::new("Source"))
+                    .child(Label::new("Source").id("diagram-source-heading"))
                     .child(self.source_suggestions(locked, cx))
                     .child(self.mermaid_colors_panel(locked, cx))
                     .child(source_indentation::source_scope(div().flex_1().min_h_0(), cx, Self::source_indentation_action)
@@ -1514,17 +1538,17 @@ impl Render for DiagramStudio {
                     .when_some(split_panes, |pane, split| pane.w(px(split.preview)).flex_shrink_0())
                     .when(split_panes.is_none(), |pane| pane.flex_1())
                     .track_focus(&self.preview_focus)
-                    .child(Label::new("Visual"))
+                    .child(Label::new("Visual").id("diagram-preview-heading"))
                     .when(self.mode == ViewMode::Visual, |pane| pane.child(self.mermaid_colors_panel(locked, cx)))
                     .when(self.preview.pending(), |pane| {
-                        pane.child(Label::new("Rendering preview…"))
+                        pane.child(Label::new("Rendering preview…").id("diagram-preview-pending"))
                     })
                     .when_some(self.preview.error().map(str::to_owned), |pane, error| {
-                        pane.child(Label::new(error))
+                        pane.child(Label::new(error).id("diagram-preview-error"))
                     })
                     .when_some(frame, |pane, (_, stale)| {
                         pane.when(stale && (!self.showing_generic_canvas() || self.preview.generic_view().is_some()), |pane| {
-                            pane.child(Label::new("Showing last good preview"))
+                            pane.child(Label::new("Showing last good preview").id("diagram-preview-stale"))
                         })
                     })
                     .when_some(self.structural_editor_preview(locked, matches!(inspector_layout, source_split::Layout::Stacked), cx), |pane, editor| {
@@ -1556,7 +1580,7 @@ impl Render for DiagramStudio {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(Label::new("Save changes to the current diagram?"))
+                        .child(Label::new("Save changes to the current diagram?").id("diagram-close-decision"))
                         .child(
                             div().flex().gap_1().children(
                                 [
@@ -1583,12 +1607,8 @@ impl Render for DiagramStudio {
                         ),
                 )
             })
-            .when_some(self.message.clone(), |panel, message| {
-                panel.child(Label::new(message))
-            })
-            .when_some(self.geometry_error.clone(), |panel, error| {
-                panel.child(Label::new(error))
-            })
+            .children(diagram_notices(self.message.clone(), self.geometry_error.clone())
+                .map(|(id, text)| Label::new(text).id(id)))
             .child(panes)
             .children(publisher)
     }
@@ -1596,6 +1616,15 @@ impl Render for DiagramStudio {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn diagram_notices_keep_distinct_ids_for_equal_text() {
+        let notices: Vec<_> = super::diagram_notices(Some("Same text".into()), Some("Same text".into())).collect();
+        assert_eq!(notices.len(), 2);
+        assert_ne!(notices[0].0, notices[1].0);
+        let geometry_only: Vec<_> = super::diagram_notices(None, Some("Same text".into())).collect();
+        assert_eq!(geometry_only[0].0, notices[1].0);
+    }
+
     #[::core::prelude::v1::test]
     fn gesture_diagram_requires_exact_published_rank_and_provider() {
         use super::{gesture_diagram_row_current, LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
@@ -1685,6 +1714,25 @@ mod tests {
         assert_eq!(Visual.apply(ViewAction::Source).apply(ViewAction::Source).apply(ViewAction::ShowPreview), Visual);
         assert_eq!(Visual.apply(ViewAction::Source).apply(ViewAction::Split).apply(ViewAction::Source)
             .apply(ViewAction::ShowPreview), Split);
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagram_source_return_rejects_changed_drafts_and_other_origins() {
+        use multi_launcher::diagram::DiagramSourceCopy;
+        let origin = super::DiagramSourceCopyOrigin::fresh();
+        let other = super::DiagramSourceCopyOrigin::fresh();
+        let mut document = DiagramDocumentController::new();
+        let source = "flowchart TD\nA --> B";
+        let copy = DiagramSourceCopy::new(source).unwrap().with_origin(origin.clone());
+        assert_eq!(document.request_source_copy(copy).unwrap(), TransitionOutcome::Applied);
+        let revision = document.session().unwrap().revision();
+        assert!(super::source_return_current(&document, &origin, revision, source));
+        assert!(!super::source_return_current(&document, &other, revision, source));
+        assert!(!super::source_return_current(&document, &origin, revision, "different"));
+        document.replace_source("flowchart TD\nA --> C").unwrap();
+        assert!(!super::source_return_current(&document, &origin, revision, source));
+        document.replace_source(source).unwrap();
+        assert!(!super::source_return_current(&document, &origin, revision, source));
     }
 
     #[test]

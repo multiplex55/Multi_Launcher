@@ -608,7 +608,7 @@ impl DiagramStudio {
                 if receipt.current(studio, window, cx) { studio.change_editor_camera(action, cx); }
             })));
         }
-        controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)));
+        controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)).id("diagram-structural-zoom-value"));
         Some(div().flex().flex_col().flex_1().min_h_0()
             .when(stacked, |view| view.flex_auto().flex_shrink_0())
             .child(controls).child(

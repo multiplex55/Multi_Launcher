@@ -160,8 +160,9 @@ impl DiagramStudio {
             _ => None,
         };
         if let Some((report, unsupported)) = report {
-            let reasons = report.issues.iter().map(|issue| {
+            let reasons = report.issues.iter().enumerate().map(|(index, issue)| {
                 Label::new(issue.source_id.as_ref().map_or_else(|| issue.property.to_owned(), |id| format!("{id} — {}", issue.property)))
+                    .id(("diagram-drawio-issue", index))
             });
             let explanation = if unsupported {
                 format!("{} unsupported properties. No file can be created.", report.total_issues)

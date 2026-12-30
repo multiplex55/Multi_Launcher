@@ -285,9 +285,7 @@ impl RootWindow {
         let metrics = appearance::current(cx).metrics;
         let rows = project(config.count, &self.search_catalog.usage, &self.search_catalog.canonical_saved);
         let mut card = div().id("dashboard-frequent-commands").flex().flex_col().items_start()
-            .gap(px(metrics.item_spacing_y)).min_w_0()
-            .child(Label::new("Frequent commands").id("dashboard-frequent-heading")
-                .text_size(px(metrics.body_text_size)));
+            .gap(px(metrics.item_spacing_y)).min_w_0();
         for row in rows {
             let label = row.action.label.clone();
             let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some()

@@ -218,7 +218,7 @@ impl RootWindow {
         }
         let Some(snapshot) = snapshot else { return card.child(Label::new("Gesture data unavailable.")).into_any_element(); };
         let gestures = &snapshot.gestures;
-        let mut add = |label: String, target: Option<FocusTarget>, index: usize| {
+        let add = |label: String, target: Option<FocusTarget>, index: usize| {
             let source = self.dashboard_source.clone();
             let identity = slot.identity.clone();
             let target_for_click = target.clone();
@@ -247,7 +247,6 @@ impl RootWindow {
         };
         match &slot.widget {
             Widget::GestureCheatSheet { config, .. } => {
-                card = card.child(Label::new("Gesture cheat sheet"));
                 let rows = cheat(gestures, config);
                 if rows.is_empty() { card = card.child(Label::new("No bound gestures configured.")); }
                 for (index, _, g) in rows {
@@ -281,7 +280,6 @@ impl RootWindow {
                 }
             }
             Widget::GestureRecent { config, .. } => {
-                card = card.child(Label::new("Recent gestures"));
                 let rows = recent(gestures, config);
                 if rows.is_empty() { card = card.child(Label::new("No recent gestures.")); }
                 for (index, (u, label, target)) in rows.into_iter().enumerate() {

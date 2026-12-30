@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::hotkey::reconfiguration::{
     AppliedHotkeyReconfiguration, HotkeyReconfigurationError as Error, HotkeyReconfigurationId,
-    HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
+    HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PlaybackPreparation, PreparedHotkeyReconfiguration,
 };
 use multi_launcher::settings::{
     JumpPreferences, MainPreferencesAcknowledgement, OmniPreferencesSnapshot, PlaybackChordSnapshot,
@@ -34,6 +34,22 @@ fn launcher_only_candidate(current: &Settings, candidate: &Settings) -> bool {
 
 fn jump_only_candidate(current: &Settings, candidate: &Settings) -> bool {
     same_other_routes(current, candidate) && current.hotkey == candidate.hotkey
+}
+
+fn playback_values(settings: &Settings) -> PlaybackChords {
+    [settings.paste_sequence.next_hotkey.clone(), settings.paste_sequence.cancel_hotkey.clone()]
+}
+
+fn normalize_playback_edit(
+    current: &Settings, candidate: &Settings, before: &PlaybackChords, after: &PlaybackChords,
+) -> Result<Settings, Error> {
+    if before == after || &playback_values(current) != before || &playback_values(candidate) != after {
+        return Err(Error::StaleGeneration);
+    }
+    let mut normalized = candidate.clone();
+    normalized.paste_sequence.next_hotkey.clone_from(&before[0]);
+    normalized.paste_sequence.cancel_hotkey.clone_from(&before[1]);
+    Ok(normalized)
 }
 
 fn mixed_route_candidate(
@@ -126,6 +142,41 @@ struct Prepared {
     candidate: Option<invocation::Installed>,
     fallback: Option<invocation::Installed>,
     stock_handoff: StockHandoff,
+    playback: Option<PreparedPlayback>,
+}
+
+struct PreparedPlayback {
+    edit: PlaybackPreparation,
+    previous: PlaybackShortcutInstallation,
+    desired: Vec<PlaybackShortcutRoute>,
+}
+
+impl PreparedPlayback {
+    fn current(&self, owner: &invocation::Owner, settings: &Settings) -> bool {
+        owner.owns_combined_playback_edit(self.edit.authority())
+            && &playback_values(settings) == self.edit.after()
+            && owner.playback_installation().is_some_and(|(_, installed)| installed == self.previous)
+    }
+
+    fn adopt_reload(&mut self, owner: &invocation::Owner) -> bool {
+        owner.owns_combined_playback_edit(self.edit.authority())
+            && owner.playback_installation().is_some_and(|(_, installed)| {
+                adopt_unchanged_reload(&mut self.previous, installed)
+            })
+    }
+}
+
+// SettingsReload drains the hook and re-installs the same playback routes
+// before acknowledging either the forward or compensating stock handoff.
+fn adopt_unchanged_reload(previous: &mut PlaybackShortcutInstallation, installed: PlaybackShortcutInstallation) -> bool {
+    if installed.generation.observer != previous.generation.observer
+        || previous.generation.routes.checked_add(1) != Some(installed.generation.routes)
+        || installed.routes != previous.routes
+    {
+        return false;
+    }
+    *previous = installed;
+    true
 }
 
 enum StockHandoff {
@@ -374,7 +425,14 @@ fn validated_playback_edit(
     let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
         settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
     anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
-    let prepared = supported_playback_routes(&routes, settings).into_iter()
+    validated_playback_routes(&routes, settings, installed)
+}
+
+fn validated_playback_routes(
+    routes: &[crate::PasteSequenceHotkeyRoute], settings: &Settings,
+    installed: &PlaybackShortcutInstallation,
+) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+    let prepared = supported_playback_routes(routes, settings).into_iter()
         .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey })
         .filter(|route| !matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
             || installed.routes.contains(route))
@@ -410,6 +468,8 @@ fn replace_playback_installation(
         if let Some(result) = ticket.try_complete() {
             return match result {
                 Ok(receipt) if receipt.request == ticket.request() && receipt.previous == *expected
+                    && receipt.installed.generation.observer == expected.generation.observer
+                    && expected.generation.routes.checked_add(1) == Some(receipt.installed.generation.routes)
                     && receipt.installed.routes == routes
                     && owner.playback_installation().is_some_and(|(_, installed)| installed == receipt.installed) =>
                     PlaybackReplacement::Applied(receipt.installed),
@@ -1199,12 +1259,19 @@ impl Runtime {
                     if self.active_jump != JumpPreferences::from_settings(&current) {
                         return Err(Error::StaleGeneration);
                     }
+                    let normalized = request.playback_edit().map(|edit| {
+                        if !self.owner.owns_combined_playback_edit(edit.authority()) {
+                            return Err(Error::StaleGeneration);
+                        }
+                        normalize_playback_edit(&current, &proposed, edit.before(), edit.after())
+                    }).transpose()?;
+                    let scoped = normalized.as_ref().unwrap_or(&proposed);
                     let in_scope = match (request.jump_baseline(), request.accompanying_shortcut()) {
                         (Some(jump), Some(shortcut)) => jump == &self.active_jump
                             && self.owner.matches_shortcut_at(active.0, shortcut)
-                            && mixed_route_candidate(&current, &proposed, shortcut),
-                        (Some(baseline), None) => baseline == &self.active_jump && jump_only_candidate(&current, &proposed),
-                        (None, None) => shortcut_only_candidate(&current, &proposed),
+                            && mixed_route_candidate(&current, scoped, shortcut),
+                        (Some(baseline), None) => baseline == &self.active_jump && jump_only_candidate(&current, scoped),
+                        (None, None) => shortcut_only_candidate(&current, scoped),
                         (None, Some(_)) => false,
                     };
                     if !in_scope {
@@ -1219,9 +1286,21 @@ impl Runtime {
                             "Disable shared radial tap/hold and restart before changing the launcher shortcut.".into(),
                         ));
                     }
-                    if self.owner.playback_replacement_fenced() || self.owner.playback_edit_blocked() {
+                    if self.owner.playback_replacement_fenced()
+                        || (request.playback_edit().is_none() && self.owner.playback_edit_blocked()) {
                         return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
                     }
+                    let playback = request.playback_edit().map(|edit| {
+                        let (_, previous) = self.owner.playback_installation().ok_or(Error::RuntimeUnavailable)?;
+                        let (_, sequences) = self.accepted_reservations(&proposed)?;
+                        let desired = validated_playback_routes(&sequences, &proposed, &previous)
+                            .map_err(|error| Error::Validation(error.to_string()))?;
+                        if previous.routes.iter().any(|route| matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+                            && !desired.contains(route)) {
+                            return Err(Error::Validation("A saved playback shortcut changed before Save.".into()));
+                        }
+                        Ok(PreparedPlayback { edit: edit.clone(), previous, desired })
+                    }).transpose()?;
                     if self.owner.playback_route_conflicts(launcher) || stock_playback_conflict(&self.owner, &proposed) {
                         return Err(Error::Validation(
                             "shortcut conflicts with an active Paste Sequence shortcut".into(),
@@ -1267,6 +1346,7 @@ impl Runtime {
                         candidate: Some(candidate),
                         fallback: Some(fallback),
                         stock_handoff: StockHandoff::None,
+                        playback,
                     })
                 })();
                 match result {
@@ -1298,6 +1378,7 @@ impl Runtime {
                     let _ = request.complete_restored(Error::StaleGeneration);
                     return;
                 }
+                let mut owner_error: Option<(bool, String)> = None;
                 match std::mem::replace(&mut prepared.stock_handoff, StockHandoff::None) {
                     StockHandoff::Applying { receipt, previous, next } => match receipt.try_complete() {
                         None => {
@@ -1309,6 +1390,9 @@ impl Runtime {
                         Some(Ok(())) => {
                             self.owner.confirm_related(next);
                             prepared.stock_handoff = StockHandoff::Installed(previous);
+                            if prepared.playback.as_mut().is_some_and(|edit| !edit.adopt_reload(&self.owner)) {
+                                owner_error = Some((false, "Playback installation changed during listener reload.".into()));
+                            }
                         }
                         Some(Err(error)) => {
                             let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(error));
@@ -1324,6 +1408,8 @@ impl Runtime {
                             }
                             Some(Ok(())) => {
                                 self.owner.confirm_related(previous);
+                                let certain = certain && prepared.playback.as_mut()
+                                    .is_none_or(|edit| edit.adopt_reload(&self.owner));
                                 if certain { let _ = request.complete_restored(Error::RuntimeTransition(failure)); }
                                 else { let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(failure)); }
                             }
@@ -1351,7 +1437,12 @@ impl Runtime {
                         Ok((_, sequences)) => sequences,
                         Err(error) => { let _ = request.complete_restored(error); return; }
                     };
-                    match self.owner.begin_stock_handoff(request.settings(), &sequences) {
+                    if prepared.playback.as_ref().is_some_and(|edit| !edit.current(&self.owner, request.settings())) {
+                        let _ = request.complete_restored(Error::StaleGeneration);
+                        return;
+                    }
+                    match self.owner.begin_stock_handoff(request.settings(), &sequences,
+                        prepared.playback.as_ref().map(|edit| edit.desired.as_slice())) {
                         Ok(Some((receipt, previous, next))) => {
                             prepared.stock_handoff = StockHandoff::Applying { receipt, previous, next };
                             self.prepared = Some(prepared);
@@ -1365,11 +1456,15 @@ impl Runtime {
                         }
                     }
                 }
-                let mut owner_error: Option<(bool, String)> = None;
                 let mut playback_swap = None;
                 let mut playback_fenced = false;
                 let claim = Settings::with_current(&self.settings_path, |current, recheck| {
-                    if self.admission.is_fenced() || self.owner.playback_edit_blocked() {
+                    if let Some((_, error)) = &owner_error { return Err(error.clone()); }
+                    let blocked = match &prepared.playback {
+                        Some(edit) => !edit.current(&self.owner, current),
+                        None => self.owner.playback_edit_blocked(),
+                    };
+                    if self.admission.is_fenced() || blocked {
                         return Err("hotkey transaction cancelled".into());
                     }
                     if stock_playback_conflict(&self.owner, current) {
@@ -1402,15 +1497,25 @@ impl Runtime {
                     {
                         return Err("hotkey settings changed before replacement".into());
                     }
-                    if self.active_jump != prepared.fingerprint.jump {
+                    if prepared.playback.is_some() || self.active_jump != prepared.fingerprint.jump {
                         if let Some((_, previous)) = self.owner.playback_installation() {
-                            let (_, routes, _) = read_route_reservations(&self.root, current)
-                                .map_err(|error| error.to_string())?;
-                            let desired = supported_playback_routes(&routes, current).into_iter()
+                            let desired = if let Some(edit) = &prepared.playback {
+                                let (_, sequences) = self.accepted_reservations(current).map_err(|error| error.to_string())?;
+                                let desired = validated_playback_routes(&sequences, current, &previous)
+                                    .map_err(|error| error.to_string())?;
+                                if previous != edit.previous || desired != edit.desired {
+                                    return Err("Playback shortcuts changed before Apply.".into());
+                                }
+                                desired
+                            } else {
+                                let (_, routes, _) = read_route_reservations(&self.root, current)
+                                    .map_err(|error| error.to_string())?;
+                                supported_playback_routes(&routes, current).into_iter()
                                 .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey })
                                 .filter(|route| !matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
                                     || previous.routes.contains(route))
-                                .collect::<Vec<_>>();
+                                .collect::<Vec<_>>()
+                            };
                             if previous.routes.iter().any(|route| {
                                 matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
                                     && !desired.contains(route)
@@ -1429,10 +1534,21 @@ impl Runtime {
                                     }
                                 }
                             }
-                        } else if self.active_jump.enabled != prepared.fingerprint.jump.enabled
+                        } else if prepared.playback.is_some() || self.active_jump.enabled != prepared.fingerprint.jump.enabled
                             || self.active_jump.chord != prepared.fingerprint.jump.chord
                         {
                             return Err("The playback shortcut observer is unavailable.".into());
+                        }
+                    }
+                    if let Some(edit) = &prepared.playback {
+                        let latest = recheck()?;
+                        let installed = playback_swap.as_ref().map_or(&edit.previous, |(_, installed)| installed);
+                        if !self.owner.owns_combined_playback_edit(edit.edit.authority())
+                            || !self.owner.playback_installation().is_some_and(|(_, live)| live == *installed)
+                            || latest.hotkey != current.hotkey || !same_other_routes(&latest, current)
+                            || self.reservations(&latest).map_err(|error| error.to_string())?.1 != prepared.fingerprint
+                        {
+                            return Err("Shortcut reservations changed during playback replacement.".into());
                         }
                     }
                     match self.owner.replace(
@@ -1454,11 +1570,14 @@ impl Runtime {
                         }
                     }
                 });
-                if !matches!(claim, Ok(Some(_))) && let Some((previous, installed)) = playback_swap {
-                    if !matches!(replace_playback_installation(&self.owner, &installed, &previous.routes),
-                        PlaybackReplacement::Applied(restored) if restored.routes == previous.routes)
-                    {
-                        owner_error = Some((false, "The prior playback shortcuts could not be restored.".into()));
+                if !matches!(claim, Ok(Some(_))) && let Some((previous, installed)) = &playback_swap {
+                    match replace_playback_installation(&self.owner, installed, &previous.routes) {
+                        PlaybackReplacement::Applied(restored) if restored.routes == previous.routes => {
+                            // A pending launcher press can yield this Apply. The inverse
+                            // has its own generation, which must own any retry.
+                            if let Some(edit) = &mut prepared.playback { edit.previous = restored; }
+                        }
+                        _ => owner_error = Some((false, "The prior playback shortcuts could not be restored.".into())),
                     }
                 }
                 if matches!(claim, Ok(None)) && let Some((false, detail)) = owner_error.as_ref() {
@@ -1491,6 +1610,14 @@ impl Runtime {
                         self.deferred = Some(HotkeyRuntimeMessage::Apply(request));
                     }
                     Ok(Some(generation)) if generation == prepared.generation => {
+                        if let Some(edit) = &prepared.playback {
+                            let expected = playback_swap.as_ref().map_or(&edit.previous, |(_, installed)| installed);
+                            if self.owner.owns_combined_playback_edit(edit.edit.authority())
+                                && self.owner.playback_installation().is_some_and(|(_, installed)| installed == *expected)
+                            {
+                                edit.edit.confirm(expected.clone());
+                            }
+                        }
                         self.applied = Some(prepared.id);
                         let applied = AppliedHotkeyReconfiguration {
                             request_id: prepared.id,
@@ -1590,7 +1717,7 @@ mod tests {
             launcher: settings.hotkey(), hotkey_value: settings.hotkey.clone(),
             help: admit_quick_help_shortcut(None, settings.hotkey(),
                 settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord),
-            candidate: None, fallback: None, stock_handoff: StockHandoff::None,
+            candidate: None, fallback: None, stock_handoff: StockHandoff::None, playback: None,
         });
         request.complete(Ok(PreparedHotkeyReconfiguration {
             request_id: id, generation: HotkeyRuntimeGeneration(generation), shared_invocation: false,
@@ -1770,6 +1897,59 @@ mod tests {
         proposed.paste_sequence.next_hotkey = None;
         proposed.radial.enabled = !current.radial.enabled;
         assert!(!super::mixed_route_candidate(&current, &proposed, &rows[0]));
+    }
+
+    #[test]
+    fn settings_footer_route_playback_adopts_only_exact_unchanged_reload_generations() {
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutGeneration;
+        let mut previous = super::PlaybackShortcutInstallation {
+            generation: PlaybackShortcutGeneration { observer: 4, routes: 9 },
+            routes: vec![super::PlaybackShortcutRoute {
+                shortcut: super::invocation::PlaybackShortcut::Next,
+                hotkey: super::parse_hotkey("Ctrl+F8").unwrap(),
+            }],
+        };
+        let original = previous.clone();
+        let mut next = previous.clone();
+        next.generation.routes += 1;
+        let mut wrong_observer = next.clone();
+        wrong_observer.generation.observer += 1;
+        let mut skipped = next.clone();
+        skipped.generation.routes += 1;
+        let mut lost_route = next.clone();
+        lost_route.routes.clear();
+        for invalid in [original.clone(), wrong_observer, skipped, lost_route] {
+            assert!(!super::adopt_unchanged_reload(&mut previous, invalid));
+            assert_eq!(previous, original);
+        }
+        assert!(super::adopt_unchanged_reload(&mut previous, next.clone()));
+        assert_eq!(previous, next);
+        assert!(!super::adopt_unchanged_reload(&mut previous, next.clone()));
+        next.generation.routes += 1;
+        assert!(super::adopt_unchanged_reload(&mut previous, next));
+    }
+
+    #[test]
+    fn settings_footer_route_playback_scope_normalizes_only_the_checked_chords() {
+        let mut current = Settings::default();
+        current.paste_sequence.next_hotkey = None;
+        current.paste_sequence.cancel_hotkey = None;
+        current.help_hotkey = None;
+        let before = super::playback_values(&current);
+        let mut proposed = current.clone();
+        proposed.help_hotkey = Some("Ctrl+F8".into());
+        proposed.paste_sequence.next_hotkey = Some("Ctrl+F9".into());
+        let after = super::playback_values(&proposed);
+        assert!(!super::shortcut_only_candidate(&current, &proposed));
+        let normalized = super::normalize_playback_edit(&current, &proposed, &before, &after).unwrap();
+        assert!(super::shortcut_only_candidate(&current, &normalized));
+        assert!(super::normalize_playback_edit(&current, &proposed, &after, &before).is_err());
+        proposed.paste_sequence.cancel_hotkey = Some("Ctrl+F10".into());
+        assert!(super::normalize_playback_edit(&current, &proposed, &before, &after).is_err());
+        proposed.paste_sequence.cancel_hotkey = None;
+        proposed.radial.enabled = !current.radial.enabled;
+        let normalized = super::normalize_playback_edit(&current, &proposed, &before, &after).unwrap();
+        assert!(!super::shortcut_only_candidate(&current, &normalized));
     }
 
     #[test]

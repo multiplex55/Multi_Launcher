@@ -849,6 +849,10 @@ pub struct LauncherHotkeySaveAcknowledgement<S = crate::settings::LauncherHotkey
 pub struct MainRouteReceipt {
     pub preferences: crate::settings::MainPreferencesAcknowledgement,
     pub route: crate::settings::MainRouteSnapshot,
+    pub playback: Option<(
+        crate::settings::PlaybackChordSnapshot,
+        crate::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutInstallation,
+    )>,
 }
 
 #[derive(Clone, Debug)]
@@ -1132,6 +1136,27 @@ impl SettingsSaveWorkerRegistry {
                     None => crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration(settings),
                     Some(scope) => crate::hotkey::reconfiguration::prepare_jump_scope(settings, scope),
                 })
+        })
+    }
+
+    pub fn begin_main_route_playback_save(
+        &self,
+        path: String,
+        changes: Vec<crate::settings::ScopedSettingChange>,
+        omni: Option<(crate::settings::OmniPreferencesSnapshot, crate::plugins::omni_search::OmniSearchSettings)>,
+        screenshot: Option<(crate::settings::ScreenshotPreferencesSnapshot, crate::plugins::screenshot::ScreenshotPluginSettings)>,
+        route: crate::settings::MainRouteEdit,
+        chords: (crate::settings::PlaybackChordSnapshot, crate::settings::PlaybackChordSnapshot),
+        authority: Arc<()>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<LauncherHotkeySaveTicket<MainRouteReceipt>, String> {
+        self.begin_invocation_save(wake, move |token, reconciliation, events, notify| {
+            let prepared = Settings::prepare_main_route_with_playback(
+                std::path::Path::new(&path), &changes, omni.as_ref(), screenshot.as_ref(), &route, Some(&chords),
+            ).map_err(|error| error.to_string())?;
+            run_main_route_playback_save(&prepared, route, chords, authority, token, reconciliation,
+                events, notify, crate::paste_sequence::admission::physical_paste_bridge(),
+                crate::hotkey::reconfiguration::prepare_main_playback_scope)
         })
     }
 
@@ -3190,6 +3215,32 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
         |written| exchange(path, written, baseline, &|| true).map(|_| ()))
 }
 
+fn run_main_route_playback_save<P>(
+    prepared: &crate::settings::PreparedMainRoute, route: crate::settings::MainRouteEdit,
+    (before, after): (crate::settings::PlaybackChordSnapshot, crate::settings::PlaybackChordSnapshot),
+    authority: Arc<()>, token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
+) -> Result<LauncherHotkeySaveAcknowledgement<MainRouteReceipt>, String>
+where P: FnOnce(Settings, Option<crate::hotkey::reconfiguration::JumpPreparation>,
+    crate::hotkey::reconfiguration::PlaybackPreparation)
+    -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    let installed = Arc::new(std::sync::OnceLock::new());
+    let scope = crate::hotkey::reconfiguration::PlaybackPreparation {
+        authority, before: before.chords, after: after.chords.clone(), installed: installed.clone(),
+    };
+    let mut receipt = run_main_route_save(prepared, route, token, reconciliation, sender, notify,
+        paste_admission, |settings, jump| prepare(settings, jump, scope))?;
+    // An applied listener is irreversible here. Missing observer proof must
+    // fence the editor, never roll back storage underneath a live listener.
+    let Some(installation) = installed.get() else {
+        reconciliation.store(true, std::sync::atomic::Ordering::Release);
+        return Err("The listener applied without a playback installation receipt.".into());
+    };
+    receipt.snapshot.playback = Some((after, installation.clone()));
+    Ok(receipt)
+}
+
 fn run_main_route_save<P>(
     prepared: &crate::settings::PreparedMainRoute, route: crate::settings::MainRouteEdit,
     token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
@@ -3210,7 +3261,7 @@ where P: FnOnce(Settings, Option<crate::hotkey::reconfiguration::JumpPreparation
         |settings| prepare(settings, jump),
         |current| {
             let installed = prepared.install(current)?;
-            Ok((MainRouteReceipt { preferences: prepared.preferences.clone(), route: prepared.route.clone() }, installed))
+            Ok((MainRouteReceipt { preferences: prepared.preferences.clone(), route: prepared.route.clone(), playback: None }, installed))
         },
         |_| prepared.rollback())
 }
@@ -3962,6 +4013,97 @@ mod tests {
             let mut disabled = desired.clone();
             disabled.enabled = false;
             assert!(disabled.validate_for(&settings).is_ok());
+        }
+    }
+
+    #[test]
+    fn settings_footer_route_playback_requires_listener_and_observer_receipts() {
+        use crate::hotkey::launcher_invocation::playback_shortcuts::{
+            PlaybackShortcut, PlaybackShortcutGeneration, PlaybackShortcutInstallation, PlaybackShortcutRoute,
+        };
+        use crate::hotkey::reconfiguration::test_reconfiguration_runtime;
+        use crate::paste_sequence::admission::PasteAdmissionBridge;
+        use crate::settings::{MainRouteEdit, ShortcutEditSnapshot};
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Outcome { Applied, Restored, MissingObserver, Unknown }
+        use Outcome::*;
+        for outcome in [Applied, Restored, MissingObserver, Unknown] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("settings.json");
+            let initial = br#"{ "hotkey":"F2","paste_sequence":{"next_hotkey":null,"cancel_hotkey":null,"future":123456789012345678901}}"#;
+            std::fs::write(&path, initial).unwrap();
+            let shortcut = ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap());
+            let jump = Settings::jump_preferences_snapshot(&path).unwrap();
+            let desired = crate::settings::JumpPreferences::parse(true, "Ctrl+Shift+F9", "QWER").unwrap();
+            let route = MainRouteEdit::ShortcutAndJump {
+                shortcut: (shortcut.clone(), Some("Ctrl+F8".into())),
+                jump: (jump.clone(), desired.clone()),
+            };
+            let before = Settings::playback_chord_snapshot(&path).unwrap();
+            let after = before.replacement([Some("Ctrl+F10".into()), None]).unwrap();
+            let chords = (before.clone(), after.clone());
+            let key = Arc::new(());
+            let worker_key = key.clone();
+            let (client, runtime, _wake) = test_reconfiguration_runtime();
+            let worker_path = path.clone();
+            let worker = thread::spawn(move || {
+                let prepared = Settings::prepare_main_route_with_playback(
+                    &worker_path, &[], None, None, &route, Some(&chords),
+                ).unwrap();
+                let reconciliation = AtomicBool::new(false);
+                let (events, _receiver) = mpsc::channel();
+                let result = run_main_route_playback_save(
+                    &prepared, route, chords, worker_key, &SettingsBooleanSaveToken::new(1),
+                    &reconciliation, &events, &|| {}, &PasteAdmissionBridge::default(),
+                    |settings, jump, playback| client.prepare_with_playback(settings, None, jump, Some(playback)),
+                );
+                (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
+            });
+            let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+            let scope = request.playback_edit().unwrap().clone();
+            assert!(Arc::ptr_eq(scope.authority(), &key));
+            assert_eq!(scope.before(), &before.chords);
+            assert_eq!(scope.after(), &after.chords);
+            assert_eq!(request.jump_baseline(), Some(&jump.values));
+            assert_eq!(request.accompanying_shortcut(), Some(&shortcut));
+            assert_eq!(std::fs::read(&path).unwrap(), initial);
+            complete_prepare(request, 4);
+            let HotkeyRuntimeMessage::Apply(request) = next_runtime_message(&runtime) else { panic!("expected Apply") };
+            assert_eq!(Settings::playback_chord_snapshot(&path).unwrap(), after);
+            assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap().values, desired);
+            assert_eq!(Settings::read_current(&path).unwrap().hotkey.as_deref(), Some("Ctrl+F8"));
+            let installation = PlaybackShortcutInstallation {
+                generation: PlaybackShortcutGeneration { observer: 10, routes: 5 },
+                routes: vec![PlaybackShortcutRoute {
+                    shortcut: PlaybackShortcut::Next, hotkey: crate::hotkey::parse_hotkey("Ctrl+F10").unwrap(),
+                }],
+            };
+            match outcome {
+                Applied | MissingObserver => {
+                    if outcome == Applied {
+                        assert!(scope.confirm(installation.clone()));
+                        assert!(!scope.confirm(installation.clone()));
+                    }
+                    let receipt = AppliedHotkeyReconfiguration {
+                        request_id: request.request_id(), generation: request.generation(),
+                    };
+                    request.complete_applied(receipt).unwrap();
+                }
+                Restored => request.complete_restored(HotkeyReconfigurationError::StaleGeneration).unwrap(),
+                Unknown => request.complete_restoration_unavailable(HotkeyReconfigurationError::RuntimeUnavailable).unwrap(),
+            }
+            let (result, uncertain) = worker.join().unwrap();
+            assert_eq!(uncertain, matches!(outcome, MissingObserver | Unknown));
+            assert_eq!(result.is_ok(), outcome == Applied);
+            if let Ok(ack) = result {
+                assert_eq!(ack.snapshot.playback, Some((after.clone(), installation)));
+            }
+            if outcome == Restored {
+                assert_eq!(std::fs::read(&path).unwrap(), initial);
+            } else {
+                assert_eq!(Settings::playback_chord_snapshot(&path).unwrap(), after);
+                assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+            }
         }
     }
 

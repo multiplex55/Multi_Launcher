@@ -238,7 +238,9 @@ impl RootWindow {
 
     pub(super) fn dashboard_window_list_tile(&self, slot: &Slot,
         generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let Some((config, valid)) = config(&slot.widget) else { return tile.into_any_element(); };
         if !valid { return tile.child(Label::new("Invalid Windows settings.")).into_any_element(); }
         let identity = slot.identity.clone();

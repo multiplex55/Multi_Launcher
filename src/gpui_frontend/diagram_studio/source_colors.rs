@@ -236,8 +236,9 @@ impl DiagramStudio {
                 menu
             }))
             .child(Label::new("Hex colors use #RGB or #RRGGBB. Blank inherits. Palettes allow up to eight comma-separated colors."));
-        for input in &draft.inputs {
-            body = body.child(div().flex().items_center().gap_1().child(Label::new(input.label))
+        for (index, input) in draft.inputs.iter().enumerate() {
+            body = body.child(div().id(("diagram-color-field", index)).flex().items_center().gap_1()
+                .child(Label::new(input.label).id("diagram-color-field-label"))
                 .child(Input::new(&input.value).disabled(locked)));
         }
         let invalid = draft.styled(cx).err();

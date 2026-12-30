@@ -33,15 +33,17 @@ impl Editor {
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
             weak.update(app, |view, cx| {
-                view.selected == Some(token)
+                let accepted = view.selected == Some(token)
                     && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
                     && view.review_is_current(&authority, revision, window, cx)
-                    && view.set_browser_tabs_property(token, BrowserTabsProperty::Reset, cx)
+                    && view.set_browser_tabs_property(token, BrowserTabsProperty::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
             }).unwrap_or(false)
         });
     }
 
-    fn set_browser_tabs_property(&mut self, token: SlotToken, property: BrowserTabsProperty, cx: &mut Context<Self>) -> bool {
+    pub(super) fn set_browser_tabs_property(&mut self, token: SlotToken, property: BrowserTabsProperty, cx: &mut Context<Self>) -> bool {
         if self.selected != Some(token) || self.busy || self.unverified || self.rehosting {
             return false;
         }
@@ -85,7 +87,7 @@ impl Editor {
             .child(self.jump_reset(token, "browser_tabs", disabled, Button::new("dashboard-browser-tabs-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.reset_browser_tabs_properties(token, window, cx);
                     }
                 })), cx));
@@ -93,50 +95,35 @@ impl Editor {
             return Some(panel.child(Label::new("Invalid Browser Tabs settings.")).into_any_element());
         };
         let jump = self.media_bindings(token, "browser_tabs", disabled);
-        let current_limit = config.limit;
-        let mut controls = vec![
-            (Role::IntervalDown, "Interval −", (config.refresh_interval_secs - 1.0).max(1.0), config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only),
-            (Role::IntervalUp, "Interval +", (config.refresh_interval_secs + 1.0).min(300.0), config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only),
-            (Role::ManualOnly, "Manual refresh only", config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs, !config.manual_refresh_only),
-        ];
-        for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            let label = match mode {
-                RefreshMode::Auto => "Auto",
-                RefreshMode::Manual => "Manual",
-                RefreshMode::Throttled => "Throttled",
-            };
-            controls.push((Role::mode(mode), label, config.refresh_interval_secs, mode, config.refresh_throttle_secs, config.manual_refresh_only));
-        }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push((Role::ThrottleDown, "Throttle −", config.refresh_interval_secs, config.refresh_mode, (config.refresh_throttle_secs - 1.0).max(1.0), config.manual_refresh_only));
-            controls.push((Role::ThrottleUp, "Throttle +", config.refresh_interval_secs, config.refresh_mode, (config.refresh_throttle_secs + 1.0).min(300.0), config.manual_refresh_only));
-        }
         panel = panel.child(Label::new(format!("Tab limit: {}", config.limit)));
         for (role, label, limit) in [(Role::LimitDown, "Limit −", config.limit.saturating_sub(1).max(1)), (Role::LimitUp, "Limit +", config.limit.saturating_add(1).min(50))] {
             let mount = mount.clone();
             panel = panel.child(jump.button(role, Button::new(SharedString::from(format!("browser-tabs-{label}"))).label(label).small().disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount) && view.revision == revision && view.current(window, cx) && !window.has_active_dialog(cx) {
-                        view.set_browser_tabs_property(token, BrowserTabsProperty::Edit { limit, interval: config.refresh_interval_secs, mode: config.refresh_mode, throttle: config.refresh_throttle_secs, manual: config.manual_refresh_only }, cx);
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                        view.apply_refresh_choice(token, refresh_fields::Choice::Limit(limit), cx);
                     }
                 })), cx));
         }
-        panel = panel.child(Label::new(format!(
-            "Refresh interval: {} s · Mode: {} · Throttle: {} s · Manual only: {}",
-            config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only
-        )));
-        for (index, (role, label, interval, mode, throttle, manual)) in controls.into_iter().enumerate() {
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, Role::Interval, &jump, disabled, cx) {
+            panel = panel.child(row);
+        }
+        let mut controls = vec![(Role::ManualOnly, format!("Manual refresh only: {}", config.manual_refresh_only), refresh_fields::Choice::ToggleManual)];
+        for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
+            controls.push((Role::mode(mode), format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), refresh_fields::Choice::Mode(mode)));
+        }
+        for (index, (role, label, choice)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
             panel = panel.child(jump.button(role, Button::new(SharedString::from(format!("browser-tabs-property-{index}")))
                 .label(label).small().disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount)
-                        && view.revision == revision && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                    {
-                        view.set_browser_tabs_property(token, BrowserTabsProperty::Edit { limit: current_limit, interval, mode, throttle, manual }, cx);
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                        view.apply_refresh_choice(token, choice, cx);
                     }
                 })), cx));
+        }
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, Role::Throttle, &jump, disabled, cx) {
+            panel = panel.child(row);
         }
         Some(panel.into_any_element())
     }

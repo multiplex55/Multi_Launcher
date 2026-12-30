@@ -206,14 +206,14 @@ impl DiagramStudio {
                 if receipt.input_current(studio, window, cx) { studio.change_editor_camera(action, cx); }
             })));
         }
-        controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)));
+        controls = controls.child(Label::new(format!("{:.0}%", pose.zoom * 100.)).id("diagram-generic-zoom-value"));
         let down_paint = painted.clone();
         let scroll_receipt = receipt;
         Some(div().flex().flex_col().flex_1().min_h_0().child(controls).child(
             div().id("diagram-generic-preview").aria_label("Mermaid canvas").relative().flex_1().min_h_0().min_w_0()
                 .child(canvas)
                 .when(raster.is_none(), |view| view.child(div().absolute().inset_0().flex().items_center().justify_center()
-                    .child(Label::new("No valid preview is available."))))
+                    .child(Label::new("No valid preview is available.").id("diagram-generic-no-preview"))))
                 .on_mouse_down(MouseButton::Middle, cx.listener({
                     let receipt = scroll_receipt.clone();
                     let painted = painted.clone();

@@ -166,7 +166,7 @@ pub(super) struct TimerView {
     picker_hours: Entity<InputState>,
     picker_minutes: Entity<InputState>,
     picker_seconds: Entity<InputState>,
-    _picker_subs: Vec<Subscription>,
+    _field_subs: Vec<Subscription>,
     picker_parts: picker::Parts,
     picker_scrub: Option<scrub::PickerScrub>,
     picker_projection: [String; 3],
@@ -174,6 +174,7 @@ pub(super) struct TimerView {
     label: Entity<InputState>,
     sound: usize,
     pub(super) feedback: Option<String>,
+    form_error: Option<String>,
     pause_lease: Option<Arc<AtomicBool>>,
     pause_focus_guard: Option<Subscription>,
     pause_active_guard: Option<Subscription>,
@@ -237,7 +238,7 @@ impl TimerView {
             picker_hours: inputs.hours,
             picker_minutes: inputs.minutes,
             picker_seconds: inputs.seconds,
-            _picker_subs: picker_subs,
+            _field_subs: picker_subs,
             picker_parts: picker::Parts::default(),
             picker_scrub: None,
             picker_projection: Default::default(),
@@ -245,6 +246,7 @@ impl TimerView {
             label: inputs.label,
             sound: default_sound(),
             feedback: None,
+            form_error: None,
             pause_lease: None,
             pause_focus_guard: None,
             pause_active_guard: None,
@@ -264,7 +266,9 @@ impl TimerView {
         focus.focus(window, cx);
         self.selected_row = Some((occurrence, focus));
         self.collapsed = false;
-        self.body_scroll.scroll_to_top_of_item(index + 1 + usize::from(self.feedback.is_some()));
+        self.body_scroll.scroll_to_top_of_item(
+            index + 1 + usize::from(self.feedback.is_some()) + usize::from(self.form_error.is_some()),
+        );
         cx.notify();
     }
 
@@ -303,6 +307,7 @@ impl TimerView {
         self.picker_seconds.update(cx, |input, cx| input.set_value("", window, cx));
         self.sound = default_sound();
         self.feedback = None;
+        self.form_error = None;
         self.body_scroll.scroll_to_top_of_item(0);
         self.requested_focus = Some(timer_host::FocusTarget::Duration);
         self.lost_host = None;
@@ -340,7 +345,7 @@ impl TimerView {
         self.picker_minutes = inputs.minutes;
         self.picker_seconds = inputs.seconds;
         self._duration_sub = duration_sub;
-        self._picker_subs = picker_subs;
+        self._field_subs = picker_subs;
         self.host = window.window_handle();
         self.host_native = native;
         self.host_popout = false;
@@ -412,7 +417,7 @@ impl TimerView {
             }
         });
         let ids = [inputs.hours.entity_id(), inputs.minutes.entity_id(), inputs.seconds.entity_id()];
-        let picker_subs = [&inputs.hours, &inputs.minutes, &inputs.seconds]
+        let mut field_subs: Vec<_> = [&inputs.hours, &inputs.minutes, &inputs.seconds]
             .into_iter()
             .enumerate()
             .map(|(index, input)| {
@@ -433,6 +438,7 @@ impl TimerView {
                         && input.focus_handle(cx).is_focused(window)
                         && view.picker_changed(cx)
                     {
+                        view.form_error = None;
                         view.sync_picker(window, cx);
                         if view.picker_changed(cx) { view.apply_picker(window, cx, false); }
                     }
@@ -440,7 +446,20 @@ impl TimerView {
                 })
             })
             .collect();
-        (duration_sub, picker_subs)
+        let label_id = inputs.label.entity_id();
+        field_subs.push(cx.subscribe_in(&inputs.label, window, move |view: &mut Self, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change)
+                && !view.rehosting
+                && view.label.entity_id() == label_id
+                && input.entity_id() == label_id
+                && view.host.window_id() == window.window_handle().window_id()
+                && input.focus_handle(cx).is_focused(window)
+            {
+                view.form_error = None;
+                cx.notify();
+            }
+        }));
+        (duration_sub, field_subs)
     }
 
     fn inputs(&self) -> timer_host::Inputs {
@@ -456,9 +475,7 @@ impl TimerView {
         if self.duration.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) { return; }
         let text = self.duration.read(cx).value().to_string();
         if self.observed_duration.as_ref() == Some(&text) { return; }
-        if self.feedback.as_deref() == Some(picker::DURATION_WARNING) {
-            self.feedback = None;
-        }
+        self.form_error = None;
         self.observed_duration = Some(text.clone());
         if self.alarm { self.picker_parts.observe_alarm(&text); }
         else { self.picker_parts.observe_timer(&text); }
@@ -478,11 +495,11 @@ impl TimerView {
         let minutes = self.picker_minutes.read(cx).value().to_string();
         let seconds = self.picker_seconds.read(cx).value().to_string();
         let Some(parts) = picker::parse_parts(&hours, &minutes, (!self.alarm).then_some(seconds.as_str()), self.alarm) else {
-            if report { self.feedback = Some("Enter whole numbers within the shown ranges.".into()); cx.notify(); } return false;
+            if report { self.form_error = Some("Enter whole numbers within the shown ranges.".into()); cx.notify(); } return false;
         };
         let current = self.duration.read(cx).value().to_string();
         let text = if self.alarm { picker::alarm_text(parts, &current) } else { Some(picker::timer_text(parts)) };
-        let Some(text) = text else { if report { self.feedback = Some("Enter a valid alarm date and time first.".into()); cx.notify(); } return false; };
+        let Some(text) = text else { if report { self.form_error = Some("Enter a valid alarm date and time first.".into()); cx.notify(); } return false; };
         self.commit_picker_projection(parts, [hours, minutes, seconds], text, window, cx);
         true
     }
@@ -499,7 +516,7 @@ impl TimerView {
         self.picker_projection = values;
         self.observed_duration = Some(text.clone());
         self.duration.update(cx, |input, cx| input.set_value(text, window, cx));
-        self.feedback = None;
+        self.form_error = None;
         cx.notify();
     }
 
@@ -795,7 +812,7 @@ impl TimerView {
         self.picker_minutes = applied.inputs.minutes;
         self.picker_seconds = applied.inputs.seconds;
         self._duration_sub = applied.subscriptions.0;
-        self._picker_subs = applied.subscriptions.1;
+        self._field_subs = applied.subscriptions.1;
         self.body_scroll = applied.scroll;
         self.host = window.window_handle();
         self.host_native = native;
@@ -1003,19 +1020,18 @@ impl TimerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = if self.host_popout
-            && matches!(target, timer_host::FocusTarget::Title | timer_host::FocusTarget::Resize)
-        {
-            timer_host::FocusTarget::Panel
-        } else {
-            target
-        };
+        let target = if self.host_popout { target.in_popout() } else { target };
         match target {
             timer_host::FocusTarget::Duration => inputs.duration.read(cx).focus_handle(cx).focus(window, cx),
             timer_host::FocusTarget::Label => inputs.label.read(cx).focus_handle(cx).focus(window, cx),
             timer_host::FocusTarget::Hours => inputs.hours.read(cx).focus_handle(cx).focus(window, cx),
             timer_host::FocusTarget::Minutes => inputs.minutes.read(cx).focus_handle(cx).focus(window, cx),
             timer_host::FocusTarget::Seconds => inputs.seconds.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Host => self.jump.host.focus(window, cx),
+            timer_host::FocusTarget::Sound => self.jump.sound.focus(window, cx),
+            timer_host::FocusTarget::Play => self.jump.play.focus(window, cx),
+            timer_host::FocusTarget::Start => self.jump.start.focus(window, cx),
+            timer_host::FocusTarget::Cancel => self.jump.cancel.focus(window, cx),
             timer_host::FocusTarget::Panel => self.focus.focus(window, cx),
             timer_host::FocusTarget::Title => self.title_focus.focus(window, cx),
             timer_host::FocusTarget::Resize => self.resize_focus.focus(window, cx),
@@ -1028,6 +1044,11 @@ impl TimerView {
         else if self.picker_hours.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Hours }
         else if self.picker_minutes.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Minutes }
         else if self.picker_seconds.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Seconds }
+        else if self.jump.host.is_focused(window) { timer_host::FocusTarget::Host }
+        else if self.jump.sound.is_focused(window) { timer_host::FocusTarget::Sound }
+        else if self.jump.play.is_focused(window) { timer_host::FocusTarget::Play }
+        else if self.jump.start.is_focused(window) { timer_host::FocusTarget::Start }
+        else if self.jump.cancel.is_focused(window) { timer_host::FocusTarget::Cancel }
         else if self.resize_focus.is_focused(window) { timer_host::FocusTarget::Resize }
         else if self.title_focus.is_focused(window) { timer_host::FocusTarget::Title }
         else { timer_host::FocusTarget::Panel }
@@ -1309,18 +1330,19 @@ impl TimerView {
             || self.picker_hours.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
             || self.picker_minutes.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
             || (!self.alarm && self.picker_seconds.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) {
-            self.feedback = Some("Finish composing the current field before starting.".into());
+            self.form_error = Some("Finish composing the current field before starting.".into());
             cx.notify();
             return;
         }
         self.sync_picker(window, cx);
         if self.picker_changed(cx) && !self.apply_picker(window, cx, true) { return; }
         let duration = self.duration.read(cx).value().to_string();
-        if picker::duration_warning(&duration, self.alarm, true) {
-            self.feedback = Some(picker::DURATION_WARNING.into());
+        if let Some(error) = picker::submission_error(&duration, self.alarm) {
+            self.form_error = Some(error.into());
             cx.notify();
             return;
         }
+        self.form_error = None;
         let label = self.label.read(cx).value().to_string();
         let sound = multi_launcher::sound::SOUND_NAMES[self.sound].to_owned();
         self.run_operation(
@@ -1515,6 +1537,7 @@ impl TimerView {
                 match outcome {
                     Ok(true) if outcome_is_start => {
                         view.feedback = None;
+                        view.form_error = None;
                         view.open = false;
                         view.owner.retire();
                         view.revoke_pause();
@@ -1526,7 +1549,11 @@ impl TimerView {
                         Some(false)
                     }
                     Err(error) => {
-                        view.feedback = Some(error);
+                        if outcome_is_start {
+                            view.form_error = Some(error);
+                        } else {
+                            view.feedback = Some(error);
+                        }
                         cx.notify();
                         Some(false)
                     }
@@ -1732,6 +1759,9 @@ impl Render for TimerView {
                 panel = panel.child(self.jump.publish(draft, self.mount.clone(), scope, cx));
             }
             if let Some(error) = &self.feedback {
+                panel = panel.child(Label::new(error.clone()));
+            }
+            if let Some(error) = &self.form_error {
                 panel = panel.child(Label::new(error.clone()));
             }
             if busy {

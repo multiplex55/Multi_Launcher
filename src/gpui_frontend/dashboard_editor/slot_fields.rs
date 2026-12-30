@@ -524,6 +524,7 @@ impl WidgetMenuReceipt {
             view.plugin_home_fields = None;
             view.weather_fields = None;
             view.tempfiles_fields = None;
+            view.refresh_fields = None;
             view.pinned_results_fields = None;
             view.query_list_fields = None;
             view.todo_fields = None;

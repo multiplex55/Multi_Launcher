@@ -7,7 +7,7 @@ pub(super) use properties::{
     NotesControl, PinnedControl, PinnedResultsBindings, PinnedResultsControl,
     QueryListBindings, QueryListControl, QuickBindings, QuickControl,
     MonitorBindings, MonitorControl, PluginHomeControl, NotesDisplayControl, MediaControl, TodoFocusControl,
-    ScratchpadControl, TempfilesControl, TodoBindings, TodoControl,
+    ScratchpadControl, TempfilesControl, TodoBindings, TodoControl, RowBindings,
 };
 mod slots;
 mod status;
@@ -203,6 +203,8 @@ impl Scope {
                 || editor.query_list_composing(cx)
                 || editor.calendar_composing(cx)
                 || editor.tempfiles_drag_active()
+                || editor.refresh_fields_dragging()
+                || editor.refresh_fields_composing(cx)
                 || editor.scratchpad_drag_active()
                 || editor.pinned_results_drag_active()
                 || editor.query_list_drag_active()

@@ -11,6 +11,8 @@ mod chooser_rows;
 pub(super) use chooser_rows::ChoiceRows;
 pub(super) use jump::Status as DashboardJumpStatus;
 mod mode_chooser;
+mod refresh_selection;
+mod refresh_fields;
 mod jump;
 mod calendar_properties;
 mod layout_warnings;
@@ -365,6 +367,7 @@ pub(super) struct Editor {
     plugin_home_fields: Option<plugin_home_properties::Fields>,
     weather_fields: Option<weather_properties::Fields>,
     tempfiles_fields: Option<tempfiles_properties::Fields>,
+    refresh_fields: Option<refresh_fields::Fields>,
     pinned_results_fields: Option<pinned_results_properties::Fields>,
     query_list_fields: Option<query_list_properties::Fields>,
     quick_tools_fields: Option<quick_tools_properties::Fields>,
@@ -384,6 +387,7 @@ pub(super) struct Editor {
     recent_notes_transfer: Option<recent_notes_properties::Transfer>,
     recent_notes_transfer_id: u64,
     recent_notes_focused_field: Option<usize>,
+    refresh_focused_field: Option<usize>,
     weather_focused_field: Option<usize>,
     scratchpad_focused_field: Option<usize>,
     tempfiles_focused_field: Option<usize>,
@@ -391,6 +395,7 @@ pub(super) struct Editor {
     query_list_focused_field: Option<usize>,
     calendar_focused_field: Option<usize>,
     recent_notes_pointer_focus: Option<Option<usize>>,
+    refresh_pointer_focus: Option<Option<usize>>,
     weather_pointer_focus: Option<Option<usize>>,
     scratchpad_pointer_focus: Option<Option<usize>>,
     tempfiles_pointer_focus: Option<Option<usize>>,
@@ -482,6 +487,7 @@ impl Editor {
             plugin_home_fields: None,
             weather_fields: None,
             tempfiles_fields: None,
+            refresh_fields: None,
             pinned_results_fields: None,
             query_list_fields: None,
             quick_tools_fields: None,
@@ -501,6 +507,7 @@ impl Editor {
             recent_notes_transfer: None,
             recent_notes_transfer_id: 0,
             recent_notes_focused_field: None,
+            refresh_focused_field: None,
             weather_focused_field: None,
             scratchpad_focused_field: None,
             tempfiles_focused_field: None,
@@ -508,6 +515,7 @@ impl Editor {
             query_list_focused_field: None,
             calendar_focused_field: None,
             recent_notes_pointer_focus: None,
+            refresh_pointer_focus: None,
             weather_pointer_focus: None,
             scratchpad_pointer_focus: None,
             tempfiles_pointer_focus: None,
@@ -598,7 +606,7 @@ impl Editor {
     }
     fn pending_fields(&self, cx: &App) -> bool {
         self.calendar_pending(cx) || self.slot_label_pending(cx) || self.placement_fields_pending(cx) || self.todo_query_pending(cx)
-            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.scratchpad_pending(cx) || self.tempfiles_pending(cx) || self.pinned_results_pending(cx) || self.query_list_pending(cx)
+            || self.recent_commands_count_pending(cx) || self.timers_count_pending(cx) || self.recent_notes_pending(cx) || self.weather_pending(cx) || self.scratchpad_pending(cx) || self.tempfiles_pending(cx) || self.refresh_fields_pending(cx) || self.pinned_results_pending(cx) || self.query_list_pending(cx)
             || self.clipboard_snippets_pending(cx) || self.quick_tools_pending(cx)
     }
 
@@ -608,7 +616,7 @@ impl Editor {
 
     fn fields_composing(&self, cx: &App) -> bool {
         self.plugin_home_composing(cx) || self.scratchpad_composing(cx) || self.calendar_composing(cx) || self.slot_label_composing(cx) || self.placement_fields_composing(cx) || self.todo_query_is_composing(cx)
-                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx)
+                || self.recent_commands_count_composing(cx) || self.timers_count_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.refresh_fields_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx)
                 || self.clipboard_snippets_composing(cx) || self.quick_tools_composing(cx)
     }
 
@@ -702,7 +710,7 @@ impl Editor {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return false;
         }
-        if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) {
+        if self.calendar_composing(cx) || self.recent_notes_composing(cx) || self.weather_composing(cx) || self.tempfiles_composing(cx) || self.refresh_fields_composing(cx) || self.pinned_results_composing(cx) || self.query_list_composing(cx) {
             self.status =
                 Some("Finish composing the Dashboard property before changing windows.".into());
             cx.notify();
@@ -736,6 +744,8 @@ impl Editor {
         let target = !self.popout;
         self.recent_notes_focused_field =
             previous_notes_focus.unwrap_or_else(|| self.focused_recent_notes_field(window, cx));
+        self.refresh_focused_field = self.refresh_pointer_focus.take()
+            .unwrap_or_else(|| self.focused_refresh_field(window, cx));
         self.weather_focused_field = self.weather_pointer_focus.take()
             .unwrap_or_else(|| self.focused_weather_field(window, cx));
         self.scratchpad_focused_field = self.scratchpad_pointer_focus.take()
@@ -935,6 +945,7 @@ impl Editor {
                         view.plugin_home_fields = None;
                         view.weather_fields = None;
                         view.tempfiles_fields = None;
+                        view.refresh_fields = None;
                         view.pinned_results_fields = None;
                         view.query_list_fields = None;
                         view.todo_fields = None;
@@ -1503,6 +1514,7 @@ impl Editor {
             && self.settle_calendar_fields(window, cx)
             && self.settle_weather_fields(window, cx)
             && self.settle_tempfiles_fields(window, cx)
+            && self.settle_refresh_fields(window, cx)
             && self.settle_pinned_results_fields(window, cx)
             && self.settle_query_list_fields(window, cx)
             && self.settle_clipboard_snippets_fields(window, cx)
@@ -1574,6 +1586,7 @@ impl Editor {
                                 view.plugin_home_fields = None;
                                 view.weather_fields = None;
                                 view.tempfiles_fields = None;
+                                view.refresh_fields = None;
                                 view.pinned_results_fields = None;
                                 view.query_list_fields = None;
                                 view.todo_fields = None;
@@ -1805,6 +1818,7 @@ impl Editor {
                 self.scratchpad_fields = None;
                 self.plugin_home_fields = None;
                 self.recent_notes_focused_field = None;
+                self.refresh_focused_field = None;
                 self.weather_focused_field = None;
                 self.scratchpad_focused_field = None;
                 self.tempfiles_focused_field = None;
@@ -2074,6 +2088,7 @@ impl Editor {
             self.plugin_home_fields = None;
             self.weather_fields = None;
             self.tempfiles_fields = None;
+            self.refresh_fields = None;
             self.pinned_results_fields = None;
             self.query_list_fields = None;
             self.todo_fields = None;
@@ -2365,6 +2380,7 @@ impl Editor {
             .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Left {
                     view.recent_notes_pointer_focus = Some(view.focused_recent_notes_field(window, cx));
+                    view.refresh_pointer_focus = Some(view.focused_refresh_field(window, cx));
                     view.weather_pointer_focus = Some(view.focused_weather_field(window, cx));
                     view.scratchpad_pointer_focus = Some(view.focused_scratchpad_field(window, cx));
                     view.tempfiles_pointer_focus = Some(view.focused_tempfiles_field(window, cx));
@@ -2388,6 +2404,7 @@ impl Editor {
                     let previous_focus = view.recent_notes_pointer_focus.take()
                         .filter(|_| matches!(event, ClickEvent::Mouse(_)));
                     if !matches!(event, ClickEvent::Mouse(_)) {
+                        view.refresh_pointer_focus = None;
                         view.weather_pointer_focus = None;
                         view.scratchpad_pointer_focus = None;
                         view.tempfiles_pointer_focus = None;

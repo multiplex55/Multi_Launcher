@@ -1,6 +1,7 @@
 //! Attached Notification Inbox. The existing profile worker owns all facts and writes.
 mod commands;
 mod host;
+mod jump;
 pub(super) mod related;
 use commands::SettingsEditor;
 use super::*;
@@ -214,6 +215,11 @@ fn date(seconds: i64) -> String {
         .unwrap_or_else(|| "Unknown time".into())
 }
 
+fn page_label(total: usize, page: usize, pages: usize) -> String {
+    let noun = if total == 1 { "notification" } else { "notifications" };
+    format!("{total} {noun} · page {} / {pages}", page + 1)
+}
+
 fn page_limits(total: usize, requested: usize) -> (usize, usize) {
     let pages = total.div_ceil(PAGE_SIZE).max(1);
     (requested.min(pages - 1), pages)
@@ -236,6 +242,8 @@ pub(super) struct InboxView {
     lifetime: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
+    jump: jump::Jump,
+    _jump_observers: (Subscription, Subscription),
     root: WeakEntity<RootWindow>,
     session: Arc<TimerSession>,
     snapshot: Option<InboxSnapshot>,
@@ -269,6 +277,7 @@ impl InboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
         admission: Arc<RestartAdmission>,
+        controller: JumpModeController,
     ) -> Self {
         let lifetime = utility_mount::MountOwner::default();
         let receipt = lifetime.attach();
@@ -278,6 +287,8 @@ impl InboxView {
         };
         let [search, app_filter] = host::filters(window, cx);
         let subscriptions = host::subscribe(&search, &app_filter, mount, window, cx);
+        let focus = cx.focus_handle();
+        let jump_observers = jump::observe(&focus, receipt.clone(), window, cx);
         Self {
             open: true,
             admission,
@@ -286,7 +297,9 @@ impl InboxView {
             resize_focus: cx.focus_handle(),
             lifetime,
             receipt,
-            focus: cx.focus_handle(),
+            focus,
+            jump: jump::Jump::new(controller),
+            _jump_observers: jump_observers,
             root,
             snapshot: session.try_inbox_snapshot(),
             session,
@@ -323,6 +336,7 @@ impl InboxView {
     }
 
     pub(super) fn retire(&mut self) {
+        self.jump.retire();
         self.lifetime.retire();
         self.settings = None;
         self.open = false;
@@ -560,7 +574,8 @@ impl RootWindow {
                 return Err("A previous Inbox change is still pending. Try again shortly.".into());
             }
             let root = cx.weak_entity();
-            let view = cx.new(|cx| InboxView::new(root, session, window, cx, self.restart_admission.clone()));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| InboxView::new(root, session, window, cx, self.restart_admission.clone(), controller));
             let mount = view.read(cx).mount;
             self.notification_inbox_view = Some(view);
             mount
@@ -604,6 +619,7 @@ impl Render for InboxView {
         if !self.is_current(self.mount) || self.presentation.host != window.window_handle() {
             return Empty.into_any_element();
         }
+        let publisher = self.begin_jump(cx);
         let mount = self.mount;
         let root = self.root.clone();
         let owner = cx.weak_entity();
@@ -625,11 +641,12 @@ impl Render for InboxView {
                 move |view, _: &gpui_kit::base::input::Escape, window, cx| view.escape_popup(mount,window,cx)
             )))
             .child(div().flex().flex_shrink_0().gap_2()
-                .child(Button::new("inbox-presentation").small()
+                .child(self.jump.button(Button::new("inbox-presentation").small()
                     .label(if self.presentation.popout { "Dock" } else { "Pop Out" })
                     .disabled(self.presentation.rehosting || self.composing(cx))
-                    .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(mount, window, cx))))
-                .child(
+                    .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(mount, window, cx))),
+                    "presentation", if self.presentation.popout { "Dock" } else { "Pop Out" }, !self.composing(cx), cx))
+                .child(self.jump.button(
                 Button::new("inbox-close").small().label("Close").on_click(
                     move |_, window, app| {
                         if let Some(view) = owner.upgrade() {
@@ -638,8 +655,8 @@ impl Render for InboxView {
                             });
                         }
                     },
-                ),
-            ));
+                ), "close", "Close", true, cx
+            )));
         if self.presentation.rehosting { return pane.into_any_element(); }
         if let Some(error) = &self.presentation.error {
             pane = pane.child(Label::new(error.clone()).id("inbox-presentation-error"));
@@ -653,6 +670,7 @@ impl Render for InboxView {
         let Some(snapshot) = &self.snapshot else {
             return pane
                 .child(Label::new("Loading Inbox…").id("inbox-loading"))
+                .children(publisher)
                 .into_any_element();
         };
         let status = match snapshot.persistence() {
@@ -692,13 +710,14 @@ impl Render for InboxView {
                     .id("inbox-unread")
                     .text_size(px(17.)),
             )
-            .child(
+            .child(self.jump.input(
                 Input::new(&self.search)
                     .small()
                     .aria_label("Search notifications")
                     .w(px(280.))
                     .flex_shrink_0(),
-            );
+                "search", "Search notifications", &self.search, cx
+            ));
         let palette = appearance::current(cx).palette;
         let choice_style = gpui_kit::component::button::ButtonCustomVariant::new(cx)
             .foreground(appearance::to_hsla(palette.primary_text))
@@ -710,7 +729,7 @@ impl Render for InboxView {
             (ReadFilter::Unread, "Unread", "inbox-unread-filter"),
             (ReadFilter::Read, "Read", "inbox-read"),
         ] {
-            filters = filters.child(
+            filters = filters.child(self.jump.choice(
                 Button::new(key)
                     .small()
                     .custom(choice_style)
@@ -723,19 +742,21 @@ impl Render for InboxView {
                             cx.notify();
                         }
                     })),
-            );
+                key, label, true, cx
+            ));
         }
         pane = pane.child(filters);
         let current = self.filters;
         let option = |key: String, label: String, next: Filters| {
-            Button::new(key).small().custom(choice_style).label(label).selected(current == next)
+            let button = Button::new(SharedString::from(key.clone())).small().custom(choice_style).label(label.clone()).selected(current == next)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.filters == current && view.current_action(mount, window, cx) {
                         view.filters = next;
                         view.page = 0;
                         cx.notify();
                     }
-                }))
+                }));
+            self.jump.choice(button, &key, &label, true, cx)
         };
         let line = || div().flex().flex_wrap().flex_shrink_0().gap(px(4.)).items_center();
         let mut dates = line();
@@ -752,13 +773,15 @@ impl Render for InboxView {
             let label = category.map_or_else(|| "All categories".into(), InboxCategory::label);
             categories = categories.child(option(format!("inbox-category-{label}"), label, Filters { category, ..current }));
         }
+        let app_input = self.jump.input(
+            Input::new(&self.app_filter).small().aria_label("Filter Windows app").w(px(280.)).flex_shrink_0(),
+            "app-filter", "Filter Windows app", &self.app_filter, cx,
+        );
         let mut groups = line().child(Label::new("Group by").id("inbox-group-heading"));
         for (group, label) in [(Group::Date, "Date"), (Group::Source, "Source"), (Group::Category, "Category"), (Group::App, "App")] {
             groups = groups.child(option(format!("inbox-group-{label}"), label.into(), Filters { group, ..current }));
         }
-        pane = pane.child(dates).child(sources).child(categories)
-            .child(Input::new(&self.app_filter).small().aria_label("Filter Windows app").w(px(280.)).flex_shrink_0())
-            .child(groups);
+        pane = pane.child(dates).child(sources).child(categories).child(app_input).child(groups);
         let query = self.search.read(cx).value().to_lowercase();
         let app_query = self.app_filter.read(cx).value().to_lowercase();
         let now = chrono::Utc::now().timestamp();
@@ -784,7 +807,7 @@ impl Render for InboxView {
         let (page, pages) = page_limits(rows.len(), self.page);
         self.page = page;
         let page_button = |id: &'static str, label: &'static str, next: Option<usize>| {
-            Button::new(id)
+            let button = Button::new(id)
                 .small()
                 .label(label)
                 .disabled(next.is_none())
@@ -796,7 +819,8 @@ impl Render for InboxView {
                         view.page = next;
                         cx.notify();
                     }
-                }))
+                }));
+            self.jump.button(button, id, label, next.is_some(), cx)
         };
         pane = pane.child(
             div()
@@ -811,12 +835,7 @@ impl Render for InboxView {
                     page.checked_sub(1),
                 ))
                 .child(
-                    Label::new(format!(
-                        "{} notifications · page {} / {}",
-                        rows.len(),
-                        page + 1,
-                        pages
-                    ))
+                    Label::new(page_label(rows.len(), page, pages))
                     .id("inbox-page"),
                 )
                 .child(page_button(
@@ -825,28 +844,6 @@ impl Render for InboxView {
                     (page + 1 < pages).then_some(page + 1),
                 )),
         );
-        let all = snapshot.clear_all();
-        pane = pane.child(Button::new("inbox-clear-all").small().label("Clear all locally…")
-            .disabled(self.pending.is_some() || self.write_pending.is_some())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.begin_clear(mount, all.clone(), window, cx);
-            })));
-        if let Some(confirmation) = self.clear.clone() {
-            let confirm = confirmation.clone();
-            pane = pane.child(
-                div().flex().flex_col()
-                    .child(Label::new(confirmation.target.prompt()).id("inbox-clear-prompt"))
-                    .child(Label::new("This does not dismiss or delete notifications from Windows or their source.").id("inbox-clear-warning"))
-                    .child(Button::new("inbox-clear-confirm").small().label("Confirm local clear")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.finish_clear(mount, &confirm, true, window, cx);
-                        })))
-                    .child(Button::new("inbox-clear-cancel").small().label("Cancel")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.finish_clear(mount, &confirmation, false, window, cx);
-                        }))),
-            );
-        }
         let mut previous = None;
         for (index, (group, timestamp, row)) in rows.into_iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).enumerate() {
             if previous.as_ref() != Some(&group) {
@@ -858,7 +855,7 @@ impl Render for InboxView {
             let id = row.id();
             let mut hash = DefaultHasher::new();
             id.hash(&mut hash);
-            let key = SharedString::from(format!("inbox-row-{:x}", hash.finish()));
+            let key = format!("inbox-row-{:x}", hash.finish());
             let text = format!(
                 "{}{} · {timestamp}",
                 if row.read() { "" } else { "● " },
@@ -866,7 +863,7 @@ impl Render for InboxView {
             );
             pane = pane.child(
                 div().flex().flex_shrink_0().child(
-                    Button::new(key)
+                    self.jump.choice(Button::new(SharedString::from(key.clone()))
                         .small()
                         .custom(choice_style)
                         .label(text)
@@ -889,13 +886,12 @@ impl Render for InboxView {
                                 view.notice = Some(STALE.into());
                             }
                             cx.notify();
-                        })),
+                        })), &key, "Select notification", true, cx),
                 ),
             );
         }
         if let Some(row) = self.selected.as_ref().and_then(|id| snapshot.record(id)) {
             let id = row.id();
-            pane = pane.child(self.record_commands(row, cx));
             let source_clear = row.clear_source();
             let app_clear = row.clear_app();
             let was_read = row.read();
@@ -932,38 +928,61 @@ impl Render for InboxView {
                 pane = pane.child(Label::new(body.to_owned()).id("inbox-body"));
             }
             pane = pane.child(
-                line().child(
+                line().child(self.jump.choice(
                     Button::new("inbox-toggle-read")
                         .small()
                         .label(if was_read { "Mark unread" } else { "Mark read" })
                         .disabled(self.pending.is_some() || self.write_pending.is_some() || self.clear.is_some())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.toggle(mount, &id, InboxFlag::Read(was_read), window, cx);
-                        })),
-                ).child(Button::new("inbox-toggle-pin").small().disabled(busy)
+                        })), "toggle-read", if was_read { "Mark unread" } else { "Mark read" }, !busy, cx
+                )).child(self.jump.choice(Button::new("inbox-toggle-pin").small().disabled(busy)
                     .label(if pinned { "Unpin" } else { "Pin" })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.toggle(mount, &pin_id, InboxFlag::Pinned(pinned), window, cx);
-                    })))
-                .child(Button::new("inbox-dismiss").small().label("Dismiss locally…").disabled(busy)
+                    })), "toggle-pin", if pinned { "Unpin" } else { "Pin" }, !busy, cx))
+                .child(self.jump.button(Button::new("inbox-dismiss").small().label("Dismiss locally…").disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.begin_clear(mount, dismiss.clone(), window, cx);
-                    }))),
+                    })), "dismiss", "Dismiss locally", !busy, cx)),
             );
-            pane = pane.child(Button::new("inbox-clear-source").small().label("Clear this source…")
+            pane = pane.child(self.record_commands(row, cx));
+            pane = pane.child(self.jump.button(Button::new("inbox-clear-source").small().label("Clear this source…")
                 .disabled(self.pending.is_some() || self.write_pending.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.begin_clear(mount, source_clear.clone(), window, cx);
-                })));
+                })), "clear-source", "Clear this source", !self.write_busy(), cx));
             if let Some(target) = app_clear {
-                pane = pane.child(Button::new("inbox-clear-app").small().label("Clear this app…")
+                pane = pane.child(self.jump.button(Button::new("inbox-clear-app").small().label("Clear this app…")
                     .disabled(self.pending.is_some() || self.write_pending.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.begin_clear(mount, target.clone(), window, cx);
-                    })));
+                    })), "clear-app", "Clear this app", !self.write_busy(), cx));
             }
         }
-        pane.child(self.settings_controls(snapshot, cx)).into_any_element()
+        let all = snapshot.clear_all();
+        pane = pane.child(self.jump.button(Button::new("inbox-clear-all").small().label("Clear all locally…")
+            .disabled(self.pending.is_some() || self.write_pending.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.begin_clear(mount, all.clone(), window, cx);
+            })), "clear-all", "Clear all locally", !self.write_busy(), cx));
+        if let Some(confirmation) = self.clear.clone() {
+            let confirm = confirmation.clone();
+            pane = pane.child(
+                div().flex().flex_col()
+                    .child(Label::new(confirmation.target.prompt()).id("inbox-clear-prompt"))
+                    .child(Label::new("This does not dismiss or delete notifications from Windows or their source.").id("inbox-clear-warning"))
+                    .child(self.jump.button(Button::new("inbox-clear-confirm").small().label("Confirm local clear")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear(mount, &confirm, true, window, cx);
+                        })), "clear-confirm", "Confirm local clear", true, cx))
+                    .child(self.jump.button(Button::new("inbox-clear-cancel").small().label("Cancel")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.finish_clear(mount, &confirmation, false, window, cx);
+                        })), "clear-cancel", "Cancel local clear", true, cx)),
+            );
+        }
+        pane.child(self.settings_controls(snapshot, cx)).children(publisher).into_any_element()
     }
 }
 
@@ -1221,6 +1240,13 @@ pub(super) fn handle_escape(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn inbox_page_label_uses_filtered_count_and_one_based_position() {
+        assert_eq!(super::page_label(0, 0, 1), "0 notifications · page 1 / 1");
+        assert_eq!(super::page_label(1, 0, 1), "1 notification · page 1 / 1");
+        assert_eq!(super::page_label(70, 1, 2), "70 notifications · page 2 / 2");
+    }
+
     #[::core::prelude::v1::test]
     fn inbox_filters_combine_date_source_category_and_windows_app() {
         use super::{Filters, Group, InboxCategory, InboxSource};

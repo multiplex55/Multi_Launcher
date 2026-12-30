@@ -2675,6 +2675,7 @@ impl QuickNotesView {
         note_templates::open(
             self.jump.core.controller.fresh(),
             note_templates::Origin {
+                notes_wake: self.notes_wake.clone(),
                 native,
                 visibility: self.visibility.clone(),
                 mount: self.mount.clone(),

@@ -178,7 +178,9 @@ impl RootWindow {
     }
 
     pub(super) fn dashboard_process_list_tile(&self, slot: &Slot, config: &ProcessesConfig, valid: bool, generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         if !valid { return tile.child(Label::new("Invalid Processes settings.")).into_any_element(); }
         let identity = slot.identity.clone();
         tile = tile.child(Button::new("dashboard-processes-refresh").small().label("Refresh")

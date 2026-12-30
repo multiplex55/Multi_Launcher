@@ -1717,6 +1717,42 @@ mod tests {
     }
 
     #[test]
+    fn query_list_todo_edit_uses_the_checked_snapshot_and_retires_on_membership_change() {
+        use super::{QueryListConfig, RowSource};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::plugins::todo::{CheckedTodoOwner, TODO_FILE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        std::fs::write(dir.path().join(TODO_FILE), r#"[
+            {"id":"review","text":"Review package","done":false},
+            {"id":"other","text":"Other work","done":false}
+        ]"#).unwrap();
+        let owner = CheckedTodoOwner::start(&root, Arc::new(|| {})).unwrap();
+        let slot = Arc::new(Mutex::new(Some(Ok(owner.clone()))));
+        let membership = Arc::new(AtomicU64::new(3));
+        let provider = Provider {
+            engine: Engine::Todos(slot, membership.clone(), 3),
+            ..provider()
+        };
+        let spec = |query: &str| Spec::QueryList(QueryListConfig {
+            query: query.into(), count: 1, ..Default::default()
+        });
+        let rows = provider.query(&spec("Todo edit Review kind:todo")).unwrap();
+        assert_eq!(rows.len(), 1);
+        let Some(RowSource::Todo(entry)) = &rows[0].source else { panic!("missing checked Todo") };
+        let (actual_owner, snapshot, id) = entry.pinned_parts();
+        assert!(Arc::ptr_eq(&owner, &actual_owner));
+        assert!(Arc::ptr_eq(&owner.snapshot(), &snapshot));
+        assert_eq!(id, "review");
+        assert!(provider.query(&spec("todo rm 0")).is_err());
+        membership.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(provider.stamp(), Stamp::Unavailable);
+        assert!(provider.query(&spec("todo edit Review")).is_err());
+        owner.shutdown();
+    }
+
+    #[test]
     fn query_list_calendar_search_requires_exact_visible_row_and_live_isolated_snapshot() {
         use super::{Apps, CalendarCommand, Origin, QueryListConfig, Scope, SlotIdentity, Source};
         use crate::gpui_frontend::wake::HashWakeSignal;

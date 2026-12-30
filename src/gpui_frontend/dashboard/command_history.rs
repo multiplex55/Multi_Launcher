@@ -342,8 +342,7 @@ impl RootWindow {
             .items_start()
             .gap(px(metrics.item_spacing_y))
             .min_w_0()
-            .w_full()
-            .child(Label::new("Command history").text_size(px(metrics.body_text_size)));
+            .w_full();
         let state = &mut self.dashboard_ui.command_history;
         let controls = state
             .controls

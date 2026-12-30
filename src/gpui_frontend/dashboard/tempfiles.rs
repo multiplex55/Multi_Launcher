@@ -308,10 +308,7 @@ impl RootWindow {
         };
         let root = cx.weak_entity();
         Card {
-            title: match &slot.identity {
-                SlotIdentity::Id { id, .. } => id.clone(),
-                _ => format!("tempfiles ({}, {})", slot.row, slot.col),
-            },
+            title: super::slot_heading(&slot.identity),
             rows: state.rows.clone(),
             refresh_tooltip: config.refresh_tooltip(),
             status: state.status.clone(),

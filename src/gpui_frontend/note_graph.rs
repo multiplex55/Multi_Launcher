@@ -158,18 +158,50 @@ impl GraphDrag {
     }
 }
 
-fn ranked_notes(query: &str, notes: &[Note]) -> Vec<usize> {
+fn ranked_notes(query: &str, notes: &[Note], visibility: Option<&NoteVisibility>) -> Vec<usize> {
     use fuzzy_matcher::FuzzyMatcher as _;
     let query = query.trim();
     if query.is_empty() { return Vec::new(); }
     let matcher = fuzzy_matcher::skim::SkimMatcherV2::default();
     let mut scored: Vec<_> = notes.iter().enumerate().filter_map(|(index, note)| {
+        if visibility.is_some_and(|filter| !filter.contains(note)) { return None; }
         let score = [&note.title, &note.slug].into_iter().chain(note.alias.iter())
             .filter_map(|value| matcher.fuzzy_match(value, query)).max()?;
         Some((std::cmp::Reverse(score), note.title.to_lowercase(), index))
     }).collect();
     scored.sort_unstable();
     scored.into_iter().take(8).map(|(_, _, index)| index).collect()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NoteVisibility {
+    include: BTreeSet<String>,
+    exclude: BTreeSet<String>,
+    include_all: bool,
+    tagged: bool,
+}
+
+impl NoteVisibility {
+    fn new(settings: &NoteGraphSettings, include_all: bool, tagged: bool) -> Self {
+        Self {
+            include: settings.include_tags.iter().map(|s| tag(s)).collect(),
+            exclude: settings.exclude_tags.iter().map(|s| tag(s)).collect(),
+            include_all,
+            tagged,
+        }
+    }
+
+    fn contains(&self, note: &Note) -> bool {
+        let tags: BTreeSet<_> = note.tags.iter().map(|s| tag(s)).collect();
+        (!self.tagged || !note.tags.is_empty())
+            && (self.include.is_empty()
+                || if self.include_all {
+                    self.include.is_subset(&tags)
+                } else {
+                    !self.include.is_disjoint(&tags)
+                })
+            && self.exclude.is_disjoint(&tags)
+    }
 }
 
 fn second_click(count: usize, previous: Option<&str>, id: &str) -> bool {
@@ -257,6 +289,7 @@ pub(super) struct View {
     settle_frames: u16,
     search_results: Vec<usize>,
     search_query: String,
+    search_visibility: Option<NoteVisibility>,
     _search_changes: gpui::Subscription,
     pending_center: bool,
     error: Option<String>,
@@ -279,6 +312,14 @@ fn graph_settings_fields(settings: &NoteGraphSettings) -> [String; 5] {
     [settings.max_nodes.to_string(), settings.label_zoom_threshold.to_string(),
         settings.layout_iterations_per_frame.to_string(), settings.repulsion_strength.to_string(), settings.link_distance.to_string()]
 }
+
+const LAYOUT_FIELDS: [(&str, &str); 5] = [
+    ("max-render", "Max render"),
+    ("label-zoom", "Label zoom >="),
+    ("iterations", "Iterations/frame"),
+    ("repulsion", "Repulsion"),
+    ("link-distance", "Link distance"),
+];
 
 fn invalidate_graph_model(engine: &mut NoteGraphEngine) {
     let layout = std::mem::take(&mut engine.layout);
@@ -387,7 +428,7 @@ impl View {
         let changes = cx.subscribe(&search, |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 view.search_query = input.read(cx).value().to_string();
-                view.search_results = ranked_notes(&view.search_query, &view.notes);
+                view.search_visibility = None;
                 cx.notify();
             }
         });
@@ -427,6 +468,7 @@ impl View {
             layout_error: None,
             settle_frames: 120,
             search_results: Vec::new(),
+            search_visibility: None,
             pending_center: true,
             error: None,
         }
@@ -534,7 +576,7 @@ impl View {
                     self.cancel_drag();
                     self.version = Some(version);
                     self.notes = notes;
-                    self.search_results = ranked_notes(&self.search_query, &self.notes);
+                    self.search_visibility = None;
                     self.error = None;
                 }
                 Err(error) => {
@@ -543,22 +585,15 @@ impl View {
                 }
             }
         }
-        let includes: BTreeSet<_> = self.settings.include_tags.iter().map(|s| tag(s)).collect();
-        let excludes: BTreeSet<_> = self.settings.exclude_tags.iter().map(|s| tag(s)).collect();
+        let visibility = NoteVisibility::new(&self.settings, self.include_all, self.tagged);
+        if self.search_visibility.as_ref() != Some(&visibility) {
+            self.search_results = ranked_notes(&self.search_query, &self.notes, Some(&visibility));
+            self.search_visibility = Some(visibility.clone());
+        }
         let notes: Vec<_> = self
             .notes
             .iter()
-            .filter(|n| {
-                let tags: BTreeSet<_> = n.tags.iter().map(|s| tag(s)).collect();
-                (!self.tagged || !tags.is_empty())
-                    && (includes.is_empty()
-                        || if self.include_all {
-                            includes.is_subset(&tags)
-                        } else {
-                            !includes.is_disjoint(&tags)
-                        })
-                    && excludes.is_disjoint(&tags)
-            })
+            .filter(|note| visibility.contains(note))
             .cloned()
             .collect();
         let filter = NoteGraphFilter {
@@ -665,15 +700,12 @@ impl View {
             tags.push(value);
         }
         input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.engine = NoteGraphEngine::default();
+        invalidate_graph_model(&mut self.engine);
         self.save(cx);
         cx.notify();
     }
     fn choose(&mut self, id: String, center: bool, cx: &mut Context<Self>) {
         self.select(id, center);
-        if self.local {
-            self.engine = NoteGraphEngine::default();
-        }
         cx.notify();
     }
     fn request_open(
@@ -912,7 +944,8 @@ impl Render for View {
         let down_bounds = bounds.clone();
         let graph = div()
             .id("note-graph-canvas")
-            .w_full()
+            .flex_1()
+            .min_w(px(300.))
             .min_h(px(240.))
             .h(px(360.))
             .child(canvas)
@@ -973,9 +1006,9 @@ impl Render for View {
                 }),
             );
         let mut layout_controls = div().flex().flex_wrap().gap_2();
-        for (index, label) in ["Max render", "Label zoom >=", "Iterations/frame", "Repulsion", "Link distance"].into_iter().enumerate() {
-            layout_controls = layout_controls.child(div().flex().items_center().gap_1()
-                .child(Label::new(label))
+        for (index, (id, label)) in LAYOUT_FIELDS.into_iter().enumerate() {
+            layout_controls = layout_controls.child(div().id(format!("graph-layout-field-{id}")).flex().items_center().gap_1()
+                .child(Label::new(label).id(format!("graph-layout-label-{id}")))
                 .child(Input::new(&self.layout_inputs[index]).small().aria_label(label)));
         }
         layout_controls = layout_controls
@@ -1033,9 +1066,10 @@ impl Render for View {
                     let Some(version) = search_version else { return; };
                     if search {
                         let Some(&index) = view.search_results.first() else { return; };
-                        view.select(view.notes[index].slug.clone(), true);
-                        view.refresh();
-                        cx.notify();
+                        let slug = view.notes[index].slug.clone();
+                        view.choose(slug, true, cx);
+                        view.focus.focus(window, cx);
+                        return;
                     }
                     if let Some(id) = &view.selected {
                         view.request_open(&view.mount, id, version, window, cx);
@@ -1059,7 +1093,7 @@ impl Render for View {
                         .child(Label::new("Note Graph"))
                         .child(
                             Button::new("graph-global")
-                                .label("Global")
+                                .label(if self.local { "Global" } else { "Global ✓" })
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.local = false;
@@ -1068,7 +1102,7 @@ impl Render for View {
                         )
                         .child(
                             Button::new("graph-local")
-                                .label("Local")
+                                .label(if self.local { "Local ✓" } else { "Local" })
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.local = true;
@@ -1140,17 +1174,25 @@ impl Render for View {
                     div()
                         .flex()
                         .gap_2()
-                        .child(
-                            Button::new("graph-depth")
-                                .label(format!("Depth {}", self.depth))
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
-                                    v.depth = v.depth % 3 + 1;
-                                    v.settings.local_graph_depth = v.depth;
-                                    v.save(cx);
-                                    cx.notify();
-                                })),
-                        )
+                        .when(self.local, |controls| {
+                            let mut controls = controls.child(Label::new("Depth"));
+                            for depth in 1..=3 {
+                                controls = controls.child(
+                                    Button::new(format!("graph-depth-{depth}"))
+                                        .label(if self.depth == depth { format!("{depth} ✓") } else { depth.to_string() })
+                                        .on_click(cx.listener(move |v, _, window, cx| {
+                                            if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
+                                            if v.depth != depth {
+                                                v.depth = depth;
+                                                v.settings.local_graph_depth = depth;
+                                                v.save(cx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                            }
+                            controls
+                        })
                         .child(
                             Button::new("graph-any")
                                 .label(if self.include_all {
@@ -1161,7 +1203,7 @@ impl Render for View {
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.include_all = !v.include_all;
-                                    v.engine = NoteGraphEngine::default();
+                                    invalidate_graph_model(&mut v.engine);
                                     cx.notify();
                                 })),
                         )
@@ -1184,7 +1226,7 @@ impl Render for View {
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.tagged = !v.tagged;
-                                    v.engine = NoteGraphEngine::default();
+                                    invalidate_graph_model(&mut v.engine);
                                     cx.notify();
                                 })),
                         )
@@ -1206,7 +1248,7 @@ impl Render for View {
                                     cx.notify();
                                 })),
                         )
-                        .child(Button::new("graph-details").label("Details").on_click(
+                        .child(Button::new("graph-details").label(if self.details { "Details ✓" } else { "Details" }).on_click(
                             cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                 v.details = !v.details;
@@ -1214,16 +1256,15 @@ impl Render for View {
                             }),
                         )),
                 )
-                .child(layout_controls)
-                .child(graph);
+                .child(layout_controls);
         for (include, tags) in [
             (true, &self.settings.include_tags),
             (false, &self.settings.exclude_tags),
         ] {
-            for value in tags {
+            for (index, value) in tags.iter().enumerate() {
                 let target = value.clone();
                 panel = panel.child(
-                    Button::new(format!("graph-tag-{include}-{value}"))
+                    Button::new(format!("graph-tag-{include}-{index}-{value}"))
                         .label(format!(
                             "{}:{value} ×",
                             if include { "include" } else { "exclude" }
@@ -1236,23 +1277,36 @@ impl Render for View {
                                 &mut v.settings.exclude_tags
                             };
                             tags.retain(|s| s != &target);
-                            v.engine = NoteGraphEngine::default();
+                            invalidate_graph_model(&mut v.engine);
                             v.save(cx);
                             cx.notify();
                         })),
                 );
             }
         }
+        let mut details = div()
+            .id("note-graph-details-panel")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(220.))
+            .min_w(px(180.))
+            .h(px(360.))
+            .overflow_y_scroll()
+            .child(Label::new("Details"));
+        let visibility = NoteVisibility::new(&self.settings, self.include_all, self.tagged);
         if let Some(id) = self.selected.clone() {
+            if let Some(note) = self.notes.iter().find(|n| n.slug == id && visibility.contains(n)) {
             let center_id = id.clone();
             let pin_id = id.clone();
             let pinned = self.engine.layout.nodes.get(&id).is_some_and(|n| n.pinned);
             let open_mount = self.mount.clone();
             let open_slug = id.clone();
             let open_version = self.version;
-            panel = panel.child(
+            details = details.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("graph-center")
@@ -1290,18 +1344,18 @@ impl Render for View {
                             })),
                     ),
             );
-            if self.details {
-                if let Some(note) = self.notes.iter().find(|n| n.slug == id) {
-                    panel = panel.child(Label::new(format!(
-                        "{} [{}] · {}",
-                        note.title,
-                        note.slug,
-                        note.tags.join(", ")
-                    )));
-                    for link in &note.links {
+                    details = details.child(Label::new(format!("Title: {}", note.title)))
+                        .child(Label::new(format!("Slug: {}", note.slug)));
+                    if let Some(alias) = &note.alias {
+                        details = details.child(Label::new(format!("Alias: {alias}")));
+                    }
+                    details = details.child(Label::new("Tags"))
+                        .child(Label::new(if note.tags.is_empty() { "(none)".to_owned() } else { note.tags.join(", ") }))
+                        .child(Label::new("Outgoing links"));
+                    for (index, link) in note.links.iter().enumerate() {
                         let target = link.clone();
-                        panel = panel.child(
-                            Button::new(format!("graph-out-{link}"))
+                        details = details.child(
+                            Button::new(format!("graph-out-{index}-{link}"))
                                 .label(format!("→ {link}"))
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
@@ -1309,20 +1363,29 @@ impl Render for View {
                                 })),
                         );
                     }
-                    for back in self.notes.iter().filter(|n| n.links.contains(&id)) {
+                    details = details.child(Label::new("Backlinks"));
+                    for (index, back) in self.notes.iter().enumerate().filter(|(_, n)| n.links.contains(&id)) {
+                        if !visibility.contains(back) { continue; }
                         let target = back.slug.clone();
-                        panel = panel.child(
-                            Button::new(format!("graph-back-{target}"))
-                                .label(format!("← {}", back.title))
+                        details = details.child(
+                            Button::new(format!("graph-back-{index}-{target}"))
+                                .label(format!("{} [{}]", back.title, back.slug))
                                 .on_click(cx.listener(move |v, _, window, cx| {
                                     if !v.floating_mount_is_current(render_mount) || !v.settings_edit_current(window, cx) { return; }
                                     v.choose(target.clone(), true, cx)
                                 })),
                         );
                     }
-                }
+            } else {
+                details = details.child(Label::new("Selected node not in filtered set."));
             }
+        } else {
+            details = details.child(Label::new("Select a node"));
         }
+        panel = panel.child(
+            div().flex().flex_wrap().gap_2().child(graph)
+                .when(self.details, |body| body.child(details))
+        );
         if let Some(error) = &self.error {
             panel = panel.child(Label::new(error.clone()));
         }
@@ -1597,6 +1660,14 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn graph_layout_fields_have_distinct_accessibility_identities() {
+        let keys: BTreeSet<_> = LAYOUT_FIELDS.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys.len(), LAYOUT_FIELDS.len());
+        assert_eq!(LAYOUT_FIELDS.len(), graph_settings_fields(&NoteGraphSettings::default()).len());
+        assert!(LAYOUT_FIELDS.iter().all(|(key, label)| !key.is_empty() && !label.is_empty()));
+    }
+
+    #[::core::prelude::v1::test]
     fn graph_fit_caps_against_client_once_and_keeps_requested_geometry() {
         let requested = floating_workspace::FloatingRect { x: 90., y: 120., width: 1100., height: 900. };
         for ((cw, ch), (bw, bh), expected) in [
@@ -1764,11 +1835,37 @@ mod tests {
             entity_refs: Vec::new(),
         }).collect();
         notes[9].title = "alpha".into();
-        assert_eq!(ranked_notes(" 東京 ", &notes), vec![9, 0, 1, 2, 3, 4, 5, 6]);
-        assert!(ranked_notes("  ", &notes).is_empty());
+        assert_eq!(ranked_notes(" 東京 ", &notes, None), vec![9, 0, 1, 2, 3, 4, 5, 6]);
+        assert!(ranked_notes("  ", &notes, None).is_empty());
         notes[9].alias = None;
-        assert_eq!(ranked_notes("東京", &notes), (0..8).collect::<Vec<_>>());
-        assert_eq!(ranked_notes("slug-9", &notes), vec![9]);
+        assert_eq!(ranked_notes("東京", &notes, None), (0..8).collect::<Vec<_>>());
+        assert_eq!(ranked_notes("slug-9", &notes, None), vec![9]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn graph_search_respects_tag_filters_before_limiting_results() {
+        let notes: Vec<_> = (0..10).map(|i| Note {
+            title: format!("Note {i}"),
+            slug: format!("note-{i}"),
+            alias: None,
+            path: PathBuf::from(format!("{i}.md")),
+            content: String::new(),
+            tags: if i == 9 { vec!["Work".into(), "Active".into()] }
+                else { vec!["work".into(), "Archived".into()] },
+            links: Vec::new(),
+            aliases: Vec::new(),
+            entity_refs: Vec::new(),
+        }).collect();
+        let mut settings = NoteGraphSettings::default();
+        settings.include_tags = vec!["#work".into(), "@active".into()];
+        settings.exclude_tags = vec!["archived".into()];
+        let any = NoteVisibility::new(&settings, false, false);
+        let all = NoteVisibility::new(&settings, true, false);
+        assert_eq!(ranked_notes("note", &notes, Some(&any)), vec![9]);
+        assert_eq!(ranked_notes("note", &notes, Some(&all)), vec![9]);
+        settings.exclude_tags.clear();
+        let all = NoteVisibility::new(&settings, true, true);
+        assert_eq!(ranked_notes("note", &notes, Some(&all)), vec![9]);
     }
 
     #[::core::prelude::v1::test]

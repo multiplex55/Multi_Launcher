@@ -450,7 +450,7 @@ impl HostedUtility for InboxView {
         &mut self,
         host: AnyWindowHandle,
         native: Option<NativeWindow>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.receipt = self.lifetime.attach();
@@ -463,6 +463,8 @@ impl HostedUtility for InboxView {
         self.presentation.prepared = None;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.jump.rehost();
+        self._jump_observers = super::jump::observe(&self.focus, self.receipt.clone(), window, cx);
         cx.notify();
     }
     fn begin_editor_transfer(
@@ -616,6 +618,7 @@ impl HostedUtility for InboxView {
     }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.presentation.rehosting = value;
+        if value { self.jump.retire(); }
         if !value {
             self.presentation.gesture = None;
             self.presentation.transfer_source = None;
@@ -962,6 +965,7 @@ mod tests {
                         window,
                         cx,
                         Arc::new(RestartAdmission::default()),
+                        JumpModeController::new(false, Default::default(), Default::default()),
                     )
                 })
             })

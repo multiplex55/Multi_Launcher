@@ -105,7 +105,9 @@ pub(super) fn render(
             }
         }));
     let mut content = div().flex().flex_col().gap_1()
-        .child(div().flex().items_center().gap_2().child(Label::new("Stopwatch")).child(refresh));
+        .child(div().flex().items_center().gap_2()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size))).child(refresh));
     if rows.is_empty() {
         content = content.child(Label::new("No stopwatches running"));
     }

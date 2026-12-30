@@ -1129,6 +1129,51 @@ fn result_context_current(context: Option<(EvaluationBasis, LineId, u64, u64)>, 
     context == Some((basis, line, revision, serial))
 }
 
+fn result_supports_inspector(outcome: &LineOutcome) -> bool {
+    matches!(
+        outcome,
+        LineOutcome::Value(
+            calculation_pad::CalculationValue::Integer(_)
+                | calculation_pad::CalculationValue::ExactBase { .. }
+        )
+    )
+}
+
+fn result_text(
+    outcome: &LineOutcome,
+    preferences: multi_launcher::settings::CalculationPadDisplayPreferences,
+) -> Option<String> {
+    Some(match outcome {
+        LineOutcome::Value(value) => {
+            let mut text = calculation_pad::result_format::display(value, preferences)
+                .unwrap_or_else(|| "unavailable".into());
+            if value.is_approximate() && !text.starts_with("≈ ") {
+                text.push_str(" approx.");
+            }
+            text
+        }
+        LineOutcome::Error(error) => error.to_string(),
+        LineOutcome::Continuation { owner_line } => format!("Continuation of r{}", owner_line + 1),
+        LineOutcome::Definition => "Function definition".into(),
+        LineOutcome::Control => "Control statement".into(),
+        LineOutcome::Blank | LineOutcome::Comment => return None,
+    })
+}
+
+fn compact_result_text(row: &calculation_pad::SessionLineResult, value: &str) -> String {
+    let name = row.assignment_name.as_deref().map_or(String::new(), |name| format!(" {name}"));
+    let references = if row.dependency_indices.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " uses {}",
+            row.dependency_indices.iter().map(|index| format!("r{}", index + 1))
+                .collect::<Vec<_>>().join(", ")
+        )
+    };
+    format!("r{}{name}{references}  {value}", row.line_index + 1)
+}
+
 fn result_menu_keyboard_anchor(
     row: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
@@ -4872,11 +4917,14 @@ impl CalculationPadView {
         let Some(row_focus) = self.result_focus.get(&line).cloned() else {
             return false;
         };
-        let Some(value) = self.session.as_ref()
+        let Some((value, inspectable)) = self.session.as_ref()
             .and_then(|session| session.displayed_evaluation())
             .filter(|evaluation| evaluation.basis == basis)
             .and_then(|evaluation| evaluation.lines.iter().find(|row| row.id == line)
-                .map(|row| matches!(row.outcome, LineOutcome::Value(_))))
+                .map(|row| (
+                    matches!(row.outcome, LineOutcome::Value(_)),
+                    result_supports_inspector(&row.outcome),
+                )))
         else {
             return false;
         };
@@ -4889,7 +4937,6 @@ impl CalculationPadView {
         let choices = [
             ("Go to source", ResultMenuAction::Navigate, current),
             ("Select for comparison", ResultMenuAction::Compare, current && value),
-            ("Inspect Bits", ResultMenuAction::Inspect, current && self.session.as_ref().and_then(|session| session.inspector_source(line)).is_some()),
             ("Copy", ResultMenuAction::Copy(CopyTarget::CanonicalLine(line)), copy),
             (
                 "Copy formatted",
@@ -4901,22 +4948,27 @@ impl CalculationPadView {
                     && self.format.baseline.is_some(),
             ),
         ];
+        let inspect = inspectable.then(|| (
+            "Inspect bits…",
+            ResultMenuAction::Inspect,
+            current && self.session.as_ref().and_then(|session| session.inspector_source(line)).is_some(),
+        ));
         let chosen = Rc::new(Cell::new(None));
         let clicked = chosen.clone();
         let action_context = row_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let [go, compare, inspect, copy, formatted] = choices;
+            let [go, compare, copy, formatted] = choices;
             let item = |(label, action, enabled): (&str, ResultMenuAction, bool)| {
                 let clicked = clicked.clone();
                 PopupMenuItem::new(label.to_owned()).disabled(!enabled).on_click(move |_, _, _| {
                     clicked.set(Some(action));
                 })
             };
-            menu.action_context(action_context).item(item(go))
+            let menu = menu.action_context(action_context).item(item(go))
                 .item(item(compare))
-                .item(item(inspect))
                 .item(item(copy))
-                .item(item(formatted))
+                .item(item(formatted));
+            if let Some(inspect) = inspect { menu.item(item(inspect)) } else { menu }
         });
         let focus = menu.focus_handle(cx);
         let menu_focus = focus.clone();
@@ -6358,6 +6410,7 @@ impl CalculationPadView {
             }
         }
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        let compact = evaluation.lines.len() > calculation_pad::MAX_SOURCE_LINES;
         for (position, row) in eligible_rows.enumerate() {
             let id = row.id;
             let mouse_mount = self.mount.clone();
@@ -6368,17 +6421,8 @@ impl CalculationPadView {
             let selection_fill = appearance::to_hsla(appearance::current(cx).palette.selection_fill);
             let click_focus = row_focus.clone();
             let key_focus = row_focus.clone();
-            let value = match &row.outcome {
-                LineOutcome::Value(value) => {
-                    calculation_pad::result_format::display(value, self.format.display())
-                        .unwrap_or_else(|| "unavailable".into())
-                }
-                LineOutcome::Error(error) => error.to_string(),
-                LineOutcome::Continuation { owner_line } => format!("Continuation of r{}", owner_line + 1),
-                LineOutcome::Definition => "Function definition".into(),
-                LineOutcome::Control => "Control statement".into(),
-                    LineOutcome::Blank | LineOutcome::Comment => continue,
-            };
+            let Some(value) = result_text(&row.outcome, self.format.display()) else { continue; };
+            let compact_text = compact.then(|| compact_result_text(row, &value));
             let color = match row.outcome {
                 LineOutcome::Error(_) => cx.theme().danger,
                 LineOutcome::Value(_) => cx.theme().foreground,
@@ -6395,14 +6439,14 @@ impl CalculationPadView {
                     .track_focus(&row_focus)
                     .tab_stop(true)
                     .role(Role::Button)
-                    .aria_label(format!("Result {}: {value}", row.line_index + 1))
+                    .aria_label(compact_text.clone().unwrap_or_else(|| format!("Result {}: {value}", row.line_index + 1)))
                     .flex()
                     .flex_shrink_0()
-                    .flex_wrap()
+                    .when(!compact, |row| row.flex_wrap())
                     .items_center()
                     .gap_1()
                     .w_full()
-                    .min_h(px(42.))
+                    .min_h(px(if compact { 36. } else { 42. }))
                     .px_2()
                     .py_1()
                     .rounded(px(4.))
@@ -6410,11 +6454,21 @@ impl CalculationPadView {
                     .border_color(cx.theme().border)
                     .when(highlighted, |row| row.bg(selection_fill.opacity(0.4)))
                     .focus_visible({ let ring = cx.theme().ring; move |style| style.border_color(ring) })
-                    .child(Label::new(format!("r{}", row.line_index + 1)))
-                    .children(row.assignment_name.as_ref().map(|name| Label::new(name.clone())))
-                    .children(references)
-                    .child(Label::new(value).text_color(color).text_size(px(metrics.body_text_size))
-                        .line_height(px(metrics.line_height)).min_w_0().flex_1().whitespace_normal())
+                    .when_some(compact_text, |row, text| {
+                        let tooltip = text.clone();
+                        row.tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+                        })
+                        .child(Label::new(text).text_color(color).text_size(px(metrics.body_text_size))
+                            .line_height(px(metrics.line_height)).min_w_0().flex_1().truncate())
+                    })
+                    .when(!compact, |container| {
+                        container.child(Label::new(format!("r{}", row.line_index + 1)))
+                            .children(row.assignment_name.as_ref().map(|name| Label::new(name.clone())))
+                            .children(references)
+                            .child(Label::new(value).text_color(color).text_size(px(metrics.body_text_size))
+                                .line_height(px(metrics.line_height)).min_w_0().flex_1().whitespace_normal())
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, window, cx| {
                         click_focus.focus(window, cx);
                     }))
@@ -7427,6 +7481,61 @@ mod tests {
         transition_format_allowed, transition_work_is_clear, typed_delimiter_edit,
         TypedCharacterEdit,
     };
+
+    #[test]
+    fn pad_result_text_and_inspector_match_supported_value_kinds() {
+        use super::{LineOutcome, result_supports_inspector, result_text};
+        use multi_launcher::calculation_pad::CalculationValue;
+        use multi_launcher::common::numeric_base::NumericBase;
+
+        let preferences = Default::default();
+        let scalar = LineOutcome::Value(CalculationValue::Scalar(1.5));
+        let approximate = LineOutcome::Value(CalculationValue::ApproximateScalar(1.5));
+        let integer = LineOutcome::Value(CalculationValue::ExactBase {
+            value: 15,
+            base: NumericBase::Hexadecimal,
+            digits: "f".into(),
+        });
+        assert!(!result_supports_inspector(&scalar));
+        assert!(!result_supports_inspector(&approximate));
+        assert!(result_supports_inspector(&integer));
+        assert!(!result_supports_inspector(&LineOutcome::Comment));
+        assert!(result_text(&LineOutcome::Blank, preferences).is_none());
+        let text = result_text(&approximate, preferences).unwrap();
+        assert!(text.starts_with("≈ "));
+        assert!(!text.ends_with(" approx."));
+        assert_eq!(
+            result_text(&LineOutcome::Continuation { owner_line: 4 }, preferences).as_deref(),
+            Some("Continuation of r5"),
+        );
+    }
+
+    #[test]
+    fn pad_compact_result_keeps_physical_rows_names_and_dependencies() {
+        use super::{calculation_pad, compact_result_text, CalculationPadSession, LineOutcome};
+        use multi_launcher::platform::app_data::AppDataRoot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("a = 2\nb = a + 1").unwrap();
+        let row = calculation_pad::SessionLineResult {
+            id: session.line_id(1).unwrap(),
+            line_index: 1,
+            source_range: 0..0,
+            assignment_name: Some("b".into()),
+            dependency_indices: vec![0, 3],
+            loop_iteration: None,
+            outcome: LineOutcome::Control,
+        };
+        assert_eq!(compact_result_text(&row, "3"), "r2 b uses r1, r4  3");
+        let row = calculation_pad::SessionLineResult {
+            assignment_name: None,
+            dependency_indices: Vec::new(),
+            ..row
+        };
+        assert_eq!(compact_result_text(&row, "3"), "r2  3");
+    }
 
     #[test]
     fn source_navigation_resets_horizontal_scroll_and_centers_vertical_scroll() {

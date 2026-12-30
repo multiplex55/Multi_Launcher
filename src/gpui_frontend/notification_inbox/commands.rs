@@ -115,17 +115,18 @@ impl InboxView {
         let busy = self.write_busy();
         let todo = row.create_todo();
         let mut controls = div().flex().flex_wrap().gap_1().flex_shrink_0().child(
-            Button::new("inbox-create-todo")
+            self.jump.button(Button::new("inbox-create-todo")
                 .small()
                 .label("Create Todo")
                 .disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.run_record_action(mount, &todo, window, cx)
-                })),
+                })), "create-todo", "Create Todo", !busy, cx),
         );
         let related = row.open_related();
+        let can_open_related = related.is_some();
         controls = controls.child(
-            Button::new("inbox-open-related")
+            self.jump.button(Button::new("inbox-open-related")
                 .small()
                 .label("Open related")
                 .disabled(busy || related.is_none())
@@ -133,18 +134,18 @@ impl InboxView {
                     if let Some(receipt) = &related {
                         view.run_related(mount, receipt, window, cx);
                     }
-                })),
+                })), "open-related", "Open related", !busy && can_open_related, cx),
         );
         for minutes in [5, 10, 15] {
             if let Some(action) = row.snooze(minutes) {
                 controls = controls.child(
-                    Button::new(SharedString::from(format!("inbox-snooze-{minutes}")))
+                    self.jump.button(Button::new(SharedString::from(format!("inbox-snooze-{minutes}")))
                         .small()
                         .label(format!("Snooze {minutes} min"))
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.run_record_action(mount, &action, window, cx)
-                        })),
+                        })), &format!("snooze-{minutes}"), &format!("Snooze {minutes} min"), !busy, cx),
                 );
             }
         }
@@ -242,14 +243,20 @@ impl InboxView {
         let revision = self.settings_revision;
         let busy = self.write_busy() || snapshot.persistence() == InboxPersistence::Loading;
         let button = |key: String, label: &'static str, selected: bool, edit: Edit| {
-            Button::new(SharedString::from(key))
+            let selectable = matches!(edit, Edit::Source(..) | Edit::App(..));
+            let control = Button::new(SharedString::from(key.clone()))
                 .small()
                 .label(label)
                 .selected(selected)
                 .disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.edit_settings(mount, revision, &edit, window, cx)
-                }))
+                }));
+            if selectable {
+                self.jump.choice(control, &key, label, !busy, cx)
+            } else {
+                self.jump.button(control, &key, label, !busy, cx)
+            }
         };
         let Some(editor) = &self.settings else {
             return button(
@@ -272,9 +279,11 @@ impl InboxView {
             .child(Label::new("Inbox settings").id("inbox-settings-heading"))
             .child(Label::new("Pins prevent expiry and count toward the limit. New items may be omitted when pins fill it.").id("inbox-settings-pin-help"))
             .child(line().child(Label::new("Keep days (1–90)").id("inbox-settings-days-label"))
-                .child(Input::new(&editor.days).small().aria_label("Retention days").w(px(80.)))
+                .child(self.jump.input(Input::new(&editor.days).small().aria_label("Retention days").w(px(80.)),
+                    "settings/days", "Retention days", &editor.days, cx))
                 .child(Label::new("Maximum records (1–5000)").id("inbox-settings-maximum-label"))
-                .child(Input::new(&editor.maximum).small().aria_label("Maximum records").w(px(90.))))
+                .child(self.jump.input(Input::new(&editor.maximum).small().aria_label("Maximum records").w(px(90.)),
+                    "settings/maximum", "Maximum records", &editor.maximum, cx)))
             .child(Label::new("Mute hides the unread indicator. Exclude stops new notifications and keeps existing records.").id("inbox-settings-source-help"));
         for source in InboxSource::ALL {
             let (muted, excluded) = editor.draft.source_flags(source);
@@ -381,7 +390,8 @@ mod tests {
             );
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| InboxView::new(WeakEntity::new_invalid(), session.clone(), window, cx,
-                    Arc::new(RestartAdmission::default())))
+                    Arc::new(RestartAdmission::default()),
+                    JumpModeController::new(false, Default::default(), Default::default())))
             })
             .unwrap()
         });

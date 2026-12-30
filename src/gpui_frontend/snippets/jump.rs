@@ -140,6 +140,34 @@ impl Jump {
         self.wrap(name, focus, input, TargetKind::TextEntry, app)
     }
 
+    pub(super) fn checkbox(&self, name: &str, checkbox: Checkbox, app: &App) -> AnyElement {
+        let focus = self
+            .controls
+            .borrow_mut()
+            .entry(name.to_owned())
+            .or_insert_with(|| app.focus_handle())
+            .clone();
+        let checkbox = checkbox.track_focus(&focus);
+        self.wrap(name, focus, checkbox, TargetKind::Checkbox, app)
+    }
+
+    pub(super) fn selector<E: IntoElement>(
+        &self,
+        name: &str,
+        button: Button,
+        app: &App,
+        menu: impl FnOnce(Button) -> E,
+    ) -> AnyElement {
+        let focus = self
+            .controls
+            .borrow_mut()
+            .entry(name.to_owned())
+            .or_insert_with(|| app.focus_handle())
+            .clone();
+        let button = button.track_focus(&focus);
+        self.wrap(name, focus, menu(button), TargetKind::ComboBox, app)
+    }
+
     pub(super) fn publisher(
         &self,
         outer: ScrollHandle,

@@ -22,7 +22,7 @@ struct Scope {
 
 struct Panel {
     scope: Scope,
-    offset: Rc<Cell<Option<Pixels>>>,
+    offset: Rc<Cell<Option<(Pixels, Pixels, Pixels)>>>,
     core: scoped_jump::ScopedJump,
     focus: HashMap<String, FocusHandle>,
 }
@@ -201,7 +201,9 @@ impl Studio {
         );
         let offset = panel.borrow().offset.clone();
         offset.set(None);
-        let scroll = self.outline_scroll.clone();
+        let outline_scroll = self.outline_scroll.clone();
+        let workspace_scroll = self.workspace_scroll.clone();
+        let preview_scroll = self.preview_scroll.clone();
         self.jump = Paint {
             order: Default::default(),
             panel: Some(panel),
@@ -213,7 +215,13 @@ impl Studio {
                 .size(px(0.))
                 .child(
                     canvas(
-                        move |_, _, _| offset.set(Some(scroll.offset().y)),
+                        move |_, _, _| {
+                            offset.set(Some((
+                                outline_scroll.offset().y,
+                                workspace_scroll.offset().y,
+                                preview_scroll.offset().y,
+                            )))
+                        },
                         |_, _, _, _| {},
                     )
                     .absolute()
@@ -250,7 +258,12 @@ impl Studio {
             || window.has_active_prompt()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || self.jump_scope(window, cx).as_ref() != Some(&panel.scope)
-            || panel.offset.get() != Some(self.outline_scroll.offset().y)
+            || panel.offset.get()
+                != Some((
+                    self.outline_scroll.offset().y,
+                    self.workspace_scroll.offset().y,
+                    self.preview_scroll.offset().y,
+                ))
             || (!self.popout
                 && self.root.upgrade().is_none_or(|root| {
                     let root = root.read(cx);

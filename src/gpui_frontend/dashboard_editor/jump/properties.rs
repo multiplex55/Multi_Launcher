@@ -361,6 +361,18 @@ pub(in crate::gpui_frontend::dashboard_editor) struct RowBindings<'a, C> {
 }
 
 impl<C: Eq + std::hash::Hash> RowBindings<'_, C> {
+    pub(in crate::gpui_frontend::dashboard_editor) fn field(
+        &self,
+        role: C,
+        element: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(target) = self.targets.and_then(|targets| targets.rows.get(&role)) else {
+            return element.into_any_element();
+        };
+        self.wrap(target, element, cx)
+    }
+
     fn wrap(&self, target: &Target, element: impl IntoElement, cx: &App) -> AnyElement {
         self.core.wrap(
             element,

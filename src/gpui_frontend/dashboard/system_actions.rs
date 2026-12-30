@@ -176,8 +176,11 @@ impl RootWindow {
                     root.dashboard_tick(cx); cx.notify();
                 }
             }));
-        let mut tile = div().flex().flex_col().gap_1().child(self.dashboard_ui.pinned_commands.wrap_card_control(
-            refresh_button, &id, pinned_commands::CardControl::Refresh, jump.clone(), cx));
+        let refresh = self.dashboard_ui.pinned_commands.wrap_card_control(
+            refresh_button, &id, pinned_commands::CardControl::Refresh, jump.clone(), cx);
+        let mut tile = div().flex().flex_col().gap_1().child(div().flex().items_center().gap_2()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size))).child(refresh));
         let Some(publication) = self.dashboard_ui.system_actions.slots.get(&id) else {
             return tile.child(Label::new("System plugin not available.")).into_any_element();
         };

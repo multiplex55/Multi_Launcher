@@ -18,13 +18,6 @@ pub(super) fn configured(slots: &[Slot]) -> bool {
 
 fn key(identity: &SlotIdentity) -> String { format!("{identity:?}") }
 
-fn heading(identity: &SlotIdentity) -> String {
-    match identity {
-        SlotIdentity::Id { id, .. } => id.clone(),
-        SlotIdentity::Position { widget, row, col, .. } => format!("{widget} ({row}, {col})"),
-    }
-}
-
 #[derive(Default)]
 pub(super) struct State {
     generation: Option<u64>,
@@ -60,12 +53,13 @@ impl State {
 
     pub(super) fn record(&mut self, slot: &SlotIdentity, start: Instant, end: Instant) {
         if self.generation.is_some() {
-            self.collector.record_widget_refresh(key(slot), heading(slot), start, end);
+            self.collector.record_widget_refresh(key(slot), super::slot_heading(slot), start, end);
         }
     }
 
-    pub(super) fn tile(&self) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1().min_w(px(0.0)).child(Label::new("Diagnostics"));
+    pub(super) fn tile(&self, slot: &SlotIdentity) -> AnyElement {
+        let mut tile = div().flex().flex_col().gap_1().min_w(px(0.0))
+            .child(Label::new(super::slot_heading(slot)));
         let Some(snapshot) = &self.snapshot else { return tile.child(Label::new("Diagnostics unavailable")).into_any_element(); };
         // GPUI does not expose a reliable presentation interval here.
         tile = tile.child(Label::new("FPS: unavailable · Frame time: unavailable"));

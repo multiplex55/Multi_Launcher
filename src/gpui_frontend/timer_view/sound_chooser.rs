@@ -90,7 +90,7 @@ impl SoundChoice {
         }
         if view.sound != self.index {
             view.sound = self.index;
-            view.feedback = None;
+            view.form_error = None;
         }
         // Stock leaves the checked option focused after keyboard confirmation.
         // Closing the controlled popover restores its captured previous focus.

@@ -69,8 +69,8 @@ impl Schedule {
     }
 }
 
-pub(super) fn tile(snapshot: Option<&DashboardDataSnapshot>, action: impl FnMut(Target) -> AnyElement) -> AnyElement {
-    let mut card = div().flex().flex_col().gap_1().child(Label::new("Gesture health"));
+pub(super) fn tile(slot: &SlotIdentity, snapshot: Option<&DashboardDataSnapshot>, action: impl FnMut(Target) -> AnyElement) -> AnyElement {
+    let mut card = div().flex().flex_col().gap_1().child(Label::new(super::slot_heading(slot)));
     if let Some(snapshot) = snapshot {
         let stats = gesture_stats(&snapshot.gestures.db);
         card = card.child(Label::new(format!("Zero bindings: {}", stats.zero_bindings)).id("gesture-zero"))

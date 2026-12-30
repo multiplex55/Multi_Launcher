@@ -232,11 +232,11 @@ impl DiagramStudio {
         let panes = match layout { Layout::Wide(panes) => Some(panes), Layout::Stacked => None };
         let mut inspector = div().id("diagram-mermaid-inspector").flex().flex_col().gap_1().min_w_0()
             .overflow_y_scroll().child(self.mermaid_structure_panel(locked, cx))
-            .child(Label::new("Properties"));
+            .child(Label::new("Properties").id("diagram-inspector-properties-heading"));
         if let Some(properties) = self.mermaid_graph_panel(locked, cx) {
             inspector = inspector.child(properties);
         } else {
-            inspector = inspector.child(Label::new("Select an element to view its properties."));
+            inspector = inspector.child(Label::new("Select an element to view its properties.").id("diagram-inspector-no-selection"));
         }
         inspector = match panes {
             Some(panes) => inspector.w(px(panes.source)).h_full().flex_shrink_0(),

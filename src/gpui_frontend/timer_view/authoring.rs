@@ -248,7 +248,7 @@ impl TimerView {
                         .line_height(px(15.0))
                         .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)),
                     )
-                    .when(self.feedback.is_none() && picker::duration_warning(&current_text, self.alarm, false), |help| {
+                    .when(self.feedback.is_none() && self.form_error.is_none() && picker::duration_warning(&current_text, self.alarm, false), |help| {
                         help.child(body_label("timer-duration-warning", picker::DURATION_WARNING))
                     })
                     .when(self.alarm, |help| {
@@ -320,7 +320,7 @@ impl TimerView {
                                     if let Err(PreviewError::Feedback(error)) = preview_sound_with(
                                         selected_sound, view.sound, current, multi_launcher::sound::play_sound,
                                     ) {
-                                        view.feedback = Some(error.into());
+                                        view.form_error = Some(error.into());
                                         cx.notify();
                                     }
                                 })),

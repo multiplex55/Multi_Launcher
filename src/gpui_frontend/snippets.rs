@@ -21,6 +21,63 @@ fn tag_placeholder() -> String {
     format!("Add a tag (up to {MAX_SNIPPET_TAG_CHARS} characters)")
 }
 
+fn editor_checkbox(id: SharedString, label: &'static str, checked: bool, cx: &App) -> Checkbox {
+    let palette = appearance::current(cx).palette;
+    Checkbox::new(id)
+        .checked(checked)
+        .accessibility_label(label)
+        .child(
+            div().flex().items_center().gap_x(px(5.0))
+                .child(
+                    CheckboxIndicator::new()
+                        .checked(checked)
+                        .size(px(16.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(appearance::to_hsla(palette.control_border))
+                        .bg(cx.theme().input)
+                        .items_center()
+                        .justify_center()
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child(Label::new(label)),
+        )
+}
+
+fn field_input_choices() -> [(&'static str, snippets::SnippetInputKind); 2] {
+    [
+        ("Single line", snippets::SnippetInputKind::SingleLine),
+        ("Multiline", snippets::SnippetInputKind::Multiline),
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum FieldSetting {
+    Required(bool),
+    InputKind(snippets::SnippetInputKind),
+}
+
+fn apply_field_setting(field: &mut snippets::SnippetFieldDefinition, setting: FieldSetting) {
+    match setting {
+        FieldSetting::Required(required) => field.required = required,
+        FieldSetting::InputKind(kind) => field.input_kind = kind,
+    }
+}
+
+fn draft_control_current(
+    issued: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt,
+    instance: u64,
+    current_instance: Option<u64>,
+    busy: bool,
+) -> bool {
+    issued.is_current() && issued.matches(current) && current_instance == Some(instance) && !busy
+}
+
+fn mask_after_privacy_change(kind: DraftKind, was_hidden: bool, hidden: bool) -> bool {
+    !was_hidden && hidden && matches!(kind, DraftKind::Existing(_))
+}
+
 const PLACEHOLDER_EXAMPLE: &str = "Example — Hello {{name}}. Your appointment is on {{date}}. Today is {{sys.date}}.";
 
 fn row_tags(tags: &[String]) -> String {
@@ -261,13 +318,13 @@ fn validate_body(prompted: bool, text: &str) -> Result<(), &'static str> {
     if !prompted && text.trim().is_empty() { Err("Snippet text is required.") } else { Ok(()) }
 }
 
-fn preview_enabled(prompted: bool, text: &str) -> bool {
+fn preview_enabled(prompted: bool, text: &str, valid_draft: impl FnOnce() -> bool) -> bool {
     if prompted { return true; }
     if !text.contains("{{") { return false; }
     let mut draft = new_snippet();
     draft.text = text.to_owned();
     !matches!(multi_launcher::snippet_prompt::prepare(&draft),
-        Ok(multi_launcher::snippet_prompt::PreparedInvocation::Plain(_)))
+        Ok(multi_launcher::snippet_prompt::PreparedInvocation::Plain(_))) && valid_draft()
 }
 
 fn add_normalized_tag(tags: &mut Vec<String>, value: &str) -> Result<(), &'static str> {
@@ -374,7 +431,25 @@ struct EditDraft {
     revealed: bool,
     prompt_for_fields: bool,
     fields: Vec<AuthorField>,
+    _input_subs: Vec<Subscription>,
     body_sub: Option<Subscription>,
+}
+
+fn subscribe_draft_inputs(
+    alias: &Entity<InputState>,
+    tag_input: &Entity<InputState>,
+    cx: &mut Context<SnippetsView>,
+) -> Vec<Subscription> {
+    [alias, tag_input].into_iter().map(|input| {
+        cx.subscribe(input, |view: &mut SnippetsView, source, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && view.edit.as_ref().is_some_and(|edit| edit.alias == source || edit.tag_input == source)
+            {
+                view.feedback = None;
+                cx.notify();
+            }
+        })
+    }).collect()
 }
 
 struct AuthorField {
@@ -929,13 +1004,14 @@ impl SnippetsView {
             edit.alias.update(cx, |input, cx| input.set_value(alias_value, window, cx));
             edit.tag_input = cx.new(|cx| InputState::new(window, cx).placeholder(tag_placeholder()));
             edit.tag_input.update(cx, |input, cx| input.set_value(tag_value, window, cx));
+            edit._input_subs = subscribe_draft_inputs(&edit.alias, &edit.tag_input, cx);
             edit.body = body_value.map(|value| {
                 let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 14).placeholder("Snippet text"));
                 body.update(cx, |input, cx| input.set_value(value, window, cx));
                 body
             });
             edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
+                if matches!(event, InputEvent::Change) { view.feedback = None; view.jump.invalidate(); cx.notify(); }
             }));
             for (index, field) in edit.fields.iter_mut().enumerate() {
                 let was_attached = source_field_slots.as_ref().is_some_and(|slots| {
@@ -956,7 +1032,7 @@ impl SnippetsView {
         cx.notify();
     }
     fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>, native: Option<NativeWindow>, admission: Arc<RestartAdmission>, path: PathBuf, controller: JumpModeController) -> Self {
-        let owner = utility_mount::MountOwner::default();
+        let owner = super::utility_mount::MountOwner::default();
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter snippets"));
         let subscription = cx.subscribe(&filter, |_: &mut Self, _: Entity<InputState>, event: &InputEvent, cx| {
@@ -1434,6 +1510,12 @@ impl SnippetsView {
     }
 
     pub(super) fn busy(&self) -> bool { self.rehosting || self.loading || self.pending || self.preview_pending || self.removal.is_some() }
+    fn draft_control_current(&self, issued: &utility_mount::MountReceipt, instance: u64) -> bool {
+        draft_control_current(
+            issued, &self.mount, instance, self.edit.as_ref().map(|edit| edit.instance),
+            self.pending || self.preview_pending || self.preview_child.is_some(),
+        )
+    }
     pub(super) fn preview_values(&self, cx: &App) -> Option<Vec<String>> {
         self.preview_child.as_ref().and_then(|child| child.read(cx).restart_draft(cx))
     }
@@ -1500,13 +1582,14 @@ impl SnippetsView {
         if let Some(body) = &body { body.update(cx, |input, cx| input.set_value(entry.text.clone(), window, cx)); }
         self.instance = self.instance.wrapping_add(1);
         let body_sub = body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
+            if matches!(event, InputEvent::Change) { view.feedback = None; view.jump.invalidate(); cx.notify(); }
         }));
+        let input_subs = subscribe_draft_inputs(&alias, &tag_input, cx);
         let fields = entry.fields.iter().cloned().map(|definition| AuthorField { definition, label: None,
             label_initial_display: String::new(), default_value: None }).collect();
         self.edit = Some(EditDraft { snapshot: self.rows.clone(), generation, kind, instance: self.instance,
             alias: alias.clone(), alias_initial_display, body, body_private: entry.text.clone(), tags: entry.tags.clone(), tag_input, hidden: entry.hide_contents, revealed: !entry.hide_contents,
-            prompt_for_fields: entry.prompt_for_fields, fields, body_sub });
+            prompt_for_fields: entry.prompt_for_fields, fields, _input_subs: input_subs, body_sub });
         self.feedback = None;
         alias.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -1520,7 +1603,7 @@ impl SnippetsView {
             body.update(cx, |input, cx| input.set_value(edit.body_private.clone(), window, cx));
             edit.body = Some(body);
             edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
+                if matches!(event, InputEvent::Change) { view.feedback = None; view.jump.invalidate(); cx.notify(); }
             }));
         } else if let Some(body) = edit.body.take() {
             if body.focus_handle(cx).is_focused(window) { self.focus.focus(window, cx); }
@@ -2395,49 +2478,59 @@ impl SnippetsView {
         let instance = edit.instance;
         let revealed = edit.revealed;
         let hidden = edit.hidden;
-        let edit_mount = mount.clone();
         let reveal_mount = mount.clone();
+        let edit_mount = mount.clone();
         let cancel_mount = mount.clone();
         let add_tag_mount = mount.clone();
         let tag_key_mount = mount.clone();
         let tag_input = edit.tag_input.clone();
-        panel = panel.child(Label::new(if edit.kind == DraftKind::New { "Add snippet" } else { "Edit snippet" }))
+        panel = panel.child(Label::new(if edit.kind == DraftKind::New { "New snippet" } else { "Edit snippet" }))
+            .child(div().text_sm().whitespace_normal().child("Aliases are matched exactly, including case and surrounding spaces."))
             .child(Label::new("Alias"))
             .child(self.jump.input("alias", edit.alias.focus_handle(cx), Input::new(&edit.alias).aria_label("Snippet alias"), cx));
-        panel = panel.child(div().flex().gap_2()
-            .child(self.jump.button("reveal", true, None, Button::new("snippet-reveal").label(if revealed { "Hide" } else { "Reveal" }).disabled(self.pending || self.preview_pending)
+        let owner = cx.weak_entity();
+        panel = panel.child(self.jump.checkbox("hide-contents", editor_checkbox(
+            "snippet-hide-contents".into(), "Hide contents", hidden, cx,
+        ).disabled(self.pending || self.preview_pending).on_change(move |state, _, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !view.draft_control_current(&edit_mount, instance) { return; }
+                let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
+                let hidden = state == CheckboxState::Checked;
+                let mask = mask_after_privacy_change(edit.kind, edit.hidden, hidden);
+                edit.hidden = hidden;
+                if mask {
+                    view.set_revealed(instance, false, window, cx);
+                }
+                cx.notify();
+            });
+        }), cx));
+        if !revealed {
+            panel = panel.child(div().flex().child(self.jump.button("reveal", true, None, Button::new("snippet-reveal").label("Reveal to Edit").disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if reveal_mount.is_current() && reveal_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
-                        view.set_revealed(instance, !revealed, window, cx);
-                    }
-                })), cx))
-            .child(self.jump.button("privacy", true, None, Button::new("snippet-privacy").label(if hidden { "Hidden in previews" } else { "Visible in previews" }).disabled(self.pending || self.preview_pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if edit_mount.is_current() && edit_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
-                        let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
-                        edit.hidden = !hidden;
-                        if edit.hidden && matches!(edit.kind, DraftKind::Existing(_)) {
-                            view.set_revealed(instance, false, window, cx);
-                        }
-                        cx.notify();
+                        view.set_revealed(instance, true, window, cx);
                     }
                 })), cx)));
+        }
         panel = panel.child(div().text_sm().whitespace_normal().child(
-            "Hiding masks previews only. Saved text, clipboard and history remain in plain text."));
+            "Hiding replaces previews only. Saved text and copied clipboard/history remain plaintext. This is not encryption."));
         let prompted = edit.prompt_for_fields;
         {
             let toggle_mount = mount.clone();
-            panel = panel.child(div().flex().child(self.jump.button("prompt-fields", true, None, Button::new("snippet-prompt-fields")
-                .label(if prompted { "Prompt for Fields: On" } else { "Prompt for Fields: Off" })
-                .disabled(self.pending || self.preview_pending)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if toggle_mount.is_current() && toggle_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
+            let owner = cx.weak_entity();
+            panel = panel.child(self.jump.checkbox("prompt-fields", editor_checkbox(
+                "snippet-prompt-fields".into(), "Prompt for fields", prompted, cx,
+            ).disabled(self.pending || self.preview_pending).on_change(move |state, _, _, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if view.draft_control_current(&toggle_mount, instance) {
                         if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) {
-                            edit.prompt_for_fields = !edit.prompt_for_fields;
+                            edit.prompt_for_fields = state == CheckboxState::Checked;
+                            view.feedback = None;
                             cx.notify();
                         }
                     }
-                })), cx)));
+                });
+            }), cx));
         }
         panel = panel.child(div().text_sm().whitespace_normal().child(
             r"Turn on Prompt for Fields to request values for {{field}} before copying. Use \{{field}} for literal braces."))
@@ -2520,7 +2613,9 @@ impl SnippetsView {
                 }
             }
         }
-        let can_preview = revealed && edit.body.as_ref().is_some_and(|body| preview_enabled(prompted, body.read(cx).value().as_str()));
+        let can_preview = revealed && edit.body.as_ref().is_some_and(|body| {
+            preview_enabled(prompted, body.read(cx).value().as_str(), || self.editor_candidate(instance, cx).is_ok())
+        });
         panel = panel.child(div().flex().flex_wrap().gap_2()
             .child(self.jump.button("save", self.diagnostic.is_none(), Some(&self.save_focus), Button::new("snippet-save").label("Save").disabled(self.pending || self.preview_pending || self.diagnostic.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| view.save(instance, window, cx))), cx))
@@ -2554,32 +2649,61 @@ impl SnippetsView {
             let required = field.definition.required;
             let kind = field.definition.input_kind;
             let required_key = key.clone();
-            let kind_key = key.clone();
             let required_mount = mount.clone();
             let kind_mount = mount.clone();
+            let required_owner = cx.weak_entity();
+            let kind_owner = cx.weak_entity();
+            let kind_key = key.clone();
+            let kind_label = field_input_choices().into_iter()
+                .find(|(_, choice)| *choice == kind).map_or("Single line", |(label, _)| label);
+            let trigger = Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
+                .label(format!("{kind_label}  ▾")).disabled(self.pending || self.preview_pending);
+            let kind_menu = self.jump.selector(&format!("field-kind-{order}"), trigger, cx, |button| {
+                button.dropdown_menu(move |mut menu, _, _| {
+                    for (label, choice) in field_input_choices() {
+                        let owner = kind_owner.clone();
+                        let receipt = kind_mount.clone();
+                        let key = kind_key.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(choice == kind)
+                            .on_click(move |_, window, app| {
+                                let owner = owner.clone();
+                                let receipt = receipt.clone();
+                                let key = key.clone();
+                                window.defer(app, move |_, app| {
+                                    let _ = owner.update(app, |view, cx| {
+                                        if !view.draft_control_current(&receipt, instance) { return; }
+                                        if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
+                                            .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == key)) {
+                                            apply_field_setting(&mut field.definition, FieldSetting::InputKind(choice));
+                                            view.feedback = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }));
+                    }
+                    menu
+                })
+            });
             panel = panel.child(div().id(SharedString::from(format!("snippet-field-{instance}-{order}"))).flex().flex_col().gap_1()
                 .child(Label::new(format!("Field {key}")))
                 .child(self.jump.input(&format!("label-{order}"), label.focus_handle(cx), Input::new(label).aria_label(format!("Label for {key}")), cx))
                 .child(self.jump.input(&format!("default-{order}"), default.focus_handle(cx), Textarea::new(default).aria_label(format!("Default for {key}")), cx))
                 .child(div().flex().gap_2()
-                    .child(self.jump.button(&format!("field-required-{order}"), true, None, Button::new(SharedString::from(format!("snippet-field-required-{instance}-{order}")))
-                        .label(if required { "Required" } else { "Optional" }).disabled(self.pending || self.preview_pending)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if !required_mount.is_current() || !required_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                    .child(self.jump.checkbox(&format!("field-required-{order}"), editor_checkbox(
+                        SharedString::from(format!("snippet-field-required-{instance}-{order}")), "Required", required, cx,
+                    ).disabled(self.pending || self.preview_pending).on_change(move |state, _, _, app| {
+                        let _ = required_owner.update(app, |view, cx| {
+                            if !view.draft_control_current(&required_mount, instance) { return; }
                             if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
                                 .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == required_key)) {
-                                field.definition.required = !field.definition.required; cx.notify();
+                                apply_field_setting(&mut field.definition, FieldSetting::Required(state == CheckboxState::Checked));
+                                view.feedback = None;
+                                cx.notify();
                             }
-                        })), cx))
-                    .child(self.jump.button(&format!("field-kind-{order}"), true, None, Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
-                        .label(if kind == snippets::SnippetInputKind::SingleLine { "Single line" } else { "Multiline" }).disabled(self.pending || self.preview_pending)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if !kind_mount.is_current() || !kind_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                            if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
-                                .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == kind_key)) {
-                                field.definition.input_kind = if field.definition.input_kind == snippets::SnippetInputKind::SingleLine { snippets::SnippetInputKind::Multiline } else { snippets::SnippetInputKind::SingleLine }; cx.notify();
-                            }
-                        })), cx))));
+                        });
+                    }), cx))
+                    .child(kind_menu)));
         }
         panel
     }
@@ -3466,10 +3590,65 @@ mod tests {
         assert!(super::validate_body(false, " \n\t").is_err());
         assert!(super::validate_body(false, " 青 ").is_ok());
         assert!(super::validate_body(true, "").is_ok());
-        assert!(!super::preview_enabled(false, "Hello {{name}}"));
-        assert!(super::preview_enabled(true, "Hello {{name}}"));
-        assert!(super::preview_enabled(false, "{{sys.date}}"));
-        assert!(super::preview_enabled(false, "{{sys.unknown}}"));
+        assert!(!super::preview_enabled(false, "Hello {{name}}", || true));
+        assert!(super::preview_enabled(true, "Hello {{name}}", || false));
+        assert!(super::preview_enabled(false, "{{sys.date}}", || true));
+        assert!(!super::preview_enabled(false, "{{sys.date}}", || false));
+        assert!(super::preview_enabled(false, "{{sys.unknown}}", || true));
+    }
+    #[test]
+    fn snippet_browser_field_input_menu_contains_each_supported_kind_once() {
+        use multi_launcher::plugins::snippets::SnippetInputKind;
+        let choices = super::field_input_choices();
+        assert_eq!(choices[0], ("Single line", SnippetInputKind::SingleLine));
+        assert_eq!(choices[1], ("Multiline", SnippetInputKind::Multiline));
+        assert_ne!(choices[0].1, choices[1].1);
+    }
+
+    #[test]
+    fn snippet_browser_field_controls_set_explicit_values_and_preserve_other_settings() {
+        use super::{FieldSetting, apply_field_setting};
+        use multi_launcher::plugins::snippets::{SnippetFieldDefinition, SnippetInputKind};
+
+        let mut field = SnippetFieldDefinition::new("recipient");
+        field.label = "Recipient".into();
+        field.default_value = "Example".into();
+        for (_, kind) in super::field_input_choices().into_iter().rev() {
+            apply_field_setting(&mut field, FieldSetting::InputKind(kind));
+            apply_field_setting(&mut field, FieldSetting::InputKind(kind));
+            assert_eq!(field.input_kind, kind);
+            assert_eq!(field.label, "Recipient");
+            assert_eq!(field.default_value, "Example");
+        }
+        assert_eq!(field.input_kind, SnippetInputKind::SingleLine);
+        for required in [true, true, false, false] {
+            apply_field_setting(&mut field, FieldSetting::Required(required));
+            assert_eq!(field.required, required);
+            assert_eq!(field.input_kind, SnippetInputKind::SingleLine);
+        }
+    }
+
+    #[test]
+    fn snippet_browser_editor_controls_reject_stale_or_busy_drafts() {
+        let owner = super::utility_mount::MountOwner::default();
+        let issued = owner.attach();
+        assert!(super::draft_control_current(&issued, &issued, 5, Some(5), false));
+        assert!(!super::draft_control_current(&issued, &issued, 5, Some(6), false));
+        assert!(!super::draft_control_current(&issued, &issued, 5, None, false));
+        assert!(!super::draft_control_current(&issued, &issued, 5, Some(5), true));
+        let replacement = owner.attach();
+        assert!(!super::draft_control_current(&issued, &replacement, 5, Some(5), false));
+        assert!(!super::draft_control_current(&replacement, &issued, 5, Some(5), false));
+    }
+
+    #[test]
+    fn snippet_browser_privacy_masks_existing_content_only_on_enabling() {
+        use super::{DraftKind, mask_after_privacy_change};
+
+        assert!(mask_after_privacy_change(DraftKind::Existing(0), false, true));
+        assert!(!mask_after_privacy_change(DraftKind::Existing(0), true, false));
+        assert!(!mask_after_privacy_change(DraftKind::Existing(0), true, true));
+        assert!(!mask_after_privacy_change(DraftKind::New, false, true));
     }
     #[test]
     fn tag_draft_preserves_comma_inside_one_tag() {

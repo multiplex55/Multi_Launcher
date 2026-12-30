@@ -16,12 +16,9 @@ impl RootWindow {
         &self, slot: &Slot, config: &NotesRecentConfig, generation: u64,
         epoch: u64, revision: u64, cx: &mut Context<Self>,
     ) -> AnyElement {
-        let heading = match &slot.identity {
-            SlotIdentity::Id { id, .. } => id.as_str(),
-            SlotIdentity::Position { widget, .. } => widget.as_str(),
-        };
         let mut tile = div().flex().flex_col().gap_1().min_w(px(0.0))
-            .child(Label::new(heading.to_owned()));
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let Some(notes) = self.dashboard_ui.recent_notes.as_ref().filter(|notes| {
             notes.layout == generation && notes.request == self.dashboard_ui.recent_notes_request
         }) else {

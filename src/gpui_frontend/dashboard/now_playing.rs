@@ -78,8 +78,11 @@ impl Origin {
 impl RootWindow {
     pub(super) fn dashboard_now_playing_tile(&mut self, slot: &Slot, config: &NowPlayingConfig, valid: bool,
         generation: u64, epoch: u64, revision: u64, jump: Option<DashboardJumpDraft>, cx: &Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_wrap().gap_1();
+        let tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         if !valid { return tile.child(Label::new("Invalid Now Playing settings.")).into_any_element(); }
+        let mut controls = div().flex().flex_wrap().gap_1();
         let lease = self.dashboard_ui.now_playing.lease(generation);
         for (order, command, caption) in visible_controls(config) {
             let origin = Origin { source: self.dashboard_source.clone(), slot: slot.identity.clone(),
@@ -91,10 +94,10 @@ impl RootWindow {
                         root.start_dashboard_media(origin.clone(), window, cx);
                     }
                 }));
-            tile = tile.child(self.dashboard_ui.pinned_commands.wrap_card_control(
+            controls = controls.child(self.dashboard_ui.pinned_commands.wrap_card_control(
                 button, &slot.identity, target, jump.clone(), cx));
         }
-        tile.into_any_element()
+        tile.child(controls).into_any_element()
     }
 }
 

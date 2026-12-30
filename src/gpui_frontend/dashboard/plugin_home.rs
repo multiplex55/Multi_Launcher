@@ -151,7 +151,9 @@ impl Origin {
 impl RootWindow {
     pub(super) fn dashboard_plugin_home_tile(&self, slot: &Slot, config: &PluginHomeConfig, valid: bool,
         generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         if !valid { return tile.child(Label::new("Invalid Plugin Home settings.")).into_any_element(); }
         let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         let (name, rows) = match config.mode {

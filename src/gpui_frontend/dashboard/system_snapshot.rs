@@ -298,11 +298,11 @@ pub(super) fn tile(
 }
 
 pub(super) fn status_tile(
-    config: &SystemStatusConfig, snapshot: Option<&DashboardDataSnapshot>, refresh: AnyElement,
+    slot: &SlotIdentity, config: &SystemStatusConfig, snapshot: Option<&DashboardDataSnapshot>, refresh: AnyElement,
 ) -> AnyElement {
     div().flex().flex_col().gap_1()
         .child(div().flex().items_center().justify_between()
-            .child(Label::new("System Status")).child(refresh))
+            .child(Label::new(super::slot_heading(slot))).child(refresh))
         .children(rows(config, snapshot).into_iter().map(|(id, value)| Label::new(value).id(id)))
         .into_any_element()
 }

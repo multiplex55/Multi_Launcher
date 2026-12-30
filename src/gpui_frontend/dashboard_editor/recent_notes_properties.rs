@@ -46,6 +46,7 @@ pub(super) struct Transfer {
     revision: u64,
     token: Option<SlotToken>,
     inputs: Vec<Entity<InputState>>,
+    refresh: Option<(SlotToken, [Entity<InputState>; 2])>,
     focused: Option<usize>,
     kind: PropertyKind,
     source_scroll: ScrollHandle,
@@ -64,6 +65,7 @@ enum PropertyKind {
     Grid,
     SlotLabel,
     SlotPlacement,
+    Refresh,
     RecentNotes,
     Weather,
     Scratchpad,
@@ -119,6 +121,7 @@ impl Editor {
             self.weather_fields = None;
             self.scratchpad_fields = None;
             self.tempfiles_fields = None;
+            self.refresh_fields = None;
             self.pinned_results_fields = None;
             self.query_list_fields = None;
             self.todo_fields = None;
@@ -132,6 +135,7 @@ impl Editor {
             || self.current_weather_fields().is_some()
             || self.current_scratchpad_fields().is_some()
             || self.current_tempfiles_fields().is_some()
+            || self.current_refresh_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()
             || self.current_calendar_fields().is_some()
@@ -162,6 +166,7 @@ impl Editor {
         if self.rehosting || self.busy {
             return;
         }
+        self.sync_refresh_fields(window, cx);
         if let Some(fields) = self.recent_notes_fields.as_ref()
             && self.selected == Some(fields.token)
             && self.mount_is_current(&fields.mount)
@@ -623,6 +628,13 @@ impl Editor {
     ) {
         self.schedule_recent_notes_fields(window, cx);
         self.schedule_pinned_commands_activation(window, cx);
+        if let Some(index) = self.refresh_focused_field.take()
+            && let Some(fields) = self.current_refresh_fields()
+            && let Some(input) = fields.inputs.get(index)
+        {
+            input.focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(axis) = self.grid_field_focused.take()
             && let Some(fields) = self.grid_fields.as_ref()
             && self.mount_is_current(&fields.mount)
@@ -756,6 +768,8 @@ impl Editor {
             (Some(token), &fields.mount, fields.inputs.to_vec(), Some(index), PropertyKind::SlotPlacement, None, None)
         } else if let Some((token, field)) = active_label {
             (Some(token), &field.mount, vec![field.input.clone()], Some(0), PropertyKind::SlotLabel, None, None)
+        } else if let Some(fields) = self.current_refresh_fields() {
+            (Some(fields.token), &fields.mount, fields.inputs.to_vec(), self.refresh_focused_field, PropertyKind::Refresh, None, None)
         } else if let Some(fields) = todo {
             (Some(fields.token), &fields.mount, fields.inputs.clone(), self.todo_focused_field, PropertyKind::Todo, None, None)
         } else if let Some(fields) = self.current_weather_fields().filter(|fields| fields.valid) {
@@ -811,6 +825,13 @@ impl Editor {
             revision: self.revision,
             token,
             inputs,
+            refresh: if matches!(kind, PropertyKind::Refresh) {
+                None
+            } else {
+                self.current_refresh_fields()
+                    .filter(|fields| fields.mount.matches(source))
+                    .map(|fields| (fields.token, fields.inputs.clone()))
+            },
             focused,
             kind,
             source_scroll: self.body_scroll.clone(),
@@ -844,8 +865,9 @@ impl Editor {
             .as_mut()
             .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
             .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
-        let mut inputs = Vec::with_capacity(transfer.inputs.len());
-        for source in &transfer.inputs {
+        let refresh_inputs = transfer.refresh.iter().flat_map(|(_, inputs)| inputs.iter());
+        let mut inputs = Vec::with_capacity(transfer.inputs.len() + 2);
+        for source in transfer.inputs.iter().chain(refresh_inputs) {
             let input = new_property_input(source.read(cx).value().to_string(), window, cx);
             let receipt = source.read(cx).preflight_transfer_to(input.read(cx))
                 .map_err(transfer_error)?;
@@ -873,6 +895,11 @@ impl Editor {
                 Some(transfer.ticket) == ticket
                     && transfer.source.matches(source)
                     && transfer.revision == self.revision
+                    && transfer.refresh.as_ref().is_none_or(|(token, inputs)| {
+                        self.selected == Some(*token) && self.refresh_fields.as_ref().is_some_and(|fields| {
+                            fields.token == *token && fields.mount.matches(source) && fields.inputs == *inputs
+                        })
+                    })
                     && match transfer.kind {
                         PropertyKind::Grid => self.grid_fields.as_ref()
                             .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
@@ -880,6 +907,10 @@ impl Editor {
                             .is_some_and(|field| field.mount.matches(source) && transfer.inputs.first() == Some(&field.input)),
                         PropertyKind::SlotPlacement => transfer.token.and_then(|token| self.placement_fields.get(&token))
                             .is_some_and(|fields| fields.mount.matches(source) && fields.inputs.as_slice() == transfer.inputs.as_slice()),
+                        PropertyKind::Refresh => self.selected == transfer.token && transfer.token
+                            .and_then(|token| self.refresh_fields.as_ref().filter(|fields| fields.token == token))
+                            .is_some_and(|fields| fields.mount.matches(source)
+                                && fields.inputs.as_slice() == transfer.inputs.as_slice()),
                         PropertyKind::Weather => self.selected == transfer.token && transfer.token
                             .and_then(|token| self.weather_fields.as_ref().filter(|fields| fields.token == token))
                             .is_some_and(|fields| fields.valid && fields.mount.matches(source)
@@ -950,7 +981,12 @@ impl Editor {
             })
             .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
         let token = transfer.token;
-        let source_inputs = transfer.inputs.clone();
+        let primary_count = transfer.inputs.len();
+        let refresh_token = transfer.refresh.as_ref().map(|(token, _)| *token);
+        let mut source_inputs = transfer.inputs.clone();
+        if let Some((_, inputs)) = &transfer.refresh {
+            source_inputs.extend(inputs.iter().cloned());
+        }
         let focused = transfer.focused;
         let kind = transfer.kind;
         let quick_tools_rows = transfer.quick_tools_rows.clone();
@@ -963,11 +999,15 @@ impl Editor {
             .and_then(|transfer| transfer.prepared.take())
             .filter(|(mount, _)| mount.matches(destination) && self.mount_is_current(mount))
             .ok_or_else(|| "The prepared Dashboard properties window changed.".to_owned())?;
-        let destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
+        let mut destination_inputs = transfer_fields(&source_inputs, prepared, cx)?;
+        let refresh_inputs = destination_inputs.split_off(primary_count);
         self.install_property_transfer(
             token, kind, destination_inputs, quick_tools_rows, quick_tools_next_row_id,
             quick_tools_materialize_pending, focused, window, cx,
         )?;
+        if let Some(token) = refresh_token {
+            self.install_refresh_transfer(token, refresh_inputs, window, cx)?;
+        }
         // The interim destination can prepaint before the inputs have been mounted and
         // clamp the source handle against its shorter body. Install a fresh handle
         // only with the settled fields, so prepaint clamps against the full body.
@@ -1004,10 +1044,13 @@ impl Editor {
         let quick_tools_materialize_pending = transfer.quick_tools_materialize_pending;
         let source_scroll = transfer.source_scroll.clone();
         let source_offset = transfer.source_offset;
+        let refresh = transfer.refresh.clone();
         let current = match kind {
             PropertyKind::Grid => self.grid_fields.as_ref().map(|fields| fields.inputs.to_vec()),
             PropertyKind::SlotLabel => token.and_then(|token| self.slot_labels.get(&token)).map(|field| vec![field.input.clone()]),
             PropertyKind::SlotPlacement => token.and_then(|token| self.placement_fields.get(&token)).map(|fields| fields.inputs.to_vec()),
+            PropertyKind::Refresh => self.refresh_fields.as_ref().filter(|fields| Some(fields.token) == token)
+                .map(|fields| fields.inputs.to_vec()),
             PropertyKind::Todo => self.todo_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs.clone()),
             PropertyKind::Weather => self.weather_fields.as_ref().filter(|fields| Some(fields.token) == token)
@@ -1049,8 +1092,23 @@ impl Editor {
             PropertyKind::QuickTools => self.quick_tools_fields.as_ref().filter(|fields| Some(fields.token) == token)
                 .map(|fields| fields.inputs()),
         };
-        if let Some(current) = current.filter(|current| *current != inputs) {
-            let prepared = current.iter().zip(&inputs).map(|(source, target)| {
+        let mut targets = inputs.clone();
+        if let Some((_, fields)) = &refresh {
+            targets.extend(fields.iter().cloned());
+        }
+        let current = current.map(|mut current| {
+            if let Some((token, _)) = &refresh {
+                let fields = self.refresh_fields.as_ref().filter(|fields| fields.token == *token)
+                    .ok_or_else(|| "The restored refresh property fields changed.".to_owned())?;
+                current.extend(fields.inputs.iter().cloned());
+            }
+            Ok::<_, String>(current)
+        }).transpose()?;
+        if let Some(current) = current.filter(|current| *current != targets) {
+            if current.len() != targets.len() {
+                return Err("The restored Dashboard property fields changed.".to_owned());
+            }
+            let prepared = current.iter().zip(&targets).map(|(source, target)| {
                 source.read(cx).preflight_transfer_to(target.read(cx))
                     .map(|receipt| (target.clone(), receipt)).map_err(transfer_error)
             }).collect::<Result<_, _>>()?;
@@ -1060,6 +1118,9 @@ impl Editor {
             token, kind, inputs, quick_tools_rows, quick_tools_next_row_id,
             quick_tools_materialize_pending, focused, window, cx,
         )?;
+        if let Some((token, fields)) = refresh {
+            self.install_refresh_transfer(token, fields.to_vec(), window, cx)?;
+        }
         self.body_scroll = source_scroll;
         self.body_scroll.set_offset(source_offset);
         Ok(())
@@ -1100,6 +1161,10 @@ impl Editor {
                 let input = fields.into_iter().next()
                     .ok_or_else(|| "The prepared Dashboard slot label changed.".to_owned())?;
                 self.install_slot_label(token, label, input, window, cx);
+            }
+            PropertyKind::Refresh => {
+                let token = slot()?;
+                self.install_refresh_transfer(token, fields, window, cx)?;
             }
             PropertyKind::Todo => {
                 let token = slot()?;
@@ -1250,6 +1315,21 @@ impl Editor {
         Ok(())
     }
 
+    fn install_refresh_transfer(
+        &mut self,
+        token: SlotToken,
+        fields: Vec<Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (widget, base) = self.refresh_transfer_config(token)
+            .ok_or_else(|| "The selected refresh property slot changed.".to_owned())?;
+        let inputs = fields.try_into()
+            .map_err(|_| "The prepared refresh property fields changed.".to_owned())?;
+        self.install_refresh_fields(token, widget, base, inputs, window, cx);
+        Ok(())
+    }
+
     pub(in crate::gpui_frontend) fn recent_notes_recover_transfer(
         &mut self,
         ticket: Option<u64>,
@@ -1261,6 +1341,11 @@ impl Editor {
         if ticket.is_none() {
             return Ok(false);
         }
+        let refresh_mounted = self.recent_notes_transfer.as_ref().is_none_or(|transfer| {
+            transfer.refresh.as_ref().is_none_or(|(token, _)| {
+                self.current_refresh_fields().is_some_and(|fields| fields.token == *token)
+            })
+        });
         if let Some(transfer) = self.recent_notes_transfer.as_ref()
             && matches!(transfer.kind, PropertyKind::Grid | PropertyKind::SlotLabel | PropertyKind::SlotPlacement)
         {
@@ -1269,20 +1354,21 @@ impl Editor {
                 PropertyKind::SlotLabel => transfer.token.and_then(|token| self.slot_labels.get(&token)).is_some_and(|field| self.mount_is_current(&field.mount)),
                 _ => transfer.token.and_then(|token| self.placement_fields.get(&token)).is_some_and(|fields| self.mount_is_current(&fields.mount)),
             };
-            if mounted {
+            if mounted && refresh_mounted {
                 return Ok(true);
             }
             self.recent_notes_prepare_transfer(ticket, source, destination, window, cx)?;
             self.recent_notes_commit_transfer(ticket, source, destination, window, cx)?;
             return Ok(true);
         }
-        if self
+        if refresh_mounted && (self
             .recent_notes_fields
             .as_ref()
             .is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.current_weather_fields().is_some()
             || self.current_scratchpad_fields().is_some()
             || self.current_tempfiles_fields().is_some()
+            || self.current_refresh_fields().is_some()
             || self.current_pinned_results_fields().is_some()
             || self.current_query_list_fields().is_some()
             || self.current_calendar_fields().is_some()
@@ -1290,7 +1376,7 @@ impl Editor {
             || self.recent_commands_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.timers_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
             || self.clipboard_snippets_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
-            || self.quick_tools_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount))
+            || self.quick_tools_fields.as_ref().is_some_and(|fields| self.mount_is_current(&fields.mount)))
         {
             return Ok(true);
         }

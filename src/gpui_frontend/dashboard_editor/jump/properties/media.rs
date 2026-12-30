@@ -6,14 +6,12 @@ use multi_launcher::dashboard::widgets::RefreshMode;
 pub(in crate::gpui_frontend::dashboard_editor) enum MediaControl {
     LimitDown,
     LimitUp,
-    IntervalDown,
-    IntervalUp,
+    Interval,
     ManualOnly,
     Auto,
     Manual,
     Throttled,
-    ThrottleDown,
-    ThrottleUp,
+    Throttle,
     Play,
     Pause,
     Previous,
@@ -35,14 +33,12 @@ impl MediaControl {
         match self {
             Self::LimitDown => ("limit-down", "Decrease tab limit"),
             Self::LimitUp => ("limit-up", "Increase tab limit"),
-            Self::IntervalDown => ("interval-down", "Decrease refresh interval"),
-            Self::IntervalUp => ("interval-up", "Increase refresh interval"),
+            Self::Interval => ("interval", "Refresh interval"),
             Self::ManualOnly => ("manual-only", "Manual refresh only"),
             Self::Auto => ("auto", "Automatic refresh"),
             Self::Manual => ("manual", "Manual refresh"),
             Self::Throttled => ("throttled", "Throttled refresh"),
-            Self::ThrottleDown => ("throttle-down", "Decrease minimum interval"),
-            Self::ThrottleUp => ("throttle-up", "Increase minimum interval"),
+            Self::Throttle => ("throttle", "Refresh throttle"),
             Self::Play => ("play", "Show play"),
             Self::Pause => ("pause", "Show pause"),
             Self::Previous => ("previous", "Show previous"),
@@ -60,18 +56,18 @@ impl MediaControl {
                 return Some(vec![Play, Pause, Previous, Next]);
             }
             "browser_tabs" => (
-                vec![LimitDown, LimitUp, IntervalDown, IntervalUp, ManualOnly],
+                vec![LimitDown, LimitUp, Interval, ManualOnly],
                 browser_tabs_properties::config(settings).ok()?.refresh_mode,
             ),
             "layouts" => (
-                vec![IntervalDown, IntervalUp],
+                vec![Interval],
                 layouts_properties::config(settings).ok()?.refresh_mode,
             ),
             _ => return None,
         };
         roles.extend([Auto, Manual, Throttled]);
         if mode == RefreshMode::Throttled {
-            roles.extend([ThrottleDown, ThrottleUp]);
+            roles.push(Throttle);
         }
         if widget == "layouts" {
             roles.extend([Health, Autosave]);
@@ -142,9 +138,15 @@ impl Targets {
                     Target {
                         name: role.name(owner.token, &owner.widget),
                         label: role.spec().1,
-                        kind: TargetKind::Button,
+                        kind: if matches!(role, MediaControl::Interval | MediaControl::Throttle) {
+                            TargetKind::Slider
+                        } else { TargetKind::Button },
                         order: orders.at(position),
-                        focus,
+                        focus: match role {
+                            MediaControl::Interval => editor.refresh_number_focus(refresh_fields::Number::Interval, cx),
+                            MediaControl::Throttle => editor.refresh_number_focus(refresh_fields::Number::Throttle, cx),
+                            _ => None,
+                        }.unwrap_or(focus),
                     },
                 )
             })
@@ -207,17 +209,13 @@ mod tests {
             Role::mounted("now_playing", Value::Null).unwrap(),
             [Play, Pause, Previous, Next]
         );
-        for (widget, count) in [("browser_tabs", 8), ("layouts", 7)] {
+        for (widget, count) in [("browser_tabs", 7), ("layouts", 6)] {
             let automatic = Role::mounted(widget, Value::Null).unwrap();
             assert_eq!(automatic.len(), count);
-            assert!(!automatic.contains(&ThrottleUp));
+            assert!(!automatic.contains(&Throttle));
             let throttled = Role::mounted(widget, json!({"refresh_mode": "throttled"})).unwrap();
-            assert_eq!(throttled.len(), count + 2);
-            assert!(
-                throttled
-                    .windows(2)
-                    .any(|pair| pair == [ThrottleDown, ThrottleUp])
-            );
+            assert_eq!(throttled.len(), count + 1);
+            assert!(throttled.contains(&Throttle));
             if widget == "layouts" {
                 assert!(throttled.ends_with(&[Health, Autosave]));
             }
@@ -240,9 +238,9 @@ mod tests {
         assert!(painted != identity(token, "layouts", json!({"refresh_mode":"manual"})));
         assert!(painted != identity(other, "layouts", Value::Null));
         assert!(painted != identity(token, "browser_tabs", Value::Null));
-        let name = Role::IntervalUp.name(token, "layouts");
-        assert_ne!(name, Role::IntervalUp.name(other, "layouts"));
-        assert_ne!(name, Role::IntervalUp.name(token, "browser_tabs"));
+        let name = Role::Interval.name(token, "layouts");
+        assert_ne!(name, Role::Interval.name(other, "layouts"));
+        assert_ne!(name, Role::Interval.name(token, "browser_tabs"));
     }
 
     #[test]

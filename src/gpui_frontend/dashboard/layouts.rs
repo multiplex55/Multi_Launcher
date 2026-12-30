@@ -587,7 +587,9 @@ impl RootWindow {
         }).detach();
     }
     pub(super) fn dashboard_layouts_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let Widget::Layouts { config, valid } = &slot.widget else { return tile.into_any_element(); };
         if !valid { return tile.child(Label::new("Invalid Layouts settings.")).into_any_element(); }
         let id = slot.identity.clone(); let refresh = id.clone();

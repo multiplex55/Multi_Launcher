@@ -519,7 +519,7 @@ impl DiagramStudio {
                     native: self.native, basis, search: self.recents.search.clone(), query: query.clone(),
                     generation: snapshot.generation, path: path.clone() });
                 let open_row = row.clone();
-                rows = rows.child(div().flex().items_center().gap_1()
+                rows = rows.child(div().id(gpui::ElementId::Path(std::sync::Arc::from(path.as_path()))).flex().items_center().gap_1()
                     .child(Button::new(SharedString::from(format!("diagram-recent-open:{}", path.display()))).label("Open").disabled(locked || snapshot.updating || row.is_none())
                         .on_click(cx.listener(move |studio, _, window, cx| {
                             if let Some(row) = &open_row { studio.open_recent_diagram(row, window, cx); }
@@ -528,7 +528,7 @@ impl DiagramStudio {
                         .on_click(cx.listener(move |studio, _, window, cx| {
                             if let Some(row) = &row { studio.duplicate_recent_diagram(row, window, cx); }
                         })))
-                    .child(Label::new(path.display().to_string())));
+                    .child(Label::new(path.display().to_string()).id("diagram-recent-path")));
             }
         }
         Some(if count == 0 { panel.child(Label::new("No recent diagrams match this search.")) } else { panel.child(rows) })

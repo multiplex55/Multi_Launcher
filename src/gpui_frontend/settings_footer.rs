@@ -59,6 +59,8 @@ enum Writer {
     Route {
         ticket: LauncherHotkeySaveTicket<MainRouteReceipt>,
         wake: Arc<HashWakeSignal>,
+        #[cfg(windows)]
+        playback: Option<playback::RouteLease>,
     },
 }
 
@@ -97,29 +99,43 @@ impl Writer {
                     }
                 }
             },
-            Self::Route { ticket, wake } => {
+            Self::Route {
+                ticket,
+                wake,
+                #[cfg(windows)]
+                playback,
+            } => {
                 // The listener can report uncertainty before the authoritative
                 // terminal result. Every wake drains all events in order.
-                while wake.wait().await {
-                    loop {
-                        match ticket.try_recv() {
-                            Ok(LauncherHotkeySaveEvent::ReconciliationRequired(message)) => {
-                                if let Some(route) = route {
-                                    cx.update(|app| (route.reconcile)(&message, app));
+                let (result, reconciliation_required) = 'events: {
+                    while wake.wait().await {
+                        loop {
+                            match ticket.try_recv() {
+                                Ok(LauncherHotkeySaveEvent::ReconciliationRequired(message)) => {
+                                    if let Some(route) = route {
+                                        cx.update(|app| (route.reconcile)(&message, app));
+                                    }
+                                }
+                                Ok(LauncherHotkeySaveEvent::Completed {
+                                    result,
+                                    reconciliation_required,
+                                }) => {
+                                    break 'events (result, reconciliation_required);
+                                }
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    break 'events (Err("The Settings writer ended without an acknowledgement.".into()), true);
                                 }
                             }
-                            Ok(LauncherHotkeySaveEvent::Completed {
-                                result,
-                                reconciliation_required,
-                            }) => {
-                                return terminal_route(result, reconciliation_required);
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => return Err(disconnected()),
                         }
                     }
+                    (Err("The Settings writer ended without an acknowledgement.".into()), true)
+                };
+                #[cfg(windows)]
+                if let Some(playback) = playback {
+                    playback.finish(&result, reconciliation_required, cx)?;
                 }
-                Err(disconnected())
+                terminal_route(result, reconciliation_required)
             }
         }
     }
@@ -588,12 +604,6 @@ pub(super) fn save(
             .transpose()?
             .flatten();
         let route = select_route(shortcut, jump)?;
-        if playback.is_some() && route.is_some() {
-            return Err(
-                "Save playback shortcuts separately from Hotkeys or Jump. No settings were saved."
-                    .into(),
-            );
-        }
         let changes = combined_changes(plans.iter().map(|plan| plan.changes.as_slice()))?;
         if changes.is_empty()
             && omni.is_none()
@@ -614,7 +624,25 @@ pub(super) fn save(
             .transpose()?;
         let categories = omni.as_ref().map(Specialized::request);
         let capture = screenshot.as_ref().map(Specialized::request);
-        let dispatched = if let Some(plan) = &route {
+        let dispatched = if let (Some(plan), Some(chords)) = (&route, playback.as_ref()) {
+            #[cfg(windows)]
+            {
+                playback::begin_route(
+                    &root,
+                    (chords.0.clone(), chords.1.clone()),
+                    changes.clone(),
+                    categories,
+                    capture,
+                    plan.edit.clone(),
+                    cx,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (plan, chords);
+                Err("Playback shortcut editing requires Windows.".into())
+            }
+        } else if let Some(plan) = &route {
             let wake = Arc::new(HashWakeSignal::default());
             let notify = wake.clone();
             workers
@@ -628,7 +656,12 @@ pub(super) fn save(
                 )
                 .map(|ticket| {
                     let token = ticket.token();
-                    (Writer::Route { ticket, wake }, token)
+                    (Writer::Route {
+                        ticket,
+                        wake,
+                        #[cfg(windows)]
+                        playback: None,
+                    }, token)
                 })
         } else if let Some(chords) = playback {
             #[cfg(windows)]

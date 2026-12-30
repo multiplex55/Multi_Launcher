@@ -129,7 +129,7 @@ impl SnippetFill {
                     let input = cx.new(|cx| InputState::new(window, cx));
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                     subscriptions.push(cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) { view.refresh_preview(cx); }
+                        if matches!(event, InputEvent::Change) { view.field_changed(cx); }
                     }));
                     FieldInput::Single(input)
                 }
@@ -137,7 +137,7 @@ impl SnippetFill {
                     let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                     subscriptions.push(cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) { view.refresh_preview(cx); }
+                        if matches!(event, InputEvent::Change) { view.field_changed(cx); }
                     }));
                     FieldInput::Multi(input)
                 }
@@ -185,7 +185,7 @@ impl SnippetFill {
                     let input = cx.new(|cx| InputState::new(window, cx));
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                     subscriptions.push(cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) { view.refresh_preview(cx); }
+                        if matches!(event, InputEvent::Change) { view.field_changed(cx); }
                     }));
                     FieldInput::Single(input)
                 }
@@ -193,7 +193,7 @@ impl SnippetFill {
                     let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                     subscriptions.push(cx.subscribe(&input, |view: &mut Self, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) { view.refresh_preview(cx); }
+                        if matches!(event, InputEvent::Change) { view.field_changed(cx); }
                     }));
                     FieldInput::Multi(input)
                 }
@@ -318,6 +318,7 @@ impl SnippetFill {
             self.cancel(window, cx);
             return true;
         };
+        if self.field_is_composing(cx) { return false; }
         if effect_pending {
             return true;
         }
@@ -356,6 +357,18 @@ impl SnippetFill {
             FieldInput::Single(input) => input.focus_handle(cx).focus(window, cx),
             FieldInput::Multi(input) => input.focus_handle(cx).focus(window, cx),
         }
+    }
+
+    fn field_is_composing(&self, cx: &App) -> bool {
+        self.fields.iter().any(|field| match &field.input {
+            FieldInput::Single(input) => input.read(cx).has_active_composition(),
+            FieldInput::Multi(input) => input.read(cx).has_active_composition(),
+        })
+    }
+
+    fn field_changed(&mut self, cx: &mut Context<Self>) {
+        self.feedback = None;
+        self.refresh_preview(cx);
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
@@ -691,7 +704,8 @@ impl Render for SnippetFill {
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !key_mount.is_current() || !key_mount.matches(&view.mount) || !view.open
                     || !window.is_window_active() || window.has_active_dialog(cx)
-                    || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx)) { return; }
+                    || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx))
+                    || view.field_is_composing(cx) { return; }
                 let key = event.keystroke.key.as_str();
                 let modifiers = event.keystroke.modifiers;
                 if !standalone && key == "escape" && modifiers == Modifiers::default() {

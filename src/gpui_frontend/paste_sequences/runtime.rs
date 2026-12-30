@@ -911,7 +911,7 @@ impl RootWindow {
     }
 
     #[cfg(windows)]
-    pub(super) fn reserve_paste_shortcut_edit_for(&self, cx: &App, initiating_editor: Option<EntityId>) -> Option<invocation::PlaybackRouteEdit> {
+    pub(in crate::gpui_frontend) fn reserve_paste_shortcut_edit_for(&self, cx: &App, initiating_editor: Option<EntityId>) -> Option<invocation::PlaybackRouteEdit> {
         if !self.can_start_named_paste() || !self.paste_shortcut_edit_available(cx, initiating_editor) {
             return None;
         }

@@ -166,6 +166,17 @@ impl Settings {
         screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
         route: &MainRouteEdit,
     ) -> anyhow::Result<PreparedMainRoute> {
+        Self::prepare_main_route_with_playback(path, changes, omni, screenshot, route, None)
+    }
+
+    pub(crate) fn prepare_main_route_with_playback(
+        path: &Path,
+        changes: &[ScopedSettingChange],
+        omni: Option<&(OmniPreferencesSnapshot, OmniSearchSettings)>,
+        screenshot: Option<&(ScreenshotPreferencesSnapshot, ScreenshotPluginSettings)>,
+        route: &MainRouteEdit,
+        chords: Option<&(PlaybackChordSnapshot, PlaybackChordSnapshot)>,
+    ) -> anyhow::Result<PreparedMainRoute> {
         let _transaction = transaction_guard();
         // The exact inverse of creating a new store would require a checked
         // removal. Do not admit the listener until a restorable source exists.
@@ -175,6 +186,17 @@ impl Settings {
         let document = playback_document(Some(&original))?;
         route.validate_baseline(&before, &document)?;
         let playback = playback_snapshot(&before, &document)?;
+        if let Some((baseline, expected)) = chords {
+            anyhow::ensure!(
+                &playback == baseline,
+                "Playback shortcuts changed since opening Settings."
+            );
+            anyhow::ensure!(
+                baseline.chords != expected.chords
+                    && baseline.replacement(expected.chords.clone())? == *expected,
+                "Invalid playback shortcut replacement."
+            );
+        }
         let draft = Self::main_preferences_candidate(
             path,
             Some(&original),
@@ -188,13 +210,21 @@ impl Settings {
             &parse_effective_settings(path, &draft.bytes)?,
             &mut document,
         )?;
+        if let Some((_, expected)) = chords {
+            patch_playback_document(&before, &mut document, expected)?;
+        }
         let (file, settings, preferences) =
             PreparedFile::verified(path, original, &document, draft.ack)?;
         let route = route.verified_snapshot(&settings, &document)?;
-        anyhow::ensure!(
-            playback_snapshot(&settings, &document)?.chords == playback.chords,
-            "The combined edit changed playback shortcuts."
-        );
+        let saved = playback_snapshot(&settings, &document)?;
+        if let Some((_, expected)) = chords {
+            anyhow::ensure!(&saved == expected, "Playback shortcuts did not match the requested replacement.");
+        } else {
+            anyhow::ensure!(
+                saved.chords == playback.chords,
+                "The combined edit changed playback shortcuts."
+            );
+        }
         Ok(PreparedMainRoute {
             settings,
             route,
@@ -669,6 +699,48 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
         }
+    }
+
+    #[test]
+    fn settings_footer_route_playback_checks_both_baselines_and_restores_positional_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        settings.help_hotkey = None;
+        settings.query_autocomplete = false;
+        let bytes = legacy_positional_settings(&settings);
+        std::fs::write(&path, &bytes).unwrap();
+        let before = Settings::playback_chord_snapshot(&path).unwrap();
+        let expected = before.replacement([Some("Ctrl+F10".into()), None]).unwrap();
+        let route = help(&path);
+        let prepare = |prior: PlaybackChordSnapshot, next: PlaybackChordSnapshot| {
+            Settings::prepare_main_route_with_playback(
+                &path, &[search_edit()], None, None, &route, Some(&(prior, next)),
+            )
+        };
+        assert!(prepare(expected.clone(), before.clone()).is_err());
+        assert!(prepare(before.clone(), before.clone()).is_err());
+        let mut forged = expected.clone();
+        forged.chords[0] = Some("Ctrl+F11".into());
+        assert!(prepare(before.clone(), forged).is_err());
+        let prepared = prepare(before.clone(), expected.clone()).unwrap();
+        assert!(prepared.install(&|| false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        prepared.install(&|| true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().first(), Some(&b'['));
+        let saved = Settings::read_current(&path).unwrap();
+        assert!(saved.query_autocomplete);
+        assert_eq!(saved.help_hotkey.as_deref(), Some("Ctrl+F9"));
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap(), expected);
+        prepared.rollback().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        settings.help_hotkey = Some("Ctrl+F7".into());
+        let newer = legacy_positional_settings(&settings);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(prepare(before, expected).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
     }
 
     #[test]

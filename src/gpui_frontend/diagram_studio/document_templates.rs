@@ -193,8 +193,8 @@ fn help_content(
     let mut body = div().id("diagram-help-scroll").flex().flex_col().gap_2()
         .w(width).max_h(height).overflow_y_scroll()
         .child(Label::new("Diagram Studio — Mermaid guide"));
-    for paragraph in HELP_GUIDE {
-        body = body.child(Label::new(*paragraph).whitespace_normal());
+    for (index, paragraph) in HELP_GUIDE.iter().enumerate() {
+        body = body.child(Label::new(*paragraph).id(("diagram-help-paragraph", index)).whitespace_normal());
     }
     for (index, entry) in help_entries().into_iter().enumerate() {
         let mut actions = div().flex().gap_1();
@@ -202,8 +202,9 @@ fn help_content(
             actions = actions.child(help_action_button(index * 2 + action_index, label, choice,
                 opening.clone(), owner.clone(), popover.clone()));
         }
-        body = body.child(div().flex().flex_col().gap_1().child(Label::new(entry.title))
-            .when(!entry.guidance.is_empty(), |section| section.child(Label::new(entry.guidance).whitespace_normal()))
+        body = body.child(div().id(("diagram-help-entry", index)).flex().flex_col().gap_1()
+            .child(Label::new(entry.title).id("diagram-help-entry-title"))
+            .when(!entry.guidance.is_empty(), |section| section.child(Label::new(entry.guidance).id("diagram-help-entry-guidance").whitespace_normal()))
             .child(help_source_block(index, entry.example.source())).child(actions));
     }
     div().flex().flex_col().gap_2().child(body).child(

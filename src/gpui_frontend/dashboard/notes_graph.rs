@@ -80,7 +80,9 @@ impl RootWindow {
     pub(super) fn dashboard_notes_graph_tile(
         &self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tile = div().flex().flex_col().gap_1().min_w(px(0.0)).child(Label::new("Notes Graph"));
+        let tile = div().flex().flex_col().gap_1().min_w(px(0.0))
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let Some(snapshot) = self.dashboard_ui.recent_notes.as_ref().filter(|snapshot| {
             snapshot.layout == generation && snapshot.request == self.dashboard_ui.recent_notes_request
         }) else { return tile.child(Label::new("Loading notes…")).into_any_element(); };

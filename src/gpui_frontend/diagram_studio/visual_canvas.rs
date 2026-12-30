@@ -1526,9 +1526,10 @@ impl DiagramStudio {
     fn visual_properties_view(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let properties = self.visual.properties.as_ref()?;
         let mut form = div().flex().flex_col().gap_1().child(Label::new("Object properties"));
-        for (label, field) in ["X", "Y", "Width", "Height", "Rotation", "Fill #RRGGBBAA", "Border #RRGGBBAA", "Text / label", "Border width", "Opacity", "Route (straight / elbow / curved)", "Arrows (none / forward / reverse / both)"]
-            .into_iter().zip(&properties.fields) {
-            form = form.child(div().flex().gap_1().child(Label::new(label)).child(Textarea::new(field).disabled(locked)));
+        for (index, (label, field)) in ["X", "Y", "Width", "Height", "Rotation", "Fill #RRGGBBAA", "Border #RRGGBBAA", "Text / label", "Border width", "Opacity", "Route (straight / elbow / curved)", "Arrows (none / forward / reverse / both)"]
+            .into_iter().zip(&properties.fields).enumerate() {
+            form = form.child(div().id(("diagram-visual-property-row", index)).flex().gap_1()
+                .child(Label::new(label).id("diagram-visual-property-label")).child(Textarea::new(field).disabled(locked)));
         }
         let id = properties.id;
         let revision = properties.revision;

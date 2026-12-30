@@ -4,6 +4,7 @@
 //! be started. It does not publish the route or change persisted settings.
 
 use crate::settings::Settings;
+use crate::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutInstallation;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -142,9 +143,29 @@ pub(crate) struct JumpPreparation {
     pub(crate) shortcut: Option<crate::settings::ShortcutEditSnapshot>,
 }
 
+/// Only a checked main Settings save can extend a listener edit to playback.
+/// The GPUI owner checks the identity against its live lease at both phases.
+#[derive(Clone)]
+pub struct PlaybackPreparation {
+    pub(crate) authority: Arc<()>,
+    pub(crate) before: [Option<String>; 2],
+    pub(crate) after: [Option<String>; 2],
+    pub(crate) installed: Arc<OnceLock<PlaybackShortcutInstallation>>,
+}
+
+impl PlaybackPreparation {
+    pub fn authority(&self) -> &Arc<()> { &self.authority }
+    pub fn before(&self) -> &[Option<String>; 2] { &self.before }
+    pub fn after(&self) -> &[Option<String>; 2] { &self.after }
+    pub fn confirm(&self, installed: PlaybackShortcutInstallation) -> bool {
+        self.installed.set(installed).is_ok()
+    }
+}
+
 enum RuntimeCommand {
     Prepare {
         jump_baseline: Option<JumpPreparation>,
+        playback: Option<PlaybackPreparation>,
         request_id: HotkeyReconfigurationId,
         settings: Box<Settings>,
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -413,6 +434,16 @@ impl HotkeyReconfigurationClient {
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
         jump_baseline: Option<JumpPreparation>,
     ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+        self.prepare_with_playback(settings, sequence_hotkey_bindings, jump_baseline, None)
+    }
+
+    pub(crate) fn prepare_with_playback(
+        &self,
+        settings: Settings,
+        sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
+        jump_baseline: Option<JumpPreparation>,
+        playback: Option<PlaybackPreparation>,
+    ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
         let request_id = self.next_request_id()?;
         let (completion_tx, completion_rx) = mpsc::channel();
         let (terminal_tx, terminal_rx) = mpsc::channel();
@@ -420,6 +451,7 @@ impl HotkeyReconfigurationClient {
             .commands
             .send(RuntimeCommand::Prepare {
                 jump_baseline,
+                playback,
                 request_id,
                 settings: Box::new(settings),
                 sequence_hotkey_bindings: sequence_hotkey_bindings.clone(),
@@ -517,6 +549,7 @@ pub enum HotkeyRuntimeMessage {
 
 pub struct HotkeyPreparationRequest {
     jump_baseline: Option<JumpPreparation>,
+    playback: Option<PlaybackPreparation>,
     request_id: HotkeyReconfigurationId,
     settings: Box<Settings>,
     sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -653,6 +686,10 @@ impl Drop for HotkeyCancellationRequest {
 }
 
 impl HotkeyPreparationRequest {
+    pub fn playback_edit(&self) -> Option<&PlaybackPreparation> {
+        self.playback.as_ref()
+    }
+
     pub fn jump_baseline(&self) -> Option<&crate::settings::JumpPreferences> {
         self.jump_baseline.as_ref().map(|edit| &edit.baseline)
     }
@@ -724,6 +761,7 @@ impl HotkeyReconfigurationReceiver {
         match command {
             RuntimeCommand::Prepare {
                 jump_baseline,
+                playback,
                 request_id,
                 settings,
                 sequence_hotkey_bindings,
@@ -731,6 +769,7 @@ impl HotkeyReconfigurationReceiver {
             } => HotkeyRuntimeMessage::Prepare(
                 HotkeyPreparationRequest {
                     jump_baseline,
+                    playback,
                     request_id,
                     settings,
                     sequence_hotkey_bindings,
@@ -847,6 +886,19 @@ pub(crate) fn prepare_jump_scope(
         .clone()
         .ok_or(HotkeyReconfigurationError::RuntimeUnavailable)?;
     client.prepare_scoped(settings, None, Some(scope))
+}
+
+pub(crate) fn prepare_main_playback_scope(
+    settings: Settings,
+    jump: Option<JumpPreparation>,
+    playback: PlaybackPreparation,
+) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    let client = client_slot()
+        .read()
+        .map_err(|_| HotkeyReconfigurationError::RuntimeUnavailable)?
+        .clone()
+        .ok_or(HotkeyReconfigurationError::RuntimeUnavailable)?;
+    client.prepare_with_playback(settings, None, jump, Some(playback))
 }
 
 /// Requests preparation using a prospective, payload-free set of saved

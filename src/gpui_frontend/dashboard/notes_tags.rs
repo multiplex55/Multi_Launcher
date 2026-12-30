@@ -176,7 +176,9 @@ impl RootWindow {
         revision: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1();
+        let mut tile = div().flex().flex_col().gap_1()
+            .child(Label::new(super::slot_heading(&slot.identity))
+                .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let state = &self.dashboard_ui.notes_tags;
         let target = (generation, note::note_version());
         if state.target != Some(target) || !self.notes_tags_target_current(target, cx) {

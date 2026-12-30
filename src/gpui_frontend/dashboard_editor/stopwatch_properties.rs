@@ -28,15 +28,17 @@ impl Editor {
         let weak = cx.weak_entity();
         self.open_widget_reset_confirmation(window, cx, move |window, app| {
             weak.update(app, |view, cx| {
-                view.selected == Some(token)
+                let accepted = view.selected == Some(token)
                     && view.slot_metadata(token).is_some_and(|(slot, _)| slot == expected)
                     && view.review_is_current(&authority, revision, window, cx)
-                    && view.set_stopwatch_property(token, StopwatchProperty::Reset, cx)
+                    && view.set_stopwatch_property(token, StopwatchProperty::Reset, cx);
+                if accepted { view.retire_refresh_fields(window, cx); }
+                accepted
             }).unwrap_or(false)
         });
     }
 
-    fn set_stopwatch_property(&mut self, token: SlotToken, property: StopwatchProperty, cx: &mut Context<Self>) -> bool {
+    pub(super) fn set_stopwatch_property(&mut self, token: SlotToken, property: StopwatchProperty, cx: &mut Context<Self>) -> bool {
         if self.selected != Some(token) || self.busy || self.unverified || self.rehosting {
             return false;
         }
@@ -85,47 +87,44 @@ impl Editor {
             .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-stopwatch-reset").small().label("Reset to defaults")
                 .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.mount_is_current(&reset_mount) && view.refresh_action_current(token, revision, window, cx) {
                         view.reset_stopwatch_properties(token, window, cx);
                     }
                 })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid Stopwatch settings.")).into_any_element());
         };
-        let mut controls = vec![
-            ("Interval −", (config.refresh_interval_secs - 1.0).max(1.0), config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only),
-            ("Interval +", (config.refresh_interval_secs + 1.0).min(300.0), config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only),
-            ("Manual refresh only", config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs, !config.manual_refresh_only),
-        ];
+        if let Some(row) = self.refresh_number_row(refresh_fields::Number::Interval, 0, &jump, disabled, cx) {
+            panel = panel.child(row);
+        }
+        let mut controls = Vec::new();
         for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            let label = match mode {
-                RefreshMode::Auto => "Auto",
-                RefreshMode::Manual => "Manual",
-                RefreshMode::Throttled => "Throttled",
-            };
-            controls.push((label, config.refresh_interval_secs, mode, config.refresh_throttle_secs, config.manual_refresh_only));
+            controls.push((format!("Mode: {mode}{}", if config.refresh_mode == mode { " (selected)" } else { "" }), refresh_fields::Choice::Mode(mode)));
         }
-        if config.refresh_mode == RefreshMode::Throttled {
-            controls.push(("Throttle −", config.refresh_interval_secs, config.refresh_mode, (config.refresh_throttle_secs - 1.0).max(1.0), config.manual_refresh_only));
-            controls.push(("Throttle +", config.refresh_interval_secs, config.refresh_mode, (config.refresh_throttle_secs + 1.0).min(300.0), config.manual_refresh_only));
-        }
-        panel = panel.child(Label::new(format!(
-            "Refresh interval: {} s · Mode: {} · Throttle: {} s · Manual only: {}",
-            config.refresh_interval_secs, config.refresh_mode, config.refresh_throttle_secs, config.manual_refresh_only
-        )));
-        for (index, (label, interval, mode, throttle, manual)) in controls.into_iter().enumerate() {
+        for (index, (label, choice)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("stopwatch-property-{index}")))
+            panel = panel.child(jump.button(index + 1, Button::new(SharedString::from(format!("stopwatch-property-{index}")))
                 .label(label).small().disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.selected == Some(token) && view.mount_is_current(&mount)
-                        && view.revision == revision && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                    {
-                        view.set_stopwatch_property(token, StopwatchProperty::Edit { interval, mode, throttle, manual }, cx);
+                    if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                        view.apply_refresh_choice(token, choice, cx);
                     }
                 })), cx));
         }
+        let mut index = 4;
+        if config.refresh_mode == RefreshMode::Throttled {
+            if let Some(row) = self.refresh_number_row(refresh_fields::Number::Throttle, index, &jump, disabled, cx) {
+                panel = panel.child(row);
+            }
+            index += 1;
+        }
+        let mount = mount.clone();
+        panel = panel.child(jump.button(index, Button::new("stopwatch-manual").small().label(format!("Manual refresh only: {}", config.manual_refresh_only))
+            .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&mount) && view.refresh_action_current(token, revision, window, cx) {
+                    view.apply_refresh_choice(token, refresh_fields::Choice::ToggleManual, cx);
+                }
+            })), cx));
         Some(panel.into_any_element())
     }
 }
