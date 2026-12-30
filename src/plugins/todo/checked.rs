@@ -103,6 +103,14 @@ pub enum CheckedTodoListEdit {
     Tags(String),
 }
 
+/// Exact values supplied by a typed Search command. Tags retain their order,
+/// duplicates and embedded punctuation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckedTodoSearchEdit {
+    Priority(u8),
+    Tags(Vec<String>),
+}
+
 fn parse_tags(tags: &str) -> Vec<String> {
     tags.split(',').map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_owned).collect()
 }
@@ -516,9 +524,45 @@ impl CheckedTodoOwner {
         })
     }
 
+    /// Apply a typed Search edit only to the exact row in the published list.
+    pub fn edit_indexed_checked(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        index: usize,
+        preimage: &TodoEntry,
+        edit: &CheckedTodoSearchEdit,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        anyhow::ensure!(
+            snapshot.entries.get(index) == Some(preimage),
+            "Todo selection changed"
+        );
+        let basis = self
+            .edit_basis(snapshot, &preimage.id)
+            .ok_or_else(|| anyhow::anyhow!("Todo entry is missing, ambiguous or read-only"))?;
+        anyhow::ensure!(
+            unique_edit_index(&snapshot.entries, &preimage.id) == Some(index),
+            "Todo selection changed"
+        );
+        self.edit_row_with_snapshot(&basis, Some((snapshot, index)), current, |entry| match edit {
+            CheckedTodoSearchEdit::Priority(priority) => entry.priority = *priority,
+            CheckedTodoSearchEdit::Tags(tags) => entry.tags.clone_from(tags),
+        })
+    }
+
     fn edit_row(
         &self,
         basis: &CheckedTodoEditBasis,
+        current: impl Fn() -> bool,
+        mutate: impl FnOnce(&mut TodoEntry),
+    ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
+        self.edit_row_with_snapshot(basis, None, current, mutate)
+    }
+
+    fn edit_row_with_snapshot(
+        &self,
+        basis: &CheckedTodoEditBasis,
+        snapshot: Option<(&Arc<CheckedTodoSnapshot>, usize)>,
         current: impl Fn() -> bool,
         mutate: impl FnOnce(&mut TodoEntry),
     ) -> anyhow::Result<Arc<CheckedTodoSnapshot>> {
@@ -529,7 +573,13 @@ impl CheckedTodoOwner {
             .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
         let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
         let _transaction = todo_transaction_guard();
-        let valid = || self.active.load(Ordering::Acquire) && current();
+        let valid = || {
+            self.active.load(Ordering::Acquire)
+                && current()
+                && snapshot.is_none_or(|(snapshot, _)| {
+                    snapshot.actionable && Arc::ptr_eq(&self.snapshot(), snapshot)
+                })
+        };
         anyhow::ensure!(
             Arc::ptr_eq(&self.edit_identity, &basis.owner) && valid(),
             "Todo editor is no longer current"
@@ -538,9 +588,17 @@ impl CheckedTodoOwner {
         let source = self
             .read_source()?
             .ok_or_else(|| anyhow::anyhow!("Todo file is missing"))?;
+        anyhow::ensure!(
+            snapshot.is_none_or(|(snapshot, _)| Some(&source) == snapshot.source.as_deref()),
+            "Todo file changed; choose the current result again."
+        );
         let mut entries: Vec<TodoEntry> = serde_json::from_slice(&source)?;
         let index = unique_edit_index(&entries, &basis.entry.id)
             .ok_or_else(|| anyhow::anyhow!("Todo entry is missing or ambiguous"))?;
+        anyhow::ensure!(
+            snapshot.is_none_or(|(_, expected)| index == expected),
+            "Todo selection moved; choose the current result again."
+        );
         let mut raw: Vec<Box<RawValue>> = serde_json::from_slice(&source)?;
         let actual = &raw[index];
         anyhow::ensure!(
@@ -978,6 +1036,77 @@ mod tests {
             mutations: AtomicUsize::new(0),
             wake: Arc::new(|| {}),
         }
+    }
+
+    #[test]
+    fn checked_search_edits_preserve_exact_tags_and_unrelated_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let sibling = r#"{"id":"b","text":"Sibling","done":true,"extra":[1, 2]}"#;
+        let target = r#"{"id":"a","text":"Task","done":true,"priority":2,"tags":["old"],"opaque":{"keep":1}}"#;
+        std::fs::write(&path, format!("[{target},{sibling}]")).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        let tags = vec!["a,b".into(), "One".into(), "One".into(), "".into()];
+        let next = owner.edit_indexed_checked(
+            &snapshot, 0, &snapshot.entries[0], &CheckedTodoSearchEdit::Tags(tags.clone()), || true
+        ).unwrap();
+        assert_eq!(next.entries[0].tags, tags);
+        assert!(next.entries[0].done);
+        assert_eq!(next.entries[0].priority, 2);
+        let rows: Vec<Box<RawValue>> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rows[1].get(), sibling);
+        let fields = serde_json::from_str::<UniqueRawObject>(rows[0].get()).unwrap().0;
+        assert_eq!(fields["opaque"].get(), r#"{"keep":1}"#);
+        assert!(owner.edit_indexed_checked(
+            &snapshot, 0, &snapshot.entries[0], &CheckedTodoSearchEdit::Priority(9), || true
+        ).is_err());
+        let updated = owner.edit_indexed_checked(
+            &next, 0, &next.entries[0], &CheckedTodoSearchEdit::Priority(255), || true
+        ).unwrap();
+        assert_eq!(updated.entries[0].priority, 255);
+        assert_eq!(updated.entries[0].tags, tags);
+        let cleared = owner.edit_indexed_checked(
+            &updated, 0, &updated.entries[0], &CheckedTodoSearchEdit::Tags(vec![]), || true
+        ).unwrap();
+        assert!(cleared.entries[0].tags.is_empty());
+    }
+
+    #[test]
+    fn checked_search_edits_reject_changed_source_selection_and_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let source = r#"[{"id":"a","text":"Task","done":false},{"id":"b","text":"Other","done":false}]"#;
+        std::fs::write(&path, source).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        let edit = CheckedTodoSearchEdit::Priority(3);
+        assert!(owner.edit_indexed_checked(&snapshot, 1, &snapshot.entries[0], &edit, || true).is_err());
+        assert!(owner.edit_indexed_checked(&snapshot, 0, &snapshot.entries[0], &edit, || false).is_err());
+        let checks = std::cell::Cell::new(0);
+        assert!(owner.edit_indexed_checked(&snapshot, 0, &snapshot.entries[0], &edit, || {
+            let count = checks.get();
+            checks.set(count + 1);
+            count == 0
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+
+        let reordered = r#"[{"id":"b","text":"Other","done":false},{"id":"a","text":"Task","done":false}]"#;
+        std::fs::write(&path, reordered).unwrap();
+        assert!(owner.edit_indexed_checked(&snapshot, 0, &snapshot.entries[0], &edit, || true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), reordered);
+        owner.refresh();
+        assert!(owner.edit_indexed_checked(&snapshot, 0, &snapshot.entries[0], &edit, || true).is_err());
+        std::fs::write(&path, r#"[{"id":"a","text":"Task","done":false},{"id":"a","text":"Other","done":false}]"#).unwrap();
+        owner.refresh();
+        let duplicates = owner.snapshot();
+        assert!(owner.edit_indexed_checked(&duplicates, 0, &duplicates.entries[0], &edit, || true).is_err());
+        std::fs::write(&path, r#"[{"text":"Task","done":false}]"#).unwrap();
+        owner.refresh();
+        let missing_id = owner.snapshot();
+        assert!(owner.edit_indexed_checked(&missing_id, 0, &missing_id.entries[0], &edit, || true).is_err());
     }
 
     #[test]

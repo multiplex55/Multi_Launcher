@@ -42,6 +42,22 @@ pub(crate) fn checked_todo_add_outcome(
     Ok(outcome)
 }
 
+/// Apply the stock mutation policy after its checked worker has completed.
+pub(crate) fn checked_todo_mutation_outcome(
+    invocation: &CommandInvocation, current_query: &str,
+    preferences: super::super::LauncherRunPreferences, result: anyhow::Result<()>,
+) -> Result<CommandOutcome, CommandError> {
+    let Command::Todo(command @ (TodoCommand::Clear | TodoCommand::Remove { .. } | TodoCommand::Done { .. }
+        | TodoCommand::SetPriority { .. } | TodoCommand::SetTags { .. })) = &invocation.command else {
+        return Err(CommandError::new("launcher", "Invalid checked Todo mutation"));
+    };
+    if result.is_err() {
+        return super::headless_gui::handle_checked_headless_effect(preferences, invocation, result);
+    }
+    Ok(todo_success_outcome(command, invocation, current_query, false,
+        preferences.clear_query_after_run, preferences.hide_after_run, preferences.refocus))
+}
+
 pub(crate) fn handle_todo<H>(
     host: &mut H,
     command: &TodoCommand,
@@ -105,6 +121,14 @@ where
             }
         })?;
 
+    Ok(todo_success_outcome(command, invocation, &current_query, host.preserve_command(),
+        host.clear_query_after_run(), host.hide_after_run(), host.launcher_should_refocus()))
+}
+
+fn todo_success_outcome(
+    command: &TodoCommand, invocation: &CommandInvocation, current_query: &str,
+    preserve_command: bool, clear_query: bool, hide: bool, refocus: bool,
+) -> CommandOutcome {
     let mut outcome = CommandOutcome {
         history: HistoryPolicy::Record,
         toasts: vec![ToastPolicy::Launched(
@@ -120,7 +144,7 @@ where
         | TodoCommand::Compatibility {
             kind: TodoCompatibilityKind::Add { toast_text },
         } => {
-            outcome.query = QueryPolicy::Set(if host.preserve_command() {
+            outcome.query = QueryPolicy::Set(if preserve_command {
                 "todo add ".into()
             } else {
                 String::new()
@@ -142,7 +166,7 @@ where
             outcome.invalidate_results = true;
             outcome.focus = true;
             if current_query.starts_with("note list") {
-                outcome.pending_query = PendingQueryPolicy::Set(current_query.clone());
+                outcome.pending_query = PendingQueryPolicy::Set(current_query.to_owned());
                 command_changed_query = true;
             }
             let label = invocation
@@ -158,7 +182,7 @@ where
         | TodoCommand::Compatibility {
             kind: TodoCompatibilityKind::Done,
         } => {
-            apply_done_outcome(&mut outcome, invocation, &current_query);
+            apply_done_outcome(&mut outcome, invocation, current_query);
             command_changed_query = true;
         }
         TodoCommand::SetPriority { .. }
@@ -200,13 +224,13 @@ where
         } => unreachable!(),
     }
 
-    if host.clear_query_after_run() && !command_changed_query {
+    if clear_query && !command_changed_query {
         outcome.query = QueryPolicy::Set(String::new());
         outcome.search = true;
         outcome.invalidate_results = true;
         outcome.focus = true;
     }
-    if host.hide_after_run()
+    if hide
         && !matches!(
             command,
             TodoCommand::Done { .. }
@@ -219,11 +243,11 @@ where
     }
     if !outcome.focus
         && outcome.visibility != VisibilityPolicy::Hide
-        && host.launcher_should_refocus()
+        && refocus
     {
         outcome.focus = true;
     }
-    Ok(outcome)
+    outcome
 }
 
 #[cfg(test)]
@@ -310,6 +334,53 @@ mod tests {
         assert!(checked_todo_add_outcome(&invocation, true, preferences, Err(anyhow::anyhow!("stale"))).is_err());
         let forged = CommandInvocation { command: Command::Todo(TodoCommand::View), ..invocation };
         assert!(checked_todo_add_outcome(&forged, true, preferences, Ok(())).is_err());
+    }
+
+    #[test]
+    fn checked_mutations_match_stock_without_reexecution() {
+        use crate::commands::LauncherRunPreferences;
+        let commands = [
+            TodoCommand::Clear,
+            TodoCommand::Remove { index: 1 },
+            TodoCommand::SetPriority { index: 1, priority: 3 },
+            TodoCommand::SetTags { index: 1, tags: vec!["work".into()] },
+            TodoCommand::Done { index: 1 },
+        ];
+        for command in commands {
+            for query in ["todo list", "note list linked"] {
+                for (clear, hide, refocus) in [(false, false, false), (true, true, true)] {
+                    let mut invocation = invocation(command.clone(), "todo:witness", "Remove todo Witness");
+                    invocation.original_action.desc = "Fav".into();
+                    let mut host = Host { query: query.into(), clear, hide, refocus, ..Host::default() };
+                    let expected = handle_todo(&mut host, &command, &invocation).unwrap();
+                    let preferences = LauncherRunPreferences {
+                        clear_query_after_run: clear, hide_after_run: hide, refocus,
+                    };
+                    let actual = checked_todo_mutation_outcome(&invocation, query, preferences, Ok(())).unwrap();
+                    assert_eq!(actual, expected);
+                    assert_eq!(host.executed, 1);
+                    let error = checked_todo_mutation_outcome(&invocation, query, preferences,
+                        Err(anyhow::anyhow!("stale"))).unwrap_err();
+                    assert_eq!(error.message, "Failed: stale");
+                }
+            }
+        }
+        let invalid = invocation(TodoCommand::View, "todo:view", "View");
+        let preferences = LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: false };
+        assert!(checked_todo_mutation_outcome(&invalid, "", preferences, Ok(())).is_err());
+    }
+
+    #[test]
+    fn checked_mutation_bus_rejects_mismatched_action_and_unsupported_command() {
+        use crate::commands::{CommandBus, LauncherRunPreferences};
+        let preferences = LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: true };
+        let clear = invocation(TodoCommand::Clear, "todo:clear", "Clear completed");
+        assert!(CommandBus.complete_checked_todo_mutation(TodoCommand::Clear, &clear.original_action,
+            ActivationSource::Enter, "todo list", preferences, Ok(())).is_ok());
+        assert!(CommandBus.complete_checked_todo_mutation(TodoCommand::Remove { index: 1 }, &clear.original_action,
+            ActivationSource::Enter, "todo list", preferences, Ok(())).is_err());
+        assert!(CommandBus.complete_checked_todo_mutation(TodoCommand::Export, &clear.original_action,
+            ActivationSource::Enter, "todo list", preferences, Ok(())).is_err());
     }
 
     #[test]

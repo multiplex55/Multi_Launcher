@@ -41,6 +41,7 @@ mod query_list;
 pub(super) use pinned_query_results::Origin as PinnedResultOrigin;
 use multi_launcher::dashboard::widgets::{PinnedQueryResultsConfig, QueryListConfig};
 mod quick_tools;
+pub(super) use quick_tools::ProjectionOwner;
 pub(super) use pinned_commands::Draft as DashboardJumpDraft;
 mod frequent_commands;
 pub(super) use frequent_commands::SavedOrigin as FrequentSavedOrigin;
@@ -219,6 +220,7 @@ pub(super) struct UiState {
     pending_quick_tool_window: Option<quick_tools::PendingWindow>,
     pending_quick_tool_file: Option<quick_tools::PendingFile>,
     pending_quick_tool_tempfile: Option<quick_tools::PendingTempfile>,
+    pending_quick_tool_projection: Option<quick_tools::PendingProjection>,
 }
 
 struct RecentNotesSnapshot {

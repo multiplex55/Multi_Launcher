@@ -40,6 +40,17 @@ fn membership_enabled(
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, "screenshot")
 }
 
+/// Screenshot's command catalog includes query guides and the direct region
+/// markup capture. Both must retain the stock action and presentation.
+pub(super) fn is_cached_command_action(action: &Action) -> bool {
+    multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::screenshot::ScreenshotPlugin)
+        .iter().any(|candidate| candidate == action)
+}
+
+pub(super) fn cached_command_current(action: &Action, commands: &[Action]) -> bool {
+    is_cached_command_action(action) && commands.contains(action)
+}
+
 pub(super) fn published_action_supported(action: &Action) -> bool {
     action.args.is_none()
         && multi_launcher::commands::parse_action(action)
@@ -277,6 +288,11 @@ impl RootWindow {
             self.plugin_membership_pending,
             self.plugin_membership_uncertain,
         )
+    }
+
+    pub(super) fn screenshot_cached_command_current(&self, action: &Action) -> bool {
+        self.screenshot_membership_enabled()
+            && cached_command_current(action, &self.search_catalog.commands)
     }
 
     pub(super) fn screenshot_membership_blocked(&self, cx: &App) -> bool {
@@ -521,8 +537,25 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{DelayedScreenshot, PluginMembershipTarget, membership_enabled};
+    use super::{DelayedScreenshot, PluginMembershipTarget, cached_command_current, membership_enabled};
+    use multi_launcher::plugin::Plugin;
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn cached_screenshot_requires_exact_stock_catalog_entry() {
+        let commands = multi_launcher::plugins::screenshot::ScreenshotPlugin.commands();
+        assert_eq!(commands.len(), 5);
+        for command in &commands {
+            assert!(cached_command_current(command, &commands));
+            assert!(!cached_command_current(command, &[]));
+            let mut forged = command.clone();
+            forged.args = Some("unexpected".into());
+            assert!(!cached_command_current(&forged, &[forged.clone()]));
+            forged = command.clone();
+            forged.label.push('!');
+            assert!(!cached_command_current(&forged, &[forged.clone()]));
+        }
+    }
 
     #[test]
     fn screenshot_membership_requires_search_and_no_pending_transition() {

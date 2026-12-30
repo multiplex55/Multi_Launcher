@@ -10,7 +10,7 @@ use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
 use multi_launcher::hotkey::launcher_invocation::{
     InvocationConfig, InvocationRetirement, InvocationStartError, LauncherInvocationService,
     RelatedAction, RelatedBinding,
-    PriorityOwner, exclusive_owners,
+    PriorityOwner, exclusive_owners, vk_from_key,
 };
 #[cfg(windows)]
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
@@ -37,6 +37,8 @@ pub(super) struct Owner {
     passive: Mutex<PassiveObserver>,
     #[cfg(windows)]
     shared_launcher: AtomicBool,
+    #[cfg(windows)]
+    hook_available: AtomicBool,
     #[cfg(windows)]
     shared_hotkey: Mutex<Option<Hotkey>>,
 }
@@ -350,7 +352,7 @@ impl Owner {
             (active.revision, active.launcher.clone(), active.quick_help.clone(), active.stock.clone())
         };
         let prepare = |shared, stock: StockTriggers| -> Result<Installed, String> {
-            let mut triggers = if shared { Vec::new() } else { vec![launcher.clone()] };
+            let mut triggers = self.launcher_polling_for(shared, &launcher);
             triggers.extend(help.iter().cloned());
             triggers.extend(stock.polling());
             let listener = HotkeyTrigger::prepare_listener(triggers, "gpui-radial-listener", wake.clone())?;
@@ -648,14 +650,11 @@ impl Owner {
         let mut related = stock_related(settings, shared_launcher);
         if radial_ready { related.extend(radial_related(settings, &document)); }
         let saved = ObserverRoutes { config: config.clone(), related: related.clone(), document, radial_ready };
-        let result = if PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok() {
-            LauncherInvocationService::start_with_stock_and_playback_checked(
-                config, related, owner, wake, Some(self.recording_stop_bridge()), routes, STARTUP_PLAYBACK_ROUTES,
-            )
-        } else {
-            LauncherInvocationService::start_with_stock_checked(
-                config, related, owner, wake, self.recording_stop_bridge())
-        };
+        let playback = PlaybackShortcutReducer::new(routes.clone(), |_| false)
+            .is_ok().then_some((routes, STARTUP_PLAYBACK_ROUTES));
+        let result = LauncherInvocationService::start_gpui_checked(
+            config, related, owner, wake, self.recording_stop_bridge(), playback,
+        );
         match result {
             Ok(service) => *passive = PassiveObserver::Live(service),
             Err(InvocationStartError::Unavailable(message)) => return Err(message),
@@ -666,6 +665,7 @@ impl Owner {
         }
         self.shared_launcher.store(shared_launcher, Ordering::Release);
         *self.observer_routes.lock().map_err(|_| "Observer route owner lock poisoned.")? = Some(saved);
+        self.hook_available.store(true, Ordering::Release);
         if let Ok(mut installed) = self.shared_hotkey.lock() {
             *installed = shared_launcher.then_some(shared_hotkey);
         }
@@ -680,7 +680,16 @@ impl Owner {
 
     #[cfg(windows)]
     pub(super) fn polling_triggers(&self, launcher: &Arc<HotkeyTrigger>) -> Vec<Arc<HotkeyTrigger>> {
-        if self.shared_launcher() { Vec::new() } else { vec![launcher.clone()] }
+        self.launcher_polling_for(self.shared_launcher(), launcher)
+    }
+
+    #[cfg(windows)]
+    fn launcher_polling_for(&self, shared: bool, launcher: &Arc<HotkeyTrigger>) -> Vec<Arc<HotkeyTrigger>> {
+        if shared || (self.hook_available.load(Ordering::Acquire) && vk_from_key(launcher.hotkey().key).is_some()) {
+            Vec::new()
+        } else {
+            vec![launcher.clone()]
+        }
     }
 
     #[cfg(windows)]
@@ -689,9 +698,12 @@ impl Owner {
         // including when the launcher was already using the polling fallback.
         *self.observer_routes.lock().map_err(|_| "Observer route owner unavailable.")? = None;
         let mut installed = self.installed.lock().map_err(|_| "Hotkey owner lock poisoned.")?;
-        if !self.shared_launcher() { return Ok(()); }
+        self.hook_available.store(false, Ordering::Release);
         let active = installed.as_mut().filter(|active| active.revision == turn.revision && turn.current())
             .ok_or("Launcher shortcut generation changed during hook retirement.")?;
+        if !active.stock.shared && active.listener.triggers().iter().any(|t| Arc::ptr_eq(t, &active.launcher)) {
+            return Ok(());
+        }
         let mut triggers = vec![active.launcher.clone()];
         triggers.extend(active.quick_help.iter().cloned());
         triggers.extend(active.stock.all());
@@ -754,6 +766,7 @@ impl Owner {
                 service.stop_checked()?;
             }
             self.shared_launcher.store(false, Ordering::Release);
+            self.hook_available.store(false, Ordering::Release);
             tracing::info!("GPUI passive invocation observer retired");
         }
         Ok(())
@@ -803,7 +816,8 @@ impl Owner {
     pub(super) fn directory_routes(&self) -> Option<(u64, Option<Hotkey>, Vec<Hotkey>)> {
         let installed = self.installed.lock().ok()?;
         let active = installed.as_ref()?;
-        if !active.listener.is_active() || self.revision.load(Ordering::Acquire) != active.revision {
+        if (!active.listener.is_active() && !active.listener.triggers().is_empty())
+            || self.revision.load(Ordering::Acquire) != active.revision {
             return None;
         }
         let mut polling = Vec::new();
@@ -812,7 +826,13 @@ impl Owner {
         let shared = if self.shared_launcher() {
             self.with_service(|_| self.shared_hotkey.lock().ok().and_then(|value| *value)).flatten()
         } else {
-            polling.push(active.launcher.hotkey());
+            // The directory groups ordinary launcher edges under legacy triggers
+            // regardless of whether the live hook or its polling fallback owns them.
+            if active.listener.triggers().iter().any(|t| Arc::ptr_eq(t, &active.launcher))
+                || (self.hook_available.load(Ordering::Acquire) && self.with_service(|_| ()).is_some())
+            {
+                polling.push(active.launcher.hotkey());
+            }
             None
         };
         Some((active.revision, shared, polling))
@@ -876,6 +896,33 @@ impl Owner {
         candidate.listener.activate();
         *installed = Some(candidate);
         Ok(Some(next))
+    }
+}
+
+/// Keep only odd press counts for each route seen during a handoff. The
+/// directory fence wakes the UI on release, including rollback and cancel.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct PendingLauncherToggles(std::collections::HashSet<u64>);
+
+#[cfg(windows)]
+impl PendingLauncherToggles {
+    pub(super) fn record(&mut self, generation: u64) {
+        if !self.0.insert(generation) {
+            self.0.remove(&generation);
+        }
+    }
+
+    pub(super) fn settle(&mut self, turn: &Turn, blocked: bool) -> bool {
+        if blocked {
+            self.0.clear();
+            return false;
+        }
+        if !turn.admitted() {
+            return false;
+        }
+        // Only the generation confirmed by Apply or restoration may publish.
+        self.0.drain().any(|generation| turn.publish_ordinary_toggle(generation))
     }
 }
 
@@ -973,6 +1020,23 @@ impl Turn {
         }
         let generation = self.recording_stop.as_ref()?.take_recording_stop_generation()?;
         self.polling_admitted().then_some(generation)
+    }
+    #[cfg(windows)]
+    fn publish_ordinary_toggle(&self, generation: u64) -> bool {
+        if !self.admitted() || self.owner.shared_launcher()
+            || !self.owner.hook_available.load(Ordering::Acquire) { return false; }
+        let current = self.owner.observer_routes.lock().ok().is_some_and(|routes| {
+            routes.as_ref().is_some_and(|routes| {
+                !routes.config.launcher_enabled && routes.config.generation == generation
+                    && routes.config.hotkey == self.launcher.hotkey()
+            })
+        });
+        if current && let Ok(mut pending) = self.launcher.open.lock() && self.admitted() {
+            // Each full press toggles, even if multiple presses precede one UI turn.
+            *pending = !*pending;
+            return true;
+        }
+        false
     }
     #[cfg(windows)]
     pub(super) fn publish_tap(&self) {
@@ -1118,6 +1182,97 @@ mod tests {
         turn.owner.clear_directory_pending(2);
         turn.owner.revision.store(2, Ordering::Release);
         assert!(turn.reserve_radial_fence(std::sync::mpsc::channel().0).is_none());
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn ordinary_launcher_waits_for_fence_and_only_publishes_confirmed_route() {
+        let (turn, trigger) = super::test_turn();
+        let owner = &turn.owner;
+        let settings = multi_launcher::settings::Settings::default();
+        let document = Arc::new(crate::RadialDocument::starter());
+        let mut config = crate::inert_invocation_config(&settings, &document, 7);
+        config.hotkey = trigger.hotkey();
+        owner.hook_available.store(true, Ordering::Release);
+        owner.confirm_related(super::ObserverRoutes {
+            config, related: Vec::new(), document, radial_ready: false,
+        });
+        let mut notices = super::PendingLauncherToggles::default();
+        assert!(owner.mark_directory_pending(2));
+        notices.record(7);
+        notices.record(8);
+        assert!(!notices.settle(&turn, false));
+        assert!(!trigger.take());
+        owner.observer_routes.lock().unwrap().as_mut().unwrap().config.generation = 8;
+        owner.revision.store(2, Ordering::Release);
+        owner.clear_directory_pending(2);
+        let mut next = turn.clone();
+        next.revision = 2;
+        assert!(notices.settle(&next, false));
+        assert!(next.take());
+        assert!(!notices.settle(&next, false));
+
+        assert!(owner.mark_directory_pending(3));
+        notices.record(9);
+        assert!(!notices.settle(&next, false));
+        // Rollback restores the old key with a fresh generation.
+        owner.observer_routes.lock().unwrap().as_mut().unwrap().config.generation = 10;
+        owner.clear_directory_pending(3);
+        assert!(!notices.settle(&next, false));
+        notices.record(10);
+        notices.record(10);
+        assert!(!notices.settle(&next, false));
+        assert!(!next.take());
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn ordinary_launcher_install_does_not_require_a_polling_worker() {
+        let owner = Arc::new(Owner::default());
+        let launcher = Arc::new(HotkeyTrigger::new(parse_hotkey("Ctrl+Alt+Shift+N").unwrap()));
+        owner.hook_available.store(true, Ordering::Release);
+        let triggers = owner.polling_triggers(&launcher);
+        assert!(triggers.is_empty());
+        let listener = HotkeyTrigger::prepare_listener(
+            triggers, "ordinary-launcher-empty", std::sync::mpsc::channel().0,
+        ).unwrap();
+        owner.install(listener, launcher.clone(), None, super::StockTriggers::default()).unwrap();
+        let turn = owner.turn().unwrap();
+        assert_eq!(owner.active_routes(), Some((turn.generation(), launcher.hotkey(), None)));
+        // No service in this fixture, so the directory cannot certify a live hook.
+        assert_eq!(owner.directory_routes(), Some((turn.generation(), None, Vec::new())));
+        owner.hook_available.store(false, Ordering::Release);
+        assert_eq!(owner.polling_triggers(&launcher).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn ordinary_launcher_preserves_toggle_parity_and_rejects_stale_observer_edges() {
+        let (turn, trigger) = super::test_turn();
+        let settings = multi_launcher::settings::Settings::default();
+        let document = Arc::new(crate::RadialDocument::starter());
+        let mut config = crate::inert_invocation_config(&settings, &document, 7);
+        assert_eq!(config.hotkey, settings.hotkey());
+        config.hotkey = trigger.hotkey();
+        *turn.owner.observer_routes.lock().unwrap() = Some(super::ObserverRoutes {
+            config, related: Vec::new(), document, radial_ready: false,
+        });
+        assert!(!turn.publish_ordinary_toggle(7));
+        turn.owner.hook_available.store(true, Ordering::Release);
+        assert!(turn.owner.polling_triggers(&trigger).is_empty());
+        assert!(!turn.owner.shared_launcher());
+        assert!(!turn.publish_ordinary_toggle(6));
+        assert!(turn.publish_ordinary_toggle(7));
+        assert!(turn.publish_ordinary_toggle(7));
+        assert!(!turn.take());
+        assert!(turn.publish_ordinary_toggle(7));
+        assert!(turn.take());
+        turn.owner.directory_pending.store(2, Ordering::Release);
+        assert!(!turn.publish_ordinary_toggle(7));
+        turn.owner.directory_pending.store(0, Ordering::Release);
+        turn.owner.revision.fetch_add(1, Ordering::AcqRel);
+        assert!(!turn.publish_ordinary_toggle(7));
+        assert!(!trigger.take());
     }
 
     #[cfg(windows)]

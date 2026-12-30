@@ -399,6 +399,7 @@ enum LauncherResultOrigin {
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
     TodoAdd(Arc<todo_add::Receipt>),
+    TodoMutation(Arc<todo_add::MutationReceipt>),
     TodoLink(Arc<todo_links::Receipt>),
     TimerMutation(timer_search::SearchRow),
     StopwatchSearch(stopwatch_search::SearchRow),
@@ -436,6 +437,14 @@ impl LauncherSearchResult {
         (self.origin == LauncherResultOrigin::Saved)
             .then(|| external_launch::saved_document(&self.action))
             .flatten()
+    }
+
+    fn saved_search_document(&self, verified_folders: &[Action]) -> Option<multi_launcher::commands::ExternalCommand> {
+        // A verified directory may itself have a document-like suffix.
+        if self.origin != LauncherResultOrigin::Saved || verified_folders.contains(&self.action) {
+            return None;
+        }
+        external_launch::saved_search_document(&self.action)
     }
 
     fn saved_external(&self) -> Option<multi_launcher::commands::ExternalCommand> {
@@ -1036,6 +1045,11 @@ impl LauncherSearchCatalog {
                 let todo_add_help = provider == "todo" && note_effective.trim().eq_ignore_ascii_case("todo add")
                     && multi_launcher::plugins::todo::todo_add_rows(&note_effective)
                         .is_some_and(|rows| rows.contains(&action));
+                let todo_management = provider == "todo" && (
+                    matches!(action.action.strip_prefix("todo:").and_then(|tail| tail.split(':').next()),
+                        Some("remove" | "pset" | "tag" | "clear" | "done"))
+                    || action.action.starts_with("query:todo list #")
+                );
                 // The stock Add label reorders the query and renders tags, priority
                 // and references separately. Only admit its exact parsed payload.
                 if provider == "todo" && action.action.starts_with("todo:add:")
@@ -1044,7 +1058,7 @@ impl LauncherSearchCatalog {
                 {
                     return None;
                 }
-                let score = if todo_add_help || external_launch::AssociationKind::from_provider_name(&provider)
+                let score = if todo_add_help || todo_management || external_launch::AssociationKind::from_provider_name(&provider)
                     .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_supported(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
@@ -2510,7 +2524,7 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
                     return true;
                 }
                 external_launch::ordinary_external(&command).is_some()
-                    || external_launch::document_external(action, &command).is_some()
+                    || external_launch::search_document_external(action, &command).is_some()
                     || external_launch::url_external(action, &command).is_some()
                     || saved_query::outcome(&command, ActivationSource::Click).is_some()
                     || classify_installed_search_command(&command, ActivationSource::Click).is_ok()
@@ -3277,6 +3291,8 @@ struct RootWindow {
     search_completion_focus_revision: Option<u64>,
     #[cfg(windows)]
     pending_search_activation: Option<(u64, invocation::Turn)>,
+    #[cfg(windows)]
+    hotkey_search_focus: Option<HotkeySearchFocus>,
     settings_editor: SettingsEditorState,
     settings_host: settings_host::State,
     settings_dashboard_handoff: Option<settings_editor::DashboardHandoff>,
@@ -4078,9 +4094,10 @@ fn render_launcher_result_cell(
         badge_metrics,
     );
     let context_result = result.clone();
-    let list_idle = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Idle);
-    let list_hover = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Hovered);
-    let list_pressed = launcher_result::list_row_visuals(palette, selected, launcher_result::ListRowInteraction::Pressed);
+    let visuals = |state| launcher_result::list_row_visuals(palette, compact_list_row, selected, state);
+    let list_idle = visuals(launcher_result::ListRowInteraction::Idle);
+    let list_hover = visuals(launcher_result::ListRowInteraction::Hovered);
+    let list_pressed = visuals(launcher_result::ListRowInteraction::Pressed);
     let cell = div()
         .id(launcher_result_row_id(generation, absolute_index))
         .key_context("LauncherResultRow")
@@ -4101,20 +4118,13 @@ fn render_launcher_result_cell(
             .py(px((metrics.button_padding_y - metrics.stroke_width).max(0.0))))
         .px(px(if compact_list_row { metrics.button_padding_x } else { horizontal_padding }))
         .rounded(px(metrics.corner_radius))
-        .bg(appearance::to_hsla(if selected {
-            palette.selection_fill
-        } else {
-            palette.panel_surface
-        }))
-        .text_color(appearance::to_hsla(palette.primary_text))
-        .when(compact_list_row, |cell| {
-            cell.bg(appearance::to_hsla(list_idle.fill))
-                .border(px(metrics.stroke_width))
-                .border_color(appearance::to_hsla(list_idle.border))
-                .text_color(appearance::to_hsla(list_idle.text))
-                .hover(move |style| style.bg(appearance::to_hsla(list_hover.fill)).border_color(appearance::to_hsla(list_hover.border)))
-                .active(move |style| style.bg(appearance::to_hsla(list_pressed.fill)).border_color(appearance::to_hsla(list_pressed.border)))
-        })
+        .bg(appearance::to_hsla(list_idle.fill))
+        .border(px(metrics.stroke_width))
+        .border_color(appearance::to_hsla(list_idle.border))
+        .text_color(appearance::to_hsla(list_idle.text))
+        .cursor_pointer()
+        .hover(move |style| style.bg(appearance::to_hsla(list_hover.fill)).border_color(appearance::to_hsla(list_hover.border)))
+        .active(move |style| style.bg(appearance::to_hsla(list_pressed.fill)).border_color(appearance::to_hsla(list_pressed.border)))
         .role(Role::Button)
         .aria_label(if hide_description || (list && description.is_empty()) {
             display_label.to_owned()
@@ -6971,8 +6981,8 @@ fn restart_blocker_message(blocker: RestartBlocker) -> String {
     }
 }
 
-// The plugin editor owns these five fields. In particular, plugin JSON must
-// not change the workspace's large-file limits or folder scan preferences.
+// Keep the editor's comparison options and the folder table's layout while
+// leaving large-file limits and folder scan policy under workspace control.
 fn diff_comparison_defaults(config: multi_launcher::diff::settings::DiffConfigV1) -> multi_launcher::diff::settings::DiffConfigV1 {
     multi_launcher::diff::settings::DiffConfigV1 {
         wrap_text: config.wrap_text,
@@ -6980,6 +6990,8 @@ fn diff_comparison_defaults(config: multi_launcher::diff::settings::DiffConfigV1
         ignore_whitespace: config.ignore_whitespace,
         case_sensitive: config.case_sensitive,
         pane_split: config.pane_split,
+        folder_sort: config.folder_sort,
+        folder_column_widths: config.folder_column_widths,
         ..Default::default()
     }
 }
@@ -7234,7 +7246,7 @@ impl RootWindow {
     fn capture_root_pointer_down(&mut self, cx: &mut Context<Self>) {
         // A click that activates the window chooses its own destination.
         #[cfg(windows)]
-        { self.pending_search_activation = None; }
+        { self.pending_search_activation = None; self.hotkey_search_focus = None; }
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
         self.app_editor.revoke_picker_prelaunch();
@@ -13685,9 +13697,9 @@ impl RootWindow {
         });
         cx.spawn(async move |weak, cx| {
             let projection = task.await;
-            let _ = weak.update(cx, |root, cx| {
+            let accepted = weak.update(cx, |root, cx| {
                 let next = root.relationship_search.settle(root.launcher_results.generation);
-                if root.restart_admission.is_fenced() { return; }
+                if root.restart_admission.is_fenced() { return None; }
                 if let Some(scroll) = next {
                     #[cfg(windows)]
                     root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
@@ -13704,7 +13716,10 @@ impl RootWindow {
                         }
                         #[cfg(windows)]
                         let resumed_query = latest.clone();
-                        root.refresh_launcher_results_with_viewport(latest, scroll, cx);
+                        let quick_tool = root.refresh_quick_tool_projection(
+                            dashboard::ProjectionOwner::Relationship, &latest,
+                            root.launcher_results.generation, scroll, cx,
+                        );
                         #[cfg(windows)]
                         if let Some(execution) = desktop_gesture {
                             let _ = root.search_catalog.providers.virtual_desktop.defer_gesture(
@@ -13712,13 +13727,14 @@ impl RootWindow {
                             root.search_catalog.providers.virtual_desktop.expect_gesture(None);
                         }
                         cx.notify();
+                        return quick_tool;
                     }
-                    return;
+                    return None;
                 }
                 let Some(projection) = projection else {
                     #[cfg(windows)]
                     root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
-                    return;
+                    return None;
                 };
                 if root.launcher_results.generation != generation
                     || root.launcher_results.query != query
@@ -13727,15 +13743,26 @@ impl RootWindow {
                 {
                     #[cfg(windows)]
                     root.search_catalog.providers.virtual_desktop.reject_gesture(&query, generation);
-                    return;
+                    return None;
                 }
                 // Route the completed projection through the usual membership,
                 // action-filter, scoring and generation checks.
-                root.refresh_launcher_results_with_viewport(query.clone(), scroll_to_search, cx);
+                let quick_tool = root.refresh_quick_tool_projection(
+                    dashboard::ProjectionOwner::Relationship, &query, generation, scroll_to_search, cx,
+                );
                 #[cfg(windows)]
                 root.deliver_virtual_desktop_gesture(&query, generation, cx);
                 cx.notify();
+                quick_tool
             });
+            if let Ok(Some(request)) = accepted && let Some(root) = weak.upgrade() {
+                let host = cx.update(|app| root.read(app).root_window);
+                if let Some(host) = host {
+                    let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                        root.deliver_quick_tool_projection(request, window, cx);
+                    });
+                }
+            }
         }).detach();
     }
 
@@ -13919,6 +13946,19 @@ impl RootWindow {
             ));
         }
         let todo_links = self.todo_links_rows(&query);
+        // Preserve provider order for equal scores. Storage indices in the
+        // command identify a row only within this checked publication.
+        let (todo_mutations, todo_navigation) = self.project_todo_management(&query);
+        let todo_mutations: HashMap<_, _> = todo_mutations
+            .into_iter().map(|(row, receipt)| {
+                raw_provider_actions.push(("todo".to_owned(), row.clone()));
+                (row.action.clone(), (row, receipt))
+            }).collect();
+        let todo_navigation: HashMap<_, _> = todo_navigation
+            .into_iter().map(|row| {
+                raw_provider_actions.push(("todo".to_owned(), row.clone()));
+                (row.action.clone(), row)
+            }).collect();
         // Both command spellings use the checked Todo owner. Direct links already
         // passed the Link router and retain both providers' admission checks.
         raw_provider_actions.extend(todo_links.iter().map(|row| ("todo".to_owned(), row.action.clone())));
@@ -14007,6 +14047,8 @@ impl RootWindow {
                     true
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                        || todo_mutations.get(&action.action).is_some_and(|(row, _)| row == action)
+                        || todo_navigation.get(&action.action) == Some(action)
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
                         || todo_links.iter().any(|row| &row.action == action)
                 } else if provider == "calendar" {
@@ -14126,6 +14168,11 @@ impl RootWindow {
                 && let Some((_, receipt)) = todo_add_rows.iter().find(|(action, _)| action == &result.action)
             {
                 result.origin = LauncherResultOrigin::TodoAdd(receipt.clone());
+            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
+                && let Some((row, receipt)) = todo_mutations.get(&result.action.action)
+                && row == &result.action
+            {
+                result.origin = LauncherResultOrigin::TodoMutation(receipt.clone());
             } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
                 && let Some((projected, entry)) = todo_entries.get(&result.action.action)
                 && projected == &result.action
@@ -14437,32 +14484,94 @@ impl RootWindow {
     fn revoke_search_completion_focus(&mut self) {
         self.search_completion_focus_revision = None;
         #[cfg(windows)]
-        { self.pending_search_activation = None; }
+        { self.pending_search_activation = None; self.hotkey_search_focus = None; }
+    }
+
+    #[cfg(windows)]
+    fn capture_hotkey_search_focus(&mut self, revision: u64, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.hotkey_search_focus = None;
+        if self.native_window != Some(native) || !self.root_visibility.is_current(revision, true)
+            || window.has_active_prompt() || !self.gesture_query_destination_available(window, cx)
+            || self.query.read(cx).has_active_composition() || native_root_composing(native) { return; }
+        let focus = window.focused(cx);
+        let live = Arc::new(AtomicBool::new(true));
+        let revoked = live.clone();
+        let focus_out = focus.as_ref().map(|focus| cx.on_focus_out(focus, window, move |_, _, window, _| {
+            if window.is_window_active() { revoked.store(false, Ordering::Release); }
+        }));
+        self.hotkey_search_focus = Some(HotkeySearchFocus { revision, focus, live, _focus_out: focus_out });
+    }
+
+    #[cfg(windows)]
+    fn revoke_hotkey_search_focus_on_input(&mut self) {
+        if self.hotkey_search_focus.take().is_some() { self.pending_search_activation = None; }
+    }
+
+    #[cfg(windows)]
+    fn search_activation_destination_available(&self, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let query = self.query.focus_handle(cx);
+        let focus_available = if let Some(proof) = &self.hotkey_search_focus {
+            proof.revision == self.root_visibility.request_revision.load(Ordering::Acquire)
+                && hotkey_focus_unchanged(proof.focus.as_ref(), window.focused(cx).as_ref(),
+                    proof.live.load(Ordering::Acquire), self.query.read(cx).has_active_composition() || native_root_composing(native))
+        } else {
+            window.focused(cx).is_none_or(|focus| focus == query || focus == self.focus_handle)
+                || launcher_activation_control(&window.context_stack())
+        };
+        !self.restart_admission.is_fenced()
+            && self.native_window == Some(native)
+            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+            && self.root_visibility.current_visible_revision(native).is_some()
+            && !self.root_visibility.has_current_visibility_request()
+            && !window.has_active_prompt()
+            && self.gesture_query_destination_available(window, cx)
+            && focus_available
     }
 
     #[cfg(windows)]
     fn settle_search_activation(&mut self, edge: SearchActivationEdge, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(&edge, SearchActivationEdge::Activated) && self.pending_search_activation.is_none() {
+        if matches!(&edge, SearchActivationEdge::Activated | SearchActivationEdge::NativeFocus) && self.pending_search_activation.is_none() {
             return;
         }
         let Some(native) = self.native_window else { return; };
         let query = self.query.focus_handle(cx);
         // Inspect the destination before touching focus. In particular, an
         // activation callback must never displace a plugin selected since show.
-        let available = !self.restart_admission.is_fenced()
-            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-            && self.root_visibility.current_visible_revision(native).is_some()
-            && !self.root_visibility.has_current_visibility_request()
-            && !window.has_active_prompt()
-            && self.gesture_query_destination_available(window, cx)
-            && (window.focused(cx).is_none_or(|focus| focus == query || focus == self.focus_handle)
-                || launcher_activation_control(&window.context_stack()));
+        let needs_hotkey_proof = matches!(&edge, SearchActivationEdge::Show { hotkey: true, .. });
+        let available = (!needs_hotkey_proof || self.hotkey_search_focus.is_some())
+            && self.search_activation_destination_available(native, window, cx);
+        let active = window.is_window_active();
+        let owns_keyboard = root_owns_keyboard(native);
+        let defer_native_focus = !matches!(&edge, SearchActivationEdge::NativeFocus)
+            && active && !owns_keyboard && current_foreground_identity() == Some(native.identity);
         if let Some(revision) = handoff_search_activation(
             &mut self.pending_search_activation, edge, &self.root_visibility, available,
-            window.is_window_active(), root_owns_keyboard(native),
+            active, owns_keyboard, defer_native_focus,
             || query.focus(window, cx),
         ) {
+            self.hotkey_search_focus = None;
             self.grant_search_completion_focus_after_show(revision, window, cx);
+        } else if defer_native_focus && let Some((revision, turn)) = self.pending_search_activation.clone() {
+            // SetFocus can synchronously deliver native messages. Run it after
+            // this view update, then consume the same one-shot handoff.
+            let root = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let current = turn.current() && !turn.pending() && root.update(cx, |root, cx| {
+                    root.pending_search_activation.as_ref().is_some_and(|(issued, _)| *issued == revision)
+                        && root.root_visibility.is_current(revision, true)
+                        && root.search_activation_destination_available(native, window, cx)
+                        && window.is_window_active()
+                }).unwrap_or(false);
+                if !current { return; }
+                focus_native_root_keyboard(native);
+                let _ = root.update(cx, |root, cx| {
+                    if root.pending_search_activation.as_ref().is_some_and(|(issued, _)| *issued == revision) {
+                        root.settle_search_activation(SearchActivationEdge::NativeFocus, window, cx);
+                    }
+                });
+            });
+        } else if self.pending_search_activation.is_none() {
+            self.hotkey_search_focus = None;
         }
     }
 
@@ -14672,6 +14781,7 @@ impl RootWindow {
             self.search_catalog.canonical_revision,
             multi_launcher::actions::actions_version(),
         );
+        let association = self.saved_association(&receipt.result);
         let (folder, bookmark) = context_authoring::direct_kind(&receipt.result,
             !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
                 && self.search_catalog.providers.folder_row_is_current(&receipt.invocation.history_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()),
@@ -14679,6 +14789,8 @@ impl RootWindow {
                 && self.search_catalog.providers.bookmark_row_is_current(&receipt.invocation.history_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()));
         if matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "folders") && !folder
             || matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "bookmarks") && !bookmark { return; }
+        let folder = folder || association.as_ref().is_some_and(|entry| entry.is_folder());
+        let bookmark = bookmark || association.as_ref().is_some_and(|entry| entry.is_bookmark());
         let targets = HashSet::from([action.action.as_str()]);
         let (folders, bookmarks) = self.search_catalog.providers.current_search_aliases(&targets);
         let empty = HashMap::new();
@@ -14708,6 +14820,9 @@ impl RootWindow {
                 operation => context_authoring::app_choice(operation, saved.as_ref())
                     .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))?,
             };
+            if association.is_some() && matches!(choice, context_authoring::Choice::FolderRepair) {
+                return None;
+            }
             Some((presentation.label, presentation.group, choice))
         }).collect();
         if choices.is_empty() { return; }
@@ -14765,6 +14880,7 @@ impl RootWindow {
                             return;
                         };
                         let choice = selected.borrow_mut().take();
+                        let association = association.clone();
                         let restore_focus = menu_focus.contains_focused(window, cx);
                         let menu_focus = menu_focus.clone();
                         let root = cx.entity().downgrade();
@@ -14792,6 +14908,9 @@ impl RootWindow {
                                     let query = &receipt.invocation.history_query;
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
+                                    let current_association = association.as_ref().filter(|entry| {
+                                        root.saved_association_current(entry, &receipt.result)
+                                    });
                                     match choice {
                                         context_authoring::Choice::TempfileAlias { path, publication }
                                             if !window.has_active_prompt()
@@ -14810,11 +14929,13 @@ impl RootWindow {
                                             root.open_folder_repair(action, focus, window, cx),
                                         context_authoring::Choice::FolderAlias | context_authoring::Choice::FolderRemove
                                             if !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
-                                                && root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
+                                                && (current_association.is_some_and(|entry| entry.is_folder()) || (matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "folders")
+                                                    && root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))) =>
                                             root.start_folder_sheet(receipt.generation, receipt.row, query, action.clone(), remove, ActivationSource::Click, None, window, cx),
                                         context_authoring::Choice::BookmarkAlias | context_authoring::Choice::BookmarkRemove
                                             if !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "bookmarks")
-                                                && root.search_catalog.providers.bookmark_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
+                                                && (current_association.is_some_and(|entry| entry.is_bookmark()) || (matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "bookmarks")
+                                                    && root.search_catalog.providers.bookmark_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()))) =>
                                             root.start_bookmark_sheet(receipt.generation, receipt.row, query, action.clone(), remove, ActivationSource::Click, None, window, cx),
                                         _ => {}
                                     }
@@ -16224,6 +16345,43 @@ impl RootWindow {
             }
             return;
         }
+        if result.origin == LauncherResultOrigin::CachedCommand {
+            let can_open = ordinary_result_activation_is_supported(origin, source)
+                && !self.restart_admission.is_fenced() && !window.has_active_dialog(cx);
+            if matches!(result.action.action.as_str(), "query:tab cache" | "query:tab clear")
+                && (!can_open || !self.browser_tabs_membership_enabled()
+                    || !self.search_catalog.commands.contains(&result.action))
+            {
+                return;
+            }
+            if (result.action.action.starts_with("screenshot:")
+                || screenshot_countdown::is_cached_command_action(&result.action))
+                && (!can_open || !self.screenshot_cached_command_current(&result.action))
+            {
+                return;
+            }
+            match parse_action(&result.action) {
+                Ok(Command::Dialog(DialogCommand::DateTimeStudio)) => {
+                    if can_open && date_search::cached_studio_current(
+                        &result.action, &self.search_catalog.commands, self.enabled_plugins.as_ref(),
+                        self.enabled_capabilities.as_ref(), self.plugin_membership_pending,
+                    ) {
+                        self.open_date_studio(window, cx);
+                    }
+                    return;
+                }
+                Ok(Command::Diff(multi_launcher::commands::DiffCommand::Open(payload))) => {
+                    if can_open && diff_view::cached_open_current(
+                        &result.action, &self.search_catalog.commands, self.enabled_plugins.as_ref(),
+                        self.enabled_capabilities.as_ref(), self.plugin_membership_pending,
+                    ) {
+                        self.open_diff_view(payload, window, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if result.origin == LauncherResultOrigin::CachedCommand
             && matches!(parse_action(&result.action), Ok(Command::HotFolder(_)))
         {
@@ -16359,6 +16517,12 @@ impl RootWindow {
         if let LauncherResultOrigin::TodoAdd(receipt) = &result.origin {
             if ordinary_result_activation_is_supported(origin, source) {
                 self.activate_todo_add(receipt.clone(), query, generation, index, source, window, cx);
+            }
+            return;
+        }
+        if let LauncherResultOrigin::TodoMutation(receipt) = &result.origin {
+            if ordinary_result_activation_is_supported(origin, source) {
+                self.activate_todo_mutation(receipt.clone(), query, generation, index, source, window, cx);
             }
             return;
         }
@@ -16737,12 +16901,14 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo") {
-            if todo_view::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            let navigation = result.action.action.starts_with("query:")
+                && self.project_todo_tag_navigation(&query).contains(&result.action);
+            if navigation || todo_view::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 match parse_action(&result.action) {
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::Dialog)) => self.open_todo_list_view(window, cx),
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::View)) => self.open_todo_view(window, cx),
                     Ok(Command::Query(command)) if (result.action == multi_launcher::plugins::todo::todo_links_usage_action()
-                        && todo_links::bare_query(&query)) || todo_add::usage_current(&query, &result.action) => {
+                        && todo_links::bare_query(&query)) || todo_add::usage_current(&query, &result.action) || navigation => {
                         let Some(permit) = self.restart_admission.admit() else { return; };
                         let outcome = multi_launcher::commands::handlers::handle_query(&command, source);
                         if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
@@ -17097,7 +17263,7 @@ impl RootWindow {
                 Some(external_launch::AssociationKind::SavedUrl), history_label, window, cx);
             return;
         }
-        if let Some(command) = result.saved_document() {
+        if let Some(command) = result.saved_search_document(&self.search_catalog.verified_folders) {
             self.start_external_launch(
                 result.action,
                 command,
@@ -17209,7 +17375,9 @@ impl RootWindow {
                 return;
             }
             Err(InstalledSearchActionError::Unsupported(error)) => {
-                self.hash_open_error = Some(format!("Could not open Hash Generator: {error}"));
+                self.launcher_search_error = Some(format!(
+                    "Could not activate this Search result: {error}. Choose another result or edit the query."
+                ));
                 cx.notify();
                 return;
             }
@@ -21530,6 +21698,8 @@ impl Render for RootWindow {
             .track_focus(&self.focus_handle)
             .key_context("RootWindow")
             .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                #[cfg(windows)]
+                root.revoke_hotkey_search_focus_on_input();
                 if window.default_prevented() { return; }
                 if event.keystroke.key == "enter" && event.is_held && root.pane_enter_latched {
                     window.prevent_default(); cx.stop_propagation(); return;
@@ -24471,9 +24641,45 @@ enum ForegroundRequest {
 }
 
 #[cfg(any(test, windows))]
+fn hotkey_focus_unchanged<T: PartialEq>(expected: Option<&T>, current: Option<&T>, live: bool, composing: bool) -> bool {
+    live && !composing && expected == current
+}
+
+#[cfg(windows)]
+struct HotkeySearchFocus {
+    revision: u64,
+    focus: Option<FocusHandle>,
+    live: Arc<AtomicBool>,
+    _focus_out: Option<Subscription>,
+}
+
+#[cfg(windows)]
+fn native_root_composing(root: NativeWindow) -> bool {
+    use windows::Win32::{Foundation::HWND, System::Threading::GetCurrentThreadId};
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetContext(hwnd: HWND) -> *mut c_void;
+        fn ImmGetCompositionStringW(context: *mut c_void, index: u32, buffer: *mut c_void, length: u32) -> i32;
+        fn ImmReleaseContext(hwnd: HWND, context: *mut c_void) -> i32;
+    }
+    if unsafe { GetCurrentThreadId() } != root.identity.thread_id || !native_window_is_valid(root) { return true; }
+    let hwnd = HWND(root.identity.hwnd as *mut c_void);
+    // Query GPUI's native IME context without altering or completing composition.
+    // Each acquired context must be released on this same UI thread.
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.is_null() { return false; }
+        let length = ImmGetCompositionStringW(context, 8 /* GCS_COMPSTR */, std::ptr::null_mut(), 0);
+        let _ = ImmReleaseContext(hwnd, context);
+        !matches!(length, -1 | 0)
+    }
+}
+
+#[cfg(any(test, windows))]
 enum SearchActivationEdge {
-    Show { revision: u64, turn: invocation::Turn, selected: bool, request: ForegroundRequest },
+    Show { revision: u64, turn: invocation::Turn, selected: bool, hotkey: bool, request: ForegroundRequest },
     Activated,
+    NativeFocus,
 }
 
 #[cfg(any(test, windows))]
@@ -24501,15 +24707,16 @@ fn handoff_search_activation(
     available: bool,
     active: bool,
     owns_keyboard: bool,
+    defer_native_focus: bool,
     focus: impl FnOnce(),
 ) -> Option<u64> {
     let prior = pending.take();
     let (revision, turn, showing) = match edge {
-        SearchActivationEdge::Show { revision, turn, selected, request } => {
+        SearchActivationEdge::Show { revision, turn, selected, request, .. } => {
             if !selected || request == ForegroundRequest::Denied { return None; }
             (revision, turn, true)
         }
-        SearchActivationEdge::Activated => {
+        SearchActivationEdge::Activated | SearchActivationEdge::NativeFocus => {
             let (revision, turn) = prior?;
             (revision, turn, false)
         }
@@ -24520,11 +24727,24 @@ fn handoff_search_activation(
     if !active || !owns_keyboard {
         // WM_ACTIVATE is delivered asynchronously. Wait for that event once,
         // never for an unrelated subsequent activation after a failed check.
-        if showing { *pending = Some((revision, turn)); }
+        if showing || defer_native_focus { *pending = Some((revision, turn)); }
         return None;
     }
     focus();
     Some(revision)
+}
+
+#[cfg(any(test, windows))]
+fn launcher_show_foreground_current(
+    captured: Option<ForegroundIdentity>,
+    before: Option<ForegroundIdentity>,
+    after: Option<ForegroundIdentity>,
+    root: ForegroundIdentity,
+    hotkey_reveal: bool,
+) -> bool {
+    // Showing can itself activate the root before the next foreground sample.
+    (hotkey_reveal && after == Some(root))
+        || (captured.is_some() && captured == before && before == after)
 }
 
 #[cfg(any(test, windows))]
@@ -24560,6 +24780,18 @@ fn root_owns_keyboard(root: NativeWindow) -> bool {
         && unsafe { GetFocus() }.0 as usize == root.identity.hwnd
 }
 
+#[cfg(windows)]
+fn focus_native_root_keyboard(root: NativeWindow) -> bool {
+    use windows::Win32::{Foundation::HWND, System::Threading::GetCurrentThreadId, UI::Input::KeyboardAndMouse::SetFocus};
+    if unsafe { GetCurrentThreadId() } != root.identity.thread_id || !native_window_is_valid(root)
+        || current_foreground_identity() != Some(root.identity) { return false; }
+    if !root_owns_keyboard(root) {
+        // SAFETY: the validated root owns this UI thread and is foreground.
+        unsafe { let _ = SetFocus(HWND(root.identity.hwnd as *mut c_void)); }
+    }
+    root_owns_keyboard(root)
+}
+
 // Run on the root's own input queue, outside a GPUI view update. A worker's
 // SetForegroundWindow can return before WM_ACTIVATE reaches the root, and
 // GPUI's Windows activate() schedules unguarded synthetic keyboard input.
@@ -24569,15 +24801,10 @@ fn activate_displayed_root(
     expected: Option<ForegroundIdentity>,
     current: impl Fn() -> bool,
 ) -> ForegroundRequest {
-    use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetFocus};
     let request = checked_foreground_request(root.identity, expected, &current, current_foreground_identity,
         || activate_native_window(root).is_ok());
     if request != ForegroundRequest::Foreground { return request; }
-    if !root_owns_keyboard(root) && current() && current_foreground_identity() == Some(root.identity) {
-        // SAFETY: the current, displayed GPUI root belongs to this UI thread.
-        // SetFocus returns the previous HWND, so verify the resulting owner.
-        unsafe { let _ = SetFocus(HWND(root.identity.hwnd as *mut c_void)); }
-    }
+    if current() { focus_native_root_keyboard(root); }
     if !current() || current_foreground_identity() != Some(root.identity) {
         ForegroundRequest::Denied
     } else if root_owns_keyboard(root) {
@@ -25467,6 +25694,8 @@ pub(crate) fn run_foundation_window(
                 search_completion_focus_revision: None,
                 #[cfg(windows)]
                 pending_search_activation: None,
+                #[cfg(windows)]
+                hotkey_search_focus: None,
                 settings_editor: settings_editor_for_root,
                 settings_host: settings_host::State::default(),
                 settings_dashboard_handoff: None,
@@ -26862,7 +27091,7 @@ pub(crate) fn run_foundation_window(
                     });
                     let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                         root.settle_search_activation(SearchActivationEdge::Show {
-                            revision: startup_revision, turn, selected: true, request,
+                            revision: startup_revision, turn, selected: true, hotkey: false, request,
                         }, window, cx);
                     });
                 }
@@ -28223,6 +28452,10 @@ pub(crate) fn run_foundation_window(
                             }
                             if !desired_visible { root.revoke_focus_bound_utility_operations(cx); }
                             root.drive_dashboard_scratchpad(cx);
+                            #[cfg(windows)]
+                            if hotkey_toggle && desired_visible && search_focus_selected {
+                                root.capture_hotkey_search_focus(revision, native_window, window, cx);
+                            }
                             (root.native_window, search_focus_selected, utility_focus_delivered)
                         },
                     );
@@ -28257,9 +28490,6 @@ pub(crate) fn run_foundation_window(
                             source.hwnd, source.process_id, source.thread_id));
                     let should_restore = !desired_visible
                         && foreground_before_transition == Some(native_window.identity);
-                    let show_request_is_current = desired_visible
-                        && foreground
-                            .is_some_and(|captured| Some(captured) == foreground_before_transition);
                     if let Some((target, ref expected_query, ref current, strict)) = switch_hide {
                         let current_query = update_kit_window_content(
                             root_window, &root_view, &mut *cx,
@@ -28467,9 +28697,10 @@ pub(crate) fn run_foundation_window(
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
                     let foreground_after_transition = current_foreground_identity();
-                    let show_request_is_current = show_request_is_current
-                        && (foreground_after_transition == foreground_before_transition
-                            || checked_hotkey_reveal && foreground_after_transition == Some(native_window.identity));
+                    let show_request_is_current = desired_visible && launcher_show_foreground_current(
+                        foreground, foreground_before_transition, foreground_after_transition,
+                        native_window.identity, checked_hotkey_reveal,
+                    );
 
                     let target = if desired_visible {
                         show_request_is_current.then_some(native_window)
@@ -28805,7 +29036,7 @@ pub(crate) fn run_foundation_window(
                             let _ = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                                 if root.native_window == Some(native_window) {
                                     root.settle_search_activation(SearchActivationEdge::Show {
-                                        revision, turn: turn.clone(), selected: search_focus_selected, request,
+                                        revision, turn: turn.clone(), selected: search_focus_selected, hotkey: true, request,
                                     }, window, cx);
                                 }
                             });
@@ -29173,7 +29404,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn diff_preferences_only_apply_stock_comparison_fields() {
         use multi_launcher::diff::settings::DiffConfigV1;
-        let expected = DiffConfigV1 {
+        let mut expected = DiffConfigV1 {
             wrap_text: true,
             syntax_highlighting: false,
             case_sensitive: false,
@@ -29181,6 +29412,8 @@ mod tests {
             pane_split: 0.9,
             ..Default::default()
         };
+        expected.folder_sort.column = multi_launcher::diff::settings::FolderSortColumn::RightModified;
+        expected.folder_column_widths.left_path = 333.0;
         let from_plugin = DiffConfigV1 {
             large_file_bytes: u64::MAX,
             extreme_file_bytes: u64::MAX,
@@ -31418,6 +31651,25 @@ mod tests {
     }
 
     #[test]
+    fn todo_management_composition_preserves_original_storage_indices_after_filtering() {
+        use multi_launcher::plugins::todo::{TodoEntry, project_todo_list};
+        let rows: Vec<TodoEntry> = serde_json::from_str(r#"[
+            {"id":"first","text":"unrelated","done":false},
+            {"id":"second","text":"Review report","priority":1,"done":false},
+            {"id":"third","text":"Review report","priority":3,"done":true}
+        ]"#).unwrap();
+        let actions = project_todo_list(&rows, "Review");
+        let catalog = completion_catalog(Vec::new(), true, Some(&HashSet::from(["todo".to_owned()])));
+        let results = catalog.compose("todo list Review", actions.into_iter()
+            .map(|action| ("todo".into(), action)).collect(), false);
+        let mut commands = results.iter().filter(|row|
+            matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "todo"))
+            .map(|row| row.action.action.as_str()).collect::<Vec<_>>();
+        commands.sort_unstable();
+        assert_eq!(commands, ["todo:done:1", "todo:done:2"]);
+    }
+
+    #[test]
     fn todo_add_usage_precedes_dialog_for_fuzzy_search() {
         let query = "todo add";
         let raw = multi_launcher::plugins::todo::todo_add_rows(query).unwrap();
@@ -32031,6 +32283,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_dialog_openers_retain_stock_search_provenance() {
+        for (owner, query, label) in [
+            ("date_arithmetic", "studio", "date studio"),
+            ("diff", "diff", "diff"),
+            ("screenshot", "shot", "shot region markup"),
+            ("browser_tabs", "tab", "tab clear"),
+        ] {
+            let enabled = HashSet::from([owner.to_owned()]);
+            let mut catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+            catalog.match_exact = false;
+            let rows = catalog.compose(query, Vec::new(), true);
+            assert!(rows.iter().any(|row| row.action.label == label
+                && row.origin == super::LauncherResultOrigin::CachedCommand
+                && catalog.commands.contains(&row.action)), "{owner} missing from fallback for {query}");
+            let denied = HashMap::from([(owner.to_owned(), Vec::new())]);
+            assert!(catalog.providers.cached_commands_for_search(Some(&enabled), Some(&denied)).is_empty());
+        }
+    }
+
+    #[test]
     fn date_studio_stock_search_opens_only_the_current_enabled_typed_row() {
         use super::{
             ActivationSource, LauncherResultActivationOrigin as Origin, LauncherResultOrigin,
@@ -32348,6 +32620,24 @@ mod tests {
         assert!(results.resolve_result(generation, 0, "changed").is_none());
         results.replace("other".into(), Vec::new(), ResolvedQueryResultsLayout::default(), 2);
         assert!(results.resolve_result(generation, 0, "app Remote").is_none());
+    }
+
+    #[test]
+    fn saved_document_search_includes_table_and_markdown_targets_only_without_arguments() {
+        for extension in ["csv", "TSV", "md", "Markdown"] {
+            let path = format!(r"C:\Docs\Report.{extension}");
+            let action = saved_action("Report", &path, None);
+            let with_args = saved_action("Report", &path, Some("--unexpected"));
+            let admitted = super::supported_saved_search_actions(vec![action.clone(), with_args], &[]);
+            assert_eq!(admitted, vec![action.clone()]);
+            let catalog = completion_catalog(admitted, true, None);
+            let rows = catalog.compose("app Report", vec![("provider".into(), action)], false);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].saved_search_document(&[]).unwrap().target, path);
+            assert!(rows[0].saved_search_document(std::slice::from_ref(&rows[0].action)).is_none());
+            assert!(rows[0].saved_document().is_none());
+            assert!(rows[1].saved_search_document(&[]).is_none());
+        }
     }
 
     #[test]
@@ -36039,7 +36329,7 @@ mod tests {
         visibility.active.store(true, std::sync::atomic::Ordering::Release);
         let focused = std::cell::Cell::new(0);
         let deliver = |pending: &mut _, available| {
-            handoff_search_activation(pending, Activated, &visibility, available, true, true,
+            handoff_search_activation(pending, Activated, &visibility, available, true, true, false,
                 || focused.set(focused.get() + 1))
         };
         for _ in 0..2 {
@@ -36067,10 +36357,10 @@ mod tests {
         let mut pending = None;
         let focused = std::cell::Cell::new(0);
         let mut deliver = |edge, available, active, owns_keyboard| {
-            handoff_search_activation(&mut pending, edge, &visibility, available, active, owns_keyboard,
+            handoff_search_activation(&mut pending, edge, &visibility, available, active, owns_keyboard, false,
                 || focused.set(focused.get() + 1))
         };
-        let show = |revision| Show { revision, turn: turn.clone(), selected: true, request: ForegroundRequest::Accepted };
+        let show = |revision| Show { revision, turn: turn.clone(), selected: true, hotkey: true, request: ForegroundRequest::Accepted };
         // Even an already-active GPUI window cannot grant focus on acceptance alone.
         assert_eq!(deliver(show(0), true, true, false), None);
         assert_eq!(focused.get(), 0);
@@ -36096,6 +36386,55 @@ mod tests {
     }
 
     #[test]
+    fn root_activation_can_settle_native_keyboard_focus_once_after_activation() {
+        use super::{ForegroundRequest, SearchActivationEdge::{Activated, NativeFocus, Show}, handoff_search_activation};
+        let visibility = super::RootVisibility::new();
+        visibility.active.store(true, std::sync::atomic::Ordering::Release);
+        let (turn, _) = super::invocation::test_turn();
+        let mut pending = None;
+        let show = || Show { revision: 0, turn: turn.clone(), selected: true, hotkey: true, request: ForegroundRequest::Accepted };
+        assert_eq!(handoff_search_activation(&mut pending, show(), &visibility, true, false, false, false, || panic!()), None);
+        assert_eq!(handoff_search_activation(&mut pending, Activated, &visibility, true, true, false, true, || panic!()), None);
+        assert_eq!(handoff_search_activation(&mut pending, NativeFocus, &visibility, true, true, true, false, || {}), Some(0));
+        assert_eq!(handoff_search_activation(&mut pending, NativeFocus, &visibility, true, true, true, false, || panic!()), None);
+        assert_eq!(handoff_search_activation(&mut pending, show(), &visibility, true, true, false, true, || panic!()), None);
+        assert_eq!(handoff_search_activation(&mut pending, NativeFocus, &visibility, false, true, true, false, || panic!()), None);
+        assert!(pending.is_none());
+        assert_eq!(handoff_search_activation(&mut pending, show(), &visibility, true, true, false, true, || panic!()), None);
+        visibility.set_visible(false);
+        assert_eq!(handoff_search_activation(&mut pending, NativeFocus, &visibility, true, true, true, false, || panic!()), None);
+    }
+
+    #[test]
+    fn hotkey_reveal_accepts_the_root_but_never_another_foreground_owner() {
+        use super::{ForegroundIdentity, launcher_show_foreground_current};
+        let root = ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
+        let source = ForegroundIdentity { hwnd: 4, ..root };
+        let other = ForegroundIdentity { hwnd: 5, ..root };
+        assert!(launcher_show_foreground_current(Some(source), Some(source), Some(source), root, true));
+        assert!(launcher_show_foreground_current(Some(source), Some(root), Some(root), root, true));
+        assert!(launcher_show_foreground_current(None, None, Some(root), root, true));
+        assert!(!launcher_show_foreground_current(Some(source), Some(source), Some(other), root, true));
+        assert!(!launcher_show_foreground_current(None, None, None, root, true));
+        assert!(!launcher_show_foreground_current(Some(source), Some(root), Some(root), root, false));
+    }
+
+    #[test]
+    fn hotkey_search_focus_can_replace_only_the_unchanged_uncomposed_owner() {
+        use super::hotkey_focus_unchanged;
+        let calc = "calculation pad";
+        let scratch = "scratchpad";
+        assert!(hotkey_focus_unchanged(Some(&calc), Some(&calc), true, false));
+        assert!(hotkey_focus_unchanged(Some(&scratch), Some(&scratch), true, false));
+        assert!(!hotkey_focus_unchanged(Some(&calc), Some(&scratch), true, false));
+        assert!(!hotkey_focus_unchanged(Some(&calc), Some(&calc), false, false));
+        assert!(!hotkey_focus_unchanged(Some(&scratch), Some(&scratch), true, true));
+        assert!(!hotkey_focus_unchanged(Some(&calc), None, true, false));
+        assert!(!hotkey_focus_unchanged::<&str>(None, Some(&calc), true, false));
+        assert!(hotkey_focus_unchanged::<&str>(None, None, true, false));
+    }
+
+    #[test]
     fn root_activation_handoff_checks_destination_before_any_focus_effect() {
         use super::{ForegroundRequest::{Denied, Foreground}, SearchActivationEdge::{Activated, Show}, handoff_search_activation};
         let visibility = super::RootVisibility::new();
@@ -36104,15 +36443,15 @@ mod tests {
         let mut pending = None;
         // Visibility-only toggle, displaced editor, and denied native request.
         for (selected, available, request) in [(false, true, Foreground), (true, false, Foreground), (true, true, Denied)] {
-            let edge = Show { revision: 0, turn: turn.clone(), selected, request };
-            assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, available, true, true,
+            let edge = Show { revision: 0, turn: turn.clone(), selected, hotkey: true, request };
+            assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, available, true, true, false,
                 || panic!("must not prime Search")), None);
-            assert_eq!(handoff_search_activation(&mut pending, Activated, &visibility, true, true, true,
+            assert_eq!(handoff_search_activation(&mut pending, Activated, &visibility, true, true, true, false,
                 || panic!("must not defer Search either")), None);
         }
-        let edge = Show { revision: 0, turn, selected: true, request: Foreground };
+        let edge = Show { revision: 0, turn, selected: true, hotkey: true, request: Foreground };
         let mut focused = false;
-        assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, true, true, true,
+        assert_eq!(handoff_search_activation(&mut pending, edge, &visibility, true, true, true, false,
             || focused = true), Some(0));
         assert!(focused && pending.is_none());
     }

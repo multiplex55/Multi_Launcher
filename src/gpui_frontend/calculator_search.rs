@@ -64,19 +64,29 @@ impl RootWindow {
                     root.quick_tool_calculator_publication(&pending.query, pending.generation, false);
                     return None;
                 };
+                let scalar = output.rows.iter().find_map(|(name, action)| {
+                    classify(name, &pending.query, action).map(|_| action.clone())
+                });
+                let save_on_enter = output.save_on_enter;
                 let mut actions = pending.other_rows;
                 actions.splice(pending.insert_at..pending.insert_at, output.rows);
                 root.publish_launcher_provider_results(pending.query.clone(), actions, false, cx);
+                let generation = root.launcher_results.generation;
+                root.calculator_search.scalar = scalar.map(|action| ScalarPublication {
+                    generation, query: pending.query.clone(), action, save_on_enter,
+                });
+                super::saved_query::Echo::advance(
+                    &mut root.saved_query_echo, &pending.query, pending.generation, generation,
+                );
                 root.calculator_search.history = output.history.map(|entries| HistoryReceipt {
-                    generation: root.launcher_results.generation,
+                    generation,
                     entries,
                 });
                 root.quick_tool_calculator_publication(&pending.query, pending.generation, true);
-                let generation = root.launcher_results.generation;
                 cx.notify();
                 let write = output.append.map(|entry| {
                     cx.background_executor().spawn(async move {
-                        let _ = append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES);
+                        append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES).is_ok()
                     })
                 });
                 #[cfg(windows)]
@@ -88,13 +98,16 @@ impl RootWindow {
             // Publication claims the write. Keep the lane and restart permit until it
             // finishes so even an immediate history query observes the accepted entry.
             if let Ok(Some((write, generation, gesture))) = accepted {
-                if let Some(write) = write { write.await; }
+                let write_ok = match write { Some(write) => write.await, None => true };
                 if let Some(root) = owner.upgrade() {
                     let host = cx.update(|app| root.read(app).root_window);
                     if let Some(host) = host {
                         let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
                             if root.calculator_search.active_current(&issued) {
                                 root.deliver_dashboard_calculator_quick_tool(generation, window, cx);
+                                if write_ok {
+                                    root.deliver_saved_query_calculator(generation, window, cx);
+                                }
                             }
                         });
                     }
@@ -130,9 +143,54 @@ pub(super) struct SearchOwner {
     active_request: Option<SearchRequest>,
     pub pending: Option<PendingSearch>,
     history: Option<HistoryReceipt>,
+    scalar: Option<ScalarPublication>,
+    saved_query: Option<super::saved_query::Pending>,
     membership_revision: u64,
     #[cfg(windows)]
     gesture: Option<(SearchRequest, super::gesture_query::PendingExecution)>,
+}
+
+struct ScalarPublication {
+    generation: u64,
+    query: String,
+    action: Action,
+    save_on_enter: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn saved_scalar_receipt_checks_generation_query_action_and_live_save_mode() {
+    let query = "= 6 * 7";
+    for save_on_enter in [false, true] {
+        let settings = serde_json::json!({"save_on_enter": save_on_enter});
+        let output = run_search(query, Some(settings.clone()), None, None);
+        let action = output.rows[0].1.clone();
+        let owner = SearchOwner {
+            scalar: Some(ScalarPublication {
+                generation: 12, query: query.into(), action: action.clone(), save_on_enter,
+            }),
+            ..Default::default()
+        };
+        assert!(owner.scalar_current(12, query, &action, Some(&settings)));
+        assert!(!owner.scalar_current(13, query, &action, Some(&settings)));
+        assert!(!owner.scalar_current(12, "= 7 * 6", &action, Some(&settings)));
+        let changed = serde_json::json!({"save_on_enter": !save_on_enter});
+        assert!(!owner.scalar_current(12, query, &action, Some(&changed)));
+        let mut forged = action.clone();
+        forged.action = "calc:43".into();
+        forged.label = "6 * 7 = 43".into();
+        assert!(!owner.scalar_current(12, query, &forged, Some(&settings)));
+        let mut retired = owner;
+        retired.retire_history();
+        assert!(!retired.scalar_current(12, query, &action, Some(&settings)));
+    }
+}
+
+impl ScalarPublication {
+    fn current(&self, generation: u64, query: &str, action: &Action, save_on_enter: bool) -> bool {
+        self.generation == generation && self.query == query && self.action == *action
+            && self.save_on_enter == save_on_enter
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +201,23 @@ struct SearchRequest {
 }
 
 impl SearchOwner {
+    pub(super) fn defer_saved_query(&mut self, pending: super::saved_query::Pending) {
+        self.saved_query = Some(pending);
+    }
+
+    pub(super) fn take_saved_query(&mut self, generation: u64) -> Option<super::saved_query::Pending> {
+        if !self.saved_query.as_ref().is_some_and(|pending| pending.generation() == generation) { return None; }
+        self.saved_query.take()
+    }
+
+    pub(super) fn scalar_current(
+        &self, generation: u64, query: &str, action: &Action, settings: Option<&serde_json::Value>,
+    ) -> bool {
+        self.scalar.as_ref().is_some_and(|receipt| {
+            receipt.current(generation, query, action, configured_calculator(settings).save_on_enter())
+        })
+    }
+
     #[cfg(windows)]
     pub(super) fn defer_gesture(&mut self, execution: super::gesture_query::PendingExecution, query: &str, generation: u64)
         -> Result<(), super::gesture_query::PendingExecution> {
@@ -195,6 +270,9 @@ impl SearchOwner {
 
     fn finish(&mut self, issued: &SearchRequest) -> bool {
         if self.active_request.as_ref() != Some(issued) { return false; }
+        if self.saved_query.as_ref().is_some_and(|pending| pending.matches_request(&issued.query, issued.generation)) {
+            self.saved_query = None;
+        }
         #[cfg(windows)]
         { take_owned_gesture(&mut self.gesture, issued); }
         self.active = false;
@@ -534,7 +612,11 @@ pub(super) fn history_index(name: &str, query: &str, action: &Action) -> Option<
 }
 
 impl SearchOwner {
-    pub(super) fn retire_history(&mut self) { self.history = None; }
+    pub(super) fn retire_history(&mut self) {
+        self.history = None;
+        self.scalar = None;
+        self.saved_query = None;
+    }
 
     pub(super) fn history_result(&self, generation: u64, query: &str, action: &Action) -> Option<HistoryResult> {
         let index = history_index("calculator", query, action)?;

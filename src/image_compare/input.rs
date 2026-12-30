@@ -41,6 +41,21 @@ pub(crate) fn decode_local_png_jpeg(
     max_encoded_bytes: usize,
     max_pixels: usize,
 ) -> Result<DecodedLocalRaster, String> {
+    let (format, width, height, rgba) =
+        decode_local_png_jpeg_pixels(bytes, max_encoded_bytes, max_pixels)?;
+    Ok(DecodedLocalRaster {
+        format,
+        width,
+        height,
+        rgba: Arc::from(rgba.into_boxed_slice()),
+    })
+}
+
+pub(super) fn decode_local_png_jpeg_pixels(
+    bytes: &[u8],
+    max_encoded_bytes: usize,
+    max_pixels: usize,
+) -> Result<(ImageFormat, u32, u32, Vec<u8>), String> {
     let (format, width, height) = inspect_local_png_jpeg(bytes, max_encoded_bytes, max_pixels)?;
     let rgba_len = checked_rgba_len(width, height).map_err(|error| error.to_string())?;
     let decoder_allocation_limit = rgba_len
@@ -68,12 +83,7 @@ pub(crate) fn decode_local_png_jpeg(
         return Err("decoded pixel buffer had an unexpected length".into());
     }
 
-    Ok(DecodedLocalRaster {
-        format,
-        width,
-        height,
-        rgba: Arc::from(rgba.into_boxed_slice()),
-    })
+    Ok((format, width, height, rgba))
 }
 
 /// Inspect bounded PNG/JPEG signatures and dimensions without constructing a

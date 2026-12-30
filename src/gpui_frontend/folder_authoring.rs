@@ -43,7 +43,7 @@ fn refresh_folder_query(query: &str, folder_rows: bool, force: bool) -> bool {
 #[derive(Clone)]
 pub(super) struct Receipt { pub(super) serial: u64, pub(super) native: NativeWindow, pub(super) revision: u64, pub(super) focus: Option<FocusHandle>, pub(super) search: Option<SearchReceipt> }
 #[derive(Clone)]
-pub(super) struct SearchReceipt { pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) source: ActivationSource, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>> }
+pub(super) struct SearchReceipt { pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) source: ActivationSource, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>>, pub(super) saved: Option<context_authoring::SavedAssociation> }
 struct Prepared { entry: Option<FolderEntry>, completion: Option<external_launch::WorkerResult> }
 
 #[derive(Clone)]
@@ -80,7 +80,10 @@ impl RootWindow {
     }
     pub(super) fn folder_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.folder_presentation_current(receipt, window, cx)
-            && receipt.search.as_ref().is_none_or(|search| match &search.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&search.query, &search.action, multi_launcher::plugins::omni_search::OmniSource::Folder, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.folder_row_is_current(&search.query, &search.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) })
+            && receipt.search.as_ref().is_none_or(|search| if let Some(saved) = &search.saved {
+                self.launcher_results.resolve_result(search.generation, search.row, &search.query)
+                    .is_some_and(|result| self.saved_association_current(saved, &result))
+            } else { match &search.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&search.query, &search.action, multi_launcher::plugins::omni_search::OmniSource::Folder, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.folder_row_is_current(&search.query, &search.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) } })
     }
     fn folder_presentation_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.folder_authoring.pending && self.folder_authoring.serial == receipt.serial
@@ -90,7 +93,9 @@ impl RootWindow {
             && json_utility::native_host_current(&self.root_visibility, receipt.revision, Some(receipt.native), false)
             && receipt.search.as_ref().is_none_or(|search| self.query.read(cx).value().as_str() == search.query
                 && self.launcher_results.resolve_result(search.generation, search.row, &search.query)
-                    .is_some_and(|result| result.action == search.action && match &search.omni { Some(_) => matches!(result.origin, LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Folder)), None => matches!(result.origin, LauncherResultOrigin::Provider(ref name) if name == "folders") }))
+                    .is_some_and(|result| result.action == search.action && if let Some(saved) = &search.saved {
+                        saved.is_folder() && self.saved_association_identity_current(saved, &result)
+                    } else { match &search.omni { Some(_) => matches!(result.origin, LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Folder)), None => matches!(result.origin, LauncherResultOrigin::Provider(ref name) if name == "folders") } }))
     }
 
     pub(super) fn start_folder_command(&mut self, generation: u64, row: usize, query: &str, action: Action, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,17 +113,26 @@ impl RootWindow {
         add: Option<String>, review: Option<Review>, source: ActivationSource, secondary: bool, omni: Option<Arc<omni_search::Projection>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.folder_authoring.busy() || self.bookmark_authoring.busy() || self.external_drop.busy() || self.external_launch.usage_repair_pending() || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
             || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let saved = match self.launcher_results.resolve_result(generation, row, query) {
+            Some(result) if result.origin == LauncherResultOrigin::Saved => {
+                let Some(saved) = self.saved_association(&result).filter(|saved| secondary && saved.is_folder()) else { return; };
+                Some(saved)
+            }
+            _ => None,
+        };
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         self.external_drop.revoke();
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(serial) = self.folder_authoring.begin() else { return; };
         if omni.is_some() && (!secondary || !matches!(review, Some(Review::Alias | Review::Remove))) { self.finish_folder_authoring(serial); return; }
         let receipt = Receipt { serial, native, revision: self.root_visibility.request_revision.load(Ordering::Acquire), focus: window.focused(cx),
-            search: Some(SearchReceipt { generation, row, query: query.to_owned(), action, source, settings: self.external_launch_preferences.clone(), secondary, omni }) };
+            search: Some(SearchReceipt { generation, row, query: query.to_owned(), action, source, settings: self.external_launch_preferences.clone(), secondary, omni, saved }) };
         if !self.folder_receipt_current(&receipt, window, cx) { self.finish_folder_authoring(serial); return; }
         let lease = Arc::new(AtomicBool::new(true)); self.folder_authoring.lease = Some(lease.clone());
         let Some(search) = receipt.search.as_ref() else { self.finish_folder_authoring(serial); return; };
         let worker_action = search.action.clone(); let worker_completion = CompletionData::from(search); let worker_revision = receipt.revision;
+        let worker_saved = search.saved.clone(); let saved_owners = self.saved_association_owners();
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || lease.load(Ordering::Acquire) && !admission.is_fenced()
@@ -128,6 +142,12 @@ impl RootWindow {
             if let Some(path) = add {
                 folders::checked_add_folder(folders::FOLDERS_FILE, &path, current)?;
                 Ok(Prepared { entry: None, completion: Some(completion(&worker_completion, StorageCommand::FolderAdd(path))) })
+            } else if let Some(saved) = worker_saved {
+                anyhow::ensure!(saved.persisted_current(&app_data_root) && saved.live_record_current(saved_owners.0.as_deref(), saved_owners.1.as_deref()), "Saved folder action changed; refresh Search.");
+                let context_authoring::SavedAssociationKind::Folder(expected) = &saved.kind else { anyhow::bail!("Saved folder target changed."); };
+                let entry = folders::checked_folder_search_entry(folders::FOLDERS_FILE, &context_authoring::SavedAssociation::folder_row(expected), false)?;
+                anyhow::ensure!(&entry == expected, "Saved folder changed; refresh Search.");
+                Ok(Prepared { entry: Some(entry), completion: None })
             } else { folders::checked_folder_search_entry(folders::FOLDERS_FILE, &worker_action,
                 matches!(parse_action(&worker_action), Ok(Command::Storage(StorageCommand::FolderRemove(_)))))
                 .map(|entry| Prepared { entry: Some(entry), completion: None }) }
@@ -358,6 +378,9 @@ impl RootWindow {
             .search
             .as_ref()
             .and_then(|search| search.omni.clone());
+        let saved = receipt.search.as_ref().and_then(|search| search.saved.clone());
+        let saved_owners = self.saved_association_owners();
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let feedback_lease = lease.clone();
         let task = cx.background_executor().spawn(async move {
             let mutation = match review {
@@ -366,6 +389,7 @@ impl RootWindow {
             };
             folders::checked_folder_update(folders::FOLDERS_FILE, &entry, mutation, || {
                 lease.load(Ordering::Acquire)
+                    && saved.as_ref().is_none_or(|saved| saved.live_record_current(saved_owners.0.as_deref(), saved_owners.1.as_deref()) && saved.persisted_current(&app_data_root))
                     && omni
                         .as_ref()
                         .is_none_or(|projection| projection.settings_current())

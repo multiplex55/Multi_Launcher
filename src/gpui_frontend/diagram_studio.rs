@@ -861,6 +861,7 @@ impl DiagramStudio {
             self.retire_visual_assets(cx);
             self.visual.reset_for_document();
             self.identity = RenderDocumentIdentity::fresh();
+            self.initialize_visual_document(window, cx);
             self.preview.clear(true);
         }
         let Some(session) = self

@@ -19,11 +19,24 @@ const LABELS: [&str; 10] = [
     "End time (optional)",
     "Duration in minutes (optional)",
     "Tags (comma separated)",
-    "Reminders in minutes (comma separated)",
+    "Reminders (minutes before event, comma separated)",
     "Repeat interval",
     "Repeat end date (YYYY-MM-DD)",
 ];
 const COUNT: usize = LABELS.len();
+
+fn displayed_end(event: &CalendarEvent, start: NaiveDateTime) -> Option<NaiveDateTime> {
+    let duration = if let Some(end) = event.end {
+        end - event.start
+    } else if let Some(minutes) = event.duration_minutes {
+        chrono::Duration::try_minutes(minutes)?
+    } else if event.all_day {
+        chrono::Duration::days(1)
+    } else {
+        chrono::Duration::zero()
+    };
+    start.checked_add_signed(duration)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FieldError {
@@ -229,11 +242,10 @@ impl Editor {
                     .unwrap_or(now.time()),
             )
         });
-        let end = source.as_ref().and_then(|e| e.end).and_then(|end| {
-            source
-                .as_ref()
-                .and_then(|e| start.checked_add_signed(end - e.start))
+        let initial_end = source.as_ref().and_then(|e| {
+            e.end.and_then(|end| start.checked_add_signed(end - e.start))
         });
+        let end = source.as_ref().and_then(|e| displayed_end(e, start));
         let rule = source
             .as_ref()
             .and_then(|e| e.recurrence.as_ref())
@@ -330,7 +342,7 @@ impl Editor {
             scope,
             source,
             initial_start: start,
-            initial_end: end,
+            initial_end,
             lease: Arc::new(AtomicBool::new(true)),
             error: None,
             validation: None,
@@ -401,7 +413,8 @@ impl Editor {
 
     pub(super) fn recheck(&mut self, cx: &App) {
         if self.validation.is_some() {
-            let failure = self.draft(cx).parse(self.source.as_ref()).err();
+            let failure = self.draft(cx).for_save(&self.baseline, self.source.as_ref())
+                .parse(self.source.as_ref()).err();
             if failure.is_none() { self.clear_validation(); }
             else { self.validation = failure; }
         }
@@ -433,7 +446,8 @@ impl Editor {
 
     pub(super) fn mutation(&self, cx: &App) -> Result<CalendarMutation, FieldError> {
         let draft = self.draft(cx);
-        let mut event = draft.event(self.source.as_ref())?;
+        let mut event = draft.for_save(&self.baseline, self.source.as_ref())
+            .event(self.source.as_ref())?;
         // The controls display whole minutes. Preserve the original precision
         // when the corresponding values were left untouched.
         if !draft.all_day && !self.baseline.all_day && draft.fields[1..3] == self.baseline.fields[1..3] {
@@ -651,6 +665,19 @@ pub(super) enum EditorAction {
 }
 
 impl Draft {
+    fn for_save(&self, baseline: &Self, source: Option<&CalendarEvent>) -> Self {
+        let mut draft = self.clone();
+        // Display the resolved end for editing without storing it as an explicit
+        // end when the user leaves the fields unchanged.
+        if source.is_some_and(|event| event.end.is_none())
+            && self.fields[3..5] == baseline.fields[3..5]
+        {
+            draft.fields[3].clear();
+            draft.fields[4].clear();
+        }
+        draft
+    }
+
     // Direct children of the scrollable form. Date/time pairs share a row.
     fn field_row(&self, field: usize) -> usize {
         let custom = self.frequency == Frequency::Custom;
@@ -884,6 +911,61 @@ mod tests {
             frequency: Frequency::Weekly, end_mode: EndMode::Count, unit: Unit::Days,
             weekdays: vec![Weekday::Mon, Weekday::Wed],
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn calendar_edit_displays_resolved_end_at_the_selected_occurrence() {
+        let mut event = draft().event(None).unwrap();
+        let occurrence = event.start + chrono::Duration::days(7);
+        let explicit = event.end.unwrap();
+        assert_eq!(
+            super::displayed_end(&event, occurrence),
+            Some(explicit + chrono::Duration::days(7))
+        );
+
+        event.end = None;
+        event.duration_minutes = Some(90);
+        assert_eq!(
+            super::displayed_end(&event, occurrence),
+            Some(occurrence + chrono::Duration::minutes(90))
+        );
+        event.duration_minutes = None;
+        event.all_day = true;
+        assert_eq!(
+            super::displayed_end(&event, occurrence),
+            Some(occurrence + chrono::Duration::days(1))
+        );
+        event.all_day = false;
+        assert_eq!(super::displayed_end(&event, occurrence), Some(occurrence));
+    }
+
+    #[::core::prelude::v1::test]
+    fn calendar_edit_keeps_implicit_end_until_end_fields_change() {
+        let baseline = draft();
+        let mut source = baseline.event(None).unwrap();
+        source.end = None;
+
+        let mut edited = baseline.clone();
+        edited.fields[1] = "2026-09-07".into();
+        edited.fields[5] = "45".into();
+        let saved = edited.for_save(&baseline, Some(&source))
+            .event(Some(&source)).unwrap();
+        assert_eq!(saved.end, None);
+        assert_eq!(saved.duration_minutes, Some(45));
+
+        edited.fields[3] = "2026-09-07".into();
+        edited.fields[4] = "11:00".into();
+        let saved = edited.for_save(&baseline, Some(&source))
+            .event(Some(&source)).unwrap();
+        assert_eq!(
+            saved.end.unwrap().format("%Y-%m-%d %H:%M").to_string(),
+            "2026-09-07 11:00"
+        );
+
+        source.end = Some(baseline.event(None).unwrap().end.unwrap());
+        let saved = baseline.for_save(&baseline, Some(&source)).event(Some(&source)).unwrap();
+        assert_eq!(saved.end, source.end);
+        assert!(super::LABELS[7].contains("minutes before event"));
     }
 
     #[test]

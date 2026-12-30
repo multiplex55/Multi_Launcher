@@ -35,7 +35,7 @@ pub const TODO_FILE: &str = "todo.json";
 mod checked;
 pub use checked::{
     CheckedTodoEdit, CheckedTodoEditBasis, CheckedTodoListEdit, CheckedTodoOwner,
-    CheckedTodoReceipt, CheckedTodoSnapshot,
+    CheckedTodoReceipt, CheckedTodoSearchEdit, CheckedTodoSnapshot,
 };
 
 static TODO_VERSION: AtomicU64 = AtomicU64::new(0);
@@ -564,6 +564,126 @@ pub fn todo_edit_rows(
         .collect()
 }
 
+/// Project stock Todo management commands from a caller-owned list. A source
+/// index accompanies commands that address a row when that row exists.
+pub fn todo_management_rows(
+    query: &str,
+    entries: &[TodoEntry],
+    matcher: &SkimMatcherV2,
+) -> Option<Vec<(Option<usize>, Action)>> {
+    let query = query.trim_start();
+    if let Some(rest) = crate::common::strip_prefix_ci(query, "todo clear") {
+        let action = if rest.trim().is_empty() {
+            Action {
+                label: "Clear completed todos".into(),
+                desc: "Todo".into(),
+                action: "todo:clear".into(),
+                args: None,
+            }
+        } else {
+            usage_action(TODO_CLEAR_USAGE, "todo clear")
+        };
+        return Some(vec![(None, action)]);
+    }
+    if let Some(rest) = crate::common::strip_prefix_ci(query, "todo pset ") {
+        let args: Vec<_> = rest.trim().split_whitespace().collect();
+        let action = match parse_args(&args, TODO_PSET_USAGE, |args| {
+            Some((
+                args.first()?.parse::<usize>().ok()?,
+                args.get(1)?.parse::<u8>().ok()?,
+            ))
+        }) {
+            ParseArgsResult::Parsed((index, priority)) => {
+                let action = Action {
+                    label: format!("Set priority {priority} for todo {index}"),
+                    desc: "Todo".into(),
+                    action: format!("todo:pset:{index}|{priority}"),
+                    args: None,
+                };
+                (entries.get(index).map(|_| index), action)
+            }
+            ParseArgsResult::Usage(usage) => (None, usage_action(&usage, "todo pset ")),
+        };
+        return Some(vec![action]);
+    }
+    if let Some(rest) = crate::common::strip_prefix_ci(query, "todo tag") {
+        let rest = rest.trim();
+        let args: Vec<_> = rest.split_whitespace().collect();
+        if let Some(index) = args.first().and_then(|value| value.parse::<usize>().ok()) {
+            let tags = args.iter().skip(1).filter_map(|value| {
+                value
+                    .strip_prefix('#')
+                    .or_else(|| value.strip_prefix('@'))
+                    .map(str::trim)
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_owned)
+            }).collect();
+            let payload = TodoTagActionPayload { idx: index, tags };
+            let Some(encoded) = encode_todo_tag_action_payload(&payload) else {
+                return Some(Vec::new());
+            };
+            let action = Action {
+                label: format!("Set tags for todo {index}"),
+                desc: "Todo".into(),
+                action: format!("todo:tag:{encoded}"),
+                args: None,
+            };
+            return Some(vec![(entries.get(index).map(|_| index), action)]);
+        }
+        let mut filter = rest.strip_prefix("tag:").unwrap_or(rest).trim();
+        if let Some(stripped) = filter.strip_prefix('#').or_else(|| filter.strip_prefix('@')) {
+            filter = stripped.trim();
+        }
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for entry in entries {
+            let mut seen = HashSet::new();
+            for tag in &entry.tags {
+                let key = tag.to_lowercase();
+                if seen.insert(key.clone()) {
+                    counts.entry(key).or_insert_with(|| (tag.clone(), 0)).1 += 1;
+                }
+            }
+        }
+        let mut tags: Vec<_> = counts.into_values().collect();
+        if !filter.is_empty() {
+            tags.retain(|(tag, _)| matcher.fuzzy_match(tag, filter).is_some());
+        }
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return Some(
+            tags.into_iter()
+                .map(|(tag, count)| {
+                    (None, Action {
+                        label: format!("#{tag} ({count})"),
+                        desc: "Todo".into(),
+                        action: format!("query:todo list #{tag}"),
+                        args: None,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if let Some(rest) = crate::common::strip_prefix_ci(query, "todo rm ") {
+        let filter = rest.trim();
+        if filter.is_empty() {
+            return Some(vec![(None, usage_action(TODO_RM_USAGE, "todo rm "))]);
+        }
+        return Some(
+            entries.iter().enumerate()
+                .filter(|(_, entry)| matcher.fuzzy_match(&entry.text, filter).is_some())
+                .map(|(index, entry)| {
+                    (Some(index), Action {
+                        label: format!("Remove todo {}", entry.text),
+                        desc: "Todo".into(),
+                        action: format!("todo:remove:{index}"),
+                        args: None,
+                    })
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TodoSortMode { #[default] Priority, Name }
 
@@ -968,128 +1088,14 @@ impl TodoPlugin {
             return vec![usage_action(TODO_EXPORT_USAGE, "todo export")];
         }
 
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "todo clear") {
-            if rest.trim().is_empty() {
-                return vec![Action {
-                    label: "Clear completed todos".into(),
-                    desc: "Todo".into(),
-                    action: "todo:clear".into(),
-                    args: None,
-                }];
-            }
-            return vec![usage_action(TODO_CLEAR_USAGE, "todo clear")];
-        }
-
         if let Some(actions) = todo_add_rows(trimmed) { return actions; }
-
-        const PSET_PREFIX: &str = "todo pset ";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, PSET_PREFIX) {
-            let rest = rest.trim();
-            let args: Vec<&str> = rest.split_whitespace().collect();
-            match parse_args(&args, TODO_PSET_USAGE, |args| {
-                let (idx_str, priority_str) = (args.first()?, args.get(1)?);
-                let idx = idx_str.parse::<usize>().ok()?;
-                let priority = priority_str.parse::<u8>().ok()?;
-                Some((idx, priority))
-            }) {
-                ParseArgsResult::Parsed((idx, priority)) => {
-                    return vec![Action {
-                        label: format!("Set priority {priority} for todo {idx}"),
-                        desc: "Todo".into(),
-                        action: format!("todo:pset:{idx}|{priority}"),
-                        args: None,
-                    }];
-                }
-                ParseArgsResult::Usage(usage) => {
-                    return vec![usage_action(&usage, "todo pset ")];
-                }
-            }
-        }
-
-        const TAG_PREFIX: &str = "todo tag";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, TAG_PREFIX) {
-            let rest = rest.trim();
-            let args: Vec<&str> = rest.split_whitespace().collect();
-
-            // `todo tag <index> [#tag|@tag ...]` updates tags for a specific todo.
-            if let Some(idx) = args.first().and_then(|s| s.parse::<usize>().ok()) {
-                let mut tags: Vec<String> = Vec::new();
-                for t in args.iter().skip(1) {
-                    if let Some(tag) = t.strip_prefix('#').or_else(|| t.strip_prefix('@')) {
-                        let tag = tag.trim();
-                        if !tag.is_empty() {
-                            tags.push(tag.to_string());
-                        }
-                    }
-                }
-                let payload = TodoTagActionPayload { idx, tags };
-                let Some(encoded_payload) = encode_todo_tag_action_payload(&payload) else {
-                    return Vec::new();
-                };
-                return vec![Action {
-                    label: format!("Set tags for todo {idx}"),
-                    desc: "Todo".into(),
-                    action: format!("todo:tag:{encoded_payload}"),
-                    args: None,
-                }];
-            }
-
-            // Otherwise, `todo tag [<filter>]` lists all known tags and lets you drill into `todo list`.
-            let filter = if rest.is_empty() {
-                None
-            } else {
-                let mut filter = rest;
-                if let Some(stripped) = filter.strip_prefix("tag:") {
-                    filter = stripped.trim();
-                }
-                if let Some(stripped) = filter
-                    .strip_prefix('#')
-                    .or_else(|| filter.strip_prefix('@'))
-                {
-                    filter = stripped.trim();
-                }
-                if filter.is_empty() {
-                    None
-                } else {
-                    Some(filter)
-                }
-            };
-
-            let guard = match self.data.read() {
-                Ok(g) => g,
-                Err(_) => return Vec::new(),
-            };
-
-            let mut counts: HashMap<String, (String, usize)> = HashMap::new();
-            for entry in guard.iter() {
-                let mut seen: HashSet<String> = HashSet::new();
-                for tag in &entry.tags {
-                    let key = tag.to_lowercase();
-                    if !seen.insert(key.clone()) {
-                        continue;
-                    }
-                    let e = counts.entry(key).or_insert((tag.clone(), 0));
-                    e.1 += 1;
-                }
-            }
-
-            let mut tags: Vec<(String, usize)> = counts.into_values().collect();
-
-            if let Some(filter) = filter {
-                tags.retain(|(tag, _)| self.matcher.fuzzy_match(tag, filter).is_some());
-            }
-
-            tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-            return tags
-                .into_iter()
-                .map(|(tag, count)| Action {
-                    label: format!("#{tag} ({count})"),
-                    desc: "Todo".into(),
-                    action: format!("query:todo list #{tag}"),
-                    args: None,
-                })
-                .collect();
+        if ["todo clear", "todo pset ", "todo tag", "todo rm "].iter()
+            .any(|prefix| crate::common::strip_prefix_ci(trimmed, prefix).is_some())
+        {
+            let data = self.data.read().ok();
+            let entries = data.as_ref().map_or(&[][..], |rows| rows.as_slice());
+            return todo_management_rows(trimmed, entries, &self.matcher).unwrap_or_default()
+                .into_iter().map(|(_, action)| action).collect();
         }
 
         if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "todo links") {
@@ -1109,29 +1115,6 @@ impl TodoPlugin {
             };
             let (notes, index) = get_todo_links_index(&guard);
             return todo_links_rows(todo, &notes, &guard, &index, json_mode);
-        }
-
-        const RM_PREFIX: &str = "todo rm ";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, RM_PREFIX) {
-            let filter = rest.trim();
-            if filter.is_empty() {
-                return vec![usage_action(TODO_RM_USAGE, "todo rm ")];
-            }
-            let guard = match self.data.read() {
-                Ok(g) => g,
-                Err(_) => return Vec::new(),
-            };
-            return guard
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| self.matcher.fuzzy_match(&t.text, filter).is_some())
-                .map(|(idx, t)| Action {
-                    label: format!("Remove todo {}", t.text.clone()),
-                    desc: "Todo".into(),
-                    action: format!("todo:remove:{idx}"),
-                    args: None,
-                })
-                .collect();
         }
 
         const LIST_PREFIX: &str = "todo list";
@@ -1291,6 +1274,50 @@ mod tests {
             tags: vec!["tag".into()],
             entity_refs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn todo_management_projection_keeps_source_indices_and_stock_payloads() {
+        let mut first = persistence_todo("a", "alpha first");
+        first.tags = vec!["Work".into(), "work".into(), "a,b".into()];
+        let mut second = persistence_todo("b", "alpha second");
+        second.tags = vec!["work".into(), "Home".into()];
+        let entries = vec![first, second, persistence_todo("c", "other")];
+        let matcher = SkimMatcherV2::default();
+        let project = |query| todo_management_rows(query, &entries, &matcher).unwrap();
+
+        let removed = project("todo rm alpha");
+        assert_eq!(
+            removed.iter().map(|(index, action)| (*index, action.action.as_str())).collect::<Vec<_>>(),
+            vec![(Some(0), "todo:remove:0"), (Some(1), "todo:remove:1")]
+        );
+        assert_eq!(removed[0].1.label, "Remove todo alpha first");
+        let tags = project("todo tag tag:@wo");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].0, None);
+        assert_eq!(tags[0].1.label, "#Work (2)");
+        assert_eq!(tags[0].1.action, "query:todo list #Work");
+        for query in ["todo tag @wo", "todo tag #wo"] {
+            assert_eq!(project(query)[0].1.action, "query:todo list #Work");
+        }
+
+        let edit = project("todo tag 1 #a,b @One #One ignored #");
+        assert_eq!(edit[0].0, Some(1));
+        let payload = decode_todo_tag_action_payload(edit[0].1.action.strip_prefix("todo:tag:").unwrap()).unwrap();
+        assert_eq!(payload, TodoTagActionPayload { idx: 1, tags: vec!["a,b".into(), "One".into(), "One".into()] });
+        let empty = project("todo tag 0");
+        let payload = decode_todo_tag_action_payload(empty[0].1.action.strip_prefix("todo:tag:").unwrap()).unwrap();
+        assert_eq!(payload, TodoTagActionPayload { idx: 0, tags: vec![] });
+        let priority = project("todo pset 1 255 extra");
+        assert_eq!(priority[0].0, Some(1));
+        assert_eq!(priority[0].1.action, "todo:pset:1|255");
+        assert_eq!(project("todo pset 99 2")[0].0, None);
+        assert_eq!(project("todo tag 99 #x")[0].0, None);
+        assert_eq!(project("todo clear")[0].1.action, "todo:clear");
+        assert_eq!(project("todo clear extra")[0].1.label, TODO_CLEAR_USAGE);
+        assert_eq!(project("todo pset ")[0].1.label, TODO_PSET_USAGE);
+        assert_eq!(project("todo rm ")[0].1.label, TODO_RM_USAGE);
+        assert!(todo_management_rows("todo list", &entries, &matcher).is_none());
     }
 
     #[test]

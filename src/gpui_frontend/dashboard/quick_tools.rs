@@ -1,7 +1,6 @@
 //! Auto-submit is one Dashboard action, including the first Search publication.
 //! No provider callback or later editor event holds activation authority.
 use super::*;
-use multi_launcher::commands::CalculatorCommand;
 
 fn execute_outcome(action: &Action) -> Option<CommandOutcome> {
     let invocation = parse_command(action.clone(), None, ActivationSource::Dashboard).ok()?;
@@ -73,6 +72,18 @@ fn static_copy_row(row: &LauncherSearchResult, query: &str) -> Option<(&'static 
     }
 }
 
+fn quick_tool_provider_enabled(name: &str, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    enabled.is_none_or(|plugins| plugins.contains(name))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, name)
+}
+
+fn saved_row_current(row: &LauncherSearchResult, saved: &[Action], verified_folders: &[Action]) -> bool {
+    row.origin == LauncherResultOrigin::Saved && saved.contains(&row.action)
+        && (row.saved_search_document(verified_folders).is_some()
+            || saved_folder::candidate(&row.action).is_none()
+            || verified_folders.contains(&row.action))
+}
+
 struct QuickSearchBasis {
     configuration: radial_runtime::query::QueryConfigurationWitness,
     enabled: Option<HashSet<String>>,
@@ -123,7 +134,7 @@ impl OmniBasis {
 
 fn omni_row_supported(projection: &omni_search::Projection, row: &LauncherSearchResult) -> bool {
     let Some(child) = projection.source_for(&row.action) else { return false; };
-    omni_search::supported_child(&child, &row.action) && match &row.origin {
+    match &row.origin {
         LauncherResultOrigin::Omni(source) => *source == child,
         LauncherResultOrigin::OmniNote { version, note } => child == multi_launcher::plugins::omni_search::OmniSource::Note && projection.note_for(&row.action)
             .is_some_and(|(current, selected)| current == *version && Arc::ptr_eq(&selected, note)),
@@ -174,6 +185,10 @@ pub(in crate::gpui_frontend) struct PendingOmni {
 pub(in crate::gpui_frontend) type PendingWindow = PendingSearch<window_search::SearchRequest>;
 pub(in crate::gpui_frontend) type PendingFile = PendingSearch<file_search::ProbeIdentity>;
 pub(in crate::gpui_frontend) type PendingTempfile = PendingSearch<tempfile_search::SearchReceipt>;
+pub(in crate::gpui_frontend) type PendingProjection = PendingSearch<ProjectionOwner>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum ProjectionOwner { Relationship, NamedMacro, Missing }
 
 pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     submission: Submission,
@@ -191,6 +206,7 @@ pub(in crate::gpui_frontend) struct PendingSearch<Owner> {
     owner: Owner,
     basis: QuickSearchBasis,
     file_settings: Option<multi_launcher::file_search::settings::FileSearchSettings>,
+    missing_membership: Option<missing_search::MembershipWitness>,
 }
 
 // Hiding Dashboard wakes the source worker. Its unchanged publication has
@@ -217,6 +233,7 @@ impl<Owner: PartialEq> PendingSearch<Owner> {
     fn configuration_current(&self, root: &RootWindow) -> bool {
         self.basis.current(root)
             && self.file_settings.as_ref().is_none_or(|settings| settings == &root.file_search_settings)
+            && self.missing_membership.as_ref().is_none_or(|witness| witness.current())
     }
 
     fn accept_publication(&mut self, root: &RootWindow, owner: &Owner, query: &str, provisional: u64,
@@ -257,7 +274,6 @@ fn adjacent_publication_matches(query: &str, provisional: u64, expected_query: &
 }
 
 enum FirstResult {
-    Utility(InstalledSearchInvocation),
     SearchRow,
 }
 
@@ -272,42 +288,58 @@ fn offline_tool_current(
     caps: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
     let LauncherResultOrigin::Provider(name) = &row.origin else { return false; };
-    if row.action.args.is_some() { return false; }
-    if matches!(name.as_str(), "table_utility" | "csv") {
-        return table_utility::current_profile(name, query, &row.action, enabled, caps).is_some();
-    }
-    match (name.as_str(), parse_action(&row.action)) {
-        ("xml_toolkit", Ok(Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open))) =>
-            xml_utility::provider_is_current(query, &row.action, enabled, caps),
-        ("regex_tester", Ok(Command::Dialog(DialogCommand::RegexTester))) =>
-            regex_tester::provider_is_current(query, &row.action, enabled, caps),
-        _ => false,
-    }
+    use multi_launcher::plugin::Plugin;
+    let plugin: &dyn Plugin = match name.as_str() {
+        "xml_toolkit" => &multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
+        "regex_tester" => &multi_launcher::plugins::regex_tester::RegexTesterPlugin,
+        "table_utility" => &multi_launcher::plugins::table_utility::TableUtilityPlugin,
+        "csv" => &multi_launcher::plugins::csv::CsvPlugin,
+        _ => return false,
+    };
+    search_providers::search_routed([plugin], query, enabled, caps)
+        .iter().any(|(provider, action)| provider == name && action == &row.action)
 }
 
-// Only routes with an existing checked activation owner are eligible. The owner
-// revalidates its source when the published row is dispatched.
-fn supported_search_row(row: &LauncherSearchResult, query: &str) -> bool {
-    if static_copy_row(row, query).is_some() { return true; }
-    if matches!(row.action.action.as_str(), "xml:open" | "regex:open" | "table:open" | "csv:open") {
-        return offline_tool_current(row, query, None, None);
+fn provider_row_current(
+    row: &LauncherSearchResult, query: &str, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let LauncherResultOrigin::Provider(name) = &row.origin else { return false; };
+    if !quick_tool_provider_enabled(name, enabled, caps) { return false; }
+    if offline_tool_provider(name) { return offline_tool_current(row, query, enabled, caps); }
+    if name == "json_utility" { return json_utility::provider_is_current(query, &row.action, enabled, caps); }
+    if name == "favorites" {
+        return favorite_search::is_supported(&row.action) || favorite_search::removal_label(&row.action).is_some()
+            || search_providers::search_routed(
+                [&multi_launcher::plugins::fav::FavBrowsePlugin as &dyn multi_launcher::plugin::Plugin], query, enabled, caps,
+            ).iter().any(|(provider, action)| provider == name && action == &row.action);
     }
-    match &row.origin {
-        LauncherResultOrigin::Saved => {
-            #[cfg(windows)]
-            if row.saved_shortcut().is_some() { return true; }
-            row.saved_external().is_some() || row.saved_url().is_some()
-                || row.saved_document().is_some() || saved_folder::candidate(&row.action).is_some()
-        }
-        LauncherResultOrigin::Indexed { .. } | LauncherResultOrigin::Note { .. }
-        | LauncherResultOrigin::TodoEdit(_) => true,
-        LauncherResultOrigin::Provider(name) if name == "folders" || name == "bookmarks" => {
-            external_launch::provider_association(&row.origin, &row.action).is_some()
-        }
-        LauncherResultOrigin::Provider(name) if name == "calculator" => matches!(parse_action(&row.action),
-            Ok(Command::Calculator(CalculatorCommand::CopyResult { .. } | CalculatorCommand::CopyHistory { .. }))),
-        _ => false,
-    }
+    // Other providers retain their normal Search activation owner, which checks
+    // the published typed result before performing an effect.
+    true
+}
+
+fn row_can_submit(row: &LauncherSearchResult) -> bool {
+    // Execute First would recursively submit another result. Passive rows have
+    // no activation owner. All other rows go through the normal Search owner.
+    !network_search::passive(row)
+        && row.action.action != "error"
+        && parse_action(&row.action).is_ok_and(|command| {
+            !matches!(command, Command::Query(QueryCommand::ExecuteFirst { .. }) | Command::Launcher(_))
+                && match (&row.origin, &command) {
+                    (LauncherResultOrigin::Provider(name), Command::External(_)) =>
+                        external_launch::provider_association(&row.origin, &row.action).is_some()
+                            || (name == "favorites" && favorite_search::is_supported(&row.action)),
+                    (LauncherResultOrigin::CachedCommand, Command::External(_)) => false,
+                    (LauncherResultOrigin::Saved, Command::External(_)) => {
+                        #[cfg(windows)]
+                        if row.saved_shortcut().is_some() { return true; }
+                        row.saved_external().is_some() || row.saved_url().is_some()
+                            || row.saved_search_document(&[]).is_some() || saved_folder::candidate(&row.action).is_some()
+                    }
+                    _ => true,
+                }
+        })
 }
 
 impl Submission {
@@ -351,28 +383,16 @@ impl Submission {
         {
             return Ok(None);
         }
-        let Some(row) = results.actions.first() else { return Ok(None); };
+        let Some(row) = results.resolve_result(self.generation, 0, &self.query) else { return Ok(None); };
         if let Some(projection) = self.omni {
-            return if omni_row_supported(&projection, row) {
+            return if row_can_submit(&row) && omni_row_supported(&projection, &row) {
                 Ok(Some(FirstResult::SearchRow))
             } else {
                 Err("The first result doesn't support auto submit. Choose a result in Search.")
             };
         }
-        if supported_search_row(row, &self.query) {
+        if row_can_submit(&row) {
             return Ok(Some(FirstResult::SearchRow));
-        }
-        if matches!(row.origin, LauncherResultOrigin::Saved | LauncherResultOrigin::CachedCommand
-            | LauncherResultOrigin::Provider(_))
-            && !matches!(&row.origin, LauncherResultOrigin::Provider(name)
-                if offline_tool_provider(name))
-            && let Ok(installed) = parse_installed_search_invocation(
-                row.action.clone(), ActivationSource::Dashboard,
-            )
-            && matches!(installed.route, InstalledSearchRoute::HashOpen | InstalledSearchRoute::Help
-                | InstalledSearchRoute::QuerySet(_))
-        {
-            return Ok(Some(FirstResult::Utility(installed)));
         }
         Err("The first result doesn't support auto submit. Choose a result in Search.")
     }
@@ -413,20 +433,18 @@ impl RootWindow {
     }
 
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
+        if self.plugin_membership_uncertain || self.plugin_membership_pending.is_some() { return false; }
+        let provider_enabled = |name: &str| quick_tool_provider_enabled(name, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref());
+        if let LauncherResultOrigin::Provider(name) = &row.origin {
+            if !self.search_catalog.providers.plugins().any(|provider| provider.name() == name)
+                || !provider_row_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) { return false; }
+        }
         match &row.origin {
             LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "text_case" | "unit_convert") =>
-                !self.plugin_membership_uncertain
-                    && self.plugin_membership_pending.is_none_or(|pending| pending.id() != name.as_str())
-                    && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(name))
-                    && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), name)
-                    && static_copy_row(row, query).is_some(),
-            LauncherResultOrigin::Provider(name) if offline_tool_provider(name) => {
-                !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name.as_str())
-                    && offline_tool_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-            }
-            LauncherResultOrigin::Saved => self.search_catalog.saved_actions().contains(&row.action)
-                && (saved_folder::candidate(&row.action).is_none()
-                    || self.search_catalog.verified_folders.contains(&row.action)),
+                static_copy_row(row, query).is_some(),
+            LauncherResultOrigin::Provider(name) if offline_tool_provider(name) => true,
+            LauncherResultOrigin::Saved => saved_row_current(row, self.search_catalog.saved_actions(), &self.search_catalog.verified_folders),
+            LauncherResultOrigin::CachedCommand => self.search_catalog.commands.contains(&row.action),
             LauncherResultOrigin::Indexed { .. } => indexed_applications::admitted_result(
                 row, self.indexed_applications.snapshot.as_ref(),
                 &self.search_catalog.actions[self.search_catalog.saved_count..],
@@ -444,13 +462,26 @@ impl RootWindow {
                     )
             }
             LauncherResultOrigin::Provider(name) if name == "calculator" => {
-                self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(name))
-                    && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), name)
-                    && (calculator_search::classify(name, query, &row.action).is_some()
-                        || self.calculator_search.history_result(self.launcher_results.generation, query, &row.action).is_some())
+                calculation_pad::current_provider(query, &row.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    || calculator_search::classify(name, query, &row.action).is_some()
+                    || self.calculator_search.history_result(self.launcher_results.generation, query, &row.action).is_some()
             }
-            LauncherResultOrigin::Note { .. } | LauncherResultOrigin::TodoEdit(_) => true,
-            _ => false,
+            LauncherResultOrigin::Provider(name) if name == "mkmacro" => self.mkmacro_row_is_current(query, &row.action),
+            // The published row retains the provider's typed receipt. Search's
+            // activation owner validates it again before performing its action.
+            LauncherResultOrigin::Provider(_) => true,
+            LauncherResultOrigin::Missing { .. } => provider_enabled("missing"),
+            LauncherResultOrigin::History(_) => provider_enabled("history"),
+            LauncherResultOrigin::Omni(_) | LauncherResultOrigin::OmniNote { .. } => provider_enabled("omni_search"),
+            LauncherResultOrigin::CalendarJump { .. } => provider_enabled("calendar"),
+            LauncherResultOrigin::LinkNote(_) => provider_enabled("link"),
+            LauncherResultOrigin::Note { .. } | LauncherResultOrigin::NoteRemove { .. }
+                | LauncherResultOrigin::NoteNew { .. } => provider_enabled("notes"),
+            LauncherResultOrigin::FavoriteRemove(_) => provider_enabled("favorites"),
+            LauncherResultOrigin::TodoEdit(_) | LauncherResultOrigin::TodoAdd(_) | LauncherResultOrigin::TodoMutation(_)
+                | LauncherResultOrigin::TodoLink(_) => provider_enabled("todo"),
+            LauncherResultOrigin::TimerMutation(_) => provider_enabled("timer"),
+            LauncherResultOrigin::StopwatchSearch(_) => provider_enabled("stopwatch"),
         }
     }
 
@@ -466,6 +497,45 @@ impl RootWindow {
         self.dashboard_ui.pending_quick_tool_window = None;
         self.dashboard_ui.pending_quick_tool_file = None;
         self.dashboard_ui.pending_quick_tool_tempfile = None;
+        self.dashboard_ui.pending_quick_tool_projection = None;
+    }
+
+    // The Search owner installs its projection before this normal refresh.
+    // Keep only the exact pending request across the refresh, which retires
+    // Dashboard work, and require the immediately adjacent publication.
+    pub(in crate::gpui_frontend) fn refresh_quick_tool_projection(
+        &mut self, owner: ProjectionOwner, query: &str, provisional: u64, scroll: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<PendingProjection> {
+        let pending = self.dashboard_ui.pending_quick_tool_projection.take().filter(|request| {
+            request.owner == owner && request.submission.query == query && request.submission.generation == provisional
+        });
+        let unselected = self.launcher_results.selected.is_none();
+        let terminal = self.refresh_launcher_results_inner(query.to_owned(), scroll, false, cx);
+        let mut request = pending?;
+        let terminal = if owner == ProjectionOwner::Missing {
+            self.missing_search.quick_tool_state(request.missing_membership.as_ref()?, query,
+                self.search_catalog.canonical_revision, self.search_catalog.canonical_saved.as_ref())?
+        } else { terminal };
+        let generation = self.launcher_results.generation;
+        if !request.accept_publication(self, &owner, query, provisional, generation, unselected, cx) { return None; }
+        if let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() {
+            echo.adopt_adjacent_publication(query, provisional, generation);
+        }
+        if terminal { return Some(request); }
+        if (owner == ProjectionOwner::Relationship && !matches!(self.relationship_search, search_providers::RelationshipFlight::Idle))
+            || owner == ProjectionOwner::Missing {
+            self.dashboard_ui.pending_quick_tool_projection = Some(request);
+        }
+        None
+    }
+
+    pub(in crate::gpui_frontend) fn deliver_quick_tool_projection(
+        &mut self, request: PendingProjection, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !request.delivery_current(self, window, cx) { return; }
+        let query = request.submission.query.clone();
+        self.dispatch_quick_tool_first(request.submission, &query, true, window, cx);
     }
 
     pub(in crate::gpui_frontend) fn retire_dashboard_tempfile_quick_tool(&mut self) {
@@ -692,6 +762,7 @@ impl RootWindow {
             action: action.clone(), native, revision, focus, focus_live, _focus_guard: guard, owner,
             basis: QuickSearchBasis::capture(self),
             file_settings: None,
+            missing_membership: None,
         })
     }
 
@@ -748,6 +819,25 @@ impl RootWindow {
             self.dispatch_quick_tool_process(submission, basis, terminal, window, cx);
             return;
         }
+        if !terminal && missing_search::query_is_missing(&actual) && self.missing_search_enabled() {
+            let witness = self.missing_search.witness();
+            if let Some(ready) = self.missing_search.quick_tool_state(&witness, &actual,
+                self.search_catalog.canonical_revision, self.search_catalog.canonical_saved.as_ref())
+            {
+                if ready {
+                    self.dispatch_quick_tool_first(submission, &actual, true, window, cx);
+                } else {
+                    let pending = self.pending_typed_quick_tool(submission, ProjectionOwner::Missing, painted,
+                        slot, index, occurrence, action, native, revision, window, cx);
+                    self.dashboard_ui.pending_quick_tool_projection = pending.map(|mut request| {
+                        request.missing_membership = Some(witness);
+                        request
+                    });
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if !terminal && !omni_search::is_omni_query(&actual)
             && let Some(owner) = self.window_search.quick_tool_request(&actual, submission.generation)
         {
@@ -790,6 +880,20 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        if !terminal {
+            let owner = if mkmacro::named::is_named_query(&actual) && self.mkmacro_search_enabled() {
+                Some(ProjectionOwner::NamedMacro)
+            } else if !matches!(self.relationship_search, search_providers::RelationshipFlight::Idle) {
+                Some(ProjectionOwner::Relationship)
+            } else { None };
+            if let Some(owner) = owner {
+                self.dashboard_ui.pending_quick_tool_projection = self.pending_typed_quick_tool(
+                    submission, owner, painted, slot, index, occurrence, action, native, revision, window, cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
         if terminal && omni_basis.is_some() && omni_basis == self.quick_tool_omni_basis() {
             submission.omni = self.quick_tool_terminal_omni(&actual);
             if submission.omni.is_none()
@@ -830,25 +934,23 @@ impl RootWindow {
                     if !self.quick_tool_terminal_omni(actual).is_some_and(|current| Arc::ptr_eq(&issued, &current))
                         || !omni_row_supported(&issued, &row)
                         || omni_basis.is_none() || omni_basis != self.quick_tool_omni_basis() { return; }
-                } else if !self.quick_tool_row_current(&row, &actual) { return; }
+                } else if !self.quick_tool_row_current(&row, actual) {
+                    self.launcher_search_error = Some("The first result is no longer available. Choose a result in Search.".into());
+                    cx.notify();
+                    return;
+                }
                 if let Some((provider, text)) = static_copy_row(&row, actual) {
                     let Some(witness) = copy_witness else { return; };
                     if !witness.current() { return; }
-                    self.start_checked_provider_copy(row.action, text, actual.to_owned(), ActivationSource::Dashboard,
+                    self.start_checked_provider_copy(row.action, text, actual.to_owned(), ActivationSource::Click,
                         provider, Arc::new(move || witness.current()), window, cx);
                     return;
                 }
+                let replaces_query = matches!(parse_action(&row.action), Ok(Command::Query(QueryCommand::Set { .. })));
                 self.activate_launcher_result(
-                    self.launcher_results.generation, 0, ActivationSource::Dashboard,
-                    LauncherResultActivationOrigin::DashboardQuickTool, window, cx,
+                    self.launcher_results.generation, 0, ActivationSource::Click,
+                    LauncherResultActivationOrigin::ResultWidget, window, cx,
                 );
-            }
-            Ok(Some(FirstResult::Utility(installed))) => {
-                let Some(permit) = self.restart_admission.admit() else { return; };
-                let replaces_query = matches!(installed.route, InstalledSearchRoute::QuerySet(_));
-                if let Err(error) = self.dispatch_search_utility(installed, permit, window, cx) {
-                    self.launcher_search_error = Some(error);
-                }
                 if replaces_query && let Some(echo) = self.dashboard_ui.quick_tool_echo.as_mut() {
                     // Both queued Changes read the final value. Let the second one publish it.
                     echo.query = self.query.read(cx).value().to_string();
@@ -878,6 +980,67 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_uses_real_first_rows_including_calculation_pad() {
+        use multi_launcher::plugin::Plugin;
+        let calculator = search_providers::CalculatorMetadata::default();
+        let cases: &[(&str, &dyn Plugin)] = &[
+            ("calc pad", &calculator),
+            ("hash", &multi_launcher::plugins::hash_generator::HashGeneratorPlugin),
+            ("conv", &multi_launcher::plugins::convert_panel::ConvertPanelPlugin),
+            ("rename", &multi_launcher::plugins::batch_rename::BatchRenamePlugin),
+            ("replace", &multi_launcher::plugins::search_replace::SearchReplacePlugin),
+            ("g cats", &multi_launcher::plugins_builtin::WebSearchPlugin),
+            ("fav", &multi_launcher::plugins::fav::FavBrowsePlugin),
+        ];
+        for &(query, plugin) in cases {
+            let name = plugin.name().to_owned();
+            let enabled = HashSet::from([name.clone()]);
+            let rows = search_providers::search_routed([plugin], query, Some(&enabled), None);
+            let (provider, action) = rows.into_iter().next().expect(query);
+            assert_eq!(provider, name);
+            let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider(provider),
+                display_label: None, hide_description: false };
+            if query == "calc pad" {
+                assert_eq!(row.action.label, "Open Calculation Pad");
+                assert_eq!(row.action.action, "calc:pad");
+                assert!(calculation_pad::current_provider(query, &row.action, Some(&enabled), None));
+                assert!(!calculation_pad::current_provider(query, &row.action, Some(&HashSet::new()), None));
+            }
+            assert!(row_can_submit(&row), "{query}");
+            assert!(provider_row_current(&row, query, Some(&enabled), None), "{query}");
+            assert!(!provider_row_current(&row, query, Some(&HashSet::new()), None), "{query}");
+            let denied = HashMap::from([(name, Vec::new())]);
+            assert!(!provider_row_current(&row, query, Some(&enabled), Some(&denied)), "{query}");
+            let mut results = LauncherSearchResults::default();
+            let submission = Submission::new(query.into(), results.generation, 7, 9);
+            results.replace(query.into(), vec![row.clone()], Default::default(), 10);
+            assert!(matches!(submission.first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+            assert_eq!(results.resolve_result(results.generation, 0, query), Some(row));
+        }
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn dashboard_quick_tool_admits_favorite_urls_and_saved_documents() {
+        let favorite = LauncherSearchResult {
+            action: Action { label: "Site".into(), desc: "Fav".into(), action: "https://example.com/".into(), args: None },
+            origin: LauncherResultOrigin::Provider("favorites".into()), display_label: None, hide_description: false,
+        };
+        assert!(favorite_search::is_supported(&favorite.action));
+        assert!(row_can_submit(&favorite));
+        assert!(provider_row_current(&favorite, "fav Site", None, None));
+        assert!(!provider_row_current(&favorite, "fav Site", Some(&HashSet::new()), None));
+        for extension in ["csv", "tsv", "md", "markdown"] {
+            let row = LauncherSearchResult { action: Action { label: "Document".into(), desc: "Saved".into(),
+                action: format!(r"C:\fixtures\document.{extension}"), args: None }, origin: LauncherResultOrigin::Saved,
+                display_label: None, hide_description: false };
+            assert!(row.saved_search_document(&[]).is_some(), "{extension}");
+            assert!(saved_row_current(&row, std::slice::from_ref(&row.action), &[]), "{extension}");
+            assert!(!saved_row_current(&row, &[], &[]));
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn quick_tool_static_copy_requires_exact_provider_query_and_payload() {
@@ -1067,10 +1230,9 @@ mod tests {
                 "app query witness".into(), vec![first.clone(), action("query:wrong")],
                 Default::default(), 10,
             );
-            let Some(FirstResult::Utility(installed)) = submission.first(&results, true, 8, 9).unwrap() else {
-                panic!("expected a utility route");
-            };
-            assert_eq!(installed.invocation.source, ActivationSource::Dashboard);
+            assert!(matches!(submission.first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+            let installed = parse_installed_search_invocation(first.clone(), ActivationSource::Click).unwrap();
+            assert_eq!(installed.invocation.source, ActivationSource::Click);
             assert_eq!(installed.invocation.original_action, first);
             if let InstalledSearchRoute::QuerySet(outcome) = installed.route {
                 assert_eq!(query_set_outcome_text(&outcome), Some("  exact  "));
@@ -1195,9 +1357,9 @@ mod tests {
                 rejected.push(LauncherSearchResult { action: action(command), ..row.clone() });
             }
             for invalid in rejected {
-                let next = submit(results.generation);
-                results.replace(query.into(), vec![invalid, row.clone()], Default::default(), 10);
-                assert!(next.first(&results, true, 8, 9).is_err());
+                assert!(!provider_row_current(&invalid, query, None, None));
+                results.replace(query.into(), vec![invalid.clone(), row.clone()], Default::default(), 10);
+                assert_eq!(results.resolve_result(results.generation, 0, query), Some(invalid));
                 assert!(submit(before).first(&results, true, 8, 9).unwrap().is_none());
             }
             let entry = multi_launcher::dashboard::QuickToolEntry {
@@ -1220,7 +1382,7 @@ mod tests {
             hide_description: false,
         };
         // A provider name alone cannot authorize an unrelated command.
-        assert!(!supported_search_row(&folder, "query"));
+        assert!(!row_can_submit(&folder));
         folder.origin = LauncherResultOrigin::Provider("unknown".into());
         results.replace("query".into(), vec![folder], Default::default(), 10);
         assert!(Submission::new("query".into(), previous, 7, 9)
@@ -1257,7 +1419,7 @@ mod tests {
         results.replace_test_actions("hash".into(), vec![action("hash:open")], Default::default(), 10);
         assert!(submit(previous).first(&results, true, 8, 9).unwrap().is_none());
         assert!(fresh.first(&results, true, 8, 9).unwrap().is_some());
-        for first in ["queryexec:hash", "launcher:toggle", "settings:open", "legacy:unknown"] {
+        for first in ["queryexec:hash", "launcher:toggle", "legacy:unknown", "error"] {
             let submission = submit(results.generation);
             results.replace_test_actions(
                 "hash".into(), vec![action(first), action("hash:open")], Default::default(), 10,
@@ -1308,9 +1470,12 @@ mod tests {
         let mut published = false;
         results.replace(query.into(), Vec::new(), Default::default(), 10);
         let provisional = results.generation;
-        results.replace(query.into(), vec![unsupported, calculation], Default::default(), 10);
+        results.replace(query.into(), vec![unsupported.clone(), calculation], Default::default(), 10);
         assert!(submission.accept_calculator_publication(&mut published, query, provisional, results.generation));
-        assert!(submission.first(&results, true, 8, 9).is_err());
+        assert!(matches!(submission.first(&results, true, 8, 9), Ok(Some(FirstResult::SearchRow))));
+        assert_eq!(results.resolve_result(results.generation, 0, query), Some(unsupported.clone()));
+        let enabled = HashSet::from(["calculator".to_owned()]);
+        assert!(!provider_row_current(&unsupported, query, Some(&enabled), None));
     }
 
     #[::core::prelude::v1::test]

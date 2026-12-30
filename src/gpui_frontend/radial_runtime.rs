@@ -123,6 +123,7 @@ pub(super) struct Runtime {
     wake: Sender<()>,
     next_command: u64,
     pending: Vec<InvocationIntent>,
+    launcher_notices: invocation::PendingLauncherToggles,
     work: Vec<Work>,
     lease: Lease,
     foreground: Option<multi_launcher::window_catalog::WindowNativeIdentity>,
@@ -197,6 +198,7 @@ impl Runtime {
             always_on_top: settings.always_on_top,
             next_command: FIRST_COMMAND,
             pending: Vec::new(),
+            launcher_notices: invocation::PendingLauncherToggles::default(),
             work: Vec::new(),
             lease: Lease::default(),
             foreground: None,
@@ -262,12 +264,19 @@ impl Runtime {
         let publication_error = self.drain_publication(owner, turn);
         let mut hook_failed = false;
         let mut stock_notices = Vec::new();
-        let (changed, mut error) = owner
+        let (mut changed, mut error) = owner
             .with_service(|service| {
                 let mut changed = false;
                 let mut error = None;
                 while let Some(mut notice) = service.try_recv() {
                     changed = true;
+                    if let Some(generation) = notice.related_generation
+                        && notice.action.is_none()
+                        && matches!(notice.intents.as_slice(), [InvocationIntent::ToggleLegacyLauncher { .. }])
+                    {
+                        self.launcher_notices.record(generation);
+                        continue;
+                    }
                     owner.publish_screen_draw_notice(&mut notice);
                     if let (Some(action), Some(generation)) = (notice.action, notice.related_generation) {
                         stock_notices.push((generation, action));
@@ -317,6 +326,12 @@ impl Runtime {
                 (changed, error)
             })
             .unwrap_or((false, None));
+        // Ordinary launcher presses remain available without a radial document.
+        // Check the installed route outside the observer lock, after any failure.
+        if self.launcher_notices.settle(turn, hook_failed || designer_preview_exclusive()) {
+            changed = true;
+            self.invalidate_saved_invocation();
+        }
         for (generation, action) in stock_notices {
             owner.publish_stock_notice(generation, action);
         }
@@ -2139,6 +2154,7 @@ mod tests {
         let default_menu = document.menus[0].id.clone();
         let (wake, receiver) = std::sync::mpsc::channel();
         let mut runtime = Runtime {
+            launcher_notices: invocation::PendingLauncherToggles::default(),
             publication: None,
             dashboard_source: None,
             macro_source: Default::default(),

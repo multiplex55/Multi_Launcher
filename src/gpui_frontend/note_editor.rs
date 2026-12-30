@@ -37,6 +37,8 @@ pub(super) mod child_form;
 pub(super) mod number_drag;
 #[path = "note_editor_tags.rs"]
 mod tags;
+#[path = "note_editor_menu_jump.rs"]
+mod menu_jump;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
@@ -1156,6 +1158,7 @@ struct MarkdownMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
     mount: utility_mount::MountReceipt,
+    navigation: Option<menu_jump::Navigation>,
     preview_image: Option<image_upload::ImageMenuJump>,
     _dismiss: Subscription,
     _input: Option<(Subscription, Subscription)>,
@@ -2883,126 +2886,17 @@ impl NoteEditor {
         let reversed = input.is_selection_reversed();
         let mount = self.mount.clone();
         let action = Rc::new(std::cell::Cell::new(None));
-        let picked = action.clone();
-        let tag_action = action.clone();
-        let image_action = action.clone();
-        let image_query = self.image_query.clone();
-        let todo_action = action.clone();
-        let tag_query = self.tag_query.clone();
-        let note_link_query = self.note_link_query.clone();
-        let note_link_action = action.clone();
-        let source_slug = self.note.slug.clone();
         let presentation_epoch = self.presentation_epoch;
         let return_focus = body.focus_handle(cx);
-        let action_context = return_focus.clone();
-        let tag_return_focus = return_focus.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-            let menu = if matches!(origin, MarkdownMenuOrigin::Source) { menu.min_w(px(108.0)).max_w(px(114.0)) } else { menu };
-            let item = move |label: &'static str, insertion: MarkdownInsertion| {
-                let picked = picked.clone();
-                context_menu_item(label).on_click(move |_, _, _| {
-                    picked.set(Some(insertion.clone()));
-                })
-            };
-            let authoring_items = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let blocks = item.clone();
-                let tables = item.clone();
-                use multi_launcher::notes_markdown::MarkdownExportFormat;
-                menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
-                    .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
-                    .item(item("Insert Link...", MarkdownInsertion::InsertLink))
-                    .item(item("Convert plain links", MarkdownInsertion::ConvertPlainLinks))
-                    .separator()
-                    .when(source_too_large, |menu| menu.label("Markdown exports are limited to 1 MiB."))
-                    .item(item("Export Markdown…", MarkdownInsertion::Export(MarkdownExportFormat::Markdown)).disabled(export_disabled))
-                    .item(item("Export HTML…", MarkdownInsertion::Export(MarkdownExportFormat::Html)).disabled(export_disabled))
-                    .item(item("Export / Print…", MarkdownInsertion::PrintPreview).disabled(export_disabled))
-                    .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
-                    .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
-                    .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
-                    .item(item("Inline Code", MarkdownInsertion::Inline(MarkdownInlineFormat::Code)))
-                    .submenu("Block snippet", window, cx, move |menu, window, _| {
-                        let menu = fit_context_menu(menu, window);
-                        let block = |label, snippet| blocks(label, MarkdownInsertion::Block(snippet));
-                        menu.item(block("Heading 1", MarkdownBlockSnippet::Heading { level: 1 }))
-                            .item(block("Heading 2", MarkdownBlockSnippet::Heading { level: 2 }))
-                            .item(block("Heading 3", MarkdownBlockSnippet::Heading { level: 3 }))
-                            .separator()
-                            .item(block("Quote", MarkdownBlockSnippet::Quote))
-                            .item(block("Bullet list", MarkdownBlockSnippet::Bullet))
-                            .item(block("Task item", MarkdownBlockSnippet::Task { checked: false }))
-                            .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
-                            .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
-                    })
-                    .submenu("Table", window, cx, move |menu, window, _| {
-                        let menu = fit_context_menu(menu, window);
-                        use TableEditOperation::*;
-                        let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
-                        let menu = menu
-                            .item(table_item("Insert 2-column table", InsertTable))
-                            .item(tables("Insert custom table…", MarkdownInsertion::CustomTable));
-                        if let Some((remove_row, remove_column)) = table_context {
-                            menu.separator()
-                                .item(table_item("Insert row below", InsertRowBelow))
-                                .item(table_item("Remove row", RemoveRow).disabled(!remove_row))
-                                .item(table_item("Insert column right", InsertColumnRight))
-                                .item(table_item("Remove column", RemoveColumn).disabled(!remove_column))
-                                .item(table_item("Set current cell from selection", ReplaceCellWithSelection).disabled(!has_selection))
-                        } else {
-                            menu
-                        }
-                    })
-                    .separator()
-                    .item(item("Insert NOTE callout", MarkdownInsertion::InsertCallout("note")))
-                    .item(item("Insert WARNING callout", MarkdownInsertion::InsertCallout("warning")))
-                    .item(item("Insert TODO callout", MarkdownInsertion::InsertCallout("todo")))
-                    .item(item("Wrap selection in callout", MarkdownInsertion::WrapCallout))
-            };
-            let menu = menu.action_context(action_context);
-            match origin {
-                MarkdownMenuOrigin::Source => {
-                    let root_menu = cx.weak_entity();
-                    let link_menu = root_menu.clone();
-                    let image_menu = root_menu.clone();
-                    let image_focus = tag_return_focus.clone();
-                    let link_focus = tag_return_focus.clone();
-                    menu.submenu("Markdown", window, cx, move |menu, window, cx| {
-                        authoring_items(fit_context_menu(menu, window), window, cx)
-                    })
-                        .separator()
-                        .submenu("Insert link", window, cx, move |menu, window, cx| {
-                            tags::add_reference_picker(menu, link_menu.clone(), note_link_action.clone(),
-                                link_focus.clone(), note_link_query.clone(),
-                                tags::ReferenceCatalog::Notes(source_slug.clone()), window, cx)
-                        })
-                        .submenu("Insert image", window, cx, move |menu, window, cx| {
-                            tags::add_reference_picker(menu, image_menu.clone(), image_action.clone(),
-                                image_focus.clone(), image_query.clone(),
-                                tags::ReferenceCatalog::Images, window, cx)
-                        })
-                        .submenu("Link todo", window, cx, move |menu, window, _| {
-                            load_todos_or_last_good(TODO_FILE).into_iter().take(12).fold(
-                                fit_context_menu(menu, window).label("Select existing todo"),
-                                |menu, todo| {
-                                    let label = format!("@todo:{} {}", todo.note_reference_id(), todo.text);
-                                    let action = todo_action.clone();
-                                    menu.item(context_menu_item(label).on_click(move |_, _, _| {
-                                        action.set(Some(MarkdownInsertion::LinkTodo(todo.clone())));
-                                    }))
-                                },
-                            )
-                        })
-                        .submenu("Insert tag", window, cx, move |menu, window, cx| {
-                            tags::add_reference_picker(menu, root_menu.clone(), tag_action.clone(),
-                                tag_return_focus.clone(), tag_query.clone(), tags::ReferenceCatalog::Tags, window, cx)
-                        })
-                }
-                MarkdownMenuOrigin::Toolbar => {
-                    let height = (window.viewport_size().height - px(70.)).max(px(40.));
-                    authoring_items(menu.max_h(height).scrollable(true), window, cx)
-                }
-            }
-        });
+        let Some(root) = self.root.upgrade() else { return false };
+        let controller = root.read(cx).search_jump_mode.fresh();
+        // Keep the existing checked dismissal and insertion path. Kit exposes
+        // only whole-popup focus, so the measured row tree owns navigation.
+        let menu = PopupMenu::build(window, cx, |menu, _, _| menu);
+        let navigation = menu_jump::Navigation::new(origin, menu.focus_handle(cx), controller,
+            action.clone(), presentation_epoch, menu_jump::Options {
+                table_context, source_too_large, export_disabled, has_selection,
+            }, cx);
         let popup_focus = menu.focus_handle(cx);
         let owner = cx.weak_entity();
         let source_mount = mount.clone();
@@ -3173,7 +3067,7 @@ impl NoteEditor {
                 });
             });
         });
-        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: None, _dismiss: dismiss, _input: None, _drag_activation: None });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: None, navigation: Some(navigation), _dismiss: dismiss, _input: None, _drag_activation: None });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -3212,6 +3106,11 @@ impl NoteEditor {
             cx.theme().mono_font_family.clone()
         };
         div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
+            .when(cfg!(windows), |pane| pane.capture_action(cx.listener(|view, _: &gpui_kit::base::input::Paste, window, cx| {
+                if view.handle_image_paste(window, cx) {
+                    cx.stop_propagation();
+                }
+            })))
             .child(Textarea::new(&self.body).xsmall().h(relative(1.0)).min_h(px(0.0))
                 .bg(cx.theme().background)
                 .font_family(family).text_size(font_size)
@@ -3238,7 +3137,7 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    fn render_markdown_menu(&mut self) -> Option<AnyElement> {
+    fn render_markdown_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.markdown_menu.as_ref()?;
         let available = if let Some(image) = &menu.preview_image {
             image.presentation == self.presentation_epoch && self.preview_image_menu_available()
@@ -3252,7 +3151,7 @@ impl NoteEditor {
         let popup = if menu.preview_image.is_some() {
             menu.menu.clone().into_any_element()
         } else {
-            context_menu_rows(menu.menu.clone()).into_any_element()
+            menu.navigation.as_ref()?.render(window, cx)
         };
         Some(deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.0))
             .anchor(Anchor::TopLeft).child(popup))
@@ -5211,7 +5110,7 @@ impl Render for NoteEditor {
             panel = panel.child(Label::new(message.clone()));
         }
         panel.children(self.finish_editor_frame(frame, window, cx))
-            .children(self.render_close_decision(window, cx)).children(self.render_markdown_menu())
+            .children(self.render_close_decision(window, cx)).children(self.render_markdown_menu(window, cx))
     }
 }
 

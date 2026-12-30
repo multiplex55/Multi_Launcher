@@ -323,21 +323,30 @@ impl RootWindow {
                 if signal.load(Ordering::Acquire) != generation { return None; }
                 Some(source.open(directory).and_then(|store| Projection::load(raw, store)))
             }).await;
-            let _ = root.update(cx, |root, cx| {
+            let accepted = root.update(cx, |root, cx| {
                 if root.launcher_results.generation != generation || root.launcher_results.query != query
                     || !current_source.membership_current(membership_epoch)
                     || root.query.read(cx).value().as_str() != query || !root.mkmacro_search_enabled()
-                    || root.restart_admission.is_fenced() { return; }
-                match loaded {
+                    || root.restart_admission.is_fenced() { return None; }
+                let request = match loaded {
                     Some(Ok(projection)) => {
                         root.search_catalog.providers.mkmacro.projection = Some(Arc::new(projection));
-                        root.refresh_launcher_results_with_viewport(query, scroll, cx);
+                        root.refresh_quick_tool_projection(dashboard::ProjectionOwner::NamedMacro, &query, generation, scroll, cx)
                     }
-                    Some(Err(error)) => root.launcher_search_error = Some(error.to_string()),
-                    None => return,
-                }
+                    Some(Err(error)) => { root.launcher_search_error = Some(error.to_string()); None }
+                    None => return None,
+                };
                 cx.notify();
+                request
             });
+            if let Ok(Some(request)) = accepted && let Some(root) = root.upgrade() {
+                let host = cx.update(|app| root.read(app).root_window);
+                if let Some(host) = host {
+                    let _ = super::super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                        root.deliver_quick_tool_projection(request, window, cx);
+                    });
+                }
+            }
             drop(permit);
             drop(preparation);
         }).detach();

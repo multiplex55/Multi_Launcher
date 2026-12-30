@@ -886,6 +886,13 @@ struct SourceAlignment {
     presentation_epoch: u64,
     editor: EntityId,
     selection: std::ops::Range<usize>,
+    focus: SourceAlignmentFocus,
+}
+
+#[derive(Clone, Copy)]
+enum SourceAlignmentFocus {
+    Editor,
+    Result(LineId),
 }
 
 fn source_alignment_current(view: &CalculationPadView, request: &SourceAlignment, window: &mut Window, cx: &mut Context<CalculationPadView>) -> bool {
@@ -893,7 +900,14 @@ fn source_alignment_current(view: &CalculationPadView, request: &SourceAlignment
         && view.visibility.request_revision.load(Ordering::Acquire) == request.visibility_revision
         && view.presentation_epoch == request.presentation_epoch
         && view.editor.entity_id() == request.editor
-        && view.editor.focus_handle(cx).is_focused(window)
+        && match request.focus {
+            SourceAlignmentFocus::Editor => view.editor.focus_handle(cx).is_focused(window),
+            SourceAlignmentFocus::Result(line) => view.document_panel == DocumentPanel::Closed
+                && !view.rename.is_open() && view.config_menu.is_none() && view.result_menu.is_none()
+                && !window.has_active_prompt()
+                && view.displayed_evaluation_has_line(request.basis, line)
+                && view.result_focus.get(&line).is_some_and(|focus| focus.is_focused(window)),
+        }
         && view.navigation_current(request.basis, window, cx)
         && view.editor.read(cx).selected_range() == request.selection
 }
@@ -1135,6 +1149,18 @@ fn source_caret_action(key: &str, action: Option<&dyn std::any::Any>) -> bool {
 fn navigation_source_is_current(session: Option<&CalculationPadSession>, basis: EvaluationBasis, editor: &str, composing: bool) -> bool {
     !composing && session.is_some_and(|session| session.pending_transition().is_none()
         && session.evaluation_basis() == Some(basis) && session.source() == Some(editor))
+}
+
+fn result_click_source_offset(
+    session: Option<&CalculationPadSession>, basis: EvaluationBasis, line: LineId,
+    editor: &str, composing: bool,
+) -> Option<usize> {
+    if !navigation_source_is_current(session, basis, editor, composing) { return None; }
+    let session = session?;
+    if session.displayed_evaluation()?.basis != basis { return None; }
+    let location = session.resolve_dependency_line(basis.document, basis.incarnation, line)?;
+    editor.get(location.source_range.start..location.source_range.start)?;
+    Some(location.source_range.start)
 }
 
 fn result_context_current(context: Option<(EvaluationBasis, LineId, u64, u64)>, basis: EvaluationBasis, line: LineId, revision: u64, serial: u64) -> bool {
@@ -5819,8 +5845,37 @@ impl CalculationPadView {
     }
 
     fn select_navigation_source(&mut self, basis: EvaluationBasis, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.position_source(basis, range, SourceAlignmentFocus::Editor, window, cx);
+    }
+
+    fn select_result_source(
+        &mut self, basis: EvaluationBasis, line: LineId, mount: &utility_mount::MountReceipt,
+        revision: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if !mount.is_current() || !mount.matches(&self.mount)
+            || self.visibility.request_revision.load(Ordering::Acquire) != revision
+            || self.document_panel != DocumentPanel::Closed || self.rename.is_open()
+            || self.config_menu.is_some() || self.result_menu.is_some()
+            || !self.current(window, cx) || window.has_active_prompt()
+            || !self.result_focus.get(&line).is_some_and(|focus| focus.is_focused(window))
+        { return false; }
+        let editor = self.editor.read(cx);
+        let Some(offset) = result_click_source_offset(
+            self.session.as_ref(), basis, line, editor.value().as_str(), editor.has_active_composition(),
+        ) else { return false; };
+        self.position_source(basis, offset..offset, SourceAlignmentFocus::Result(line), window, cx);
+        cx.notify();
+        true
+    }
+
+    fn position_source(
+        &mut self, basis: EvaluationBasis, range: std::ops::Range<usize>, focus: SourceAlignmentFocus,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
         self.set_source_selection(range.clone(), cx);
-        self.editor.focus_handle(cx).focus(window, cx);
+        if matches!(focus, SourceAlignmentFocus::Editor) {
+            self.editor.focus_handle(cx).focus(window, cx);
+        }
         let start = range.start;
         self.editor.update(cx, |editor, cx| editor.reveal_range_centered(start..start, cx));
         let request = SourceAlignment {
@@ -5830,6 +5885,7 @@ impl CalculationPadView {
             presentation_epoch: self.presentation_epoch,
             editor: self.editor.entity_id(),
             selection: range,
+            focus,
         };
         // The input publishes caret geometry during layout, including the fold projection.
         schedule_source_alignment(cx.entity().downgrade(), request, window);
@@ -6782,6 +6838,7 @@ impl CalculationPadView {
             let id = row.id;
             let mouse_mount = self.mount.clone();
             let key_mount = mouse_mount.clone();
+            let click_mount = mouse_mount.clone();
             let row_focus = self.result_focus.entry(id).or_insert_with(|| cx.focus_handle()).clone();
             let highlighted = row_focus.is_focused(window)
                 || source_line == Some(row.line_index);
@@ -6839,6 +6896,9 @@ impl CalculationPadView {
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, window, cx| {
                         click_focus.focus(window, cx);
                     }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_result_source(basis, id, &click_mount, revision, window, cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                         if view.open_result_menu(basis, id, &mouse_mount, revision, event.position, false, window, cx) {
                             window.prevent_default();
@@ -6847,6 +6907,15 @@ impl CalculationPadView {
                     }))
                     .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                         let modifiers = event.keystroke.modifiers;
+                        if !event.is_held && modifiers == Modifiers::default()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                            && key_focus.is_focused(window)
+                            && view.select_result_source(basis, id, &key_mount, revision, window, cx)
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         if event.is_held || event.keystroke.key != "f10" || !modifiers.shift
                             || modifiers.control || modifiers.alt || modifiers.platform
                             || !key_focus.is_focused(window)
@@ -8097,6 +8166,23 @@ mod tests {
         assert!(!super::navigation_source_is_current(Some(&session), basis, "雪\r\nnext\n", true));
         session.replace_source("new").unwrap();
         assert!(!super::navigation_source_is_current(Some(&session), basis, "new", false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn result_click_resolves_only_current_evaluated_source_without_composition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let mut session = multi_launcher::calculation_pad::CalculationPadSession::new(&root);
+        let source = "a = 1\r\nb = 2";
+        session.replace_source(source).unwrap();
+        session.evaluation().unwrap();
+        let basis = session.evaluation_basis().unwrap();
+        let line = session.line_id(1).unwrap();
+        assert_eq!(super::result_click_source_offset(Some(&session), basis, line, source, false), Some(7));
+        assert_eq!(super::result_click_source_offset(Some(&session), basis, line, source, true), None);
+        assert_eq!(super::result_click_source_offset(Some(&session), basis, line, "a = 1\r\nc = 3", false), None);
+        session.replace_source("a = 3").unwrap();
+        assert_eq!(super::result_click_source_offset(Some(&session), basis, line, "a = 3", false), None);
     }
 
     #[test]

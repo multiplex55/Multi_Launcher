@@ -377,6 +377,10 @@ impl HostedUtility for DownloadsTriageView {
     fn close_blocked(&self, cx: &App) -> bool {
         self.rehosting() || self.busy_for_move(cx)
     }
+    fn allow_native_close(&mut self, _: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.cancel_recycle_before_close(cx) { return false; }
+        !self.close_blocked(cx)
+    }
     fn close_observer_current(
         root: &RootWindow,
         id: WindowId,

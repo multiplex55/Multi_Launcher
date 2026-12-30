@@ -18,14 +18,19 @@ pub(super) struct ListRowVisuals {
     pub secondary_text: ThemeColor,
 }
 
-/// The stock selectable button keeps the interaction's frame when selected,
-/// while its selection replaces the fill and primary text color.
+/// Hover changes the frame of a keyboard selection without replacing its fill.
+/// Grid and generated-content cells have a frameless resting appearance.
 pub(super) fn list_row_visuals(
     palette: SemanticPalette,
+    compact: bool,
     selected: bool,
     interaction: ListRowInteraction,
 ) -> ListRowVisuals {
     let (fill, border) = match interaction {
+        ListRowInteraction::Idle if !compact => (
+            palette.panel_surface,
+            ThemeColor { a: 0, ..palette.control_border },
+        ),
         ListRowInteraction::Idle => (palette.control_fill, palette.control_border),
         ListRowInteraction::Hovered => (palette.control_hover_fill, palette.control_hover_border),
         ListRowInteraction::Pressed => (palette.control_active_fill, palette.focus),
@@ -122,11 +127,11 @@ mod tests {
         use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
         use multi_launcher::settings::ThemeSettings;
         let palette = resolve_theme(&ThemeSettings::default(), SystemAppearance::Dark).palette;
-        let idle = list_row_visuals(palette, false, ListRowInteraction::Idle);
-        let hovered = list_row_visuals(palette, false, ListRowInteraction::Hovered);
-        let pressed = list_row_visuals(palette, false, ListRowInteraction::Pressed);
-        let selected = list_row_visuals(palette, true, ListRowInteraction::Idle);
-        let selected_hover = list_row_visuals(palette, true, ListRowInteraction::Hovered);
+        let idle = list_row_visuals(palette, true, false, ListRowInteraction::Idle);
+        let hovered = list_row_visuals(palette, true, false, ListRowInteraction::Hovered);
+        let pressed = list_row_visuals(palette, true, false, ListRowInteraction::Pressed);
+        let selected = list_row_visuals(palette, true, true, ListRowInteraction::Idle);
+        let selected_hover = list_row_visuals(palette, true, true, ListRowInteraction::Hovered);
         assert_eq!((idle.fill, idle.border), (palette.control_fill, palette.control_border));
         assert_eq!((hovered.fill, hovered.border), (palette.control_hover_fill, palette.control_hover_border));
         assert_eq!((pressed.fill, pressed.border), (palette.control_active_fill, palette.focus));
@@ -135,6 +140,32 @@ mod tests {
         assert_eq!(idle.text, palette.primary_text);
         assert_eq!(idle.secondary_text, selected.secondary_text);
         assert!(idle.secondary_text.a < idle.text.a);
+    }
+
+    #[test]
+    fn hover_tracks_the_theme_across_results_without_replacing_keyboard_selection() {
+        use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
+        use ListRowInteraction::*;
+        for appearance in [SystemAppearance::Dark, SystemAppearance::Light] {
+            let palette = resolve_theme(&Default::default(), appearance).palette;
+            for (list, kind) in [
+                (true, None), (false, None),
+                (true, Some(GeneratedTextKind::AsciiArt)), (false, Some(GeneratedTextKind::Lorem)),
+            ] {
+                let compact = uses_compact_list_row(list, kind);
+                let visuals = |selected, state| list_row_visuals(palette, compact, selected, state);
+                if !compact {
+                    assert_eq!(visuals(false, Idle).fill, palette.panel_surface);
+                    assert_eq!(visuals(false, Idle).border.a, 0);
+                }
+                assert_eq!(visuals(false, Hovered).fill, palette.control_hover_fill);
+                assert_eq!(visuals(false, Pressed).fill, palette.control_active_fill);
+                assert_eq!(visuals(true, Hovered).border, palette.control_hover_border);
+                for state in [Idle, Hovered, Pressed] {
+                    assert_eq!(visuals(true, state).fill, palette.selection_fill);
+                }
+            }
+        }
     }
 
     #[test]

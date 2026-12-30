@@ -341,14 +341,21 @@ impl Plugin for Owner {
         &["tab"]
     }
     fn commands(&self) -> Vec<Action> {
-        // Passive stock completion. Cache management and Switch must originate
-        // from live Search rows and cannot be dispatched from a saved command.
-        vec![Action {
-            label: "tab".into(),
-            desc: "Browser tabs".into(),
-            action: "query:tab ".into(),
+        // Cache controls stage their exact Search query. Only its live result
+        // can issue a receipt and dispatch the control.
+        [
+            ("tab", "Browser tabs", "query:tab "),
+            ("tab cache", "Rebuild browser tab cache", "query:tab cache"),
+            ("tab clear", "Clear browser tab cache", "query:tab clear"),
+        ]
+        .into_iter()
+        .map(|(label, desc, action)| Action {
+            label: label.into(),
+            desc: desc.into(),
+            action: action.into(),
             args: None,
-        }]
+        })
+        .collect()
     }
     fn search(&self, query: &str) -> Vec<Action> {
         let Some(session) = self.session.as_ref() else {
@@ -923,10 +930,16 @@ mod tests {
         assert_eq!(owner.query_prefixes(), ["tab"]);
         assert!(owner.search("tab cache").is_empty());
         let first = owner.admit("tab cache", None, None).unwrap();
-        assert_eq!(
-            commands,
-            owner.session.as_ref().unwrap().plugin.commands()[..1]
-        );
+        let stock = owner.session.as_ref().unwrap().plugin.commands();
+        assert_eq!(commands.len(), stock.len());
+        for (command, original) in commands.iter().zip(&stock) {
+            assert_eq!(command.label, original.label);
+            assert_eq!(command.desc, original.desc);
+            assert_eq!(command.args, original.args);
+        }
+        assert_eq!(commands[0], stock[0]);
+        assert_eq!(commands[1].action, "query:tab cache");
+        assert_eq!(commands[2].action, "query:tab clear");
         owner.configure(Some(&serde_json::json!({"recalc_each_query": true})));
         assert!(first.state.lock().unwrap().closed);
         assert!(owner.needs_resume("tab cache"));
@@ -940,6 +953,42 @@ mod tests {
         assert!(owner.needs_resume("tab cache"));
         assert!(!owner.take_wake(&next));
         assert!(owner.search("tab cache").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn catalog_queries_stage_live_controls_without_dispatching_saved_controls() {
+        use super::super::{ActivationSource, InstalledSearchRoute, parse_installed_search_invocation};
+        use multi_launcher::commands::{Command, QueryCommand, QueryPolicy, parse_action};
+
+        let mut owner = Owner::default();
+        let commands = owner.commands();
+        assert!(owner.session.is_none());
+        for (catalog, query, raw_action) in [
+            (&commands[1], "tab cache", "tab:cache"),
+            (&commands[2], "tab clear", "tab:clear"),
+        ] {
+            assert!(matches!(parse_action(catalog), Ok(Command::Query(QueryCommand::Set { query: staged, argument: None })) if staged == query));
+            let invocation = parse_installed_search_invocation(catalog.clone(), ActivationSource::Enter).unwrap();
+            let InstalledSearchRoute::QuerySet(outcome) = invocation.route else {
+                panic!("catalog control must stage a query");
+            };
+            assert_eq!(outcome.query, QueryPolicy::Set(query.into()));
+            assert!(outcome.search);
+            assert!(outcome.activate_first_result.is_none());
+
+            owner.admit(query, None, None);
+            owner.project(query, None, None);
+            let rows = owner.rows(query, None, None);
+            assert_eq!(rows.len(), 1);
+            let live = &rows[0].1;
+            assert_eq!(live.action, raw_action);
+            assert!(owner.current(query, live, None, None));
+            assert!(parse_installed_search_invocation(live.clone(), ActivationSource::Enter).is_err());
+            assert!(!super::super::is_supported_launcher_search_action(live));
+            let session = owner.session.as_ref().unwrap();
+            assert!(session.cold_ticket.is_none());
+            assert!(session.plugin.tab_publication_ticket().is_none());
+        }
     }
 
     #[::core::prelude::v1::test]

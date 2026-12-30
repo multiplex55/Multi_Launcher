@@ -334,6 +334,10 @@ impl Modifiers {
 
 pub struct LauncherInvocationAdapter {
     config: InvocationConfig,
+    // Only GPUI replaces the ordinary polling route. Other consumers may
+    // install this same observer for unrelated shortcuts alone.
+    gpui_launcher: bool,
+    ordinary_primary: Option<(u32, InputProvenance)>,
     reducer: InvocationReducer,
     modifiers: Modifiers,
     next_id: u64,
@@ -367,6 +371,8 @@ impl LauncherInvocationAdapter {
         Self::validate_config(&config)?;
         Ok(Self {
             config,
+            gpui_launcher: false,
+            ordinary_primary: None,
             reducer: InvocationReducer::default(),
             modifiers: Modifiers::default(),
             next_id: 1,
@@ -398,7 +404,7 @@ impl LauncherInvocationAdapter {
         }
     }
     fn has_owned_cycle(&self) -> bool {
-        self.owned.is_some() || self.recovery_primary.is_some()
+        self.owned.is_some() || self.recovery_primary.is_some() || self.ordinary_primary.is_some()
     }
     fn is_exclusive(&self) -> bool {
         self.exclusive
@@ -431,6 +437,7 @@ impl LauncherInvocationAdapter {
             self.owned_provenance = None;
             self.owned_primary_down_suppressed = false;
             self.recovery_primary = None;
+            self.ordinary_primary = None;
             self.modifiers = Modifiers::default();
         }
         intents
@@ -487,6 +494,14 @@ impl LauncherInvocationAdapter {
             .reduce(InvocationEvent::Deadline { id, at, generation })
     }
     pub fn process(&mut self, event: KeyEvent, owner: PriorityOwner) -> AdapterOutcome {
+        // An accepted ordinary press outlives its chord and configuration.
+        // Never charge a release from another input source to that press.
+        if self.ordinary_primary == Some((event.vk, event.provenance)) {
+            if event.transition == KeyTransition::Up {
+                self.ordinary_primary = None;
+            }
+            return AdapterOutcome { consume: true, ..AdapterOutcome::pass() };
+        }
         if event.provenance == InputProvenance::SelfInjected
             || (event.provenance == InputProvenance::ExternalInjected
                 && !self.config.accept_external_injected)
@@ -532,6 +547,9 @@ impl LauncherInvocationAdapter {
             };
         }
         if !self.config.launcher_enabled {
+            if self.gpui_launcher {
+                return self.process_ordinary(event, owner);
+            }
             return AdapterOutcome::pass();
         }
         let primary = vk_from_key(self.config.hotkey.key).expect("validated adapter key");
@@ -574,6 +592,33 @@ impl LauncherInvocationAdapter {
                 }
                 self.claim(event.at, event.vk, event.provenance, owner, true)
             }
+        }
+    }
+
+    fn process_ordinary(&mut self, event: KeyEvent, owner: PriorityOwner) -> AdapterOutcome {
+        // A modifier completing an already-typed key, or a repeat of that
+        // key, must never steal the rest of an ordinary typing cycle.
+        if self.modifiers.update(event.vk, event.transition != KeyTransition::Up)
+            || event.transition != KeyTransition::Down
+            || self.has_owned_cycle()
+            || vk_from_key(self.config.hotkey.key) != Some(event.vk)
+            || !self.modifiers.matches(&self.config.hotkey)
+        {
+            return AdapterOutcome::pass();
+        }
+        if matches!(owner, PriorityOwner::ScreenDrawRecovery(_)) {
+            return self.claim(event.at, event.vk, event.provenance, owner, true);
+        }
+        if owner != PriorityOwner::Launcher || self.exclusive {
+            return AdapterOutcome::pass();
+        }
+        self.ordinary_primary = Some((event.vk, event.provenance));
+        let id = InvocationId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        AdapterOutcome {
+            consume: true,
+            recovery: None,
+            intents: vec![InvocationIntent::ToggleLegacyLauncher { id }],
         }
     }
 
@@ -1145,7 +1190,8 @@ fn route_escape_event(
 
 #[derive(Clone, Debug)]
 pub struct ServiceNotice {
-    /// Configuration generation observed when the native related edge was captured.
+    /// Generation of a related edge or an immediate GPUI launcher press.
+    /// Shared tap/hold intents are correlated by the radial reducer instead.
     pub related_generation: Option<u64>,
     pub recovery: Option<crate::screen_draw::ScreenDrawRecoveryAdmission>,
     pub intents: Vec<InvocationIntent>,
@@ -1543,7 +1589,7 @@ impl LauncherInvocationService {
         owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: std::sync::mpsc::Sender<()>,
     ) -> Result<Self, InvocationStartError> {
-        Self::start_inner(config, related, owner, wake, None, None)
+        Self::start_inner(config, related, owner, wake, None, None, false)
     }
 
     /// Start the existing passive observer with startup-validated playback
@@ -1583,6 +1629,30 @@ impl LauncherInvocationService {
         routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
         route_generation: u64,
     ) -> Result<Self, InvocationStartError> {
+        let hook = Self::playback_hook(&wake, routes, route_generation)?;
+        Self::start_inner(config, related, owner, wake, recording_stop_bridge, Some(hook), false)
+    }
+
+    /// GPUI also owns ordinary launcher presses when shared tap/hold is off.
+    pub fn start_gpui_checked(
+        config: InvocationConfig,
+        related: Vec<RelatedBinding>,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+        recording_stop_bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
+        playback: Option<(Vec<playback_shortcuts::PlaybackShortcutRoute>, u64)>,
+    ) -> Result<Self, InvocationStartError> {
+        let hook = playback
+            .map(|(routes, generation)| Self::playback_hook(&wake, routes, generation))
+            .transpose()?;
+        Self::start_inner(config, related, owner, wake, Some(recording_stop_bridge), hook, true)
+    }
+
+    fn playback_hook(
+        wake: &std::sync::mpsc::Sender<()>,
+        routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
+        route_generation: u64,
+    ) -> Result<PlaybackShortcutHook, InvocationStartError> {
         let reducer = playback_shortcuts::PlaybackShortcutReducer::new(routes, |_| false)
             .map_err(|error| InvocationStartError::Unavailable(error.into()))?;
         let bridge = std::sync::Arc::new(playback_shortcuts::PlaybackShortcutBridge::new(
@@ -1597,7 +1667,7 @@ impl LauncherInvocationService {
             },
             replacement: None,
         };
-        Self::start_inner(config, related, owner, wake, recording_stop_bridge, Some(hook))
+        Ok(hook)
     }
 
     pub fn start_with_stock_checked(
@@ -1606,7 +1676,7 @@ impl LauncherInvocationService {
         wake: std::sync::mpsc::Sender<()>,
         recording_stop_bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
     ) -> Result<Self, InvocationStartError> {
-        Self::start_inner(config, related, owner, wake, Some(recording_stop_bridge), None)
+        Self::start_inner(config, related, owner, wake, Some(recording_stop_bridge), None, false)
     }
 
     pub fn playback_shortcuts(&self) -> Option<std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>> {
@@ -1655,7 +1725,7 @@ impl LauncherInvocationService {
         wake: std::sync::mpsc::Sender<()>,
         bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
     ) -> Result<Self, String> {
-        Self::start_inner(config, related, owner, wake, Some(bridge), None)
+        Self::start_inner(config, related, owner, wake, Some(bridge), None, false)
             .map_err(InvocationStartError::into_message)
     }
 
@@ -1666,17 +1736,18 @@ impl LauncherInvocationService {
         wake: std::sync::mpsc::Sender<()>,
         recording_stop_bridge: Option<std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>>,
         playback_shortcuts: Option<PlaybackShortcutHook>,
+        gpui_launcher: bool,
     ) -> Result<Self, InvocationStartError> {
         crate::paste_sequence::admission::physical_paste_bridge().install_wake(wake.clone());
         #[cfg(all(windows, not(test)))]
         {
             native_service::start(
-                config, related, owner, wake, recording_stop_bridge, playback_shortcuts,
+                config, related, owner, wake, recording_stop_bridge, playback_shortcuts, gpui_launcher,
             )
         }
         #[cfg(any(not(windows), test))]
         {
-            let _ = (config, related, owner, wake, recording_stop_bridge, playback_shortcuts);
+            let _ = (config, related, owner, wake, recording_stop_bridge, playback_shortcuts, gpui_launcher);
             Err(InvocationStartError::Unavailable(
                 "shared launcher invocation requires the Windows native backend".into(),
             ))
@@ -2142,7 +2213,13 @@ mod native_service {
     }
     fn publish(state: &State, out: AdapterOutcome) {
         if out.recovery.is_some() || !out.intents.is_empty() {
-            let _ = state.notices.send(out.into());
+            let mut notice = ServiceNotice::from(out);
+            if state.adapter.ordinary_primary.is_some()
+                && matches!(notice.intents.as_slice(), [InvocationIntent::ToggleLegacyLauncher { .. }])
+            {
+                notice.related_generation = Some(state.adapter.config().generation);
+            }
+            let _ = state.notices.send(notice);
             let _ = state.wake.send(());
         }
     }
@@ -2249,10 +2326,13 @@ mod native_service {
                 } else {
                     transition
                 };
-                if Some(data.vkCode) == primary {
+                let provenance = classify_provenance(injected, data.dwExtraInfo);
+                if Some(data.vkCode) == primary && (!state.adapter.gpui_launcher
+                    || (provenance != InputProvenance::SelfInjected
+                        && (provenance != InputProvenance::ExternalInjected
+                            || state.adapter.config().accept_external_injected))) {
                     state.primary_down = transition != KeyTransition::Up
                 }
-                let provenance = classify_provenance(injected, data.dwExtraInfo);
                 let key_event = KeyEvent {
                     vk: data.vkCode,
                     transition,
@@ -2276,6 +2356,14 @@ mod native_service {
                     std::process::id(),
                     playback_allowed,
                 ) {
+                    acknowledge_handoffs_if_drained(state);
+                    if state.shutdown_requested && !has_owned_input(state) {
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    return HookDisposition::Consume;
+                }
+                if state.adapter.ordinary_primary == Some((key_event.vk, provenance)) {
+                    let _ = state.adapter.process(key_event, PriorityOwner::ExclusiveTool);
                     acknowledge_handoffs_if_drained(state);
                     if state.shutdown_requested && !has_owned_input(state) {
                         unsafe { PostQuitMessage(0) };
@@ -2567,6 +2655,10 @@ mod native_service {
                     },
                     owner,
                 );
+                if state.adapter.ordinary_primary == Some((data.vkCode, provenance)) {
+                    // This primary cannot also complete a later related chord.
+                    state.down.remove(&data.vkCode);
+                }
                 if callback_timing.primary
                     && let Some(primary_transition) =
                         acceptance_trace_primary_transition(transition)
@@ -2728,6 +2820,7 @@ mod native_service {
         wake: mpsc::Sender<()>,
         recording_stop_bridge: Option<Arc<crate::recording::RecordingStopHotkeyBridge>>,
         playback_shortcuts: Option<PlaybackShortcutHook>,
+        gpui_launcher: bool,
     ) -> Result<LauncherInvocationService, InvocationStartError> {
         let playback_bridge = playback_shortcuts
             .as_ref()
@@ -2792,13 +2885,14 @@ mod native_service {
                     }
                     let item_inputs = config.item_inputs.clone();
                     let primary_vk = vk_from_key(config.hotkey.key).unwrap_or_default();
-                    let adapter = match LauncherInvocationAdapter::new(config) {
+                    let mut adapter = match LauncherInvocationAdapter::new(config) {
                         Ok(a) => a,
                         Err(e) => {
                             let _ = setup_tx.send(Err(e));
                             return;
                         }
                     };
+                    adapter.gpui_launcher = gpui_launcher;
                     *slot = Some(State {
                         physical_paste: crate::paste_sequence::admission::PhysicalPasteReducer::with_escape_baseline(
                             crate::paste_sequence::admission::physical_baseline(),
@@ -2887,6 +2981,12 @@ mod native_service {
                 if let Ok(mut slot) = lock.lock()
                     && let Some(state) = slot.as_mut()
                 {
+                    if gpui_launcher {
+                        state.primary_down = vk_from_key(state.adapter.config.hotkey.key).is_some_and(key_held);
+                        for vk in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C] {
+                            state.adapter.modifiers.update(vk, key_held(vk));
+                        }
+                    }
                     state.physical_paste =
                         crate::paste_sequence::admission::PhysicalPasteReducer::with_escape_baseline(
                             crate::paste_sequence::admission::physical_baseline(),
@@ -2983,6 +3083,9 @@ mod native_service {
                                         });
                                         match applied {
                                             Ok(intents) => {
+                                                if state.adapter.gpui_launcher && state.adapter.config.hotkey.key != config.hotkey.key {
+                                                    state.primary_down = vk_from_key(config.hotkey.key).is_some_and(key_held);
+                                                }
                                                 state.adapter.config = config;
                                                 state.related = related
                                                     .into_iter()
@@ -3396,6 +3499,68 @@ mod tests {
             transition: t,
             at,
             provenance: InputProvenance::ExternalInjected,
+        }
+    }
+
+    #[test]
+    fn gpui_ordinary_launcher_owns_one_press_through_modifier_release_and_reload() {
+        let mut config = cfg();
+        config.launcher_enabled = false;
+        config.hotkey = super::super::parse_hotkey("Ctrl+Alt+Shift+N").unwrap();
+        let mut adapter = LauncherInvocationAdapter::new(config.clone()).unwrap();
+        adapter.gpui_launcher = true;
+        let owner = PriorityOwner::Launcher;
+        for vk in [0xA2, 0xA4, 0xA0] {
+            assert_eq!(adapter.process(e(vk, KeyTransition::Down, 0), owner), AdapterOutcome::pass());
+        }
+        let first = adapter.process(e(0x4E, KeyTransition::Down, 1), owner);
+        assert!(first.consume);
+        assert!(matches!(first.intents.as_slice(), [InvocationIntent::ToggleLegacyLauncher { .. }]));
+        for vk in [0xA4, 0xA0, 0xA2] {
+            assert_eq!(adapter.process(e(vk, KeyTransition::Up, 2), owner), AdapterOutcome::pass());
+            let repeat = adapter.process(e(0x4E, KeyTransition::Repeat, 3), owner);
+            assert!(repeat.consume && repeat.intents.is_empty());
+        }
+        assert_eq!(adapter.process(external_e(0x4E, KeyTransition::Up, 4), owner), AdapterOutcome::pass());
+        config.hotkey = super::super::parse_hotkey("F2").unwrap();
+        config.generation += 1;
+        adapter.reload(config, LifecycleCancellation::SettingsReload).unwrap();
+        assert!(adapter.has_owned_cycle());
+        for transition in [KeyTransition::Repeat, KeyTransition::Up] {
+            let out = adapter.process(e(0x4E, transition, 5), PriorityOwner::ExclusiveTool);
+            assert!(out.consume && out.intents.is_empty());
+        }
+        assert!(!adapter.has_owned_cycle());
+        assert_eq!(adapter.process(e(0x4E, KeyTransition::Down, 6), owner), AdapterOutcome::pass());
+        assert!(adapter.process(e(0x71, KeyTransition::Down, 7), owner).consume);
+    }
+
+    #[test]
+    fn gpui_ordinary_launcher_never_steals_typing_or_passive_observer_edges() {
+        let mut config = cfg();
+        config.launcher_enabled = false;
+        config.hotkey = super::super::parse_hotkey("Ctrl+Alt+Shift+N").unwrap();
+        for gpui in [false, true] {
+            let mut adapter = LauncherInvocationAdapter::new(config.clone()).unwrap();
+            adapter.gpui_launcher = gpui;
+            let owner = PriorityOwner::Launcher;
+            for vk in [0x4E, 0xA2, 0xA4, 0xA0] {
+                assert_eq!(adapter.process(e(vk, KeyTransition::Down, 0), owner), AdapterOutcome::pass());
+            }
+            for transition in [KeyTransition::Repeat, KeyTransition::Up] {
+                assert_eq!(adapter.process(e(0x4E, transition, 1), owner), AdapterOutcome::pass());
+            }
+            let mut injected = e(0x4E, KeyTransition::Down, 2);
+            injected.provenance = InputProvenance::SelfInjected;
+            assert_eq!(adapter.process(injected, owner), AdapterOutcome::pass());
+            assert_eq!(adapter.process(e(0x4E, KeyTransition::Down, 3), PriorityOwner::ExclusiveTool), AdapterOutcome::pass());
+            assert_eq!(adapter.process(e(0x4E, KeyTransition::Up, 4), owner), AdapterOutcome::pass());
+            assert_eq!(adapter.process(e(0x4E, KeyTransition::Down, 5), owner).consume, gpui);
+            assert_eq!(adapter.process(e(0x4E, KeyTransition::Up, 6), owner).consume, gpui);
+            for vk in [0xA0, 0xA4, 0xA2] {
+                adapter.process(e(vk, KeyTransition::Up, 7), owner);
+            }
+            assert_eq!(adapter.process(e(0x4E, KeyTransition::Down, 8), owner), AdapterOutcome::pass());
         }
     }
 

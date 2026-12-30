@@ -8,6 +8,7 @@ use floating_workspace::{
     FittedFloatingRect, FloatingWindowKey, MountIdentity, PointerCapturePayload,
 };
 use gpui_kit::base::Selectable as _;
+use gpui_kit::base::input;
 use gpui_kit::{RenderImage, component::ActiveTheme as _, img};
 use multi_launcher::qr::{self, QrErrorCorrection, QrGenerationError, QrPayloadMetadata};
 use std::{
@@ -377,6 +378,7 @@ pub(super) struct QrGeneratorView {
     pending_save: Option<QrPngSaveReceipt>,
     clipboard_operation: Option<Arc<AtomicBool>>,
     clipboard_focus_guard: Option<Subscription>,
+    clipboard_editor_guard: Option<Subscription>,
     clipboard_activation_guard: Option<Subscription>,
     clipboard_workspace_guard: Option<Subscription>,
     editor: Entity<TextareaState>,
@@ -431,6 +433,7 @@ impl QrGeneratorView {
             pending_save: None,
             clipboard_operation: None,
             clipboard_focus_guard: None,
+            clipboard_editor_guard: None,
             clipboard_activation_guard: None,
             clipboard_workspace_guard: None,
             editor,
@@ -611,6 +614,7 @@ impl QrGeneratorView {
             operation.store(false, Ordering::Release);
         }
         self.clipboard_focus_guard = None;
+        self.clipboard_editor_guard = None;
         self.clipboard_activation_guard = None;
         self.clipboard_workspace_guard = None;
         if let Some(receipt) = self.pending_save.take() {
@@ -684,6 +688,7 @@ impl Render for QrGeneratorView {
         let root = self.root.clone();
         let view_id = cx.entity_id();
         let editor = self.editor.clone();
+        let editor_id = editor.entity_id();
         let preview_image = match &preview.output {
             QrPreviewOutput::Ready { image, .. } => Some(Arc::clone(image)),
             _ => None,
@@ -750,13 +755,32 @@ impl Render for QrGeneratorView {
             .children(self.host_error.clone().map(|error| Label::new(error).text_color(cx.theme().danger)))
             .child(Label::new("Text or URL"))
             .child(
-                jump::source(panel, Textarea::new(&editor)
-                    .readonly(self.rehosting)
-                    .h(px(132.0))
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .aria_label("Text or URL"), cx),
+                jump::source(panel, div().id("qr-generator-source-editor")
+                    .capture_action(cx.listener(move |view, _: &input::Copy, window, cx| {
+                        cx.stop_propagation();
+                        if view.accepts_action(issued, window) && view.editor.entity_id() == editor_id {
+                            view.start_clipboard(mount, clipboard::Action::CopySelection, window, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(move |view, _: &input::Cut, window, cx| {
+                        cx.stop_propagation();
+                        if view.accepts_action(issued, window) && view.editor.entity_id() == editor_id {
+                            view.start_clipboard(mount, clipboard::Action::CutSelection, window, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(move |view, _: &input::Paste, window, cx| {
+                        cx.stop_propagation();
+                        if view.accepts_action(issued, window) && view.editor.entity_id() == editor_id {
+                            view.start_clipboard(mount, clipboard::Action::PasteSelection, window, cx);
+                        }
+                    }))
+                    .child(Textarea::new(&editor)
+                        .readonly(self.rehosting)
+                        .h(px(132.0))
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .aria_label("Text or URL")), cx),
             )
             .child(
                 div()

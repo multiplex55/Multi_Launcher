@@ -609,7 +609,13 @@ pub(super) fn dispatch(
         if popup && calculation_popup.is_none() && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
             && !mode_chooser && !results_chooser
         {
-            note = root.note_editors.focused_image_menu(window, cx);
+            note = root.note_editors.focused_image_menu(window, cx)
+                .or_else(|| root.note_editors.focused_markdown_menu(window, cx));
+            if note.is_none() {
+                // Popup layers may sit outside the pane's context stack. The
+                // retained menu checks its own focus and host before routing.
+                quick_notes = root.quick_notes_view.clone();
+            }
             return false;
         }
         if note_close || note_pane {
@@ -983,6 +989,7 @@ pub(super) fn dispatch(
         editor.update(app, |view, cx| {
             if popup {
                 view.handle_image_menu_jump(receipt, window, cx)
+                    || view.handle_markdown_menu_jump(receipt, window, cx)
             } else if note_close {
                 view.handle_close_decision_jump(receipt, window, cx)
             } else {

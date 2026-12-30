@@ -68,6 +68,10 @@ fn retained_folder_receipt(mount: MountIdentity, workspace: &DiffWorkspace) -> O
         .then_some((mount.session_epoch, workspace.current_view.id))
 }
 
+fn show_text_draft(view: &DomainView, view_id: u64, folder_draft: Option<u64>) -> bool {
+    !matches!(view, DomainView::FolderCompare(_)) || folder_draft == Some(view_id)
+}
+
 fn diff_transfer_allowed(open: bool, rehosting: bool, current: bool, running: bool, picker: bool, composing: bool, mutation: bool) -> bool {
     open && !rehosting && current && !running && !picker && !composing && !mutation
 }
@@ -120,6 +124,9 @@ impl Plugin for DiffOpener {
     fn query_prefixes(&self) -> &[&str] {
         self.0.query_prefixes()
     }
+    fn commands(&self) -> Vec<Action> {
+        self.0.commands()
+    }
     fn search(&self, query: &str) -> Vec<Action> {
         self.0
             .search(query)
@@ -131,6 +138,55 @@ impl Plugin for DiffOpener {
                 action
             })
             .collect()
+    }
+}
+
+/// Accept only the stock empty Diff workspace opener from the command catalog.
+/// Search rows with paths retain their separate live-query authority.
+pub(super) fn is_cached_open_action(action: &Action) -> bool {
+    action.args.is_none()
+        && matches!(parse_action(action), Ok(Command::Diff(multi_launcher::commands::DiffCommand::Open(payload)))
+            if payload.left.is_none() && payload.right.is_none())
+        && multi_launcher::plugins::diff::DiffPlugin::default().commands().iter().any(|candidate| candidate == action)
+}
+
+pub(super) fn cached_open_current(
+    action: &Action,
+    commands: &[Action],
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+) -> bool {
+    pending.is_none_or(|target| target.id() != "diff")
+        && enabled.is_none_or(|plugins| plugins.contains("diff"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "diff")
+        && is_cached_open_action(action)
+        && commands.contains(action)
+}
+
+#[cfg(test)]
+mod cached_open_tests {
+    use super::{cached_open_current, DiffOpener, Plugin};
+    use multi_launcher::settings::PluginMembershipTarget;
+    use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn cached_diff_requires_exact_empty_stock_opener_and_enabled_owner() {
+        let provider = DiffOpener::default();
+        let commands = provider.commands();
+        let open = &commands[0];
+        assert!(cached_open_current(open, &commands, None, None, None));
+        assert!(!cached_open_current(open, &[], None, None, None));
+        assert!(!cached_open_current(open, &commands, Some(&HashSet::new()), None, None));
+        let caps = HashMap::from([("diff".into(), Vec::new())]);
+        assert!(!cached_open_current(open, &commands, None, Some(&caps), None));
+        assert!(!cached_open_current(open, &commands, None, None, Some(PluginMembershipTarget::Diff)));
+        assert!(cached_open_current(open, &commands, None, None, Some(PluginMembershipTarget::Calculator)));
+        let mut forged = open.clone();
+        forged.desc.push('!');
+        assert!(!cached_open_current(&forged, &[forged.clone()], None, None, None));
+        let with_path = provider.search("diff left.txt").remove(0);
+        assert!(!cached_open_current(&with_path, &[with_path.clone()], None, None, None));
     }
 }
 
@@ -523,6 +579,25 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn folder_text_draft_is_explicit_and_scoped_to_its_view() {
+        use super::{show_text_draft, DiffWorkspace, PreparedPaths};
+        let mut workspace = DiffWorkspace::default();
+        let start_id = workspace.current_view.id;
+        assert!(show_text_draft(&workspace.current_view.view, start_id, None));
+
+        let folder_id = workspace.adopt_prepared_paths(PreparedPaths::from_folder_rescan(Default::default()));
+        assert!(!show_text_draft(&workspace.current_view.view, folder_id, None));
+        assert!(!show_text_draft(&workspace.current_view.view, folder_id, Some(start_id)));
+        assert!(show_text_draft(&workspace.current_view.view, folder_id, Some(folder_id)));
+
+        let text_id = workspace.push_memory_text_compare();
+        assert!(show_text_draft(&workspace.current_view.view, text_id, None));
+        assert!(workspace.back());
+        assert!(!show_text_draft(&workspace.current_view.view, folder_id, None));
+        assert!(show_text_draft(&workspace.current_view.view, folder_id, Some(folder_id)));
+    }
+
     #[::core::prelude::v1::test]
     fn diff_escape_consumes_blocked_and_held_without_closing_popup() {
         use super::{diff_escape_action, DiffEscape};
@@ -1358,6 +1433,7 @@ pub(super) struct DiffView {
     pub(super) resize_focus: FocusHandle,
     popout_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
+    folder_text_draft: Option<u64>,
     paths: [Entity<InputState>; 2],
     find: text_controls::FindInput,
     path_request: Option<PathRequest>,
@@ -1374,6 +1450,7 @@ pub(super) struct DiffView {
     comparisons: HashMap<u64, Comparison>,
     pub(super) binary: HashMap<u64, BinaryPresentation>,
     folders: HashMap<u64, folder::FolderPresentation>,
+    folder_table_preferences: folder::table::Preferences,
     file_watches: HashMap<u64, WatchedComparison>,
     watching_files: bool,
     folder_rules: Option<folder_rules::Editor>,
@@ -1419,6 +1496,11 @@ fn diff_gesture_popup_current(view: &DiffView, mount: &MountReceipt, native: Nat
 
 impl DiffView {
     pub(super) fn apply_preferences(&mut self, config: DiffConfigV1) {
+        // The Settings editor owns comparison defaults. Table preferences are
+        // updated by the folder table's checked save path.
+        let mut config = config;
+        config.folder_sort = self.workspace.settings.folder_sort;
+        config.folder_column_widths = self.workspace.settings.folder_column_widths;
         self.workspace.settings = config;
     }
 
@@ -1430,7 +1512,7 @@ impl DiffView {
         self.dirty() || self.action_blocked(cx)
     }
     pub(super) fn action_blocked(&self, cx: &App) -> bool {
-        self.rehosting || self.running.get() || self.picker_pending() || self.composing(cx) || folder::mutation_active()
+        self.rehosting || self.running.get() || self.folder_table_preferences.pending() || self.picker_pending() || self.composing(cx) || folder::mutation_active()
             || self.binary.values().any(BinaryPresentation::navigation_pending)
             || self.folder_transfer_blocked()
     }
@@ -1598,6 +1680,7 @@ impl DiffView {
             inputs: std::array::from_fn(|_| {
                 cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5))
             }),
+            folder_text_draft: None,
             paths,
             find: text_controls::FindInput::new(window, cx),
             path_request: None,
@@ -1614,6 +1697,7 @@ impl DiffView {
             comparisons: HashMap::new(),
             binary: HashMap::new(),
             folders: HashMap::new(),
+            folder_table_preferences: Default::default(),
             file_watches: HashMap::new(),
             watching_files: false,
             folder_rules: None,
@@ -1647,7 +1731,11 @@ impl DiffView {
             if !bare { return; }
         }
         if !self.owns_focus(window, cx) {
-            self.inputs[0].focus_handle(cx).focus(window, cx);
+            if show_text_draft(&self.workspace.current_view.view, self.current_view_id(), self.folder_text_draft) {
+                self.inputs[0].focus_handle(cx).focus(window, cx);
+            } else {
+                self.paths[0].focus_handle(cx).focus(window, cx);
+            }
         }
     }
 
@@ -1768,6 +1856,7 @@ impl DiffView {
                 return;
             }
         };
+        self.folder_text_draft = None;
         self.running.set(true);
         self.pending = Some(id);
         self.error = None;
@@ -2600,6 +2689,9 @@ impl DiffView {
     fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount;
         let target = self.text_navigation_target();
+        let view_id = self.current_view_id();
+        let folder_active = matches!(&self.workspace.current_view.view, DomainView::FolderCompare(_));
+        let show_draft = show_text_draft(&self.workspace.current_view.view, view_id, self.folder_text_draft);
         let paths = self.render_path_draft(cx);
         let controls = self.render_text_controls(cx);
         let navigation = [
@@ -2639,20 +2731,44 @@ impl DiffView {
             .min_h(px(0.0))
             .gap_2()
             .child(paths)
-            .child(inputs)
+            .when(show_draft, |body| body.child(inputs))
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
                         Button::new("diff-compare-text")
-                            .label("Compare text")
+                            .label(if show_draft { "Compare Text" } else { "Compare Text…" })
                             .tab_stop(true)
                             .disabled(self.running.get() || self.picker_pending() || self.dirty())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.callback_current(mount, window, cx) { view.compare(cx); }
+                                if !view.callback_current(mount, window, cx) || view.current_view_id() != view_id { return; }
+                                if !show_draft {
+                                    if matches!(&view.workspace.current_view.view, DomainView::FolderCompare(_))
+                                        && !view.action_blocked(cx) && !view.dirty() {
+                                        view.folder_text_draft = Some(view_id);
+                                        view.inputs[0].focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
+                                } else if !folder_active || view.folder_text_draft == Some(view_id) {
+                                    view.compare(cx);
+                                }
                             })),
                     )
+                    .children((folder_active && show_draft).then(|| {
+                        Button::new("diff-cancel-text-draft")
+                            .label("Cancel text input")
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.callback_current(mount, window, cx)
+                                    && view.current_view_id() == view_id && view.folder_text_draft == Some(view_id)
+                                    && !view.composing(cx) {
+                                    view.folder_text_draft = None;
+                                    view.focus.focus(window, cx);
+                                    cx.notify();
+                                }
+                            }))
+                    }))
                     .child(
                         Button::new("diff-back")
                             .label("Back")
@@ -2694,12 +2810,8 @@ impl DiffView {
         let owner = cx.entity().downgrade();
         let mount = self.mount;
         let picker_pending = self.picker_pending();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div().flex().gap_2().children(
+        let compact = matches!(&self.workspace.current_view.view, DomainView::FolderCompare(_));
+        let fields = div().flex().gap_2().children(
                     [
                         (
                             "Left file or folder path",
@@ -2762,16 +2874,19 @@ impl DiffView {
                                 .id(SharedString::from(format!("diff-path-{identity}")))
                                 .flex()
                                 .flex_col()
+                                .when(compact, |field| field.flex_row().items_center())
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .gap_1()
-                                .child(Label::new(label).id(SharedString::from(format!(
+                                .child(Label::new(if compact { if identity == "left" { "Left" } else { "Right" } } else { label }).id(SharedString::from(format!(
                                     "diff-path-label-{identity}"
                                 ))))
                                 .child(
                                     div()
                                         .flex()
                                         .items_end()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .gap_2()
                                         .child(
                                             Input::new(input)
@@ -2783,12 +2898,11 @@ impl DiffView {
                                         .child(browse),
                                 )
                         }),
-                ),
-            )
-            .child(
-                div()
+                ).into_any_element();
+        let actions = div()
                     .flex()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(
                         Button::new("diff-compare-files")
                             .label("Compare files")
@@ -2807,8 +2921,15 @@ impl DiffView {
                                 view.cancel_paths();
                                 cx.notify();
                             }))
-                    })),
-            )
+                    }))
+                    .into_any_element();
+        let layout = if compact {
+            div().flex().items_center().gap_2()
+                .child(div().flex_1().min_w(px(0.0)).child(fields)).child(actions)
+        } else {
+            div().flex().flex_col().gap_2().child(fields).child(actions)
+        };
+        layout
             .children(
                 self.path_progress_label()
                     .map(|progress| Label::new(progress).id("diff-path-progress")),

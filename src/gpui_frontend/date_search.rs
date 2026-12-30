@@ -8,6 +8,27 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin;
 use std::collections::{HashMap, HashSet};
 
+/// The stock command catalog advertises Studio with a different label and
+/// description from the live `date studio` search result.
+pub(super) fn is_cached_studio_action(action: &Action) -> bool {
+    action.action == "date:studio"
+        && DateArithmeticPlugin.commands().iter().any(|candidate| candidate == action)
+}
+
+pub(super) fn cached_studio_current(
+    action: &Action,
+    commands: &[Action],
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+) -> bool {
+    pending.is_none_or(|target| target.id() != "date_arithmetic")
+        && enabled.is_none_or(|plugins| plugins.contains("date_arithmetic"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "date_arithmetic")
+        && is_cached_studio_action(action)
+        && commands.contains(action)
+}
+
 pub(super) fn studio_activation(
     origin: LauncherResultActivationOrigin,
     source: ActivationSource,
@@ -133,9 +154,29 @@ impl super::RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{DateRoute, classify, gesture_published_copy, gesture_published_studio};
+    use super::{DateRoute, cached_studio_current, classify, gesture_published_copy, gesture_published_studio};
     use multi_launcher::{plugin::Plugin, plugins::date_arithmetic::DateArithmeticPlugin};
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn cached_studio_requires_exact_stock_catalog_and_enabled_owner() {
+        use multi_launcher::settings::{PluginMembershipTarget, StatelessPlugin};
+        let commands = DateArithmeticPlugin.commands();
+        let studio = commands.iter().find(|row| row.action == "date:studio").unwrap();
+        assert!(cached_studio_current(studio, &commands, None, None, None));
+        assert!(!cached_studio_current(studio, &[], None, None, None));
+        assert!(!cached_studio_current(studio, &commands, Some(&HashSet::new()), None, None));
+        let caps = HashMap::from([("date_arithmetic".into(), Vec::new())]);
+        assert!(!cached_studio_current(studio, &commands, None, Some(&caps), None));
+        assert!(!cached_studio_current(studio, &commands, None, None,
+            Some(PluginMembershipTarget::Stateless(StatelessPlugin::DateArithmetic))));
+        assert!(cached_studio_current(studio, &commands, None, None, Some(PluginMembershipTarget::Diff)));
+        let mut forged = studio.clone();
+        forged.label.push('!');
+        assert!(!cached_studio_current(&forged, &[forged.clone()], None, None, None));
+        let live = DateArithmeticPlugin.search("date studio").remove(0);
+        assert!(!cached_studio_current(&live, &[live.clone()], None, None, None));
+    }
 
     #[::core::prelude::v1::test]
     fn gesture_studio_requires_exact_first_stock_row_and_effective_query() {

@@ -105,7 +105,7 @@ fn verified_snapshot(settings: &Settings, changes: &[Change]) -> Result<DiffConf
     Ok(config)
 }
 
-async fn receive<T>(receiver: Receiver<T>, cx: &mut AsyncApp) -> Option<T> {
+pub(super) async fn receive<T>(receiver: Receiver<T>, cx: &mut AsyncApp) -> Option<T> {
     loop {
         match receiver.try_recv() {
             Ok(result) => return Some(result),

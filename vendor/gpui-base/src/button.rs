@@ -45,7 +45,9 @@ impl Button {
     pub fn new(id: impl Into<ElementId>) -> Self {
         let id = id.into();
         Self {
-            base: div().id(id.clone()).test_support(),
+            // Avoid the default cross-axis stretch of a column. Callers can
+            // opt into stretching with `w_full()` or `self_stretch()`.
+            base: div().id(id.clone()).self_start().max_w_full().test_support(),
             id,
             style: StyleRefinement::default(),
             semantic_styles: ButtonStyles::default(),
@@ -608,6 +610,46 @@ mod tests {
         let root = root.expect("button bounds");
         let child = child.expect("child bounds");
         assert_eq!(child.center(), root.center());
+    }
+
+    #[gpui::test]
+    fn button_width_is_intrinsic_unless_requested(cx: &mut TestAppContext) {
+        type Bounds = gpui::Bounds<gpui::Pixels>;
+        type Captured = Arc<Mutex<[Option<Bounds>; 4]>>;
+
+        struct WidthProbe {
+            captured: Captured,
+        }
+
+        impl Render for WidthProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |index: usize| {
+                    let captured = self.captured.clone();
+                    Button::new(("width-probe", index))
+                        .h(px(32.))
+                        .px_2()
+                        .child("Test")
+                        .on_prepaint(move |bounds, _, _| captured.lock().unwrap()[index] = Some(bounds))
+                };
+                div().flex().flex_col().w(px(300.)).child(button(0))
+                    .child(button(1).w_full())
+                    .child(div().flex().items_center().w_full().h(px(32.))
+                        .child(button(2).flex_1()).child(button(3).self_center()))
+            }
+        }
+
+        let captured = Arc::new(Mutex::new([None; 4]));
+        let (_, context) = cx.add_window_view({
+            let captured = captured.clone();
+            move |_, _| WidthProbe { captured }
+        });
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        let [compact, full, flexible, trailing] = captured.lock().unwrap().map(|bounds| bounds.expect("button bounds"));
+        assert!(compact.size.width < px(300.));
+        assert_eq!(full.size.width, px(300.));
+        assert!(flexible.size.width > compact.size.width);
+        assert_eq!(flexible.right(), trailing.left());
+        assert_eq!(flexible.center().y, trailing.center().y);
     }
 
     #[test]

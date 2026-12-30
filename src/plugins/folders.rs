@@ -432,6 +432,13 @@ pub struct FoldersPlugin {
 }
 
 impl FoldersPlugin {
+    /// Return the one live record with this exact path. Duplicate paths cannot
+    /// authorize authoring, even when their displayed labels differ.
+    pub fn unique_search_target(&self, path: &str) -> Option<FolderEntry> {
+        let entries = self.data.lock().ok()?;
+        unique_folder_target(&entries, path)
+    }
+
     /// Capture the backing records and the read-only results under one lock.
     /// Mutating pseudo-rows have no association authority.
     pub fn search_with_folder_page(&self, query: &str) -> (Vec<Action>, Option<Arc<[FolderEntry]>>) {
@@ -541,6 +548,12 @@ impl FoldersPlugin {
         let _permit = crate::common::repair_watch::require_persisted_read(Path::new(&self.path))?;
         reload_folder_snapshot(&self.path, &self.data)
     }
+}
+
+fn unique_folder_target(entries: &[FolderEntry], path: &str) -> Option<FolderEntry> {
+    let mut matches = entries.iter().filter(|entry| entry.path == path);
+    let entry = matches.next()?;
+    matches.next().is_none().then(|| entry.clone())
 }
 
 // Parsing is separate so the live provider does not acquire its data lock for

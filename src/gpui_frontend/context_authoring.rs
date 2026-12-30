@@ -10,6 +10,107 @@ pub(super) struct SavedTarget {
     pub(super) row: multi_launcher::actions::CustomActionRowTarget,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SavedAssociationKind {
+    Folder(multi_launcher::plugins::folders::FolderEntry),
+    Bookmark(multi_launcher::plugins::bookmarks::BookmarkEntry),
+}
+
+/// The saved action and the independent canonical record it currently names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedAssociation {
+    pub(super) saved: SavedTarget,
+    canonical: Arc<[Action]>,
+    pub(super) kind: SavedAssociationKind,
+}
+
+impl SavedAssociation {
+    pub(super) fn is_folder(&self) -> bool { matches!(self.kind, SavedAssociationKind::Folder(_)) }
+    pub(super) fn is_bookmark(&self) -> bool { matches!(self.kind, SavedAssociationKind::Bookmark(_)) }
+
+    pub(super) fn live_record_current(
+        &self,
+        folders: Option<&multi_launcher::plugins::folders::FoldersPlugin>,
+        bookmarks: Option<&multi_launcher::plugins::bookmarks::BookmarksPlugin>,
+    ) -> bool {
+        let target = self.saved.action.action.as_str();
+        let targets = std::collections::HashSet::from([target]);
+        match &self.kind {
+            SavedAssociationKind::Folder(entry) => folders.and_then(|owner| owner.unique_search_target(target)).as_ref() == Some(entry)
+                && bookmarks.is_none_or(|owner| !owner.search_aliases_lc(&targets).contains_key(target)),
+            SavedAssociationKind::Bookmark(entry) => bookmarks.and_then(|owner| owner.unique_search_target(target)).as_ref() == Some(entry)
+                && (target.starts_with("folder:") || folders.is_none_or(|owner| !owner.search_aliases_lc(&targets).contains_key(target))),
+        }
+    }
+
+    /// Check the persisted saved row as well as the live catalog before publication.
+    pub(super) fn persisted_current(&self, root: &std::path::Path) -> bool {
+        let Ok((version, loaded)) = multi_launcher::actions::read_actions_snapshot(root.join(add_action::ACTIONS_FILE)) else { return false; };
+        let rows = match loaded {
+            multi_launcher::common::persistence::LoadState::Missing
+            | multi_launcher::common::persistence::LoadState::Empty => Vec::new(),
+            multi_launcher::common::persistence::LoadState::Loaded(rows) => rows,
+        };
+        snapshot_matches_target(&self.saved, &self.canonical, &rows, version)
+    }
+
+    pub(super) fn folder_row(entry: &multi_launcher::plugins::folders::FolderEntry) -> Action {
+        Action { label: entry.alias.clone().unwrap_or_else(|| entry.label.clone()), desc: entry.path.clone(),
+            action: entry.path.clone(), args: None }
+    }
+
+    pub(super) fn bookmark_row(entry: &multi_launcher::plugins::bookmarks::BookmarkEntry) -> Action {
+        Action { label: entry.alias.clone().unwrap_or_else(|| entry.url.clone()), desc: "Bookmark".into(),
+            action: entry.url.clone(), args: None }
+    }
+}
+
+impl RootWindow {
+    pub(super) fn saved_association_owners(&self) -> (
+        Option<Arc<multi_launcher::plugins::folders::FoldersPlugin>>,
+        Option<Arc<multi_launcher::plugins::bookmarks::BookmarksPlugin>>,
+    ) {
+        let enabled = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        if self.plugin_membership_uncertain { return (None, None); }
+        (enabled.as_ref().is_none_or(|set| set.contains("folders")).then(|| self.search_catalog.providers.pinned_folders()).flatten(),
+         enabled.as_ref().is_none_or(|set| set.contains("bookmarks")).then(|| self.search_catalog.providers.pinned_bookmarks()).flatten())
+    }
+
+    pub(super) fn saved_association(&self, result: &LauncherSearchResult) -> Option<SavedAssociation> {
+        if self.plugin_membership_uncertain { return None; }
+        let saved = saved_target(result, &self.search_catalog.canonical_saved,
+            self.search_catalog.canonical_revision, multi_launcher::actions::actions_version())?;
+        let enabled = super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        let target = &result.action.action;
+        let (folders, bookmarks) = self.search_catalog.providers.current_search_aliases(&std::collections::HashSet::from([target.as_str()]));
+        if !target.starts_with("folder:")
+            && enabled.as_ref().is_none_or(|set| set.contains("folders"))
+            && enabled.as_ref().is_none_or(|set| set.contains("bookmarks"))
+            && folders.as_ref().is_some_and(|map| map.contains_key(target))
+            && bookmarks.as_ref().is_some_and(|map| map.contains_key(target)) { return None; }
+        let folder = (!target.starts_with("folder:") && enabled.as_ref().is_none_or(|set| set.contains("folders")))
+            .then(|| self.search_catalog.providers.pinned_folders()?.unique_search_target(target)).flatten();
+        let bookmark = enabled.as_ref().is_none_or(|set| set.contains("bookmarks"))
+            .then(|| self.search_catalog.providers.pinned_bookmarks()?.unique_search_target(target)).flatten();
+        let kind = match (folder, bookmark) {
+            (Some(entry), None) => SavedAssociationKind::Folder(entry),
+            (None, Some(entry)) => SavedAssociationKind::Bookmark(entry),
+            _ => return None,
+        };
+        Some(SavedAssociation { saved, canonical: self.search_catalog.canonical_saved.clone(), kind })
+    }
+
+    pub(super) fn saved_association_current(&self, association: &SavedAssociation, result: &LauncherSearchResult) -> bool {
+        self.saved_association(result).as_ref() == Some(association)
+    }
+
+    pub(super) fn saved_association_identity_current(&self, association: &SavedAssociation, result: &LauncherSearchResult) -> bool {
+        association.canonical.as_ref() == self.search_catalog.canonical_saved.as_ref()
+            && saved_target(result, &self.search_catalog.canonical_saved, self.search_catalog.canonical_revision,
+                multi_launcher::actions::actions_version()).as_ref() == Some(&association.saved)
+    }
+}
+
 pub(super) fn saved_target(
     result: &LauncherSearchResult,
     canonical: &[Action],
@@ -130,6 +231,93 @@ mod tests {
     use super::super::{Action, LauncherResultOrigin, LauncherSearchResult};
     use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry, UniversalUiIntent};
     use std::collections::HashMap;
+
+    #[test]
+    fn saved_associations_bind_saved_identity_and_unique_live_records_independently() {
+        use super::{SavedAssociation, SavedAssociationKind};
+        use multi_launcher::plugins::{bookmarks::{self, BookmarkEntry, BookmarksPlugin}, folders::{self, FolderEntry, FoldersPlugin}};
+        let dir = tempfile::tempdir().unwrap();
+        let folder_path = dir.path().join("folders.json");
+        let bookmark_path = dir.path().join("bookmarks.json");
+        let folder_path = folder_path.to_str().unwrap();
+        let bookmark_path = bookmark_path.to_str().unwrap();
+        let folder = FolderEntry { label: "Folder name".into(), path: "C:/fixture".into(), alias: Some("Folder alias".into()) };
+        let bookmark = BookmarkEntry { url: "https://example.test/fixture".into(), alias: Some("Bookmark alias".into()) };
+        std::fs::write(folder_path, serde_json::to_vec(&[folder.clone()]).unwrap()).unwrap();
+        std::fs::write(bookmark_path, serde_json::to_vec(&[bookmark.clone()]).unwrap()).unwrap();
+        let folders = FoldersPlugin::new_for_path_with_wake(folder_path, None);
+        let bookmarks = BookmarksPlugin::new_for_path_with_wake(bookmark_path, None);
+        for (target, kind) in [
+            (folder.path.clone(), SavedAssociationKind::Folder(folder.clone())),
+            (bookmark.url.clone(), SavedAssociationKind::Bookmark(bookmark.clone())),
+        ] {
+            let action = Action { label: "Different saved label".into(), desc: "Custom".into(), action: target, args: None };
+            let canonical: std::sync::Arc<[Action]> = vec![action.clone()].into();
+            let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Saved,
+                display_label: None, hide_description: false };
+            let saved = saved_target(&result, &canonical, 7, 11).unwrap();
+            let association = SavedAssociation { saved: saved.clone(), canonical: canonical.clone(), kind };
+            assert!(association.live_record_current(Some(&folders), Some(&bookmarks)));
+            assert!(snapshot_matches_target(&saved, &canonical, &canonical, 11));
+            assert!(!snapshot_matches_target(&saved, &canonical, &[], 11));
+            assert!(!snapshot_matches_target(&saved, &canonical, &[action.clone(), action.clone()], 11));
+            assert!(saved_target(&result, &[action.clone(), action.clone()], 7, 11).is_none());
+            let mut foreign = result.clone();
+            foreign.origin = LauncherResultOrigin::Provider("folders".into());
+            assert!(saved_target(&foreign, &canonical, 7, 11).is_none());
+            let targets = std::collections::HashSet::from([result.action.action.as_str()]);
+            let folder_aliases = folders.search_aliases_lc(&targets);
+            let bookmark_aliases = bookmarks.search_aliases_lc(&targets);
+            let resolved = ActionTargetResolver.resolve(&result.action,
+                &ActionTargetResolverContext::new(&folder_aliases, &bookmark_aliases, &canonical));
+            let context = ActionResolutionContext::new(ActionSurface::ActionSheet, "saved");
+            let choices: Vec<_> = UniversalActionRegistry.resolve(&resolved, &context).iter()
+                .filter_map(|item| authoring_choice(&item.operation, &result.action, association.is_folder(), association.is_bookmark()))
+                .filter(|choice| !matches!(choice, Choice::FolderRepair))
+                .collect();
+            assert_eq!(choices.len(), 2);
+            match &association.kind {
+                SavedAssociationKind::Folder(entry) => {
+                    let row = SavedAssociation::folder_row(entry);
+                    assert_ne!(row.label, action.label);
+                    assert_eq!(folders::checked_folder_search_entry(folder_path, &row, false).unwrap(), *entry);
+                }
+                SavedAssociationKind::Bookmark(entry) => {
+                    let row = SavedAssociation::bookmark_row(entry);
+                    assert_ne!(row.label, action.label);
+                    assert_eq!(bookmarks::checked_bookmark_search_entry(bookmark_path, &row, false).unwrap(), *entry);
+                }
+            }
+        }
+        let folder_action = Action { label: "Saved".into(), desc: "Custom".into(), action: folder.path.clone(), args: None };
+        let folder_result = LauncherSearchResult { action: folder_action.clone(), origin: LauncherResultOrigin::Saved,
+            display_label: None, hide_description: false };
+        let canonical: std::sync::Arc<[Action]> = vec![folder_action].into();
+        let association = SavedAssociation { saved: saved_target(&folder_result, &canonical, 7, 11).unwrap(),
+            canonical, kind: SavedAssociationKind::Folder(folder.clone()) };
+        let mut changed = folder.clone(); changed.alias = Some("Changed".into());
+        std::fs::write(folder_path, serde_json::to_vec(&[folder.clone(), changed]).unwrap()).unwrap();
+        folders.refresh_from_persisted().unwrap();
+        assert!(!association.live_record_current(Some(&folders), Some(&bookmarks)));
+        std::fs::write(folder_path, b"[]").unwrap();
+        folders.refresh_from_persisted().unwrap();
+        assert!(!association.live_record_current(Some(&folders), Some(&bookmarks)));
+        assert!(!association.live_record_current(None, Some(&bookmarks)));
+
+        let bookmark_action = Action { label: "Saved bookmark".into(), desc: "Custom".into(), action: bookmark.url.clone(), args: None };
+        let bookmark_result = LauncherSearchResult { action: bookmark_action.clone(), origin: LauncherResultOrigin::Saved,
+            display_label: None, hide_description: false };
+        let canonical: std::sync::Arc<[Action]> = vec![bookmark_action].into();
+        let association = SavedAssociation { saved: saved_target(&bookmark_result, &canonical, 7, 11).unwrap(),
+            canonical, kind: SavedAssociationKind::Bookmark(bookmark.clone()) };
+        let mut duplicate = bookmark.clone(); duplicate.alias = Some("Other".into());
+        std::fs::write(bookmark_path, serde_json::to_vec(&[bookmark.clone(), duplicate]).unwrap()).unwrap();
+        bookmarks.refresh_from_persisted().unwrap();
+        assert!(!association.live_record_current(Some(&folders), Some(&bookmarks)));
+        std::fs::write(bookmark_path, b"[]").unwrap();
+        bookmarks.refresh_from_persisted().unwrap();
+        assert!(!association.live_record_current(Some(&folders), Some(&bookmarks)));
+    }
 
     #[test]
     fn tempfile_context_alias_precedes_organization_and_requires_the_exact_live_list_path() {

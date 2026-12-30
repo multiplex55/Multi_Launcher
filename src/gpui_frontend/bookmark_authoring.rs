@@ -66,7 +66,7 @@ fn refresh_bookmark_query(query: &str, bookmark_rows: bool, force: bool) -> bool
 }
 
 #[derive(Clone)]
-pub(super) struct Receipt { pub(super) serial: u64, pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) native: NativeWindow, pub(super) revision: u64, pub(super) source: ActivationSource, pub(super) focus: Option<FocusHandle>, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>> }
+pub(super) struct Receipt { pub(super) serial: u64, pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) native: NativeWindow, pub(super) revision: u64, pub(super) source: ActivationSource, pub(super) focus: Option<FocusHandle>, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>>, pub(super) saved: Option<context_authoring::SavedAssociation> }
 struct Prepared { entry: Option<BookmarkEntry>, completion: Option<external_launch::WorkerResult> }
 
 #[derive(Clone)]
@@ -103,7 +103,10 @@ impl RootWindow {
     }
     pub(super) fn bookmark_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.bookmark_presentation_current(receipt, window, cx)
-            && match &receipt.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&receipt.query, &receipt.action, multi_launcher::plugins::omni_search::OmniSource::Bookmark, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.bookmark_row_is_current(&receipt.query, &receipt.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) }
+            && if let Some(saved) = &receipt.saved {
+                self.launcher_results.resolve_result(receipt.generation, receipt.row, &receipt.query)
+                    .is_some_and(|result| self.saved_association_current(saved, &result))
+            } else { match &receipt.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&receipt.query, &receipt.action, multi_launcher::plugins::omni_search::OmniSource::Bookmark, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => !self.plugin_membership_uncertain && self.search_catalog.providers.bookmark_row_is_current(&receipt.query, &receipt.action, super::plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending).as_deref(), self.enabled_capabilities.as_ref()) } }
     }
     fn bookmark_presentation_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.bookmark_authoring.pending && self.bookmark_authoring.serial == receipt.serial
@@ -113,7 +116,9 @@ impl RootWindow {
             && json_utility::native_host_current(&self.root_visibility, receipt.revision, Some(receipt.native), false)
             && self.query.read(cx).value().as_str() == receipt.query
             && self.launcher_results.resolve_result(receipt.generation, receipt.row, &receipt.query)
-                .is_some_and(|result| result.action == receipt.action && match &receipt.omni { Some(_) => matches!(result.origin, LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Bookmark)), None => matches!(result.origin, LauncherResultOrigin::Provider(ref name) if name == "bookmarks") })
+                .is_some_and(|result| result.action == receipt.action && if let Some(saved) = &receipt.saved {
+                    saved.is_bookmark() && self.saved_association_identity_current(saved, &result)
+                } else { match &receipt.omni { Some(_) => matches!(result.origin, LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Bookmark)), None => matches!(result.origin, LauncherResultOrigin::Provider(ref name) if name == "bookmarks") } })
     }
 
     pub(super) fn start_bookmark_command(&mut self, generation: u64, row: usize, query: &str, action: Action, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -132,13 +137,20 @@ impl RootWindow {
         add: Option<String>, review: Option<Review>, source: ActivationSource, secondary: bool, omni: Option<Arc<omni_search::Projection>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.bookmark_authoring.busy() || self.folder_authoring.busy() || self.external_drop.busy() || self.external_launch.usage_repair_pending() || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
             || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+        let saved = match self.launcher_results.resolve_result(generation, row, query) {
+            Some(result) if result.origin == LauncherResultOrigin::Saved => {
+                let Some(saved) = self.saved_association(&result).filter(|saved| secondary && saved.is_bookmark()) else { return; };
+                Some(saved)
+            }
+            _ => None,
+        };
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         self.external_drop.revoke();
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(serial) = self.bookmark_authoring.begin() else { return; };
         if omni.is_some() && (!secondary || !matches!(review, Some(Review::Alias | Review::Remove))) { self.finish_bookmark_authoring(serial); return; }
         let receipt = Receipt { serial, generation, row, query: query.to_owned(), action, native,
-            revision: self.root_visibility.request_revision.load(Ordering::Acquire), source, focus: window.focused(cx), settings: self.external_launch_preferences.clone(), secondary, omni };
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), source, focus: window.focused(cx), settings: self.external_launch_preferences.clone(), secondary, omni, saved };
         if !self.bookmark_receipt_current(&receipt, window, cx) { self.finish_bookmark_authoring(serial); return; }
         if matches!(review, Some(Review::Add)) {
             self.show_bookmark_review(receipt, BookmarkEntry { url: String::new(), alias: None }, None, Review::Add, window, cx);
@@ -146,6 +158,8 @@ impl RootWindow {
         }
         let lease = Arc::new(AtomicBool::new(true)); self.bookmark_authoring.lease = Some(lease.clone());
         let worker_action = receipt.action.clone(); let worker_completion = CompletionData::from(&receipt); let worker_revision = receipt.revision;
+        let worker_saved = receipt.saved.clone(); let saved_owners = self.saved_association_owners();
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || lease.load(Ordering::Acquire) && !admission.is_fenced()
@@ -155,6 +169,12 @@ impl RootWindow {
             if let Some(path) = add {
                 bookmarks::checked_add_bookmark(bookmarks::BOOKMARKS_FILE, &path, None, current)?;
                 Ok(Prepared { entry: None, completion: Some(completion(&worker_completion, StorageCommand::BookmarkAdd(path))) })
+            } else if let Some(saved) = worker_saved {
+                anyhow::ensure!(saved.persisted_current(&app_data_root) && saved.live_record_current(saved_owners.0.as_deref(), saved_owners.1.as_deref()), "Saved bookmark action changed; refresh Search.");
+                let context_authoring::SavedAssociationKind::Bookmark(expected) = &saved.kind else { anyhow::bail!("Saved bookmark target changed."); };
+                let entry = bookmarks::checked_bookmark_search_entry(bookmarks::BOOKMARKS_FILE, &context_authoring::SavedAssociation::bookmark_row(expected), false)?;
+                anyhow::ensure!(&entry == expected, "Saved bookmark changed; refresh Search.");
+                Ok(Prepared { entry: Some(entry), completion: None })
             } else { bookmarks::checked_bookmark_search_entry(bookmarks::BOOKMARKS_FILE, &worker_action,
                 matches!(parse_action(&worker_action), Ok(Command::Storage(StorageCommand::BookmarkRemove(_)))))
                 .map(|entry| Prepared { entry: Some(entry), completion: None }) }
@@ -371,6 +391,9 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let native = receipt.native;
         let revision = receipt.revision;
+        let saved = receipt.saved.clone();
+        let saved_owners = self.saved_association_owners();
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let worker_completion = CompletionData::from(&receipt);
         let secondary = receipt.secondary;
         let omni = receipt.omni.clone();
@@ -380,6 +403,7 @@ impl RootWindow {
         let task = cx.background_executor().spawn(async move {
             let current = || {
                 lease.load(Ordering::Acquire)
+                    && saved.as_ref().is_none_or(|saved| saved.live_record_current(saved_owners.0.as_deref(), saved_owners.1.as_deref()) && saved.persisted_current(&app_data_root))
                     && !admission.is_fenced()
                     && omni
                         .as_ref()

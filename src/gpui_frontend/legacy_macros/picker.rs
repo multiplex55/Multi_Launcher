@@ -7,6 +7,14 @@ fn contains(row: &Action, query: &str) -> bool {
         .any(|text| text.to_lowercase().contains(query))
 }
 
+fn candidate_text(row: &Action) -> String {
+    if row.desc.is_empty() {
+        row.label.clone()
+    } else {
+        format!("{}\n{}", row.label, row.desc)
+    }
+}
+
 fn selected_step(
     category: &str,
     action: &Action,
@@ -268,21 +276,15 @@ impl LegacyMacrosView {
                     .max_h(px(90.))
                     .overflow_y_scroll()
                     .children(categories),
-            );
+            )
+            .children(category.as_ref().map(|name| {
+                Label::new(name.clone()).id("legacy-selected-category")
+            }))
+            .child(Input::new(&self.filter).aria_label("Filter").disabled(blocked))
+            .child(Input::new(&self.arguments).aria_label("Arguments").disabled(blocked));
         if let Some(category) = category {
             let mount = self.mount.clone();
             picker = picker
-                .child(Label::new(category.clone()).id("legacy-selected-category"))
-                .child(
-                    Input::new(&self.filter)
-                        .aria_label("Filter")
-                        .disabled(blocked),
-                )
-                .child(
-                    Input::new(&self.arguments)
-                        .aria_label("Arguments")
-                        .disabled(blocked),
-                )
                 .child(
                     div()
                         .id("legacy-picker-results")
@@ -297,10 +299,11 @@ impl LegacyMacrosView {
                             div()
                                 .id(("legacy-picker-row", index as u64))
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
-                                .child(div().flex_1().child(
-                                    Label::new(action.label.clone()).id("legacy-action-label"),
+                                .child(div().flex_1().min_w(px(0.)).child(
+                                    Label::new(candidate_text(&action)).id(("legacy-action-label", index as u64)),
                                 ))
                                 .child(
                                     Button::new(("legacy-picker-add", index as u64))
@@ -327,7 +330,19 @@ impl LegacyMacrosView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, selected_step};
+    use super::{Action, candidate_text, selected_step};
+
+    #[::core::prelude::v1::test]
+    fn legacy_macro_picker_distinguishes_same_label_actions_without_showing_commands() {
+        let mut row = Action {
+            label: "Open".into(), desc: String::new(), action: "internal-command".into(), args: None,
+        };
+        assert_eq!(candidate_text(&row), "Open");
+        row.desc = "First folder".into();
+        assert_eq!(candidate_text(&row), "Open\nFirst folder");
+        row.desc = "Second folder".into();
+        assert_eq!(candidate_text(&row), "Open\nSecond folder");
+    }
 
     #[test]
     fn legacy_macro_picker_preserves_stock_query_and_app_arguments() {

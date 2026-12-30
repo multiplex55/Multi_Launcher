@@ -142,6 +142,7 @@ pub(super) struct Sheet {
     favorite_version: Option<u64>,
     process_switch: Option<process_search::Authority>,
     saved_row: Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)>,
+    saved_association: Option<context_authoring::SavedAssociation>,
     omni_child: Option<(multi_launcher::plugins::omni_search::OmniSource, Arc<omni_search::Projection>)>,
     revision: u64,
     return_focus: FocusHandle,
@@ -553,7 +554,7 @@ fn primary_allowed(
                 && super::omni_search::supported_child(&multi_launcher::plugins::omni_search::OmniSource::Note, candidate))
             || result.saved_external().is_some()
             || saved_shortcut
-            || result.saved_document().is_some()
+            || result.saved_search_document(verified_folders).is_some()
             || result.saved_url().is_some()
             || matches!(
                 super::external_launch::provider_association(&result.origin, candidate),
@@ -610,6 +611,7 @@ impl RootWindow {
             return false;
         }
         self.action_sheet_serial == sheet.serial
+            && sheet.saved_association.as_ref().is_none_or(|association| self.saved_association_current(association, &sheet.result))
             && sheet.favorite_version.is_none_or(|version| self.sheet_favorite_current(version))
             && self.root_visibility.visible.load(Ordering::Acquire)
             && self.root_visibility.active.load(Ordering::Acquire)
@@ -783,20 +785,25 @@ impl RootWindow {
         };
         let folder_direct = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folders");
         let bookmark_direct = matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "bookmarks");
-        let folder_provider = alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Folder) && (folder_direct || omni_child.is_some());
-        let bookmark_provider = alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Bookmark) && (bookmark_direct || omni_child.is_some());
+        let saved_association = self.saved_association(&result);
+        let saved_folder = saved_association.as_ref().is_some_and(|target| target.is_folder());
+        let saved_bookmark = saved_association.as_ref().is_some_and(|target| target.is_bookmark());
+        let folder_provider = saved_folder || alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Folder) && (folder_direct || omni_child.is_some());
+        let bookmark_provider = saved_bookmark || alias_origin_matches(&result.origin, multi_launcher::plugins::omni_search::OmniSource::Bookmark) && (bookmark_direct || omni_child.is_some());
         if folder_direct && !self.search_catalog.providers.folder_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
             || bookmark_direct && !self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
             return;
         }
-        // Provider rows resolve against their live owner, scoped to the exact selected target.
-        // A saved or foreign URL must not acquire an authoring target through this path.
+        // Resolve only the exact live owner of a provider row or a uniquely
+        // identified saved action. Foreign rows cannot acquire authoring rights.
         let targets = HashSet::from([action.action.as_str()]);
         let (live_folders, live_bookmarks) = self.search_catalog.providers.current_search_aliases(&targets);
         let empty = HashMap::new();
-        let folder_aliases = if folder_direct { live_folders.as_ref().unwrap_or(&empty) }
+        let folder_aliases = if folder_direct || saved_folder { live_folders.as_ref().unwrap_or(&empty) }
+            else if matches!(&result.origin, LauncherResultOrigin::Saved) { &empty }
             else if bookmark_direct { &empty } else { &self.search_catalog.folder_aliases_lc };
-        let bookmark_aliases = if bookmark_direct { live_bookmarks.as_ref().unwrap_or(&empty) }
+        let bookmark_aliases = if bookmark_direct || saved_bookmark { live_bookmarks.as_ref().unwrap_or(&empty) }
+            else if matches!(&result.origin, LauncherResultOrigin::Saved) { &empty }
             else if folder_direct { &empty } else { &self.search_catalog.bookmark_aliases_lc };
         let missing_custom = matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. });
         let resolver = ActionTargetResolverContext::new(
@@ -867,7 +874,7 @@ impl RootWindow {
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path }) =>
                 folder_provider && *path == action.action,
             UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action: candidate }) =>
-                folder_provider && candidate == action,
+                folder_provider && !saved_folder && candidate == action,
             UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } =>
                 folder_provider && *path == action.action,
             _ => false,
@@ -908,6 +915,7 @@ impl RootWindow {
             favorite_version,
             process_switch,
             saved_row,
+            saved_association,
             omni_child,
             revision: self
                 .root_visibility
@@ -1787,6 +1795,20 @@ mod tests {
             let mut invalid = result;
             invalid.action.args = Some("--fixture".into());
             assert!(!primary_allowed(&invalid, &invalid.action, false, &[]));
+        }
+    }
+
+    #[test]
+    fn saved_document_primary_uses_search_extensions_and_preserves_folder_priority() {
+        for path in [r"C:\fixtures\data.csv", r"C:\fixtures\data.tsv", r"C:\fixtures\README.md", r"C:\fixtures\guide.markdown"] {
+            let action = Action { label: "Saved".into(), desc: "Custom".into(), action: path.into(), args: None };
+            let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Saved,
+                display_label: None, hide_description: false };
+            assert!(primary_allowed(&result, &action, false, &[]));
+            assert!(result.saved_search_document(std::slice::from_ref(&action)).is_none());
+            let mut foreign = result.clone();
+            foreign.origin = LauncherResultOrigin::Provider("other".into());
+            assert!(!primary_allowed(&foreign, &action, false, &[]));
         }
     }
 

@@ -20,6 +20,60 @@ pub(crate) use input::{
 pub use input::{ImageInput, ImageInputId, ImageSide, SUPPORTED_IMAGE_FILE_EXTENSIONS};
 pub use session::{ImageCompareSession, ImageCompareSnapshot, ImageLoadStatus, ImageSessionError};
 
+/// A bounded clipboard DIB decoded to an RGBA surface. The lease follows the
+/// pixels until the caller has finished using them.
+pub struct DecodedClipboardRaster {
+    image: image::RgbaImage,
+    _lease: ImageBudgetLease,
+}
+
+impl DecodedClipboardRaster {
+    pub fn image(&self) -> &image::RgbaImage {
+        &self.image
+    }
+}
+
+pub fn decode_clipboard_dib(
+    bytes: &[u8],
+    format: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<DecodedClipboardRaster, String> {
+    let budget = ImageCompareBudget::new();
+    let (width, height, pixels, lease) = input::decode_dib_bytes(bytes, format, &budget, cancelled)
+        .map_err(|error| error.to_string())?;
+    let image = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "The clipboard image has invalid dimensions.".to_owned())?;
+    Ok(DecodedClipboardRaster { image, _lease: lease })
+}
+
+/// Decode a PNG clipboard payload using the same dimension and allocation
+/// preflight as local raster imports.
+pub fn decode_clipboard_png(
+    bytes: &[u8],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<DecodedClipboardRaster, String> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Image loading was cancelled.".into());
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("The clipboard PNG signature is invalid.".into());
+    }
+    let max_bytes = input::MAX_ENCODED_FILE_BYTES as usize;
+    let (_, width, height) = input::inspect_local_png_jpeg(bytes, max_bytes, MAX_IMAGE_PIXELS)?;
+    let rgba_len = input::checked_rgba_len(width, height).map_err(|error| error.to_string())?;
+    let budget = ImageCompareBudget::new();
+    let lease = budget.reserve(rgba_len).map_err(|error| error.to_string())?;
+    let (format, width, height, pixels) =
+        input::decode_local_png_jpeg_pixels(bytes, max_bytes, MAX_IMAGE_PIXELS)?;
+    if cancelled.load(Ordering::Acquire) || format != image::ImageFormat::Png {
+        return Err("Image loading was cancelled or the clipboard PNG changed.".into());
+    }
+    let image = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "The clipboard image has invalid dimensions.".to_owned())?;
+    Ok(DecodedClipboardRaster { image, _lease: lease })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ImageCompareError {
     InvalidDimensions,

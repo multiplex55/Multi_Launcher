@@ -108,6 +108,20 @@ impl Owner {
         MembershipWitness { owner: self.epoch.clone(), expected: self.epoch() }
     }
 
+    /// A Quick Tool can follow only this frontend's exact scan and inputs.
+    /// `false` denotes an in-progress scan, `true` a current completed scan.
+    pub(super) fn quick_tool_state(&self, witness: &MembershipWitness, query: &str,
+        revision: u64, actions: &[Action]) -> Option<bool> {
+        if !witness.current() || !Arc::ptr_eq(&witness.owner, &self.epoch) { return None; }
+        let (raw, issued, projection) = self.projection.as_ref()?;
+        if raw != query || *issued != revision || projection.custom_actions.as_slice() != actions { return None; }
+        match &projection.status {
+            MissingStatus::Checking => Some(false),
+            MissingStatus::Unavailable => None,
+            _ => self.frontend.as_ref()?.is_current(projection, actions).then_some(true),
+        }
+    }
+
     /// Invalidate receipts before dropping the frontend. Its worker is canceled
     /// and handed to the existing reaper by MissingPlugin's drop implementation.
     pub(super) fn retire(&mut self) {
@@ -433,13 +447,27 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while wake.wait().await {
-                if root.update(cx, |root, cx| {
+                let accepted = root.update(cx, |root, cx| {
                     let query = root.query.read(cx).value().to_string();
                     if membership.current() && !root.restart_admission.is_fenced() && query_is_missing(&query)
                         && root.missing_search_enabled() {
-                        root.refresh_launcher_results_with_viewport(query, false, cx); cx.notify();
+                        let generation = root.launcher_results.generation;
+                        let request = root.refresh_quick_tool_projection(
+                            dashboard::ProjectionOwner::Missing, &query, generation, false, cx,
+                        );
+                        cx.notify();
+                        request
+                    } else { None }
+                });
+                let Ok(request) = accepted else { break; };
+                if let Some(request) = request && let Some(root) = root.upgrade() {
+                    let host = cx.update(|app| root.read(app).root_window);
+                    if let Some(host) = host {
+                        let _ = super::update_kit_window_content(host, &root, cx, |root, window, cx| {
+                            root.deliver_quick_tool_projection(request, window, cx);
+                        });
                     }
-                }).is_err() { break; }
+                }
             }
         }).detach();
     }

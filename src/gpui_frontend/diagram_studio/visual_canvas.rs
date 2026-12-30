@@ -186,6 +186,17 @@ impl VisualViewerSnapshot {
 }
 
 impl DiagramStudio {
+    pub(super) fn initialize_visual_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.as_ref().and_then(DiagramDocumentController::visual_scene)
+            .is_some_and(|scene| scene.objects.iter().any(|object| object.id == TITLE_OBJECT_ID))
+        {
+            self.visual.selected = BTreeSet::from([TITLE_OBJECT_ID]);
+            self.visual.set_primary(Some(TITLE_OBJECT_ID));
+            self.visual_inspector.reveal();
+            self.open_visual_properties(TITLE_OBJECT_ID, window, cx);
+        }
+    }
+
     pub(super) fn visual_clipboard_shortcut(&mut self, action: VisualClipboardAction, window: &mut Window, cx: &mut Context<Self>) {
         let mount = self.mount.clone();
         let identity = self.identity.clone();
@@ -272,6 +283,7 @@ pub(super) struct CanvasState {
     inline: Option<InlineLabel>,
     center: ScenePoint,
     zoom: f64,
+    fit_pending: Rc<Cell<bool>>,
     bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     keyboard_frame: Rc<RefCell<Option<VisualKeyboardFrame>>>,
     properties: Option<Properties>,
@@ -282,7 +294,7 @@ impl Default for CanvasState {
     fn default() -> Self {
         Self {
             connector_tool: None, frame_target: None, selected: BTreeSet::new(), primary: None, selected_preset: None, last_paste: None, drag: None, minimap: None, marquee: None, inline: None, center: ScenePoint::default(), zoom: 1.0,
-            bounds: Rc::new(Cell::new(None)), keyboard_frame: Rc::new(RefCell::new(None)), properties: None, assets: assets::Cache::default(),
+            fit_pending: Rc::new(Cell::new(true)), bounds: Rc::new(Cell::new(None)), keyboard_frame: Rc::new(RefCell::new(None)), properties: None, assets: assets::Cache::default(),
         }
     }
 }
@@ -854,6 +866,11 @@ struct TranslationSnap {
 }
 
 impl CanvasState {
+    fn reset_zoom(&mut self) {
+        self.fit_pending.set(false);
+        self.zoom = 1.0;
+    }
+
     pub(super) fn retire_keyboard_frame(&self) { self.keyboard_frame.borrow_mut().take(); }
 
     pub(super) fn reset_for_document(&mut self) {
@@ -932,9 +949,11 @@ fn captured_drag_token(
 }
 
 fn fit_view(bounds: gpui::Bounds<Pixels>, content: SceneRect) -> Option<(ScenePoint, f64)> {
-    let width = f64::from(bounds.size.width.as_f32()) - 32.0;
-    let height = f64::from(bounds.size.height.as_f32()) - 32.0;
-    let zoom = (width / content.width().max(1.0)).min(height / content.height().max(1.0)).min(1.0);
+    // Stock reserves a 12 px canvas inset and 24 px fit padding on each side.
+    let width = f64::from(bounds.size.width.as_f32()) - 72.0;
+    let height = f64::from(bounds.size.height.as_f32()) - 72.0;
+    if width <= 0.0 || height <= 0.0 { return None; }
+    let zoom = (width / content.width().max(1.0)).min(height / content.height().max(1.0)).clamp(0.025, 8.0);
     let center = ScenePoint {
         x: (content.min.x + content.max.x) / 2.0,
         y: (content.min.y + content.max.y) / 2.0,
@@ -1204,6 +1223,7 @@ impl DiagramStudio {
             && !super::camera_keyboard::over_minimap(frame.as_ref().and_then(|frame| frame.minimap), window.mouse_position())
             && let Some((center, zoom)) = action.apply(self.visual.center, self.visual.zoom)
         {
+            self.visual.fit_pending.set(false);
             self.visual.center = center;
             self.visual.zoom = zoom;
             cx.notify();
@@ -1340,6 +1360,10 @@ impl DiagramStudio {
             return false;
         }
         if self.visual.properties.is_some() {
+            if !self.visual_properties_dirty(cx) {
+                self.visual.properties = None;
+                return true;
+            }
             self.message = Some("Apply or cancel object properties first.".into());
             cx.notify();
             return false;
@@ -1526,8 +1550,13 @@ impl DiagramStudio {
     fn visual_properties_view(&self, locked: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let properties = self.visual.properties.as_ref()?;
         let mut form = div().flex().flex_col().gap_1().child(Label::new("Object properties"));
-        for (index, (label, field)) in ["X", "Y", "Width", "Height", "Rotation", "Fill #RRGGBBAA", "Border #RRGGBBAA", "Text / label", "Border width", "Opacity", "Route (straight / elbow / curved)", "Arrows (none / forward / reverse / both)"]
-            .into_iter().zip(&properties.fields).enumerate() {
+        let labels = ["X", "Y", "Width", "Height", "Rotation", "Fill #RRGGBBAA", "Border #RRGGBBAA", if properties.id == TITLE_OBJECT_ID { "Title" } else { "Text / label" }, "Border width", "Opacity", "Route (straight / elbow / curved)", "Arrows (none / forward / reverse / both)"];
+        let order: Vec<usize> = if properties.id == TITLE_OBJECT_ID {
+            std::iter::once(7).chain((0..properties.fields.len()).filter(|index| *index != 7)).collect()
+        } else { (0..properties.fields.len()).collect() };
+        for index in order {
+            let label = labels[index];
+            let field = &properties.fields[index];
             form = form.child(div().id(("diagram-visual-property-row", index)).flex().gap_1()
                 .child(Label::new(label).id("diagram-visual-property-label")).child(Textarea::new(field).disabled(locked)));
         }
@@ -1856,8 +1885,11 @@ impl DiagramStudio {
             }
             _ => {}
         }
-        let _ = window;
+        let id = properties.id;
         self.visual_apply(&[VisualOperation::ReplaceObject(object)], cx);
+        if self.visual.properties.is_none() && self.visual.primary == Some(id) {
+            self.open_visual_properties(id, window, cx);
+        }
         cx.notify();
     }
 
@@ -2017,6 +2049,7 @@ impl DiagramStudio {
         let keyboard_native = self.native;
         let center = self.visual.center;
         let zoom = self.visual.zoom;
+        let fit_pending = self.visual.fit_pending.clone();
         let capture = self.visual.marquee.as_ref().map(|drag| drag.capture.clone())
             .or_else(|| self.visual.minimap.as_ref().map(|drag| drag.drag.capture.clone()))
             .or_else(|| self.visual.drag.as_ref().map(|drag| drag.capture.clone()))
@@ -2044,6 +2077,9 @@ impl DiagramStudio {
                 None => (painted.as_ref().as_ref(), &[][..]),
             };
             let projection = paint_scene_source.and_then(|scene| project_visual_scene(scene).ok()).map(Arc::new);
+            let fit_content = projection.as_ref().and_then(|projection| projection.bounds);
+            let fit_pending = fit_pending.clone();
+            let fit_mount = paint_mount.clone();
             let minimap = projection.as_deref().and_then(|projection| minimap_layout(projection, tool_mapping));
             *keyboard_frame.borrow_mut() = revision.filter(|_| projection.is_some()).map(|revision| VisualKeyboardFrame {
                 mount: keyboard_mount.clone(), host: window.window_handle().window_id(), native: keyboard_native,
@@ -2056,6 +2092,17 @@ impl DiagramStudio {
             let resize_capture = paint_capture.clone();
             window.defer(app, move |_, app| {
                 let _ = resize_view.update(app, |studio, cx| {
+                    if fit_mount.is_current() && studio.mount.matches(&fit_mount)
+                        && Rc::ptr_eq(&studio.visual.fit_pending, &fit_pending) && fit_pending.get()
+                        && studio.document.as_ref().and_then(DiagramDocumentController::visual_revision) == revision
+                        && studio.visual.center == center && studio.visual.zoom == zoom
+                        && let Some((fit_center, fit_zoom)) = fit_content.and_then(|content| fit_view(bounds, content))
+                    {
+                        fit_pending.set(false);
+                        studio.visual.center = fit_center;
+                        studio.visual.zoom = fit_zoom;
+                        cx.notify();
+                    }
                     if studio.visual.connector_tool.as_ref().is_some_and(|tool| tool.mapping != tool_mapping) {
                         studio.visual.cancel_connector_tool();
                         cx.notify();
@@ -2229,6 +2276,7 @@ impl DiagramStudio {
                             cx.notify();
                         }
                     });
+                    studio.visual.fit_pending.set(false);
                     studio.visual.center = center;
                     studio.visual.minimap = Some(EditorMinimap { drag, mount: down_mount.clone(), identity: down_identity.clone(), revision, bounds, visible, _activation: Some(activation) });
                     cx.notify();
@@ -2359,6 +2407,7 @@ impl DiagramStudio {
         let surface = surface.relative().when_some(self.inline_label_view(cx), |surface, label| surface.child(label));
         let mut tools = div().flex().flex_wrap().gap_1();
         tools = tools.when_some(self.visual_height_control(locked, cx), |tools, control| tools.child(control));
+        tools = tools.child(Label::new(format!("{:.0}%", self.visual.zoom * 100.)).id("diagram-visual-zoom-readout"));
         let inspector = VisualInspectorReceipt { mount: mount.clone(), host: self.host.window_id(), native: self.native,
             identity: identity.clone(), revision, visibility: self.visual_inspector };
         tools = tools.child(Button::new("diagram-visual-toggle-properties")
@@ -2384,10 +2433,11 @@ impl DiagramStudio {
                 .on_click(cx.listener(move |studio, _, window, cx| {
                     if !studio.visual_current(&mount, &identity, revision, window, cx) { return; }
                     if studio.visual.minimap_active() || studio.visual.inline.is_some() { return; }
+                    studio.visual.fit_pending.set(false);
                     studio.visual.cancel_drag();
                     studio.visual.center.x += dx / studio.visual.zoom;
                     studio.visual.center.y += dy / studio.visual.zoom;
-                    studio.visual.zoom = (studio.visual.zoom * factor).clamp(0.000001, 8.0);
+                    studio.visual.zoom = (studio.visual.zoom * factor).clamp(0.025, 8.0);
                     cx.notify();
                 })));
         }
@@ -2624,12 +2674,24 @@ impl DiagramStudio {
                     .and_then(|scene| project_visual_scene(scene).ok())
                     .and_then(|projection| projection.bounds) else { return; };
                 if let Some((center, zoom)) = fit_view(bounds, content) {
+                    studio.visual.fit_pending.set(false);
                     studio.visual.cancel_drag();
                     studio.visual.center = center;
                     studio.visual.zoom = zoom;
                     cx.notify();
                 }
             })));
+        let reset_mount = mount.clone();
+        let reset_identity = identity.clone();
+        let reset = Button::new("diagram-visual-zoom-100").label("100%").disabled(locked || self.visual.drag.is_some())
+            .on_click(cx.listener(move |studio, _, window, cx| {
+                if !studio.visual_current(&reset_mount, &reset_identity, revision, window, cx)
+                    || studio.visual.drag.is_some() || studio.visual.minimap_active() || studio.visual.inline.is_some() { return; }
+                studio.visual.reset_zoom();
+                cx.notify();
+            }));
+        tools = tools.child(self.jump.button(reset, "visual-zoom-100", "100%", 3000,
+            !locked && self.visual.drag.is_none(), cx));
         for (label, shape) in [
             ("Rectangle", VisualPrimitiveShape::Rectangle),
             ("Rounded", VisualPrimitiveShape::RoundRect),
@@ -3891,6 +3953,36 @@ mod tests {
         assert_eq!(document.request_new().unwrap(), TransitionOutcome::DecisionRequired);
         assert_eq!(document.resolve_pending(TransitionDecision::Cancel).unwrap(), TransitionOutcome::Cancelled);
         assert_eq!(document.authoring_kind(), Some(DiagramAuthoringKind::Visual));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_zoom_preserves_canvas_center() {
+        let mut canvas = CanvasState::default();
+        canvas.center = ScenePoint { x: 123.0, y: -456.0 };
+        canvas.zoom = 0.25;
+        canvas.reset_zoom();
+        assert_eq!(canvas.zoom, 1.0);
+        assert_eq!(canvas.center, ScenePoint { x: 123.0, y: -456.0 });
+        assert!(!canvas.fit_pending.get());
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_visual_fits_above_native_scale_and_reset_retires_old_fit() {
+        let mut document = DiagramDocumentController::new();
+        document.request_new_visual().unwrap();
+        let projection = project_visual_scene(document.visual_scene().unwrap()).unwrap();
+        let content = projection.bounds.unwrap();
+        let bounds = gpui::Bounds::from_corners(gpui::point(px(0.), px(0.)), gpui::point(px(816.), px(440.)));
+        let (center, zoom) = fit_view(bounds, content).unwrap();
+        assert_eq!(center, content.center());
+        assert!(zoom > 1.0);
+        let mut canvas = CanvasState::default();
+        let retired = canvas.fit_pending.clone();
+        canvas.reset_for_document();
+        assert!(canvas.fit_pending.get());
+        assert!(!Rc::ptr_eq(&retired, &canvas.fit_pending));
+        canvas.reset_zoom();
+        assert!(!canvas.fit_pending.get());
     }
 
     #[::core::prelude::v1::test]

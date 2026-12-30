@@ -224,6 +224,11 @@ impl PendingSearchSave {
             || (self.pending_for("notes")
                 && result.origin == LauncherResultOrigin::CachedCommand
                 && (is_note_reload_candidate(result) || result.action.action == "note:unused_assets"))
+            || (result.origin == LauncherResultOrigin::CachedCommand
+                && ((self.pending_for("date_arithmetic") && super::date_search::is_cached_studio_action(&result.action))
+                    || (self.pending_for("browser_tabs") && matches!(result.action.action.as_str(), "query:tab cache" | "query:tab clear"))
+                    || (self.pending_for("diff") && super::diff_view::is_cached_open_action(&result.action))
+                    || (self.pending_for("screenshot") && super::screenshot_countdown::is_cached_command_action(&result.action))))
     }
 
     fn blocks(&self, origin: &LauncherResultOrigin) -> bool {
@@ -239,7 +244,7 @@ impl PendingSearchSave {
             LinkNote(_) => "link",
             Note { .. } | NoteRemove { .. } | NoteNew { .. } => "notes",
             FavoriteRemove(_) => "favorites",
-            TodoEdit(_) | TodoLink(_) | TodoAdd(_) => "todo",
+            TodoEdit(_) | TodoLink(_) | TodoAdd(_) | TodoMutation(_) => "todo",
             TimerMutation(_) => "timer",
             StopwatchSearch(_) => "stopwatch",
             Saved | Indexed { .. } | CachedCommand => return false,
@@ -2346,6 +2351,7 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+
     #[test]
     fn plugin_editor_presentation_preserves_supported_pointer_focus_only() {
         use super::{MouseButton, host::FocusTarget::*, preserve_presentation_pointer_focus};
@@ -2404,6 +2410,51 @@ mod tests {
         assert_eq!(centered(118.), px(-100.));
         assert_eq!(centered(-50.), px(0.));
         assert_eq!(centered(580.), px(-400.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn pending_search_save_blocks_cached_screenshot_commands_only_for_owner() {
+        use super::LauncherResultOrigin::CachedCommand;
+        use multi_launcher::plugin::Plugin;
+        let commands = multi_launcher::plugins::screenshot::ScreenshotPlugin.commands();
+        let mut pending = super::PendingSearchSave::default();
+        pending.begin("screenshot", PluginCapabilityLeaf::Search);
+        for action in commands {
+            let row = super::LauncherSearchResult {
+                action, origin: CachedCommand, display_label: None, hide_description: false,
+            };
+            assert!(pending.blocks_result(&row));
+            let mut saved = row.clone();
+            saved.origin = super::LauncherResultOrigin::Saved;
+            assert!(!pending.blocks_result(&saved));
+            pending.finish("screenshot", PluginCapabilityLeaf::Search);
+            assert!(!pending.blocks_result(&row));
+            pending.begin("screenshot", PluginCapabilityLeaf::Search);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn pending_search_save_blocks_only_its_cached_date_or_diff_opener() {
+        use super::LauncherResultOrigin::CachedCommand;
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{date_arithmetic::DateArithmeticPlugin, diff::DiffPlugin};
+        let date = DateArithmeticPlugin.commands().into_iter().find(|row| row.action == "date:studio").unwrap();
+        let diff = DiffPlugin::default().commands().remove(0);
+        let row = |action| super::LauncherSearchResult {
+            action, origin: CachedCommand, display_label: None, hide_description: false,
+        };
+        let date = row(date);
+        let diff = row(diff);
+        let mut pending = super::PendingSearchSave::default();
+        pending.begin("date_arithmetic", PluginCapabilityLeaf::Search);
+        assert!(pending.blocks_result(&date));
+        assert!(!pending.blocks_result(&diff));
+        pending.finish("date_arithmetic", PluginCapabilityLeaf::Search);
+        pending.begin("diff", PluginCapabilityLeaf::Search);
+        assert!(!pending.blocks_result(&date));
+        assert!(pending.blocks_result(&diff));
+        pending.finish("diff", PluginCapabilityLeaf::Search);
+        assert!(!pending.blocks_result(&diff));
     }
 
     #[test]

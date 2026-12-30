@@ -2144,9 +2144,9 @@ impl RootWindow {
                         }
                         let query = root.query.read(cx).value().to_string();
                         let direct_edit = root.todo_edit_search_enabled()
-                            && multi_launcher::plugins::todo::todo_edit_filter(
+                            && (multi_launcher::plugins::todo::todo_edit_filter(
                                 &multi_launcher::common::query::split_action_filters(&query).0,
-                            ).is_some();
+                            ).is_some() || super::todo_add::management_query(&query));
                         let mentions = root.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("notes"))
                             && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notes")
                             && super::search_providers::note_mentions_query(

@@ -1,5 +1,9 @@
 # Launcher
 
+## Dashboard Quick Tools handoff
+
+Manual Quick Tools activation fills Search without submitting. Auto submit publishes the query and may activate only the current ranked first supported result through the launcher owner. The handoff checks the current Dashboard source, slot and action, native host, query generation and command ownership. A queued editor change can suppress its matching programmatic echo once. Incomplete, unsupported or stale results cannot authorize activation. See [Quick Tools handoff](../../../../src/gpui_frontend/dashboard/quick_tools.rs) and [launcher activation](../../../../src/gpui_frontend.rs). Focused automated verification and paired Windows replay for the current priority changes remain pending.
+
 G05 owns `launcher`, the root query and result workflow. The source baseline is `98bbc0ccc22a297e8eafae7e844c2f7e45854856`. GPUI Search supports the installed Hash Generator result, single-line saved Query Set actions, list arrows, query history and Tab completion within their verified scopes. Checked `hi [filter]` has paired Windows evidence for the saved document, Windows shortcut with arguments, verified folder and loopback URL. The missing document did not record a successful launch. The Clear review matches the centered reference with the original activation source and commits one audit on confirmation or configured opt-out. GPUI also refused external History changes after review. Indexed-only and provider-origin replay, physical held-key acceptance and full launcher parity remain open. Native egui evidence covers the scoped `app` query for a reopened custom action. [MUX History replay](../VALIDATION_LOG.md#mux-g05-checked-history-replay-and-clear) [Validation log](../VALIDATION_LOG.md)
 
 ## Routes and ownership
@@ -229,6 +233,8 @@ GPUI uses the existing Reddit, RuneScape, Weather, Wikipedia, YouTube and Google
 ## Saved document Search activation
 
 GPUI Search admits saved `.txt`, `.rtf`, `.pdf`, `.docx`, `.xlsx` and `.pptx` paths with absent or blank Args. Primary activation checks the current saved row, and the existing single-flight external worker checks the regular file and its ancestors before passing the literal stored path to the Windows association. The worker gives failures the existing launcher feedback and records History and Usage after association succeeds. The real App Editor, GPUI Search and explicit egui Search successfully opened the same owned document on Windows. [Focused and Windows evidence](../VALIDATION_LOG.md#g05-checked-saved-document-activation)
+
+Saved Search also accepts local `.csv`, `.tsv`, `.md` and `.markdown` documents with no Args. Verified folders with those suffixes retain folder activation. Indexed results and other document sources keep their existing extension rules. The Windows opening evidence above covers the original document route.
 
 ## Saved Windows shortcut activation
 

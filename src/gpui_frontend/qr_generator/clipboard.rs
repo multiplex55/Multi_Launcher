@@ -6,6 +6,50 @@ pub(super) enum Action {
     Paste,
     CopyText,
     CopyQr,
+    CopySelection,
+    CutSelection,
+    PasteSelection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
+struct Selection {
+    editor: EntityId,
+    target: gpui_kit::base::input::PasteTarget,
+    action: SelectionAction,
+}
+
+impl Selection {
+    fn current(&self, input: &Entity<TextareaState>, window: &Window, cx: &App) -> bool {
+        let editor = input.read(cx);
+        input.entity_id() == self.editor
+            && editor.focus_handle(cx).is_focused(window)
+            && !editor.has_active_composition()
+            && editor.paste_target() == self.target
+            && (self.action == SelectionAction::Copy || editor.is_editable())
+    }
+
+    fn finish_cut(
+        &self, input: &Entity<TextareaState>, written: bool, window: &mut Window, cx: &mut App,
+    ) -> bool {
+        self.action == SelectionAction::Cut && written && self.current(input, window, cx)
+            && input.update(cx, |editor, cx| editor.delete_selection_if_current(&self.target, window, cx))
+    }
+
+    fn finish_paste(
+        &self, input: &Entity<TextareaState>, text: String, window: &mut Window, cx: &mut App,
+    ) -> bool {
+        if self.action != SelectionAction::Paste || text.is_empty() || !self.current(input, window, cx) {
+            return false;
+        }
+        input.update(cx, |editor, cx| editor.paste_plain_text(text, window, cx));
+        true
+    }
 }
 
 enum Payload {
@@ -101,9 +145,30 @@ impl QrGeneratorView {
         if self.clipboard_operation.is_some() || !self.interaction_host_current(mount, window, cx) {
             return;
         }
-        let source = self.editor.read(cx).value().to_string();
+        let editor = self.editor.read(cx);
+        let source = editor.value().to_string();
+        let selection_action = match action {
+            Action::CopySelection => Some(SelectionAction::Copy),
+            Action::CutSelection => Some(SelectionAction::Cut),
+            Action::PasteSelection => Some(SelectionAction::Paste),
+            _ => None,
+        };
+        let selection = if let Some(selection_action) = selection_action {
+            if !editor.focus_handle(cx).is_focused(window) || editor.has_active_composition()
+                || (selection_action != SelectionAction::Copy && !editor.is_editable())
+            { return; }
+            Some(Selection {
+                editor: self.editor.entity_id(),
+                target: editor.paste_target(),
+                action: selection_action,
+            })
+        } else { None };
         let payload = match action {
-            Action::Paste => Payload::Paste,
+            Action::Paste | Action::PasteSelection => Payload::Paste,
+            Action::CopySelection | Action::CutSelection => {
+                let Some(text) = editor.copyable_selected_text() else { return; };
+                Payload::Text(text)
+            }
             Action::CopyText => {
                 if source.is_empty() { return; }
                 Payload::Text(source.clone())
@@ -125,9 +190,21 @@ impl QrGeneratorView {
         let admission = root.restart_admission.clone();
         let authority = Arc::new(AtomicBool::new(true));
         let blur = authority.clone();
-        self.clipboard_focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+        let focus = if selection.is_some() { editor.focus_handle(cx) } else { self.focus.clone() };
+        self.clipboard_focus_guard = Some(cx.on_focus_out(&focus, window, move |_, _, _, _| {
             blur.store(false, Ordering::Release);
         }));
+        if let Some(selection) = &selection {
+            let target = selection.target.clone();
+            let editor = selection.editor;
+            let authority = authority.clone();
+            self.clipboard_editor_guard = Some(cx.observe(&self.editor, move |view, input, cx| {
+                let state = input.read(cx);
+                if view.editor.entity_id() != editor || state.paste_target() != target
+                    || state.has_active_composition()
+                { authority.store(false, Ordering::Release); }
+            }));
+        }
         let activation = authority.clone();
         self.clipboard_activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
             if !window.is_window_active() {
@@ -173,19 +250,35 @@ impl QrGeneratorView {
                     }
                     let current = authority.load(Ordering::Acquire)
                         && view.interaction_host_current(mount, window, cx)
-                        && view.editor.read(cx).value().as_str() == source;
+                        && view.editor.read(cx).value().as_str() == source
+                        && selection.as_ref().is_none_or(|selection| selection.current(&view.editor, window, cx));
                     view.clipboard_operation = None;
                     view.clipboard_focus_guard = None;
+                    view.clipboard_editor_guard = None;
                     view.clipboard_activation_guard = None;
                     view.clipboard_workspace_guard = None;
                     if current {
                         match result {
                             Outcome::Pasted(text) => {
-                                view.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
-                                view.changed(cx);
-                                view.feedback = Some(QrFeedback::Pasted);
+                                if let Some(selection) = selection.as_ref() {
+                                    if selection.finish_paste(&view.editor, text, window, cx) {
+                                        view.feedback = Some(QrFeedback::Pasted);
+                                    }
+                                } else {
+                                    view.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+                                    view.changed(cx);
+                                    view.feedback = Some(QrFeedback::Pasted);
+                                }
                             }
-                            Outcome::CopiedText => view.feedback = Some(QrFeedback::CopiedText),
+                            Outcome::CopiedText => {
+                                if let Some(selection) = selection.as_ref().filter(|selection| selection.action == SelectionAction::Cut) {
+                                    if selection.finish_cut(&view.editor, true, window, cx) {
+                                        view.feedback = Some(QrFeedback::CopiedText);
+                                    }
+                                } else {
+                                    view.feedback = Some(QrFeedback::CopiedText);
+                                }
+                            }
                             Outcome::CopiedQr => view.feedback = Some(QrFeedback::CopiedQr),
                             Outcome::Failed => view.feedback = Some(QrFeedback::ClipboardFailed),
                             Outcome::Stale => {}
@@ -264,5 +357,100 @@ mod tests {
         let raster = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
         assert!(matches!(execute(Payload::Image(Arc::new(raster)), &backend, &current), Outcome::Stale));
         assert!(backend.image.borrow().is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_cut_requires_a_successful_write_and_the_unchanged_focused_target() {
+        struct Fixture(Entity<TextareaState>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Textarea::new(&self.0)
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(
+            &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+        ));
+        let handle = app.open_window(size(px(320.), px(180.)), |window, cx| {
+            Fixture(cx.new(|cx| TextareaState::new(window, cx).default_value("é🦀text".to_owned())))
+        });
+        handle.update(&mut app, |view, window, cx| {
+            let input = &view.0;
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            input.update(cx, |editor, cx| editor.set_selected_range(0..2, cx));
+            let selection = Selection {
+                editor: input.entity_id(), target: input.read(cx).paste_target(), action: SelectionAction::Cut,
+            };
+            let text = input.read(cx).copyable_selected_text().unwrap();
+            assert_eq!(text, "é");
+            let failure = execute(Payload::Text(text.clone()), &Fake { fail: true, ..Fake::default() }, &|| true);
+            assert!(!selection.finish_cut(input, matches!(failure, Outcome::CopiedText), window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "é🦀text");
+            input.update(cx, |editor, cx| editor.set_selected_range(2..6, cx));
+            assert!(!selection.finish_cut(input, true, window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "é🦀text");
+            let selection = Selection {
+                editor: input.entity_id(), target: input.read(cx).paste_target(), action: SelectionAction::Cut,
+            };
+            let text = input.read(cx).copyable_selected_text().unwrap();
+            assert_eq!(text, "🦀");
+            let success = execute(Payload::Text(text), &Fake::default(), &|| true);
+            assert!(selection.finish_cut(input, matches!(success, Outcome::CopiedText), window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "étext");
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_paste_requires_the_current_focused_target() {
+        struct Fixture(Entity<TextareaState>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Textarea::new(&self.0)
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(
+            &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+        ));
+        let handle = app.open_window(size(px(320.), px(180.)), |window, cx| {
+            Fixture(cx.new(|cx| TextareaState::new(window, cx).default_value("é🦀text".to_owned())))
+        });
+        handle.update(&mut app, |view, window, cx| {
+            let input = &view.0;
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            input.update(cx, |editor, cx| editor.set_selected_range(2..6, cx));
+            let selection = Selection {
+                editor: input.entity_id(), target: input.read(cx).paste_target(), action: SelectionAction::Paste,
+            };
+            let failure = execute(Payload::Paste, &Fake { fail: true, ..Fake::default() }, &|| true);
+            assert!(matches!(failure, Outcome::Failed));
+            assert_eq!(input.read(cx).value().as_str(), "é🦀text");
+
+            let Outcome::Pasted(text) = execute(Payload::Paste, &Fake::default(), &|| true) else {
+                panic!("expected a successful fake clipboard read");
+            };
+            input.update(cx, |editor, cx| editor.set_selected_range(0..0, cx));
+            assert!(!selection.finish_paste(input, text, window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "é🦀text");
+
+            input.update(cx, |editor, cx| editor.set_selected_range(2..6, cx));
+            let selection = Selection {
+                editor: input.entity_id(), target: input.read(cx).paste_target(), action: SelectionAction::Paste,
+            };
+            let Outcome::Pasted(text) = execute(Payload::Paste, &Fake::default(), &|| true) else {
+                panic!("expected a successful fake clipboard read");
+            };
+            assert!(selection.finish_paste(input, text, window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "é pasted text");
+
+            input.update(cx, |editor, cx| editor.set_selected_range(2..2, cx));
+            let selection = Selection {
+                editor: input.entity_id(), target: input.read(cx).paste_target(), action: SelectionAction::Paste,
+            };
+            assert!(selection.finish_paste(input, "insert".to_owned(), window, cx));
+            assert_eq!(input.read(cx).value().as_str(), "éinsert pasted text");
+        }).unwrap();
     }
 }

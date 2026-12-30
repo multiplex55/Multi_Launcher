@@ -242,10 +242,12 @@ struct Scope {
 pub(super) struct NotesJump {
     pub(super) core: scoped_jump::ScopedJump,
     scope: Option<Scope>,
+    pub(super) popup_scope: Option<(EntityId, bool)>,
     handles: [FocusHandle; 6],
     pub(super) headers: Headers,
     _blur: Subscription,
     _activation: Subscription,
+    _popup_keys: Subscription,
 }
 
 impl NotesJump {
@@ -263,20 +265,34 @@ impl NotesJump {
             }
         });
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
-            if !window.is_window_active()
-                && view.jump.core.generation == generation
-                && view.jump.core.controller.retire()
+            if !window.is_window_active() && view.jump.core.generation == generation {
+                view.retire_popup(cx);
+                if view.jump.core.controller.retire() { cx.notify(); }
+            }
+        });
+        let owner = cx.weak_entity();
+        let popup_keys = cx.intercept_keystrokes(move |event, window, app| {
+            let modifiers = event.keystroke.modifiers;
+            if window.default_prevented() || event.keystroke.key != "tab"
+                || modifiers.control || modifiers.alt || modifiers.platform || modifiers.function
             {
-                cx.notify();
+                return;
+            }
+            let handled = owner.update(app, |view, cx| view.handle_popup_tab(window, cx)).unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                app.stop_propagation();
             }
         });
         Self {
             core,
             scope: None,
+            popup_scope: None,
             handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             headers: Default::default(),
             _blur: blur,
             _activation: activation,
+            _popup_keys: popup_keys,
         }
     }
 
@@ -284,6 +300,7 @@ impl NotesJump {
         self.core.controller.retire();
         self.core.frame = Default::default();
         self.scope = None;
+        self.popup_scope = None;
         self.headers = Default::default();
     }
 
@@ -475,6 +492,15 @@ impl QuickNotesView {
                         )
                 }
         });
+        if self.context_menu.is_some() {
+            if !owned {
+                if self.jump.core.controller.retire() {
+                    cx.notify();
+                }
+                return false;
+            }
+            return self.handle_popup_jump(receipt, window, cx);
+        }
         if !owned
             || !self.contains_focus(window, cx)
             || !self.current(window, cx)

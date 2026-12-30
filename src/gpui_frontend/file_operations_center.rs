@@ -86,11 +86,20 @@ fn enqueue_reviewed(client: &TransferQueueClient, plan: ApprovedTransferPlan) ->
     client.enqueue(plan).map(|_| ()).map_err(|e| e.to_string())
 }
 
-fn enqueue_notice(result: Result<(), String>) -> String {
+fn enqueue_notice(result: Result<(), String>) -> Option<String> {
+    result.err()
+}
+
+fn recovery_enqueue_notice(result: Result<(), String>) -> String {
     match result {
-        Ok(()) => "Queued. Select Start to run the job.".into(),
+        Ok(()) => "Recovery added to the transfer queue.".into(),
         Err(error) => error,
     }
+}
+
+fn queue_start_hint(queued_armed: impl IntoIterator<Item = bool>) -> Option<&'static str> {
+    queued_armed.into_iter().any(|armed| !armed)
+        .then_some("Queued. Select Start to run the job.")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +281,7 @@ struct Draft {
     review_page: usize,
     picker: Option<Arc<AtomicBool>>,
     pending: Option<ScanCancellation>,
+    enqueuing: Option<Ticket>,
     review: Option<Arc<TransferReview>>,
     notice: Option<String>,
 }
@@ -294,6 +304,24 @@ impl Draft {
         self.review_page = 0;
         self.notice = None;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    // An accepted plan may already be writing to the durable queue. Retain its
+    // ownership across invalidation or host retirement until the worker settles.
+    fn begin_enqueue(&mut self, mount: MountIdentity) -> Option<Ticket> {
+        if self.enqueuing.is_some() || self.pending.is_some() || self.picker.is_some() || self.review.is_none() {
+            return None;
+        }
+        self.invalidate();
+        let ticket = self.ticket(mount);
+        self.enqueuing = Some(ticket);
+        Some(ticket)
+    }
+
+    fn finish_enqueue(&mut self, ticket: Ticket) -> bool {
+        if self.enqueuing != Some(ticket) { return false; }
+        self.enqueuing = None;
+        true
     }
     fn select(&mut self, source: PathBuf) {
         self.invalidate();
@@ -326,7 +354,8 @@ impl Draft {
         Some(TransferDraft { action, verify: self.verify })
     }
     fn commit_native(&mut self, presentation: Presentation, foreground: bool, path: &PathBuf) -> bool {
-        if presentation != Presentation::Activating || !foreground || self.picker.is_some() || self.pending.is_some() {
+        if presentation != Presentation::Activating || !foreground || self.picker.is_some()
+            || self.pending.is_some() || self.enqueuing.is_some() {
             return false;
         }
         self.select(path.clone());
@@ -367,7 +396,7 @@ impl Draft {
         &mut self,
         mount: MountIdentity,
     ) -> Option<(Ticket, ReviewRequest, ScanCancellation)> {
-        if self.pending.is_some() || self.picker.is_some() {
+        if self.pending.is_some() || self.picker.is_some() || self.enqueuing.is_some() {
             return None;
         }
         if self.sources.is_empty() { return None; }
@@ -441,7 +470,8 @@ impl Presentation {
         current_mount && !picker && matches!(self, Self::Attached | Self::Native)
     }
     fn begin_manual(&mut self, draft: &Draft, ticket: Ticket, mount: MountIdentity) -> Option<bool> {
-        if draft.pending.is_some() || !self.may_close(draft.picker.is_some(), draft.ticket(mount) == ticket) {
+        if draft.pending.is_some() || draft.enqueuing.is_some()
+            || !self.may_close(draft.picker.is_some(), draft.ticket(mount) == ticket) {
             return None;
         }
         let popout = *self == Self::Attached;
@@ -534,7 +564,9 @@ impl FileOperationsCenterView {
     }
     pub(super) fn popout(&self) -> bool { self.presentation.native() }
     pub(super) fn rehosting(&self) -> bool { self.presentation.transitioning() }
-    pub(super) fn close_blocked(&self) -> bool { self.rehosting() || self.draft.picker.is_some() }
+    pub(super) fn close_blocked(&self) -> bool {
+        self.rehosting() || self.draft.picker.is_some() || self.draft.enqueuing.is_some()
+    }
     pub(super) fn mounted(&self, id: WindowId, popup: bool) -> bool {
         self.open() && self.receipt.is_current() && self.host.window_id() == id && self.popout() == popup
     }
@@ -574,6 +606,7 @@ impl FileOperationsCenterView {
     pub(super) fn transfer_unblocked(&self, prompt: bool, dialog: bool) -> bool {
         self.rehosting() && self.receipt.is_current() && !self.admission.is_fenced()
             && !prompt && !dialog && self.draft.picker.is_none() && self.draft.pending.is_none()
+            && self.draft.enqueuing.is_none()
     }
     pub(super) fn dock_destination(&self, receipt: &MountReceipt, window: WindowId) -> bool {
         self.presentation == Presentation::Docking && self.mounted(window, false)
@@ -612,6 +645,10 @@ impl FileOperationsCenterView {
             })
     }
 
+    fn draft_current(&self, ticket: Ticket, cx: &App) -> bool {
+        self.draft.enqueuing.is_none() && self.current(ticket, cx)
+    }
+
     fn installed(&self, root: &RootWindow) -> bool {
         if self.presentation == Presentation::Native {
             root.file_operations_popup.as_ref().is_some_and(|popup|
@@ -624,7 +661,7 @@ impl FileOperationsCenterView {
     }
 
     fn request_rehost(&mut self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(ticket, cx) || !self.mounted(window.window_handle().window_id(), self.popout())
+        if !self.draft_current(ticket, cx) || !self.mounted(window.window_handle().window_id(), self.popout())
             || window.has_active_prompt() || window.has_active_dialog(cx)
         { return; }
         let Some(source) = checked_active_dialog_owner(window).ok().flatten().filter(|n| {
@@ -650,14 +687,14 @@ impl FileOperationsCenterView {
     }
 
     fn edit(&mut self, ticket: Ticket, action: ActionKind, verify: bool, cx: &mut Context<Self>) {
-        if self.current(ticket, cx) && self.draft.picker.is_none() && self.draft.pending.is_none() {
+        if self.draft_current(ticket, cx) && self.draft.picker.is_none() && self.draft.pending.is_none() {
             self.draft.edit(action, verify);
             cx.notify();
         }
     }
 
     fn choose(&mut self, ticket: Ticket, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(ticket, cx) || self.draft.picker.is_some() || self.draft.pending.is_some()
+        if !self.draft_current(ticket, cx) || self.draft.picker.is_some() || self.draft.pending.is_some()
             || window.has_active_dialog(cx)
         {
             return;
@@ -744,7 +781,7 @@ impl FileOperationsCenterView {
     }
 
     fn review(&mut self, ticket: Ticket, cx: &mut Context<Self>) {
-        if !self.current(ticket, cx) {
+        if !self.draft_current(ticket, cx) {
             return;
         }
         let Some(permit) = self.admission.admit() else {
@@ -776,7 +813,7 @@ impl FileOperationsCenterView {
         choice: impl FnOnce(&TransferReview, &ScanCancellation) -> Result<TransferReview, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if !self.current(ticket, cx) || self.draft.pending.is_some() { return; }
+        if !self.draft_current(ticket, cx) || self.draft.pending.is_some() { return; }
         let Some(review) = self.draft.review.clone().filter(|r| r.generation() == generation) else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let cancel = ScanCancellation::new();
@@ -801,7 +838,7 @@ impl FileOperationsCenterView {
     }
 
     fn queue(&mut self, ticket: Ticket, generation: ReviewGeneration, cx: &mut Context<Self>) {
-        if !self.current(ticket, cx) || self.draft.pending.is_some() { return; }
+        if !self.draft_current(ticket, cx) || self.draft.pending.is_some() || self.history.busy() || self.reorder_pending { return; }
         let Some(review) = self.draft.review.clone().filter(|r| r.generation() == generation) else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let cancel = ScanCancellation::new();
@@ -820,17 +857,17 @@ impl FileOperationsCenterView {
                 let Some(root) = view.root.upgrade() else { return; };
                 let client = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue_client();
                 // Approval has been accepted. Consume this review before durable enqueue.
-                view.draft.invalidate();
-                let issued = view.draft.ticket(view.mount);
+                let Some(issued) = view.draft.begin_enqueue(view.mount) else { return; };
                 let task = cx.background_executor().spawn(async move { enqueue_reviewed(&client, plan) });
                 cx.spawn(async move |weak, cx| {
                     let _permit = _permit;
                     let result = task.await;
                     let _ = weak.update(cx, |view, cx| {
+                        if !view.draft.finish_enqueue(issued) { return; }
                         if view.current(issued, cx) {
-                            view.draft.notice = Some(enqueue_notice(result));
-                            cx.notify();
+                            view.draft.notice = enqueue_notice(result);
                         }
+                        cx.notify();
                     });
                 }).detach();
                 cx.notify();
@@ -841,6 +878,7 @@ impl FileOperationsCenterView {
 
     fn order_current(&self, ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.reorder_pending || self.draft.picker.is_some() || self.draft.pending.is_some()
+            || self.draft.enqueuing.is_some()
             || !self.current(ticket, cx) || !self.mounted(window.window_handle().window_id(), self.popout())
             || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
         { return false; }
@@ -870,7 +908,7 @@ impl FileOperationsCenterView {
     }
 
     fn queue_command(&mut self, ticket: Ticket, command: QueueCommand, cx: &mut Context<Self>) {
-        if !self.current(ticket, cx) { return; }
+        if !self.draft_current(ticket, cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let jobs = root.read(cx).transfer_jobs.clone();
         let Some(permit) = self.admission.admit() else { return; };
@@ -941,7 +979,8 @@ impl FileOperationsCenterView {
     }
 
     fn ensure_history(&mut self, cx: &mut Context<Self>) {
-        if !self.history.initialized && !self.history.busy() && self.current(self.draft.ticket(self.mount), cx) {
+        if !self.history.initialized && !self.history.busy() && self.draft.pending.is_none()
+            && self.draft_current(self.draft.ticket(self.mount), cx) {
             self.history_query(HistoryIntent::Interrupted, cx);
         }
     }
@@ -954,7 +993,8 @@ impl FileOperationsCenterView {
     }
 
     fn history_query(&mut self, intent: HistoryIntent, cx: &mut Context<Self>) {
-        if !self.current(self.draft.ticket(self.mount), cx) || self.history.busy() { return; }
+        if !self.draft_current(self.draft.ticket(self.mount), cx) || self.draft.pending.is_some()
+            || self.history.busy() { return; }
         match intent {
             HistoryIntent::Detail(id) if !self.history.summaries.iter().any(|s| s.id == Some(id))
                 && !self.root.upgrade().is_some_and(|root| root.read(cx).transfer_jobs.lock()
@@ -1092,7 +1132,7 @@ impl FileOperationsCenterView {
     }
 
     fn confirm_discard(&mut self, preview: &InterruptedPreview, cx: &mut Context<Self>) {
-        if !self.current(self.draft.ticket(self.mount), cx)
+        if !self.draft_current(self.draft.ticket(self.mount), cx) || self.draft.pending.is_some()
             || !self.history.take_interrupted(self.mount, preview) { return; }
         self.history.notice = None;
         self.history_query(HistoryIntent::Discard(preview.row.receipt_id), cx);
@@ -1108,8 +1148,8 @@ impl FileOperationsCenterView {
     }
 
     fn queue_recovery(&mut self, ticket: HistoryTicket, cx: &mut Context<Self>) {
-        if ticket.mount != self.mount || !self.current(self.draft.ticket(self.mount), cx)
-            || self.history.busy() { return; }
+        if ticket.mount != self.mount || !self.draft_current(self.draft.ticket(self.mount), cx)
+            || self.draft.pending.is_some() || self.history.busy() { return; }
         let Some(permit) = self.admission.admit() else { return; };
         let Some(preview) = self.history.take_preview(ticket) else { return; };
         let cancel = ScanCancellation::new();
@@ -1135,7 +1175,7 @@ impl FileOperationsCenterView {
                     let _ = weak.update(cx, |view, cx| {
                         if !view.history.finish_enqueue(ticket) { return; }
                         if view.mount == ticket.mount && view.open() {
-                            view.history.notice = Some(enqueue_notice(result));
+                            view.history.notice = Some(recovery_enqueue_notice(result));
                         }
                         cx.notify();
                     });
@@ -1244,14 +1284,25 @@ impl Render for FileOperationsCenterView {
                 });
             });
         let verification = jump.checkbox(verification, "verify", "Verify copied data", !busy, cx);
-        let pickers = div().flex().flex_wrap().gap_2().children([
+        let pickers = div().flex().flex_wrap().items_center().gap_2().children([
             (PickerKind::Files, "Choose files…", "file-operations-choose"),
             (PickerKind::Folder, "Choose folder…", "file-operations-folder"),
             (PickerKind::Destination, "Choose destination…", "file-operations-destination"),
         ].into_iter().map(|(kind, label, id)| {
             jump.button(!(busy), id, label, Button::new(id).label(label).disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| view.choose(ticket, kind, window, cx))), cx)
-        }));
+        })).child(jump.button(!(busy || self.draft.sources.is_empty()), "file-operations-clear-draft", "Clear draft", Button::new("file-operations-clear-draft").label("Clear draft")
+            .disabled(busy || self.draft.sources.is_empty())
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if view.draft_current(ticket, cx) && view.draft.pending.is_none() && view.draft.picker.is_none() {
+                    view.draft.invalidate();
+                    view.draft.sources.clear();
+                    view.draft.exact_sources = None;
+                    view.draft.expected_kind = None;
+                    view.draft.destination = None;
+                    cx.notify();
+                }
+            })), cx));
         let mut body = div()
             .id("file-operations-body")
             .track_scroll(&self.body_scroll)
@@ -1265,18 +1316,6 @@ impl Render for FileOperationsCenterView {
             .child(actions)
             .child(verification)
             .child(pickers)
-            .child(jump.button(!(busy || self.draft.sources.is_empty()), "file-operations-clear-draft", "Clear draft", Button::new("file-operations-clear-draft").label("Clear draft")
-                .disabled(busy || self.draft.sources.is_empty())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.current(ticket, cx) && view.draft.pending.is_none() && view.draft.picker.is_none() {
-                        view.draft.invalidate();
-                        view.draft.sources.clear();
-                        view.draft.exact_sources = None;
-                        view.draft.expected_kind = None;
-                        view.draft.destination = None;
-                        cx.notify();
-                    }
-                })), cx))
             .child(Label::new(format!("Sources: {}", self.draft.sources.len())));
         for (index, source) in self.draft.sources.iter().enumerate() {
             body = body.child(Label::new(source.display().to_string())
@@ -1286,7 +1325,7 @@ impl Render for FileOperationsCenterView {
             body = body.child(Label::new(format!("Destination: {}", destination.display()))
                 .id("file-operations-destination-path").whitespace_normal());
         }
-        let mut controls = div().flex().flex_wrap().gap_2().child(
+        let mut controls = div().flex().flex_wrap().items_center().gap_2().child(
             jump.button(!(busy || self.draft.sources.is_empty() || self.draft.transfer().is_none()), "file-operations-review", "Review", Button::new("file-operations-review")
                 .label("Review")
                 .disabled(busy || self.draft.sources.is_empty() || self.draft.transfer().is_none())
@@ -1298,7 +1337,7 @@ impl Render for FileOperationsCenterView {
                     .label("Cancel review")
                     .disabled(self.draft.picker.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.current(ticket, cx) && view.draft.picker.is_none() {
+                        if view.draft_current(ticket, cx) && view.draft.picker.is_none() {
                             view.draft.invalidate();
                             view.draft.notice = Some("Review cancelled.".into());
                             cx.notify();
@@ -1316,20 +1355,25 @@ impl Render for FileOperationsCenterView {
         if self.draft.pending.is_some() {
             body = body.child(Label::new("Reviewing…"));
         }
+        if self.draft.enqueuing.is_some() {
+            body = body.child(Label::new("Queueing reviewed transfer…").id("file-operations-enqueuing"));
+        }
         if let Some(message) = &self.draft.notice {
             body = body.child(Label::new(message.clone()).id("file-operations-notice"));
         }
         if let Some(review) = &self.draft.review {
             let generation = review.generation();
             body = body.child(Label::new("Review"));
+            body = body.child(Label::new("Replacing a file retains the original backup; generic Undo is unavailable."));
             const PAGE_ROWS: usize = 50;
             let pages = review.rows().len().div_ceil(PAGE_ROWS).max(1);
             let page = self.draft.review_page.min(pages - 1);
             let page_button = |id: &'static str, label: &'static str, target: Option<usize>| {
-                jump.button(!(busy || target.is_none()), id, label, Button::new(id).label(label).disabled(busy || target.is_none())
+                let caption = if id == "file-operations-prev" { "Previous" } else { "Next" };
+                jump.button(!(busy || target.is_none()), id, label, Button::new(id).label(caption).accessibility_label(label).disabled(busy || target.is_none())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(target) = target
-                            && view.current(ticket, cx) && view.draft.picker.is_none()
+                            && view.draft_current(ticket, cx) && view.draft.picker.is_none()
                             && view.draft.review.is_some() && view.draft.review_page == page
                         {
                             view.draft.review_page = target;
@@ -1337,7 +1381,7 @@ impl Render for FileOperationsCenterView {
                         }
                     })), cx)
             };
-            body = body.child(div().flex().flex_wrap().gap_2()
+            body = body.child(div().flex().flex_wrap().items_center().gap_2()
                 .child(page_button("file-operations-prev", "Previous review page", page.checked_sub(1)))
                 .child(Label::new(format!("Page {} / {}", page + 1, pages)))
                 .child(page_button("file-operations-next", "Next review page", (page + 1 < pages).then_some(page + 1))));
@@ -1373,13 +1417,13 @@ impl Render for FileOperationsCenterView {
                         ReviewState::Merge { .. } => Some(EntryKind::Directory),
                         _ => None,
                     };
-                    let mut choices = div().flex().flex_wrap().gap_2();
+                    let mut choices = div().flex().flex_wrap().items_center().gap_2();
                     if matches!(row.state(), ReviewState::Conflict(_)) {
                         let selected = self.selected.contains(&node);
                         choices = choices.child(jump.button(!(busy), format!("select-{index}"), if selected { "Deselect" } else { "Select" }, Button::new(format!("select-{index}"))
                             .label(if selected { "Deselect" } else { "Select" }).disabled(busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                if view.current(ticket, cx) && view.draft.pending.is_none()
+                                if view.draft_current(ticket, cx) && view.draft.pending.is_none()
                                     && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
                                     if !view.selected.remove(&node) { view.selected.insert(node); }
                                     cx.notify();
@@ -1401,7 +1445,7 @@ impl Render for FileOperationsCenterView {
                     }
                     choices = choices.child(jump.button(!(busy || !matches!(row.state(), ReviewState::Conflict(_))), format!("keep-{index}"), "Keep both…", Button::new(format!("keep-{index}")).label("Keep both…").disabled(busy || !matches!(row.state(), ReviewState::Conflict(_)))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.current(ticket, cx) && view.draft.pending.is_none()
+                            if view.draft_current(ticket, cx) && view.draft.pending.is_none()
                                 && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
                                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("Alternative filename"));
                                 view.alternative = Some((node, input));
@@ -1411,7 +1455,7 @@ impl Render for FileOperationsCenterView {
                     body = body.child(choices);
                     if let Some((_, input)) = self.alternative.as_ref().filter(|(id, _)| *id == node) {
                         let input = input.clone();
-                        body = body.child(div().flex().gap_2().child(jump.input(Input::new(&input).disabled(busy), format!("input/row/{node:?}"), "Alternative filename", input.focus_handle(cx), cx))
+                        body = body.child(div().flex().flex_wrap().items_center().gap_2().child(jump.input(Input::new(&input).disabled(busy), format!("input/row/{node:?}"), "Alternative filename", input.focus_handle(cx), cx))
                             .child(jump.button(!(busy), format!("confirm-keep-{index}"), "Use name", Button::new(format!("confirm-keep-{index}")).label("Use name").disabled(busy)
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     let name = input.read(cx).value();
@@ -1424,7 +1468,7 @@ impl Render for FileOperationsCenterView {
                     }
                 }
             }
-            let mut group = div().flex().gap_2();
+            let mut group = div().flex().flex_wrap().items_center().gap_2();
             let mut selected_class = None;
             let mut compatible = true;
             for row in review.rows().iter().filter(|row| self.selected.contains(&row.source())) {
@@ -1451,21 +1495,26 @@ impl Render for FileOperationsCenterView {
                             review.choose_group(generation, &nodes, choice, cancel).map_err(|e| e.to_string()), cx);
                     })), cx));
             }
-            body = body.child(group).child(jump.button(!(busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_)))), "queue-reviewed-transfer", "Queue reviewed transfer", Button::new("queue-reviewed-transfer").label("Queue reviewed transfer")
-                .disabled(busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_))))
+            let queue_busy = busy || self.history.busy() || self.reorder_pending;
+            group = group.child(jump.button(!(queue_busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_)))), "queue-reviewed-transfer", "Queue reviewed transfer", Button::new("queue-reviewed-transfer").label("Queue transfer").accessibility_label("Queue reviewed transfer")
+                .disabled(queue_busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_))))
                 .on_click(cx.listener(move |view, _, _, cx| view.queue(ticket, generation, cx))), cx));
+            body = body.child(group);
         }
         if let Some(root) = self.root.upgrade() {
             let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
             let displayed: Arc<[_]> = snapshot.queued.iter().map(|job| (job.id, job.armed)).collect();
             let start_order = displayed.clone();
-            let order_busy = self.reorder_pending || self.draft.picker.is_some() || self.draft.pending.is_some();
-            let awaiting_start = snapshot.queued.iter().any(|job| !job.armed);
-            body = body.child(Label::new("Transfer queue"))
-                .when(awaiting_start, |body| body.child(Label::new("Queued. Select Start to run the job.").id("transfer-start-hint")))
+            let queue_locked = self.draft.enqueuing.is_some();
+            let order_busy = self.reorder_pending || self.draft.picker.is_some() || self.draft.pending.is_some() || queue_locked;
+            let start_hint = queue_start_hint(snapshot.queued.iter().map(|job| job.armed));
+            let awaiting_start = start_hint.is_some();
+            body = body.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(Label::new("Transfer queue"))
                 .child(jump.button(!(order_busy || !awaiting_start), "start-transfers", "Start", Button::new("start-transfers").label("Start")
                     .disabled(order_busy || !awaiting_start)
-                    .on_click(cx.listener(move |view, _, window, cx| view.start_queue(ticket, &start_order, window, cx))), cx));
+                    .on_click(cx.listener(move |view, _, window, cx| view.start_queue(ticket, &start_order, window, cx))), cx)))
+                .when_some(start_hint, |body, hint| body.child(Label::new(hint).id("transfer-start-hint")));
             if snapshot.persistence_uncertain || snapshot.newer_snapshot_incomplete {
                 body = body.child(Label::new("Transfer history persistence needs attention."));
             }
@@ -1498,17 +1547,17 @@ impl Render for FileOperationsCenterView {
             self.expanded_sources.retain(|id| snapshot.queued.iter().any(|job| job.id == *id));
             if let Some(job) = &snapshot.active {
                 let id = job.id;
-                let mut controls = div().flex().gap_2();
+                let mut controls = div().flex().flex_wrap().items_center().gap_2();
                 if can_resume(job.status) {
-                    controls = controls.child(jump.button(true, format!("resume-transfer-{}", id.get()), "Resume", Button::new(format!("resume-transfer-{}", id.get())).label("Resume")
+                    controls = controls.child(jump.button(!queue_locked, format!("resume-transfer-{}", id.get()), "Resume", Button::new(format!("resume-transfer-{}", id.get())).label("Resume").disabled(queue_locked)
                         .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Resume(id), cx))), cx));
                 } else {
-                    controls = controls.child(jump.button(!(!can_pause(job.status)), format!("pause-transfer-{}", id.get()), "Pause", Button::new(format!("pause-transfer-{}", id.get())).label("Pause")
-                        .disabled(!can_pause(job.status))
+                    controls = controls.child(jump.button(!queue_locked && can_pause(job.status), format!("pause-transfer-{}", id.get()), "Pause", Button::new(format!("pause-transfer-{}", id.get())).label("Pause")
+                        .disabled(queue_locked || !can_pause(job.status))
                         .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))), cx));
                 }
-                controls = controls.child(jump.button(!(!can_cancel_active(job.status)), format!("cancel-active-transfer-{}", id.get()), "Cancel", Button::new(format!("cancel-active-transfer-{}", id.get())).label("Cancel")
-                    .disabled(!can_cancel_active(job.status))
+                controls = controls.child(jump.button(!queue_locked && can_cancel_active(job.status), format!("cancel-active-transfer-{}", id.get()), "Cancel", Button::new(format!("cancel-active-transfer-{}", id.get())).label("Cancel")
+                    .disabled(queue_locked || !can_cancel_active(job.status))
                     .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))), cx));
                 body = body.child(job_row(id).child(job_details::details(job, self.activity_job == Some(id), true)).child(controls));
             }
@@ -1516,8 +1565,8 @@ impl Render for FileOperationsCenterView {
                 let id = job.id;
                 let up = QueueMove::new(&displayed, index, MoveDirection::Up);
                 let down = QueueMove::new(&displayed, index, MoveDirection::Down);
-                let mut controls = div().flex().gap_2()
-                    .child(jump.button(true, format!("cancel-queued-{}", id.get()), "Cancel", Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
+                let mut controls = div().flex().flex_wrap().items_center().gap_2()
+                    .child(jump.button(!queue_locked, format!("cancel-queued-{}", id.get()), "Cancel", Button::new(format!("cancel-queued-{}", id.get())).label("Cancel").disabled(queue_locked)
                         .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))), cx));
                 if up.is_some() {
                     controls = controls.child(jump.button(!(order_busy), format!("move-up-queued-{}", id.get()), "Move up", Button::new(format!("move-up-queued-{}", id.get())).label("Move up").disabled(order_busy)
@@ -1534,12 +1583,12 @@ impl Render for FileOperationsCenterView {
                         })), cx));
                 }
                 let expanded = self.expanded_sources.contains(&id);
-                let mut row = job_row(id).child(job_details::details(job, self.activity_job == Some(id), expanded));
+                let row = job_row(id).child(job_details::details(job, self.activity_job == Some(id), expanded));
                 if job.roots.len() > 1 {
                     let label = if expanded { "Hide sources".to_owned() } else { format!("All {} sources", job.roots.len()) };
                     let button = Button::new(format!("transfer-{}-sources", id.get())).label(label.clone())
                         .on_click(cx.listener(move |view, _, _, cx| view.toggle_job_sources(ticket, id, expanded, cx)));
-                    row = row.child(jump.button(true, format!("transfer-{}-sources", id.get()), &label, button, cx));
+                    controls = controls.child(jump.button(true, format!("transfer-{}-sources", id.get()), &label, button, cx));
                 }
                 body = body.child(row.child(controls));
             }
@@ -1558,11 +1607,11 @@ impl Render for FileOperationsCenterView {
                         if pages > 1 {
                             let previous = result.clone();
                             let next = result.clone();
-                            body = body.child(div().flex().gap_2()
-                                .child(jump.button(!(page == 0), format!("transfer-{}-previous", id.get()), "Previous results", Button::new(format!("transfer-{}-previous", id.get())).label("Previous results").disabled(page == 0)
+                            body = body.child(div().flex().flex_wrap().items_center().gap_2()
+                                .child(jump.button(!(page == 0), format!("transfer-{}-previous", id.get()), "Previous results", Button::new(format!("transfer-{}-previous", id.get())).label("Previous").accessibility_label("Previous results").disabled(page == 0)
                                     .on_click(cx.listener(move |view, _, _, cx| view.result_page(ticket, id, previous.clone(), page, page.saturating_sub(1), cx))), cx))
                                 .child(Label::new(format!("Results {} / {pages}", page + 1)))
-                                .child(jump.button(!(page + 1 >= pages), format!("transfer-{}-next", id.get()), "Next results", Button::new(format!("transfer-{}-next", id.get())).label("Next results").disabled(page + 1 >= pages)
+                                .child(jump.button(!(page + 1 >= pages), format!("transfer-{}-next", id.get()), "Next results", Button::new(format!("transfer-{}-next", id.get())).label("Next").accessibility_label("Next results").disabled(page + 1 >= pages)
                                     .on_click(cx.listener(move |view, _, _, cx| view.result_page(ticket, id, next.clone(), page, page + 1, cx))), cx)));
                         }
                         for (row_index, row) in report.rows.iter().enumerate().skip(page * job_details::RESULT_PAGE_ROWS).take(job_details::RESULT_PAGE_ROWS) {
@@ -1574,16 +1623,18 @@ impl Render for FileOperationsCenterView {
                     }
                 }
                 if let Some(receipt) = job.receipt_id {
-                    body = body.child(jump.button(!(self.history.busy()), format!("transfer-{}-receipt", id.get()), "Inspect receipt", Button::new(format!("transfer-{}-receipt", id.get())).label("Inspect receipt").disabled(self.history.busy())
+                    let history_busy = self.history.busy() || self.draft.pending.is_some() || queue_locked;
+                    body = body.child(jump.button(!history_busy, format!("transfer-{}-receipt", id.get()), "Inspect receipt", Button::new(format!("transfer-{}-receipt", id.get())).label("Inspect receipt").disabled(history_busy)
                         .on_click(cx.listener(move |view, _, _, cx| view.inspect_job_receipt(mount, id, receipt, cx))), cx));
                 }
             }
         }
-        let history_busy = self.history.busy();
+        let history_busy = self.history.busy() || self.draft.pending.is_some() || self.draft.enqueuing.is_some();
         let history_mount = self.mount;
-        body = body.child(Label::new("Durable receipt history"))
-            .child(jump.button(!(history_busy), "receipt-history-refresh", "Refresh history", Button::new("receipt-history-refresh").label("Refresh history").disabled(history_busy)
-                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Interrupted, cx))), cx));
+        body = body.child(div().flex().flex_wrap().items_center().gap_2()
+            .child(Label::new("Durable receipt history"))
+            .child(jump.button(!(history_busy), "receipt-history-refresh", "Refresh history", Button::new("receipt-history-refresh").label("Refresh").accessibility_label("Refresh history").disabled(history_busy)
+                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Interrupted, cx))), cx)));
         if history_busy { body = body.child(Label::new("Reading or reviewing receipt evidence…")); }
         if let Some(message) = &self.history.notice {
             body = body.child(Label::new(message.clone()).id("receipt-history-notice").whitespace_normal());
@@ -1592,10 +1643,12 @@ impl Render for FileOperationsCenterView {
         for row in &self.history.interrupted {
             let id = row.receipt_id;
             let selected = row.clone();
-            body = body.child(Label::new(format!("{id} · {:?} · {} items", row.action, row.item_count))
-                .id(format!("interrupted-transfer-{id}")))
+            body = body.child(div().flex().flex_wrap().items_center().gap_2().w_full()
+                .child(Label::new(format!("{id} · {:?} · {} items", row.action, row.item_count))
+                    .id(format!("interrupted-transfer-{id}")).whitespace_normal())
                 .child(jump.button(!(history_busy), format!("interrupted-preview-{id}"), "Preview discard", Button::new(format!("interrupted-preview-{id}")).label("Preview discard").disabled(history_busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.preview_interrupted(history_mount, &selected, cx))), cx));
+                    .accessibility_label(format!("Preview discard for {id}"))
+                    .on_click(cx.listener(move |view, _, _, cx| view.preview_interrupted(history_mount, &selected, cx))), cx)));
         }
         if let Some(preview) = &self.history.interrupted_preview {
             let row = &preview.row;
@@ -1608,10 +1661,11 @@ impl Render for FileOperationsCenterView {
                 .child(Label::new(format!("Source: {}", row.source)).id(format!("interrupted-source-{id}")).whitespace_normal())
                 .child(Label::new(format!("Destination: {}", row.destination)).id(format!("interrupted-destination-{id}")).whitespace_normal())
                 .child(Label::new("Discard removes this interrupted queue entry. Files are unchanged."))
+                .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(jump.button(!(history_busy), format!("interrupted-confirm-{id}"), "Confirm Discard", Button::new(format!("interrupted-confirm-{id}")).label("Confirm Discard").disabled(history_busy)
                     .on_click(cx.listener(move |view, _, _, cx| view.confirm_discard(&confirm, cx))), cx))
                 .child(jump.button(true, format!("interrupted-cancel-{id}"), "Cancel", Button::new(format!("interrupted-cancel-{id}")).label("Cancel")
-                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_interrupted(&cancel, cx))), cx));
+                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_interrupted(&cancel, cx))), cx)));
         }
         if self.history.discarding.is_some() {
             body = body.child(Label::new("Discarding interrupted entry…").id("interrupted-discarding"));
@@ -1622,10 +1676,12 @@ impl Render for FileOperationsCenterView {
                     .id(format!("receipt-unavailable-{summary_index}")));
                 continue;
             };
-            body = body.child(Label::new(format!("{id} · {:?} · {} completed / {} remaining",
-                summary.health, summary.completed, summary.remaining)).id(format!("receipt-summary-{id}")))
+            body = body.child(div().flex().flex_wrap().items_center().gap_2().w_full()
+                .child(Label::new(format!("{id} · {:?} · {} completed / {} remaining",
+                    summary.health, summary.completed, summary.remaining)).id(format!("receipt-summary-{id}")).whitespace_normal())
                 .child(jump.button(!(history_busy), format!("receipt-detail-{id}"), "Receipt details", Button::new(format!("receipt-detail-{id}")).label("Receipt details").disabled(history_busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Detail(id), cx))), cx));
+                    .accessibility_label(format!("Receipt details for {id}"))
+                    .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Detail(id), cx))), cx)));
         }
         if let Some(detail) = &self.history.detail {
             if let Some(id) = detail.summary.id {
@@ -1633,11 +1689,11 @@ impl Render for FileOperationsCenterView {
                 let page = self.history.page.min(pages - 1);
                 body = body.child(Label::new(format!("Receipt {id} · {:?} · trusted: {} · complete outline: {}",
                     detail.summary.health, detail.trusted_prefix, detail.outline_complete)))
-                    .child(div().flex().gap_2()
-                        .child(jump.button(!(page == 0), format!("receipt-prev-{id}"), "Previous receipt page", Button::new(format!("receipt-prev-{id}")).label("Previous receipt page").disabled(page == 0)
+                    .child(div().flex().flex_wrap().items_center().gap_2()
+                        .child(jump.button(!(page == 0), format!("receipt-prev-{id}"), "Previous receipt page", Button::new(format!("receipt-prev-{id}")).label("Previous").accessibility_label("Previous receipt page").disabled(page == 0)
                             .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page.saturating_sub(1), cx))), cx))
                         .child(Label::new(format!("Page {} / {pages}", page + 1)))
-                        .child(jump.button(!(page + 1 >= pages), format!("receipt-next-{id}"), "Next receipt page", Button::new(format!("receipt-next-{id}")).label("Next receipt page").disabled(page + 1 >= pages)
+                        .child(jump.button(!(page + 1 >= pages), format!("receipt-next-{id}"), "Next receipt page", Button::new(format!("receipt-next-{id}")).label("Next").accessibility_label("Next receipt page").disabled(page + 1 >= pages)
                             .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page + 1, cx))), cx)));
                 for entry in detail.entries.iter().skip(page * 50).take(50) {
                     let node = entry.index;
@@ -1653,11 +1709,13 @@ impl Render for FileOperationsCenterView {
                         body = body.child(Label::new(format!("{:?}: {} · {:?}", evidence.role, evidence.path.display(), evidence.observation))
                             .id(format!("receipt-{id}-node-{node}-evidence-{index}")).whitespace_normal());
                     }
+                    let mut controls = div().flex().flex_wrap().items_center().gap_2();
                     for (verb, label, key) in [(RecoveryVerb::Retry, "Retry", "retry"), (RecoveryVerb::Undo, "Undo", "undo")] {
-                        body = body.child(jump.button(!(history_busy || !recovery_eligible(detail, entry, verb)), format!("receipt-{id}-node-{node}-{key}"), label, Button::new(format!("receipt-{id}-node-{node}-{key}")).label(label)
+                        controls = controls.child(jump.button(!(history_busy || !recovery_eligible(detail, entry, verb)), format!("receipt-{id}-node-{node}-{key}"), label, Button::new(format!("receipt-{id}-node-{node}-{key}")).label(label)
                             .disabled(history_busy || !recovery_eligible(detail, entry, verb))
                             .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Recover(id, node, verb), cx))), cx));
                     }
+                    body = body.child(controls);
                 }
             }
         }
@@ -1671,10 +1729,11 @@ impl Render for FileOperationsCenterView {
             body = body.child(Label::new(description))
                 .child(Label::new(format!("Source: {}", source.display())).whitespace_normal())
                 .child(Label::new(format!("Destination: {}", destination.display())).whitespace_normal())
+                .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(jump.button(true, "receipt-recovery-queue", "Queue recovery", Button::new("receipt-recovery-queue").label("Queue recovery")
                     .on_click(cx.listener(move |view, _, _, cx| view.queue_recovery(ticket, cx))), cx))
                 .child(jump.button(true, "receipt-recovery-cancel", "Cancel recovery", Button::new("receipt-recovery-cancel").label("Cancel recovery")
-                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))), cx));
+                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))), cx)));
         }
         if self.history.enqueuing.is_some() {
             body = body.child(Label::new("Queueing recovery…").id("receipt-recovery-enqueuing"));
@@ -1698,7 +1757,7 @@ impl Render for FileOperationsCenterView {
             .min_w(px(0.))
             .p_2()
             .child(
-                div().flex().flex_shrink_0().gap_2().child(
+                div().flex().flex_wrap().items_center().flex_shrink_0().gap_2().child(
                     jump.button(!(busy), "file-operations-rehost", if self.popout() { "Dock" } else { "Pop Out" }, Button::new("file-operations-rehost")
                         .label(if self.popout() { "Dock" } else { "Pop Out" })
                         .disabled(busy)
@@ -2034,7 +2093,8 @@ impl RootWindow {
         if window.has_active_prompt() || window.has_active_dialog(cx) || self.restart_admission.is_fenced() { return; }
         let Some(entity) = self.file_operations_center_view.clone() else { return; };
         let view = entity.read(cx);
-        if !view.presentation.may_close(view.draft.picker.is_some(), view.draft.ticket(view.mount) == ticket)
+        if view.close_blocked()
+            || !view.presentation.may_close(view.draft.picker.is_some(), view.draft.ticket(view.mount) == ticket)
             || !view.mounted(window.window_handle().window_id(), view.popout()) || !view.installed(self)
         { return; }
         let popup = view.popout();
@@ -2238,9 +2298,49 @@ fn build_frame(
 #[cfg(test)]
 mod tests {
     #[::core::prelude::v1::test]
-    fn enqueue_notice_preserves_stock_success_and_error_feedback() {
-        assert_eq!(super::enqueue_notice(Ok(())), "Queued. Select Start to run the job.");
-        assert_eq!(super::enqueue_notice(Err("Queue unavailable".into())), "Queue unavailable");
+    fn draft_enqueue_owns_settlement_across_retirement_and_rejects_competing_work() {
+        use super::{ActionKind, Draft, Presentation};
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        std::fs::write(&source, b"fixture").unwrap();
+        let mut draft = Draft::default();
+        draft.select(source.clone());
+        draft.edit(ActionKind::Duplicate, false);
+        let (ticket, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        let review = super::review_draft(&request, &cancel);
+        draft.finish_review(mount(1), ticket, &request, review);
+        let enqueue = draft.begin_enqueue(mount(1)).unwrap();
+        assert!(draft.review.is_none());
+        assert!(draft.begin_enqueue(mount(1)).is_none());
+        assert!(draft.begin_review(mount(1)).is_none());
+        assert_eq!(Presentation::Attached.begin_manual(&draft, enqueue, mount(1)), None);
+        assert!(!draft.commit_native(Presentation::Activating, true, &source));
+        assert!(!draft.finish_enqueue(super::Ticket { mount: mount(2), ..enqueue }));
+
+        // A forced host retirement invalidates UI authority while the write remains owned.
+        draft.invalidate();
+        assert!(draft.enqueuing.is_some());
+        assert!(draft.begin_review(mount(2)).is_none());
+        assert!(draft.finish_enqueue(enqueue));
+        assert!(!draft.finish_enqueue(enqueue));
+        assert!(draft.notice.is_none());
+        assert_eq!(draft.sources, vec![source]);
+        assert!(draft.begin_review(mount(2)).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn enqueue_feedback_keeps_start_instructions_in_the_live_queue() {
+        use super::{enqueue_notice, queue_start_hint, recovery_enqueue_notice};
+        assert_eq!(enqueue_notice(Ok(())), None);
+        assert_eq!(enqueue_notice(Err("Queue unavailable".into())).as_deref(), Some("Queue unavailable"));
+        assert_eq!(recovery_enqueue_notice(Ok(())), "Recovery added to the transfer queue.");
+        assert_eq!(recovery_enqueue_notice(Err("Recovery refused".into())), "Recovery refused");
+
+        // Only unarmed queued jobs need Start. Active and completed jobs are absent
+        // from this input, and armed jobs no longer require a Start instruction.
+        assert_eq!(queue_start_hint([false, true, false]), Some("Queued. Select Start to run the job."));
+        assert_eq!(queue_start_hint([true]), None); // Start armed the remaining job.
+        assert_eq!(queue_start_hint([]), None); // The job finished or was removed.
     }
 
     #[::core::prelude::v1::test]

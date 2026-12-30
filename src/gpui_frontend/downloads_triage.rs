@@ -7,13 +7,15 @@ use super::*;
 use multi_launcher::downloads_triage::{ExtractionHistory, Row};
 use gpui_kit::base::Selectable;
 use multi_launcher::{
-    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile, set_profile_destination, set_profile_root, set_profile_reviewed},
+    downloads_triage::{Category, Origin, Scan, is_zip, scan_profile_with_locations, set_profile_destination, set_profile_root, set_profile_reviewed},
     file_operations::ScanCancellation,
     file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, TransferLeaf, recheck_source_metadata, rename_downloads_entry},
     platform::app_data::AppDataRoot,
 };
 use std::time::SystemTime;
 use std::collections::BTreeSet;
+#[cfg(test)]
+use multi_launcher::downloads_triage::scan_profile;
 use multi_launcher::file_transfer::{MAX_RECYCLE_SELECTION, RecycleReport, recycle_downloads};
 use multi_launcher::batch_rename::ExplicitDirectoryRoot;
 use multi_launcher::file_transfer::{compare_downloads_pair, with_downloads_entry_path};
@@ -292,10 +294,8 @@ fn inspect_selection_current(
     expected_generation: u64,
     expected_revision: u64,
     index: usize,
-    visible: impl IntoIterator<Item = usize>,
 ) -> bool {
-    current_row(open, generation, expected_generation, index, visible)
-        && revision == expected_revision
+    open && generation == expected_generation && revision == expected_revision
         && selected == Some(index)
 }
 
@@ -320,6 +320,7 @@ pub(super) struct DownloadsTriageView {
     scan: Option<Arc<Scan>>,
     // Indices belong to this immutable scan only. Retire them with the scan.
     verified_pairs: BTreeSet<(usize, usize)>,
+    proposed_root: Option<PathBuf>,
     suggestion: Option<PathBuf>,
     status: String,
     selected: Option<usize>,
@@ -346,6 +347,12 @@ pub(super) struct DownloadsTriageView {
 }
 
 impl DownloadsTriageView {
+    fn apply_locations(&mut self, locations: multi_launcher::downloads_triage::ProfileScan) -> anyhow::Result<Scan> {
+        self.proposed_root = locations.proposed_root;
+        self.suggestion = locations.suggested_destination;
+        locations.scan
+    }
+
     pub fn new(
         cx: &mut Context<Self>,
         root: WeakEntity<RootWindow>,
@@ -372,6 +379,7 @@ impl DownloadsTriageView {
             changing_root: false,
             scan: None,
             verified_pairs: BTreeSet::new(),
+            proposed_root: None,
             suggestion: None,
             status: String::new(),
             selected: None,
@@ -454,15 +462,7 @@ impl DownloadsTriageView {
         }
         let index = self.selected?;
         if !self.recycle_selected.contains(&index) { return None; }
-        if !current_row(
-            self.open,
-            self.generation,
-            self.generation,
-            index,
-            self.visible(),
-        ) {
-            return None;
-        }
+        if !self.open { return None; }
         let entry = self.scan.as_ref()?.rows().get(index)?.entry();
         Some(InspectReceipt {
             owner,
@@ -484,7 +484,6 @@ impl DownloadsTriageView {
                 receipt.generation,
                 receipt.revision,
                 receipt.index,
-                self.visible(),
             )
             && self
                 .scan
@@ -790,6 +789,7 @@ impl DownloadsTriageView {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.presentation.rehosting { return; }
+        if self.cancel_recycle_before_close(cx) { return; }
         if self.presentation.popout {
             if !self.busy_for_move(cx) {
                 window.remove_window();
@@ -804,6 +804,14 @@ impl DownloadsTriageView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn cancel_recycle_before_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.recycle_confirmation.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -832,10 +840,12 @@ impl DownloadsTriageView {
             let _permit = permit;
             let _write = preferences_write.lock().map_err(|_| anyhow::anyhow!("Downloads preferences are unavailable."))?;
             anyhow::ensure!(!worker_cancel.is_cancelled(), "Downloads scan cancelled.");
-            if let Some(root) = root {
-                set_profile_root(&profile, root.as_deref())?;
-            }
-            scan_profile(&profile, &worker_cancel, SystemTime::now())
+            let change = match root {
+                Some(root) => set_profile_root(&profile, root.as_deref()),
+                None => Ok(()),
+            };
+            let locations = scan_profile_with_locations(&profile, &worker_cancel, SystemTime::now());
+            Ok::<_, anyhow::Error>((change, locations))
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -846,6 +856,21 @@ impl DownloadsTriageView {
                 }
                 this.cancellation = None;
                 this.changing_root = false;
+                let (change, result) = match result {
+                    Ok((change, Ok(locations))) => {
+                        (change, this.apply_locations(locations))
+                    }
+                    Ok((change, Err(error))) => {
+                        this.proposed_root = None;
+                        this.suggestion = None;
+                        (change, Err(error))
+                    }
+                    Err(error) => {
+                        this.proposed_root = None;
+                        this.suggestion = None;
+                        (Ok(()), Err(error))
+                    }
+                };
                 match result {
                     Ok(scan) => {
                         this.recycle_selected = restored_selection(&scan, &std::mem::take(&mut this.restore_selection));
@@ -866,7 +891,6 @@ impl DownloadsTriageView {
                         if let Some(error) = scan.history_error() {
                             this.status.push_str(&format!(" · Could not read prior ZIP extraction records ({error})."));
                         }
-                        this.suggestion = scan.suggested_destination().map(std::path::Path::to_path_buf);
                         this.scan = Some(Arc::new(scan));
                         this.now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
                             .and_then(|d| d.as_secs().checked_add(11_644_473_600))
@@ -877,6 +901,9 @@ impl DownloadsTriageView {
                         this.restore_selection.clear();
                         this.status = format!("Scan failed: {error:#}");
                     }
+                }
+                if let Err(error) = change {
+                    this.status = format!("Could not change Downloads location: {error:#}. {}", this.status);
                 }
                 cx.notify();
             });
@@ -1258,7 +1285,6 @@ impl DownloadsTriageView {
     }
 
     fn set_page(&mut self, page: usize) {
-        self.retire_inspect();
         self.page = page;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
     }
@@ -1296,12 +1322,14 @@ impl Render for DownloadsTriageView {
         let can_zip = zip_receipt.is_some();
         let visible = self.rows();
         let count = visible.len();
+        let selected_count = self.scan.as_ref().map_or(0, |scan| {
+            self.recycle_selected.iter().filter(|&&index| index < scan.rows().len()).count()
+        });
+        let selected_in_results = visible.iter().filter(|(_, index)| self.recycle_selected.contains(index)).count();
+        let hidden_selection_count = selected_count.saturating_sub(selected_in_results);
         let start = self.page.saturating_mul(PAGE_SIZE);
         let end = start.saturating_add(PAGE_SIZE).min(count);
-        let root = self
-            .scan
-            .as_ref()
-            .map(|scan| scan.root().path().display().to_string());
+        let root = self.proposed_root.as_ref().map(|path| path.display().to_string());
         let selected = self
             .scan
             .as_ref()
@@ -1384,7 +1412,7 @@ impl Render for DownloadsTriageView {
                                             }),
                                         ),
                                         format!("row/{index}/recycle"),
-                                        &format!("Select for recycling: {label}"),
+                                        &format!("Select {label}"),
                                         100 + (offset as u64) * 2,
                                         self.mutation.is_none(),
                                         cx,
@@ -1618,6 +1646,11 @@ impl Render for DownloadsTriageView {
             )
             .child(
                 div().flex().flex_wrap().gap_2()
+                    .child(Label::new(if hidden_selection_count == 0 {
+                        format!("{selected_count} selected")
+                    } else {
+                        format!("{selected_count} selected · {hidden_selection_count} outside the current filter or search")
+                    }).id("downloads-triage-selection-count"))
                     .children([
                         ("downloads-triage-open", "Open", EntryAction::Open),
                         ("downloads-triage-reveal", "Reveal", EntryAction::Reveal),
@@ -1992,7 +2025,14 @@ impl Render for DownloadsTriageView {
                 )
             })
             .when_some(root, |pane, path| {
-                pane.child(Label::new(format!("Root: {path}")))
+                pane.child(Label::new(format!("Downloads location: {path}")))
+            })
+            .when(self.proposed_root.is_none(), |pane| {
+                pane.child(Label::new(if self.cancellation.is_some() {
+                    "Resolving Downloads location…"
+                } else {
+                    "Downloads location is unavailable."
+                }))
             })
             .children(self.suggestion.as_ref().map(|path| {
                 Label::new(format!("Suggested destination: {}", path.display()))
@@ -2301,6 +2341,34 @@ mod tests {
 
     use super::{current_row, inspect_selection_current, visible_rows, Filter, Group, RowSort};
 
+    #[::core::prelude::v1::test]
+    fn downloads_locations_are_retained_when_the_configured_root_disappears() {
+        use super::*;
+        let profile_dir = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = profile_dir.path().join("downloads");
+        std::fs::create_dir(&root).unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        set_profile_root(&profile, Some(&root)).unwrap();
+        let cancel = ScanCancellation::new();
+        set_profile_destination(&profile, destination.path(), &cancel).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let locations = scan_profile_with_locations(&profile, &cancel, SystemTime::now()).unwrap();
+        let app = gpui_test::TestAppContext::single();
+        app.update(|cx| {
+            let view = cx.new(|cx| DownloadsTriageView::new(
+                cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile,
+            ));
+            view.update(cx, |view, _| {
+                assert!(view.apply_locations(locations).is_err());
+                assert_eq!(view.proposed_root.as_deref(), Some(root.as_path()));
+                assert_eq!(view.suggestion.as_deref(), Some(destination.path()));
+                assert!(view.scan.is_none());
+            });
+        });
+        assert!(!root.exists());
+    }
+
     #[test]
     fn downloads_review_metadata_and_verified_pairs_follow_the_exact_scan() {
         use super::*;
@@ -2408,6 +2476,87 @@ mod tests {
         assert!(!confirmation.is_current(true, 4, 6, Some(host), Some(std::slice::from_ref(&entry))));
         assert!(!confirmation.is_current(true, 4, 5, None, Some(std::slice::from_ref(&entry))));
         assert!(!confirmation.is_current(true, 4, 5, Some(host), Some(&[])));
+    }
+
+    #[test]
+    fn downloads_hidden_selection_remains_actionable_without_admitting_hidden_row_clicks() {
+        use super::*;
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        std::fs::write(root.path().join("selected.zip"), b"archive").unwrap();
+        std::fs::write(root.path().join("visible.txt"), b"text").unwrap();
+        set_profile_root(&profile, Some(root.path())).unwrap();
+        let scan = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        let selected = scan.rows().iter().position(|row| row.entry().leaf().as_os_str() == "selected.zip").unwrap();
+        let other = scan.rows().iter().position(|row| row.entry().leaf().as_os_str() == "visible.txt").unwrap();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            super::super::appearance::apply_saved_theme(
+                &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+            );
+        });
+        let handle = app.open_window(size(px(800.), px(650.)), |_, cx| {
+            DownloadsTriageView::new(cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile)
+        });
+        handle.update(&mut app, |view, window, cx| {
+                view.open = true;
+                view.generation = 1;
+                view.scan = Some(Arc::new(scan));
+                view.select_row(selected, 1, cx);
+                let receipt = view.receipt(cx.entity_id()).unwrap();
+                let review = view.review_receipt(cx.entity_id()).unwrap();
+                assert!(is_zip(&receipt.entry));
+                view.query_text = "visible".into();
+                view.set_page(0);
+                assert!(!view.visible().contains(&selected));
+                assert!(view.receipt_is_current(&receipt, cx.entity_id()));
+                assert!(view.receipt(cx.entity_id()).is_some());
+                assert!(view.review_is_current(&review, cx.entity_id()));
+                view.begin_rename(receipt.clone(), window, cx);
+                assert!(view.rename_edit.is_some());
+                view.rename_edit = None;
+                view.toggle_recycle(selected, 1, cx);
+                view.select_row(selected, 1, cx);
+                assert!(view.receipt_is_current(&receipt, cx.entity_id()));
+                view.select_row(other, 1, cx);
+                assert!(!view.receipt_is_current(&receipt, cx.entity_id()));
+                assert!(!view.review_is_current(&review, cx.entity_id()));
+        }).unwrap();
+    }
+
+    #[test]
+    fn downloads_close_cancels_recycle_before_closing_either_host() {
+        use super::*;
+        use super::super::utility_host::HostedUtility;
+        let profile_dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            super::super::appearance::apply_saved_theme(
+                &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+            );
+        });
+        let handle = app.open_window(size(px(800.), px(650.)), |_, cx| {
+            DownloadsTriageView::new(cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            view.open = true;
+            let host = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
+            let arm = || RecycleConfirmation { generation: 1, revision: 2, entries: Vec::new(), host, page: 0 };
+            view.recycle_confirmation = Some(arm());
+            view.close(window, cx);
+            assert!(view.open);
+            assert!(view.recycle_confirmation.is_none());
+            view.presentation.popout = true;
+            view.recycle_confirmation = Some(arm());
+            assert!(!view.allow_native_close(window.window_handle().window_id(), cx));
+            assert!(view.open);
+            assert!(view.recycle_confirmation.is_none());
+            assert!(view.allow_native_close(window.window_handle().window_id(), cx));
+        }).unwrap();
     }
 
     #[test]
@@ -2567,8 +2716,7 @@ mod tests {
             Some(3),
             7,
             4,
-            3,
-            0..100
+            3
         ));
         assert!(!inspect_selection_current(
             false,
@@ -2577,8 +2725,7 @@ mod tests {
             Some(3),
             7,
             4,
-            3,
-            0..100
+            3
         ));
         assert!(!inspect_selection_current(
             true,
@@ -2587,8 +2734,7 @@ mod tests {
             Some(3),
             7,
             4,
-            3,
-            0..100
+            3
         ));
         assert!(!inspect_selection_current(
             true,
@@ -2597,8 +2743,7 @@ mod tests {
             Some(3),
             7,
             4,
-            3,
-            0..100
+            3
         ));
         assert!(!inspect_selection_current(
             true,
@@ -2607,18 +2752,7 @@ mod tests {
             Some(4),
             7,
             4,
-            3,
-            0..100
-        ));
-        assert!(!inspect_selection_current(
-            true,
-            7,
-            4,
-            Some(3),
-            7,
-            4,
-            3,
-            100..200
+            3
         ));
     }
 

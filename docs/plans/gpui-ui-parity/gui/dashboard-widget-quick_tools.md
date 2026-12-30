@@ -8,6 +8,12 @@ G23 owns `dashboard-widget-quick_tools`. The `QuickToolsWidget::settings_ui` cal
 
 Select `actions_obey_manual_auto_submit_and_whitespace_contracts`, `responsive_grid_bounds_buttons_and_keeps_duplicate_ids_when_resized_and_scaled` and `quicktools_jump_focus_then_enter_activates_manual_and_auto_actions_once`. Use an inert manual query for native testing.
 
+## Current button and handoff behavior
+
+Buttons retain the configured order and duplicate occurrence, truncate to the available cell width, and show the full label on hover. Auto buttons show the `↵` marker and identify Auto submit in their tooltip and accessible label. Focus scrolls the button into view. The stock button behavior is in [Quick Tools](../../../../src/dashboard/widgets/quick_tools.rs) and GPUI rendering is in [Dashboard](../../../../src/gpui_frontend/dashboard.rs).
+
+Manual activation sets the query without executing it. Auto activation uses the Dashboard source to set the query and request the current first result once. Both require the current dashboard action and matching slot, index, occurrence and action. Auto additionally checks the painted snapshot and native host across the handoff. Invalid auto queries are rejected. Unsupported or incomplete results remain available for manual Search. See [Quick Tools handoff](../../../../src/gpui_frontend/dashboard/quick_tools.rs). Focused automated verification and paired Windows replay for the current priority changes remain pending.
+
 `G23-EGUI-DASHBOARD-QUICK-TOOLS` verifies the actual configured query-only action and selected Quick Tools settings callback. GPUI projects legacy and current manual entries in stock order, retains exact duplicate occurrence, and uses the typed Query Set outcome without submitting. Paired Windows replay, Auto Submit, Properties and widget Jump remain open. [Dashboard checkpoint](../CHECKPOINTS.md#p101-retained-dashboard-with-active-timers-and-manual-quick-tools)
 
 ## Asynchronous Calculator ExecuteFirst

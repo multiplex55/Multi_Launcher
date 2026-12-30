@@ -232,6 +232,8 @@ pub enum ScopedSetting {
     DiffIgnoreWhitespace,
     DiffCaseSensitive,
     DiffPaneSplit,
+    DiffFolderSort,
+    DiffFolderColumnWidths,
     ShellOpenInWezTerm,
     MkMacroEnabled,
     HistoryLimit,
@@ -311,6 +313,8 @@ pub enum ScopedSettingValue {
     VirtualDesktopRules(Vec<crate::virtual_desktop::rules::VirtualDesktopRule>),
     NetworkUnit(crate::settings::NetUnit),
     FileSearch(FileSearchConfiguration),
+    DiffFolderSort(crate::diff::settings::FolderSortStateV1),
+    DiffFolderColumnWidths(crate::diff::settings::FolderColumnWidthsV1),
     Bool(bool),
     Float(f32),
     Count(usize),
@@ -494,7 +498,8 @@ impl ScopedSetting {
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
             Self::DiffWrapText | Self::DiffSyntaxHighlighting | Self::DiffIgnoreWhitespace
-            | Self::DiffCaseSensitive | Self::DiffPaneSplit => ("plugin_settings", Some("diff")),
+            | Self::DiffCaseSensitive | Self::DiffPaneSplit | Self::DiffFolderSort
+            | Self::DiffFolderColumnWidths => ("plugin_settings", Some("diff")),
             Self::ShellOpenInWezTerm => ("plugin_settings", Some("shell")),
             Self::MkMacroEnabled => ("plugin_settings", Some("mkmacro")),
             Self::HistoryLimit => ("history_limit", None),
@@ -623,6 +628,8 @@ impl ScopedSetting {
             Self::DiffIgnoreWhitespace => Bool(diff_preferences(settings).ignore_whitespace),
             Self::DiffCaseSensitive => Bool(diff_preferences(settings).case_sensitive),
             Self::DiffPaneSplit => Float(diff_preferences(settings).pane_split),
+            Self::DiffFolderSort => DiffFolderSort(diff_preferences(settings).folder_sort),
+            Self::DiffFolderColumnWidths => DiffFolderColumnWidths(diff_preferences(settings).folder_column_widths.validated()),
             Self::StopwatchRefreshRate => Float(settings.stopwatch_preferences().refresh_rate),
             Self::NetworkRefresh => Float(settings.plugin_settings.get("network")
                 .and_then(|v| serde_json::from_value::<crate::plugins::network::NetworkPluginSettings>(v.clone()).ok())
@@ -693,6 +700,8 @@ impl ScopedSetting {
                 limit == plugin && (10..=500).contains(limit)
             }
             (Self::DiffPaneSplit, Float(value)) => value.is_finite() && (0.1..=0.9).contains(value),
+            (Self::DiffFolderSort, DiffFolderSort(_)) => true,
+            (Self::DiffFolderColumnWidths, DiffFolderColumnWidths(value)) => *value == value.validated(),
             (Self::StopwatchRefreshRate, Float(value)) => value.is_finite() && (0.0..=5.0).contains(value),
             (Self::ToastDuration, Float(v)) => v.is_finite() && (0.1..=5.0).contains(v),
             (Self::TimerRefresh, Float(v)) => v.is_finite() && (0.1..=60.0).contains(v),
@@ -812,6 +821,8 @@ impl ScopedSettingValue {
             Self::NetworkUnit(value) => serde_json::to_string(value),
             Self::Bool(value) => serde_json::to_string(value),
             Self::FileSearch(value) => serde_json::to_string(&value.0),
+            Self::DiffFolderSort(value) => serde_json::to_string(value),
+            Self::DiffFolderColumnWidths(value) => serde_json::to_string(value),
             Self::Float(value) => serde_json::to_string(value),
             Self::Count(value) => serde_json::to_string(value),
             Self::HistoryLimit { limit, .. } => serde_json::to_string(limit),
@@ -1019,6 +1030,12 @@ fn diff_objects(
     };
     let diff = super::omni_preferences::unique_object(raw.get())
         .map_err(|error| ScopedSettingsError::Store(format!("Invalid Diff settings: {error}")))?;
+    for key in ["folder_sort", "folder_column_widths"] {
+        if let Some(value) = diff.get(key) {
+            super::omni_preferences::unique_object(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid Diff {key}: {error}")))?;
+        }
+    }
     let config: crate::diff::settings::DiffConfigV1 = serde_json::from_str(raw.get())
         .map_err(|error| ScopedSettingsError::Store(format!("Invalid Diff settings: {error}")))?;
     if config.version != crate::diff::settings::DIFF_CONFIG_VERSION {
@@ -1099,6 +1116,8 @@ impl ScopedSetting {
             Self::DiffIgnoreWhitespace => Some("ignore_whitespace"),
             Self::DiffCaseSensitive => Some("case_sensitive"),
             Self::DiffPaneSplit => Some("pane_split"),
+            Self::DiffFolderSort => Some("folder_sort"),
+            Self::DiffFolderColumnWidths => Some("folder_column_widths"),
             _ => None,
         }
     }
@@ -2298,7 +2317,25 @@ impl Settings {
             }
             if let Some(key) = change.field.diff_key() {
                 let (mut plugins, mut diff) = diff_objects(&root)?;
-                diff.insert(key.into(), change.desired.raw()?);
+                if matches!(change.field, ScopedSetting::DiffFolderSort | ScopedSetting::DiffFolderColumnWidths) {
+                    // Keep unknown future table settings and untouched legacy spellings.
+                    let object = |value: &ScopedSettingValue| -> Result<RawSettingsObject, ScopedSettingsError> {
+                        super::omni_preferences::unique_object(value.raw()?.get())
+                            .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+                    };
+                    let baseline = object(&change.baseline)?;
+                    let desired = object(&change.desired)?;
+                    let mut nested = diff.get(key).map(|raw| super::omni_preferences::unique_object(raw.get()))
+                        .transpose().map_err(|error| ScopedSettingsError::Store(error.to_string()))?.unwrap_or_default();
+                    for (name, value) in desired {
+                        if baseline.get(&name).is_none_or(|old| old.get() != value.get()) {
+                            nested.insert(name, value);
+                        }
+                    }
+                    diff.insert(key.into(), raw_value(&nested).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                } else {
+                    diff.insert(key.into(), change.desired.raw()?);
+                }
                 plugins.insert("diff".into(), raw_value(&diff).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
@@ -4600,6 +4637,37 @@ mod tests {
         assert_eq!(Settings::with_checked_mouse_gesture_preferences(&path, Some(false), Some(true), || Ok(42)).unwrap(), 42);
         assert!(Settings::with_checked_mouse_gesture_preferences(&path, Some(true), None, || -> Result<(), String> { panic!("stale preferences must not apply") }).is_err());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn diff_folder_table_preferences_preserve_nested_data_and_reject_conflicts() {
+        use crate::diff::settings::{FolderColumnWidthsV1, FolderSortColumn, FolderSortStateV1};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"diff":{"version":1,"folder_sort":{"column":"size","extra":3},"folder_column_widths":{"left_path":222,"extra":123456789012345678901}}}}"#).unwrap();
+        let before = Settings::read_current(&path).unwrap();
+        let sort = FolderSortStateV1 { column: FolderSortColumn::LeftSize, descending: true };
+        let mut widths = FolderColumnWidthsV1::default();
+        widths.left_path = 333.0;
+        let changes = [
+            change(Field::DiffFolderSort, Field::DiffFolderSort.value(&before), Value::DiffFolderSort(sort)),
+            change(Field::DiffFolderColumnWidths, Field::DiffFolderColumnWidths.value(&before), Value::DiffFolderColumnWidths(widths)),
+        ];
+        Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        let after = Settings::read_current(&path).unwrap();
+        let diff = &after.plugin_settings["diff"];
+        assert_eq!(diff["folder_sort"], serde_json::json!({"column":"size", "descending":true, "extra":3}));
+        assert_eq!(diff["folder_column_widths"]["left_path"], 333.0);
+        for edit in &changes { assert_eq!(edit.field.value(&after), edit.desired); }
+        let stale = change(Field::DiffFolderSort, changes[0].baseline.clone(), Value::DiffFolderSort(FolderSortStateV1 {
+            column: FolderSortColumn::RightModified, descending: false,
+        }));
+        assert_eq!(Settings::save_scoped_preferences_checked(&path, &[stale]), Err(ScopedSettingsError::Conflict(Field::DiffFolderSort)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        widths.left_path = f32::NAN;
+        assert!(!Field::DiffFolderColumnWidths.valid(&Value::DiffFolderColumnWidths(widths)));
     }
 }
 

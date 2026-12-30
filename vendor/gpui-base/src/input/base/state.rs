@@ -381,8 +381,8 @@ impl ColumnarPoint {
 /// The document and selections a paste was asked to replace, taken when the
 /// `Paste` action ran so a clipboard read that resolves later can tell
 /// whether it still applies. See [`InputBaseState::paste_target`].
-#[derive(Debug, PartialEq)]
-struct PasteTarget {
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteTarget {
     document_revision: u64,
     selections: Vec<CursorSelection>,
 }
@@ -3512,14 +3512,42 @@ impl<M: InputModeKind> InputBaseState<M> {
         .detach();
     }
 
-    /// Where a paste would go right now: the document as edited so far and
-    /// the selections it would replace. Two equal targets mean an edit made
-    /// for one still applies to the other.
-    fn paste_target(&self) -> PasteTarget {
+    /// Capture the document revision and every selection for a delayed edit.
+    pub fn paste_target(&self) -> PasteTarget {
         PasteTarget {
             document_revision: self.document_revision,
             selections: self.selections.iter().copied().collect(),
         }
+    }
+
+    /// Insert already acquired plain text with the normal paste transaction and
+    /// multi-selection behavior. This method never reads the system clipboard.
+    pub fn paste_plain_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_editable() {
+            self.insert_clipboard(ClipboardItem::new_string(text), window, cx);
+        }
+    }
+
+    /// Return the visible selected text in the same order as Copy, if allowed.
+    pub fn copyable_selected_text(&self) -> Option<String> {
+        self.is_copyable().then(|| self.selected_texts().join("\n"))
+    }
+
+    /// Delete the selected text after a caller has confirmed a clipboard write.
+    pub fn delete_selection_if_current(
+        &mut self,
+        target: &PasteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_editable() || !self.is_copyable() || self.paste_target() != *target
+            || self.selections.iter().any(|sel| self.edit_hits_fold(&(sel.start..sel.end)))
+        {
+            return false;
+        }
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_range_silent(None, "", window, cx);
+        true
     }
 
     /// Inserts the clipboard text the way `Paste` does: one atomic edit,
@@ -14530,6 +14558,65 @@ mod tests {
         });
         // One clipboard line per cursor.
         assert_cursors(&mut cx, &input, "x|1\ny|2\nz|3");
+    }
+
+    #[gpui::test]
+    fn supplied_paste_text_uses_normal_multi_cursor_and_undo_behavior(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        setup_cursors(&mut cx, &input, "|1\n|2\n|3");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.paste_plain_text("é\n🦀\nz".into(), window, cx));
+        });
+        assert_cursors(&mut cx, &input, "é|1\n🦀|2\nz|3");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| state.undo(&Undo, window, cx));
+        });
+        assert_cursors(&mut cx, &input, "|1\n|2\n|3");
+    }
+
+    #[gpui::test]
+    fn supplied_paste_text_keeps_readonly_selection_unchanged(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("hello", window, cx);
+                state.select_all(window, cx);
+                state.set_readonly(true, cx);
+                state.paste_plain_text("replacement".into(), window, cx);
+                assert_eq!(state.value(), "hello");
+                assert_eq!(state.selected_range(), 0..5);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn guarded_cut_rejects_changed_selection_and_readonly_input(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("é🦀 tail", window, cx);
+                state.set_selected_range_with_direction(2..6, true, cx);
+                let target = state.paste_target();
+                assert_eq!(state.copyable_selected_text().as_deref(), Some("🦀"));
+                state.set_selected_range(0..2, cx);
+                assert!(!state.delete_selection_if_current(&target, window, cx));
+                assert_eq!(state.value(), "é🦀 tail");
+                let current = state.paste_target();
+                state.set_readonly(true, cx);
+                assert!(!state.delete_selection_if_current(&current, window, cx));
+                state.set_readonly(false, cx);
+                assert!(state.delete_selection_if_current(&current, window, cx));
+                assert_eq!(state.value(), "🦀 tail");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "é🦀 tail");
+            });
+        });
     }
 
     #[gpui::test]

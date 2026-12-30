@@ -1,4 +1,4 @@
-use super::{CommandHelpProvider, supported_launcher_search_actions};
+use super::{CommandHelpProvider, is_supported_launcher_search_action};
 use multi_launcher::actions::Action;
 use multi_launcher::plugins::{
     note::NoteRelationshipCommand,
@@ -146,6 +146,10 @@ impl multi_launcher::plugin::Plugin for ScreenshotProvider {
     fn description(&self) -> &str { "Capture the desktop, active window, or Region (prefix: `ss`)" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["ss"] }
+
+    fn commands(&self) -> Vec<Action> {
+        multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::screenshot::ScreenshotPlugin)
+    }
 
     fn search(&self, query: &str) -> Vec<Action> {
         let query = query.trim();
@@ -1979,7 +1983,7 @@ impl InstalledLauncherProviders {
             .into_iter()
             .filter(|provider| {
                 enabled_plugins.is_none_or(|enabled| enabled.contains(provider.name()))
-                    && (!matches!(provider.name(), "notes" | "timer")
+                    && (!matches!(provider.name(), "notes" | "timer" | "date_arithmetic" | "diff" | "screenshot" | "browser_tabs")
                         || multi_launcher::settings::provider_search_capability_enabled(capabilities, provider.name()))
             })
             .flat_map(admitted_commands)
@@ -2122,8 +2126,13 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
     if provider.name() == "notes" {
         return provider.commands();
     }
-    supported_launcher_search_actions(provider.commands())
-        .into_iter()
+    provider.commands().into_iter()
+        .filter(|action| {
+            // These stock catalog entries have dedicated checked dispatch.
+            (provider.name() == "date_arithmetic" && super::date_search::is_cached_studio_action(action))
+                || (provider.name() == "diff" && super::diff_view::is_cached_open_action(action))
+                || is_supported_launcher_search_action(action)
+        })
         .filter(|action| match provider.name() {
             "folders" => matches!(action.action.as_str(), "query:f " | "query:f list " | "query:f add " | "query:f rm "),
             "bookmarks" => matches!(action.action.as_str(), "query:bm " | "query:bm list" | "query:bm add " | "query:bm rm "),
@@ -2134,6 +2143,28 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn screenshot_catalog_retains_stock_commands() {
+        use multi_launcher::plugin::Plugin;
+        let stock = multi_launcher::plugins::screenshot::ScreenshotPlugin.commands();
+        let provider = super::ScreenshotProvider;
+        assert_eq!(provider.commands(), stock);
+        assert_eq!(super::admitted_commands(&provider), stock);
+    }
+
+    #[::core::prelude::v1::test]
+    fn date_and_diff_catalogs_retain_stock_openers() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin;
+        let date = DateArithmeticPlugin;
+        let diff = super::super::diff_view::DiffOpener::default();
+        let studio = date.commands().into_iter().find(|row| row.action == "date:studio").unwrap();
+        let stock_diff = multi_launcher::plugins::diff::DiffPlugin::default().commands();
+        assert_eq!(diff.commands(), stock_diff);
+        assert!(super::admitted_commands(&date).contains(&studio));
+        assert_eq!(super::admitted_commands(&diff), stock_diff);
+    }
+
     #[::core::prelude::v1::test]
     fn file_search_command_catalog_retains_stock_shortcuts() {
         use multi_launcher::plugin::Plugin;

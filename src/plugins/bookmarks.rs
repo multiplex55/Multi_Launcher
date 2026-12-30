@@ -62,6 +62,13 @@ pub struct BookmarksPlugin {
 }
 
 impl BookmarksPlugin {
+    /// Return the one live record with this exact URL. Duplicate URLs cannot
+    /// authorize authoring, even when their aliases differ.
+    pub fn unique_search_target(&self, url: &str) -> Option<BookmarkEntry> {
+        let entries = self.data.lock().ok()?;
+        unique_bookmark_target(&entries, url)
+    }
+
     /// Snapshot current aliases for the requested Search targets.
     pub fn search_aliases_lc(
         &self,
@@ -162,6 +169,12 @@ impl BookmarksPlugin {
             }
         }
     }
+}
+
+fn unique_bookmark_target(entries: &[BookmarkEntry], url: &str) -> Option<BookmarkEntry> {
+    let mut matches = entries.iter().filter(|entry| entry.url == url);
+    let entry = matches.next()?;
+    matches.next().is_none().then(|| entry.clone())
 }
 
 #[derive(Clone, Copy)]

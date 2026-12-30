@@ -10,7 +10,7 @@ use crate::file_transfer::{
 use crate::platform::app_data::AppDataRoot;
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 pub(crate) use store::{DownloadsPreferences, DownloadsStore};
@@ -62,6 +62,13 @@ pub struct Scan {
     pub(crate) completion: DownloadsScanCompletion,
     suggested_destination: Option<std::path::PathBuf>,
     history_error: Option<String>,
+}
+
+/// Profile locations remain available even when the selected directory cannot be scanned.
+pub struct ProfileScan {
+    pub proposed_root: Option<PathBuf>,
+    pub suggested_destination: Option<PathBuf>,
+    pub scan: anyhow::Result<Scan>,
 }
 
 /// Extract is offered only for an observed regular ZIP file.
@@ -130,23 +137,45 @@ pub fn scan_profile(
     cancellation: &ScanCancellation,
     now: SystemTime,
 ) -> anyhow::Result<Scan> {
+    scan_profile_with_locations(profile, cancellation, now)?.scan
+}
+
+/// Read the profile once, retaining its locations alongside the scan result.
+/// Call this from an owned worker because profile and directory access perform I/O.
+pub fn scan_profile_with_locations(
+    profile: &AppDataRoot,
+    cancellation: &ScanCancellation,
+    now: SystemTime,
+) -> anyhow::Result<ProfileScan> {
     let store = DownloadsStore::open(profile)?;
     let preferences = store.preferences();
-    let root = proposed_root(preferences.root.as_deref())?;
-    let mut current = scan(&root, cancellation, now)?;
-    let history = ArchiveProvenance::read(profile);
-    for row in &mut current.rows {
-        row.reviewed = store.is_reviewed(&row.review_proof);
-        if !cancellation.is_cancelled() && let Ok(history) = &history {
-            row.extraction = history.coverage_for(row.entry()).map(|coverage| match coverage {
-                ArchiveCoverage::Full => ExtractionHistory::Full,
-                ArchiveCoverage::Selection => ExtractionHistory::Selection,
-            });
+    let (proposed_root, result) = match proposed_root(preferences.root.as_deref()) {
+        Ok(root) => {
+            let result = (|| -> anyhow::Result<Scan> {
+                let mut current = scan(&root, cancellation, now)?;
+                let history = ArchiveProvenance::read(profile);
+                for row in &mut current.rows {
+                    row.reviewed = store.is_reviewed(&row.review_proof);
+                    if !cancellation.is_cancelled() && let Ok(history) = &history {
+                        row.extraction = history.coverage_for(row.entry()).map(|coverage| match coverage {
+                            ArchiveCoverage::Full => ExtractionHistory::Full,
+                            ArchiveCoverage::Selection => ExtractionHistory::Selection,
+                        });
+                    }
+                }
+                current.history_error = history.err().map(|error| error.to_string());
+                current.suggested_destination = preferences.destination.clone();
+                Ok(current)
+            })();
+            (Some(root), result)
         }
-    }
-    current.history_error = history.err().map(|error| error.to_string());
-    current.suggested_destination = preferences.destination;
-    Ok(current)
+        Err(error) => (None, Err(anyhow::anyhow!("Could not resolve Windows Downloads: {error}"))),
+    };
+    Ok(ProfileScan {
+        proposed_root,
+        suggested_destination: preferences.destination,
+        scan: result,
+    })
 }
 
 /// Persist review marks for the exact observed entries.
@@ -516,6 +545,38 @@ mod tests {
         std::fs::write(&preferences_path, b"{broken").unwrap();
         assert!(scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).is_err());
         assert_eq!(std::fs::read(preferences_path).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn profile_locations_survive_scan_failure_and_follow_saved_preferences() {
+        let profile_dir = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_path(profile_dir.path());
+        let missing = profile_dir.path().join("missing");
+        let mut store = DownloadsStore::open(&profile).unwrap();
+        store.set_preferences(&DownloadsPreferences {
+            root: Some(missing.clone()),
+            destination: Some(destination.path().to_path_buf()),
+        }).unwrap();
+        let preferences_path = profile_dir.path().join("downloads_triage.json");
+        let before = std::fs::read(&preferences_path).unwrap();
+        let cancel = ScanCancellation::new();
+        let result = scan_profile_with_locations(&profile, &cancel, SystemTime::now()).unwrap();
+        assert_eq!(result.proposed_root.as_deref(), Some(missing.as_path()));
+        assert_eq!(result.suggested_destination.as_deref(), Some(destination.path()));
+        assert!(result.scan.is_err());
+        assert!(scan_profile(&profile, &cancel, SystemTime::now()).is_err());
+        assert_eq!(std::fs::read(&preferences_path).unwrap(), before);
+        assert!(!missing.exists());
+
+        store.set_preferences(&DownloadsPreferences {
+            root: Some(missing.clone()),
+            destination: None,
+        }).unwrap();
+        let result = scan_profile_with_locations(&profile, &cancel, SystemTime::now()).unwrap();
+        assert_eq!(result.proposed_root.as_deref(), Some(missing.as_path()));
+        assert!(result.suggested_destination.is_none());
+        assert!(result.scan.is_err());
     }
 
     #[test]

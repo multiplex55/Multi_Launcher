@@ -187,11 +187,9 @@ enum ListProjection {
 
 impl ListProjection {
     fn matches(&self, path: &Path) -> bool {
-        let search_name = || {
-            path.extension()
-                .filter(|extension| extension.eq_ignore_ascii_case("txt"))?;
-            path.file_name()?.to_str()
-        };
+        // The stock store lists all regular files. Identity and directory
+        // confinement are checked separately during the scan.
+        let search_name = || path.file_name()?.to_str();
         match self {
             Self::SearchList(filter) | Self::SearchRemove(filter) => {
                 search_name().is_some_and(|name| name.to_lowercase().contains(filter))
@@ -868,6 +866,60 @@ mod checked_creation_tests {
     }
 
     #[test]
+    fn search_lists_removes_and_aliases_all_regular_file_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let markdown = root.path().join("Café.md");
+        let log = root.path().join("trace.LOG");
+        let plain = root.path().join("README");
+        std::fs::write(&markdown, b"markdown").unwrap();
+        std::fs::write(&log, b"log").unwrap();
+        std::fs::write(&plain, b"plain").unwrap();
+        std::fs::create_dir(root.path().join("folder.md")).unwrap();
+
+        let rows = list_complete_checked_in(root.path(), "tmp list", || true).unwrap();
+        let mut names: Vec<_> = rows.iter().map(|row| row.action.label.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Café.md", "README", "trace.LOG"]);
+        assert!(rows.iter().all(ListedTempFile::is_search_open));
+        let filtered = list_checked_in(root.path(), "tmp list .log", || true).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].action, crate::plugins::tempfile::list_action(&log));
+
+        let removed = list_checked_in(root.path(), "tmp rm CAFÉ", || true).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].action, crate::plugins::tempfile::remove_action(&markdown));
+        assert!(matches!(removed[0].operation, ListedOperation::Remove));
+        let renamed = list_checked_in(root.path(), "tmp alias Café.md new name", || true).unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].action, crate::plugins::tempfile::alias_action(&markdown, "Café.md", "new name"));
+        assert!(matches!(&renamed[0].operation, ListedOperation::Alias(alias) if alias == "new name"));
+        assert!(list_checked_in(root.path(), "tmp alias café.md new name", || true).unwrap().is_empty());
+        let extensionless = list_checked_in(root.path(), "tmp alias README plain", || true).unwrap();
+        assert_eq!(extensionless.len(), 1);
+        assert_eq!(extensionless[0].path, plain);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_non_text_alias_and_remove_preserve_extension_and_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("Café.md");
+        let sibling = root.path().join("other.log");
+        let target = root.path().join("temp_new name.md");
+        std::fs::write(&original, b"exact").unwrap();
+        std::fs::write(&sibling, b"sibling").unwrap();
+        let row = list_checked_in(root.path(), "tmp alias Café.md new name", || true).unwrap().remove(0);
+        assert!(mutate_listed_with_effect(&row, || true, || false).is_err());
+        mutate_listed_with_effect(&row, || true, || true).unwrap();
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"exact");
+        let row = list_checked_in(root.path(), "tmp rm new name", || true).unwrap().remove(0);
+        mutate_listed_with_effect(&row, || true, || true).unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
+    }
+
+    #[test]
     fn dashboard_tempfile_list_pairs_same_identity_and_uses_stock_display_name() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing");
@@ -876,7 +928,9 @@ mod checked_creation_tests {
         let path = root.path().join("temp_Café_12.md");
         std::fs::write(&path, b"file").unwrap();
         std::fs::create_dir(root.path().join("skip.txt")).unwrap();
-        assert!(list_checked_in(root.path(), "tmp list", || true).unwrap().is_empty());
+        let search = list_checked_in(root.path(), "tmp list", || true).unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].action, crate::plugins::tempfile::list_action(&path));
         assert!(list_dashboard_checked_in(root.path(), || false).is_err());
         let mut rows = list_dashboard_checked_in(root.path(), || true).unwrap();
         assert_eq!(rows.len(), 1);

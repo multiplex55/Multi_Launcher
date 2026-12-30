@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "diff_folder/organization.rs"]
 mod organization;
+#[path = "diff_folder/table.rs"]
+pub(super) mod table;
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 static MUTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -729,6 +731,7 @@ pub(super) struct Row {
     branch: bool,
     status: FolderStatus,
     sizes: [Option<u64>; 2],
+    modified: [Option<std::time::SystemTime>; 2],
     sides: [bool; 2],
     directory: bool,
 }
@@ -768,6 +771,8 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
             status: entry.effective_status,
             sizes: [&entry.left, &entry.right]
                 .map(|side| side.as_ref()?.metadata.as_ref().map(|meta| meta.size)),
+            modified: [&entry.left, &entry.right]
+                .map(|side| side.as_ref()?.metadata.as_ref()?.modified),
             sides: [entry.left.is_some(), entry.right.is_some()],
             directory: entry.left.as_ref().or(entry.right.as_ref())
                 .and_then(|side| side.metadata.as_ref())
@@ -813,6 +818,7 @@ pub(super) struct FolderPresentation {
     root_check_pending: bool,
     path_filter: Option<FolderPathFilter>,
     alignment_review_open: bool,
+    resize: Option<table::Resize>,
 }
 
 struct FolderPathFilter {
@@ -884,6 +890,66 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn folder_results_fit_multiple_rows_in_default_window() {
+        use super::*;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        for index in 0..8 {
+            let name = format!("file-{index}.txt");
+            std::fs::write(left.join(&name), "left").unwrap();
+            std::fs::write(right.join(&name), "right").unwrap();
+        }
+        let token = CancellationToken::default();
+        let mut prepared = PreparedPaths::resolve(
+            [&left, &right].map(|path| path.to_string_lossy().into_owned()),
+            &DiffConfigV1::default(),
+            &token,
+        ).unwrap();
+        prepared.load_folder(&token, |_| {}).unwrap();
+        let roots = prepared.folder_roots().unwrap().clone();
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(
+            &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+        ));
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
+        let handle = app.open_window(size(px(880.0), px(610.0)), |window, cx| {
+            DiffView::new(mount, owner, receipt, WeakEntity::new_invalid(),
+                std::rc::Rc::new(std::cell::Cell::new(false)), DiffConfigV1::default(), window, cx)
+        });
+        handle.update(&mut app, |view, _, cx| {
+            let id = view.workspace.adopt_prepared_paths(prepared);
+            let DomainView::FolderCompare(state) = &view.workspace.current_view.view else {
+                panic!("expected folder comparison");
+            };
+            view.folders.insert(id, FolderPresentation::new(
+                LoadedFolder::new(state), Some(roots), None, cx.focus_handle(),
+            ));
+            cx.notify();
+        }).unwrap();
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let roots = visual.debug_bounds("diff-folder-roots-viewport").unwrap();
+        let header = visual.debug_bounds("diff-folder-header").unwrap();
+        let viewport = visual.debug_bounds("diff-folder-table-viewport").unwrap();
+        assert!(roots.size.height <= px(30.0));
+        assert!(header.top() >= roots.bottom());
+        assert!(viewport.size.height >= px(116.0));
+        for row in ["diff-folder-row-0", "diff-folder-row-1", "diff-folder-row-2"] {
+            let row = visual.debug_bounds(row).unwrap();
+            assert!(row.top() >= header.bottom() && row.bottom() <= viewport.bottom());
+        }
+    }
 
     #[test]
     fn checked_copy_preview_blocks_dirty_overwrites() {
@@ -1398,6 +1464,7 @@ impl FolderPresentation {
             root_check_pending: false,
             path_filter: None,
             alignment_review_open: false,
+            resize: None,
         };
         if let Some(watch) = watch {
             presentation.set_watch(watch);
@@ -1691,6 +1758,9 @@ pub(super) fn render(
 ) -> AnyElement {
     let owner = cx.weak_entity();
     let mount = view.mount;
+    let widths = state.column_widths.validated().as_array();
+    let table_width = table::width(widths);
+    let header = table::header(view, state, id, presentation.generation, cx);
     let rows = gpui_kit::uniform_list(
         "diff-folder-rows",
         presentation.rows.len(),
@@ -1709,21 +1779,38 @@ pub(super) fn render(
                     let row = presentation.rows.get(index)?;
                     let generation = presentation.generation;
                     let path = row.path.clone();
-                    let base_label = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
                     let mapping = state.alignment_overrides.iter()
                         .find(|mapping| mapping.left_relative == path);
-                    let label = mapping.map_or_else(|| base_label, |mapping| {
-                        format!("{} ⇄ {}", mapping.left_relative.display(), mapping.right_relative.display())
-                    });
+                    let label = if row.sides[0] { path.display().to_string() } else { "—".into() };
+                    let right_path = if row.sides[1] {
+                        mapping.map_or(&path, |m| &m.right_relative).display().to_string()
+                    } else { "—".into() };
                     let expanded = state.expanded_nodes.contains(&path);
                     let selected = state.selected_paths.contains(&path);
                     let select_owner = owner.downgrade();
+                    let right_owner = owner.downgrade();
                     let expand_owner = owner.downgrade();
                     let selected_path = path.clone();
+                    let right_selected_path = path.clone();
+                    let action_path = path.clone();
+                    let action_owner = owner.downgrade();
+                    let directory = row.directory;
+                    let right_select = Button::new(("diff-folder-right-entry", index)).label(right_path)
+                        .small().tab_stop(true).selected(selected).on_click(move |event, window, app| {
+                            let modifiers = event.modifiers();
+                            let gesture = if modifiers.shift { SelectionGesture::Range }
+                                else if modifiers.control || modifiers.platform { SelectionGesture::Toggle }
+                                else { SelectionGesture::Click };
+                            let _ = right_owner.update(app, |view, cx| {
+                                if !view.callback_current(mount, window, cx)
+                                    || !view.folders.get(&id).is_some_and(|p| p.generation == generation) { return; }
+                                view.update_folder(id, |state, presentation| {
+                                    apply_selection(state, &presentation.rows, Some(&right_selected_path), gesture);
+                                    presentation.table_focus.focus(window, cx);
+                                });
+                                cx.notify();
+                            });
+                        });
                     let expansion = row.branch.then(|| {
                         Button::new(("diff-folder-expand", index))
                             .label(if expanded { "▾" } else { "▸" })
@@ -1747,17 +1834,32 @@ pub(super) fn render(
                                 });
                             })
                     });
-                    Some(
-                        div()
+                    let action = Button::new(("diff-folder-row-action", index))
+                        .label(if directory { "Toggle" } else { "Open" }).small().tab_stop(true)
+                        .on_click(move |_, window, app| {
+                            let _ = action_owner.update(app, |view, cx| {
+                                if !view.callback_current(mount, window, cx)
+                                    || !view.folders.get(&id).is_some_and(|p| p.generation == generation
+                                        && p.rows.iter().any(|r| r.path == action_path)) { return; }
+                                if directory {
+                                    view.update_folder(id, |state, presentation| {
+                                        if !state.expanded_nodes.remove(&action_path) {
+                                            state.expanded_nodes.insert(action_path.clone());
+                                        }
+                                        presentation.rows = project(state);
+                                    });
+                                    cx.notify();
+                                } else { view.open_folder_row(&action_path, cx); }
+                            });
+                        });
+                    let row_element = div()
                             .id(("diff-folder-row", index))
                             .h(px(28.0))
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
+                            .gap(px(8.0))
+                            .child(table::cell(widths[0], div()
                                     .min_w(px(0.0))
                                     .flex()
                                     .items_center()
@@ -1799,16 +1901,22 @@ pub(super) fn render(
                                                     cx.notify();
                                                 });
                                             }),
-                                    ),
-                            )
-                            .child(div().w(px(110.0)).child(status_label(row.status)))
-                            .children(row.sizes.map(|size| {
-                                div().w(px(92.0)).child(
-                                    size.map_or_else(|| "—".to_owned(), |size| size.to_string()),
-                                )
-                            }))
-                            .into_any_element(),
-                    )
+                                    )))
+                            .child(table::cell(widths[1], Label::new(row.sizes[0].map_or_else(|| "—".into(), table::size))))
+                            .child(table::cell(widths[2], Label::new(table::modified(row.modified[0]))))
+                            .child(table::cell(widths[3], Label::new(status_label(row.status))))
+                            .child(table::cell(widths[4], right_select))
+                            .child(table::cell(widths[5], Label::new(row.sizes[1].map_or_else(|| "—".into(), table::size))))
+                            .child(table::cell(widths[6], Label::new(table::modified(row.modified[1]))))
+                            .child(table::cell(widths[7], action));
+                    #[cfg(debug_assertions)]
+                    let row_element = match index {
+                        0 => row_element.debug_selector(|| "diff-folder-row-0".into()),
+                        1 => row_element.debug_selector(|| "diff-folder-row-1".into()),
+                        2 => row_element.debug_selector(|| "diff-folder-row-2".into()),
+                        _ => row_element,
+                    };
+                    Some(row_element.into_any_element())
                 })
                 .collect::<Vec<_>>()
         },
@@ -1817,6 +1925,24 @@ pub(super) fn render(
     .flex_1()
     .min_h(px(0.0))
     .w_full();
+
+    let roots = div().h(px(30.0)).flex_shrink_0().child(
+        div().id("diff-folder-roots").size_full().min_w(px(0.0)).overflow_x_scrollbar()
+            .child(div().flex().gap_2()
+                .child(Label::new(format!("Left: {}", state.left_root.display()))
+                    .id("diff-folder-left").whitespace_nowrap().flex_shrink_0())
+                .child(Label::new(format!("Right: {}", state.right_root.display()))
+                    .id("diff-folder-right").whitespace_nowrap().flex_shrink_0())),
+    );
+    #[cfg(debug_assertions)]
+    let roots = roots.debug_selector(|| "diff-folder-roots-viewport".into());
+    let table = div().w(px(table_width)).flex_shrink_0().h_full().flex().flex_col()
+        .child(header).child(rows);
+    let table_viewport = div().id("diff-folder-table-horizontal").flex_1().h_full()
+        .min_w(px(0.0)).min_h(px(0.0));
+    #[cfg(debug_assertions)]
+    let table_viewport = table_viewport.debug_selector(|| "diff-folder-table-viewport".into());
+    let table_viewport = table_viewport.overflow_x_scrollbar().child(table);
 
     div()
         .flex()
@@ -1832,16 +1958,7 @@ pub(super) fn render(
                 .cloned()
                 .map(|error| Label::new(error).id("diff-folder-watch-error")),
         )
-        .child(
-            Label::new(format!("Left: {}", state.left_root.display()))
-                .id("diff-folder-left")
-                .truncate(),
-        )
-        .child(
-            Label::new(format!("Right: {}", state.right_root.display()))
-                .id("diff-folder-right")
-                .truncate(),
-        )
+        .child(roots)
         .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
             if view.callback_current(mount, window, cx) { view.folder_selection_key(id, event, window, cx); }
         }))
@@ -1858,7 +1975,7 @@ pub(super) fn render(
                 .flex_1()
                 .min_h(px(0.0))
                 .track_focus(&presentation.table_focus)
-                .child(rows),
+                .child(table_viewport),
         )
         .into_any_element()
 }
@@ -1874,7 +1991,6 @@ fn render_controls(
     let filters = render_filters(state, presentation, id, view.mount, cx);
     let path_filter = render_path_filter(view, presentation, state, id, cx);
     let actions = render_actions(view, presentation, state, id, cx);
-    let sort = render_sort(state, id, view.mount, cx);
     div()
         .flex()
         .flex_col()
@@ -1883,7 +1999,6 @@ fn render_controls(
         .child(path_filter)
         .child(actions)
         .child(organization::render(view, presentation, state, id, cx))
-        .child(sort)
         .into_any_element()
 }
 
@@ -1977,49 +2092,6 @@ fn render_filters(state: &FolderCompareState, presentation: &FolderPresentation,
         .flex_wrap()
         .gap_1()
         .children(filters)
-        .into_any_element()
-}
-
-#[inline(never)]
-fn render_sort(state: &FolderCompareState, id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
-    let sort_headers = [
-        ("Path", FolderSortColumn::Path),
-        ("Status", FolderSortColumn::Status),
-        ("Left bytes", FolderSortColumn::LeftSize),
-        ("Right bytes", FolderSortColumn::RightSize),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, (label, column))| {
-        let label = if state.sort.column == column {
-            format!("{label} {}", if state.sort.descending { "↓" } else { "↑" })
-        } else {
-            label.to_owned()
-        };
-        let button = Button::new(("diff-folder-sort", index))
-            .label(label)
-            .small()
-            .tab_stop(true)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if !view.callback_current(mount, window, cx) { return; }
-                view.update_folder(id, |state, presentation| {
-                    state.sort.descending = state.sort.column == column && !state.sort.descending;
-                    state.sort.column = column;
-                    presentation.rows = project(state);
-                    presentation.reveal_anchor(state);
-                });
-                cx.notify();
-            }));
-        match index {
-            0 => div().flex_1().child(button),
-            1 => div().w(px(110.0)).child(button),
-            _ => div().w(px(92.0)).child(button),
-        }
-    });
-    div()
-        .flex()
-        .gap_2()
-        .children(sort_headers)
         .into_any_element()
 }
 

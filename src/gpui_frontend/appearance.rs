@@ -200,6 +200,42 @@ mod tests {
         ThemeColor { r, g, b, a }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn kit_buttons_use_intrinsic_width_unless_explicitly_expanded() {
+        use gpui_kit::{
+            component::button::Button, div, px, size, Context, InteractiveElement as _,
+            IntoElement, ParentElement as _, Render, Styled as _, Window,
+        };
+
+        struct ButtonWidths;
+        impl Render for ButtonWidths {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().w(px(300.))
+                    .child(Button::new("compact").label("Test").debug_selector(|| "compact".into()))
+                    .child(Button::new("full").label("Test").w_full().debug_selector(|| "full".into()))
+                    .child(div().flex().items_center().w_full()
+                        .child(Button::new("flexible").label("Test").flex_1().debug_selector(|| "flexible".into()))
+                        .child(Button::new("trailing").label("Test").debug_selector(|| "trailing".into())))
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(400.), px(200.)), |_, _| ButtonWidths);
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let compact = visual.debug_bounds("compact").expect("compact button");
+        let full = visual.debug_bounds("full").expect("full-width button");
+        let flexible = visual.debug_bounds("flexible").expect("flexible button");
+        let trailing = visual.debug_bounds("trailing").expect("trailing button");
+        assert!(compact.size.width < px(300.));
+        assert_eq!(full.size.width, px(300.));
+        assert!(flexible.size.width > compact.size.width);
+        assert_eq!(flexible.right(), trailing.left());
+        assert_eq!(flexible.center().y, trailing.center().y);
+    }
+
     #[test]
     fn fixed_and_system_modes_resolve_to_the_kit_mode() {
         let mut settings = ThemeSettings::default();

@@ -34,6 +34,20 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Settle a checked Todo mutation without executing its write again.
+    pub fn complete_checked_todo_mutation(
+        &self, command: super::TodoCommand, action: &Action, source: ActivationSource,
+        current_query: &str, preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(command, super::TodoCommand::Clear | super::TodoCommand::Remove { .. } | super::TodoCommand::Done { .. }
+            | super::TodoCommand::SetPriority { .. } | super::TodoCommand::SetTags { .. })
+            || super::parse_action(action).ok() != Some(Command::Todo(command.clone())) {
+            return Err(CommandError::new("launcher", "Invalid checked Todo mutation"));
+        }
+        let invocation = CommandInvocation { command: Command::Todo(command), original_action: action.clone(), query_override: None, source };
+        super::handlers::checked_todo_mutation_outcome(&invocation, current_query, preferences, result)
+    }
+
     /// Settle a checked Todo Add without executing its write again.
     pub fn complete_checked_todo_add(
         &self, command: super::TodoCommand, action: &Action, source: ActivationSource,

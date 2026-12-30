@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
+use multi_launcher::platform::protected_clipboard::{ClipboardStamp, current_clipboard_stamp};
 use multi_launcher::notes_markdown::MarkdownSection;
 use multi_launcher::notes_markdown::callouts::parse_callouts;
 use multi_launcher::notes_markdown::links::project_wiki_links_with_rewrites;
@@ -19,6 +20,9 @@ use std::{
     ops::Range,
     path::{Component, Path, Prefix},
 };
+
+#[path = "note_editor_image/clipboard.rs"]
+mod clipboard;
 
 const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
@@ -1675,10 +1679,31 @@ pub(super) enum ImageOrigin {
     Screenshot,
 }
 
+#[derive(Clone)]
+struct PasteTarget {
+    source: SharedString,
+    selection: Range<usize>,
+    reversed: bool,
+    stamp: ClipboardStamp,
+}
+
+impl PasteTarget {
+    fn matches(&self, source: &str, selection: Range<usize>, reversed: bool, stamp: Option<ClipboardStamp>) -> bool {
+        self.source.as_ref() == source && self.selection == selection
+            && self.reversed == reversed && stamp == Some(self.stamp)
+    }
+}
+
 struct StagedImage {
     file: tempfile::NamedTempFile,
     destination: PathBuf,
     edit: PreparedMarkdownEdit,
+    no_clobber: bool,
+}
+
+enum PasteResult {
+    Text(String),
+    Image(StagedImage),
 }
 
 impl StagedImage {
@@ -1720,6 +1745,7 @@ impl StagedImage {
             file,
             destination,
             edit,
+            no_clobber: false,
         })
     }
 
@@ -1760,7 +1786,42 @@ impl StagedImage {
             file,
             destination,
             edit,
+            no_clobber: false,
         }))
+    }
+
+    fn clipboard_image(
+        image: &image::RgbaImage,
+        source: &str,
+        selection: Range<usize>,
+        assets: &Path,
+    ) -> Result<Self, String> {
+        let mut file = tempfile::Builder::new()
+            .prefix("note-image-")
+            .suffix(".tmp")
+            .tempfile_in(assets)
+            .map_err(|error| format!("Could not stage note image: {error}"))?;
+        let stem = file.path().file_stem().and_then(|stem| stem.to_str())
+            .ok_or("Could not name the staged note image.")?;
+        let filename = format!("{stem}.png");
+        let edit = PreparedMarkdownEdit::prepare(source, selection, format!("![{filename}](assets/{filename})"))
+            .map_err(|error| error.to_string())?;
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(file.as_file_mut()),
+            image.as_raw(), image.width(), image.height(), image::ColorType::Rgba8,
+        ).map_err(|error| format!("Could not encode note image: {error}"))?;
+        file.as_file().sync_all().map_err(|error| format!("Could not stage note image: {error}"))?;
+        Ok(Self { file, destination: assets.join(filename), edit, no_clobber: true })
+    }
+
+    fn install(self) -> Result<PreparedMarkdownEdit, String> {
+        let result = if self.no_clobber {
+            self.file.persist_noclobber(&self.destination)
+        } else {
+            self.file.persist(&self.destination)
+        };
+        result.map_err(|error| format!("Failed to copy image: {}", error.error))?;
+        Ok(self.edit)
     }
 }
 
@@ -2252,6 +2313,7 @@ impl NoteEditor {
         });
         self.markdown_menu = Some(MarkdownMenu {
             position, menu: popup.clone(), mount, _dismiss: dismiss,
+            navigation: None,
             preview_image: Some(ImageMenuJump {
                 jump, draft: None, presentation, popup: popup.focus_handle(cx), anchor: focus,
                 anchor_revision: self.link_revision.load(Ordering::Acquire),
@@ -2262,6 +2324,123 @@ impl NoteEditor {
         });
         popup.focus_handle(cx).focus(window, cx);
         cx.notify();
+        true
+    }
+
+    /// Acquire a single checked payload. Text is inserted by the input's normal
+    /// paste transaction, without asking the toolkit to read the clipboard again.
+    pub(super) fn handle_image_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.body.focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if !self.markdown_menu_available() || !self.current(window, cx) || window.has_active_prompt()
+            || self.body.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+        {
+            return true;
+        }
+        let probe = match clipboard::probe() {
+            Ok(clipboard::Probe::Empty) => return true,
+            Ok(probe) => probe,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return true;
+            }
+        };
+        let (stamp, is_image) = match probe {
+            clipboard::Probe::Text(stamp) => (stamp, false),
+            clipboard::Probe::Image(stamp) => (stamp, true),
+            clipboard::Probe::Empty => return true,
+        };
+        if is_image && (self.image_upload_in_progress || self.export_in_progress) {
+            self.message = Some("Wait for the current note operation before pasting an image.".into());
+            cx.notify();
+            return true;
+        }
+        let Some(native) = self.native else { return true; };
+        let Some(permit) = self.admission.admit() else { return true; };
+        let input = self.body.read(cx);
+        let input_target = input.paste_target();
+        let target = PasteTarget {
+            source: input.value(),
+            selection: input.selected_range(),
+            reversed: input.is_selection_reversed(),
+            stamp,
+        };
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let revision = self.link_revision.clone();
+        let expected_revision = revision.load(Ordering::Acquire);
+        let presentation = self.presentation_epoch;
+        let admission = self.admission.clone();
+        let worker_target = target.clone();
+        if is_image { self.image_upload_in_progress = true; }
+        let job = cx.background_executor().spawn(async move {
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                worker_mount.is_current() && revision.load(Ordering::Acquire) == expected_revision
+                    && !admission.is_fenced() && native_window_is_valid(native)
+                    && current_foreground_identity() == Some(native.identity)
+            });
+            let result = (|| {
+                if !current() { return Ok(None); }
+                let content = clipboard::read(probe, current.clone())?;
+                if !current() || current_clipboard_stamp() != Some(stamp) { return Ok(None); }
+                let result = match content {
+                    clipboard::Content::Text(text) => PasteResult::Text(text),
+                    clipboard::Content::Image(decoded) => PasteResult::Image(StagedImage::clipboard_image(
+                        decoded.image(), &worker_target.source, worker_target.selection.clone(), &note::assets_dir(),
+                    )?),
+                };
+                if !current() || current_clipboard_stamp() != Some(stamp) { return Ok(None); }
+                Ok(Some(result))
+            })();
+            (permit, result)
+        });
+        let host = self.host;
+        cx.spawn(async move |weak, cx| {
+            let (_permit, result) = job.await;
+            if is_image {
+                let _ = weak.update(cx, |view, cx| { view.image_upload_in_progress = false; cx.notify(); });
+            }
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount) || !view.markdown_menu_available()
+                        || view.presentation_epoch != presentation
+                        || view.link_revision.load(Ordering::Acquire) != expected_revision
+                        || !view.body.focus_handle(cx).is_focused(window) || window.has_active_prompt()
+                        || !view.current(window, cx)
+                    { return; }
+                    match result {
+                        Ok(Some(result)) => {
+                            let changed = view.body.update(cx, |input, cx| {
+                                if !input.is_editable()
+                                    || input.paste_target() != input_target
+                                    || !target.matches(&input.value(), input.selected_range(), input.is_selection_reversed(), current_clipboard_stamp())
+                                    || input.marked_text_range(window, cx).is_some()
+                                { return Ok(false); }
+                                match result {
+                                    PasteResult::Text(text) => input.paste_plain_text(text, window, cx),
+                                    PasteResult::Image(staged) => {
+                                        let edit = staged.install()?;
+                                        input.set_selected_range_with_direction(edit.range(), target.reversed, cx);
+                                        input.replace(edit.replacement().to_owned(), window, cx);
+                                    }
+                                }
+                                Ok(true)
+                            });
+                            match changed {
+                                Ok(true) => view.message = None,
+                                Ok(false) => return,
+                                Err(error) => view.message = Some(error),
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(error) => view.message = Some(error),
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
         true
     }
 
@@ -2373,15 +2552,13 @@ impl NoteEditor {
                                 {
                                     return Ok(false);
                                 }
-                                staged.file.persist(&staged.destination).map_err(|error| {
-                                    format!("Failed to copy image: {}", error.error)
-                                })?;
+                                let edit = staged.install()?;
                                 input.set_selected_range_with_direction(
-                                    staged.edit.range(),
+                                    edit.range(),
                                     reversed,
                                     cx,
                                 );
-                                input.replace(staged.edit.replacement().to_owned(), window, cx);
+                                input.replace(edit.replacement().to_owned(), window, cx);
                                 Ok(true)
                             });
                             match changed {
@@ -2401,5 +2578,81 @@ impl NoteEditor {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod clipboard_paste_tests {
+    use super::*;
+
+    struct Fixture;
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn supplied_text_paste_and_guarded_delete_use_the_live_input_target() {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(320.), px(180.)), |_, _| Fixture);
+        handle.update(&mut app, |_, window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx));
+            input.update(cx, |state, cx| {
+                state.set_value("é🦀 tail", window, cx);
+                state.set_selected_range_with_direction(2..6, true, cx);
+                let before_paste = state.paste_target();
+                state.paste_plain_text("λ".into(), window, cx);
+                assert_eq!(state.value(), "éλ tail");
+                assert!(!state.delete_selection_if_current(&before_paste, window, cx));
+
+                state.set_selected_range(0..2, cx);
+                let selected = state.paste_target();
+                assert_eq!(state.copyable_selected_text().as_deref(), Some("é"));
+                state.set_selected_range(2..4, cx);
+                assert!(!state.delete_selection_if_current(&selected, window, cx));
+                let current = state.paste_target();
+                state.set_readonly(true, cx);
+                assert!(!state.delete_selection_if_current(&current, window, cx));
+                state.set_readonly(false, cx);
+                assert!(state.delete_selection_if_current(&current, window, cx));
+                assert_eq!(state.value(), "é tail");
+            });
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn paste_target_requires_same_unicode_source_selection_direction_and_stamp() {
+        let stamp = ClipboardStamp::from_sequence(17).unwrap();
+        let target = PasteTarget {
+            source: "é🦀 text".into(), selection: 2..6, reversed: true, stamp,
+        };
+        assert!(target.matches("é🦀 text", 2..6, true, Some(stamp)));
+        assert!(!target.matches("é🦀 changed", 2..6, true, Some(stamp)));
+        assert!(!target.matches("é🦀 text", 0..2, true, Some(stamp)));
+        assert!(!target.matches("é🦀 text", 2..6, false, Some(stamp)));
+        assert!(!target.matches("é🦀 text", 2..6, true, ClipboardStamp::from_sequence(18)));
+        assert!(!target.matches("é🦀 text", 2..6, true, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn clipboard_png_is_staged_then_installed_without_overwriting() {
+        let assets = tempfile::tempdir().unwrap();
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let staged = StagedImage::clipboard_image(&pixels, "é🦀 text", 2..6, assets.path()).unwrap();
+        let destination = staged.destination.clone();
+        assert!(!destination.exists());
+        let edit = staged.install().unwrap();
+        assert_eq!(edit.expected_source(), "é🦀 text");
+        assert_eq!(edit.range(), 2..6);
+        assert!(edit.replacement().starts_with("![note-image-"));
+        assert_eq!(image::open(&destination).unwrap().to_rgba8(), pixels);
+
+        let staged = StagedImage::clipboard_image(&pixels, "", 0..0, assets.path()).unwrap();
+        let collision = staged.destination.clone();
+        std::fs::write(&collision, b"existing asset").unwrap();
+        assert!(staged.install().is_err());
+        assert_eq!(std::fs::read(collision).unwrap(), b"existing asset");
     }
 }

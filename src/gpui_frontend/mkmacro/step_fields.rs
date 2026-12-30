@@ -36,6 +36,19 @@ fn step_tooltip(text: SharedString, cx: &mut App) -> AnyView {
     cx.new(|_| StepTooltip(tooltip)).into()
 }
 
+fn caption_tooltip(column: StepColumn, value: &str, comment: &str) -> Option<SharedString> {
+    match column {
+        StepColumn::Detail if !comment.is_empty() => Some(format!("{value}\n{comment}").into()),
+        StepColumn::Action | StepColumn::Detail if !value.is_empty() => Some(value.to_owned().into()),
+        StepColumn::Status if value == "Pending" => Some("Pending".into()),
+        _ => None,
+    }
+}
+
+fn edits_caption(column: StepColumn, clicks: usize, locked: bool) -> bool {
+    !locked && clicks == 2 && matches!(column, StepColumn::Action | StepColumn::Detail)
+}
+
 pub(super) fn breakpoint_outline(color: impl Into<gpui::Hsla>) -> Div {
     let color: gpui::Hsla = color.into();
     div()
@@ -1228,16 +1241,19 @@ Normal Run and macro hotkeys ignore breakpoints."
 
     #[inline(never)]
     fn step_cell(
+        &self,
         id: &'static str,
         column: StepColumn,
         value: String,
+        step: &MkStep,
+        locked: bool,
         receipt: &RowReceipt,
         selection: CellSelection,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let single_line = matches!(id, "step-action" | "step-detail");
         let pending = id == "step-status" && value == "Pending";
-        let tooltip = ((single_line || pending) && !value.is_empty()).then(|| SharedString::from(value.clone()));
+        let tooltip = caption_tooltip(column, &value, &step.metadata.comment);
         let cell = column
             .size_cell(div().id(id))
             .when(pending, |cell| cell.role(Role::Group).aria_label("Pending"))
@@ -1251,7 +1267,46 @@ Normal Run and macro hotkeys ignore breakpoints."
                     .when(id == "step-status", |label| label.text_size(px(13.)))
                     .when(single_line, |label| label.w_full().min_w_0().truncate()),
             );
+        let cell = self.editable_caption(cell, column, step, locked, receipt, cx);
         Self::finish_step_cell(cell, receipt, selection, cx)
+    }
+
+    fn editable_caption(
+        &self,
+        cell: Stateful<Div>,
+        column: StepColumn,
+        step: &MkStep,
+        locked: bool,
+        receipt: &RowReceipt,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if locked || !matches!(column, StepColumn::Action | StepColumn::Detail) {
+            return cell;
+        }
+        let marker = step.action.is_block_marker();
+        let receipt = receipt.clone();
+        let revision = self.draft.revision().clone();
+        cell.on_click(cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+            if !edits_caption(column, event.click_count(), locked)
+                || !Arc::ptr_eq(&revision, view.draft.revision())
+                || view.field_host != window.window_handle().window_id()
+                || cx.has_active_drag()
+                || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            {
+                return;
+            }
+            if !marker {
+                view.run_row_command(&receipt, RowCommand::Edit, window, cx);
+            } else if let Some(block) = view.marker_block_current(&receipt, window, cx) {
+                let kind = match block.kind {
+                    MkBlockKind::Repeat => action_draft::Kind::Repeat,
+                    MkBlockKind::While => action_draft::Kind::While,
+                    MkBlockKind::If => action_draft::Kind::If,
+                };
+                view.prior_focus = Some(ManagerFocus::StepTable);
+                view.begin_action(Some(block.opener_id), kind, window, cx);
+            }
+        }))
     }
 
     fn finish_step_cell(
@@ -1341,8 +1396,8 @@ Normal Run and macro hotkeys ignore breakpoints."
             .size_cell(div().id("step-action"))
             .overflow_hidden()
             .tooltip(move |_, cx| step_tooltip(tooltip.clone(), cx))
-            .child(content.child(
-                div()
+            .child(content.child(self.editable_caption(
+                div().id(("mkmacro-action-caption", step.id))
                     .flex()
                     .flex_1()
                     .min_w(px(caption_min))
@@ -1360,7 +1415,8 @@ Normal Run and macro hotkeys ignore breakpoints."
                             .truncate()
                             .when(marker, |label| label.font_weight(FontWeight::SEMIBOLD)),
                     ),
-            ).children(diagnostic));
+                StepColumn::Action, step, locked, receipt, cx,
+            )).children(diagnostic));
         Self::finish_step_cell(cell, receipt, selection, cx)
     }
 
@@ -1393,10 +1449,12 @@ Normal Run and macro hotkeys ignore breakpoints."
             TargetKind::Action, commands.then(|| self.step_table_focus.clone()), cx);
         let striped = projection.visible_index % 2 == 0;
         let action = if flat && diagnostic.is_none() {
-            Self::step_cell(
+            self.step_cell(
                 "step-action",
                 StepColumn::Action,
                 action.into(),
+                step,
+                locked,
                 &receipt,
                 selection,
                 cx,
@@ -1406,18 +1464,22 @@ Normal Run and macro hotkeys ignore breakpoints."
                 &receipt, action, step, projection, diagnostic, selection, locked, cx,
             )
         };
-        let detail = Self::step_cell(
+        let detail = self.step_cell(
             "step-detail",
             StepColumn::Detail,
             detail,
+            step,
+            locked,
             &receipt,
             selection,
             cx,
         );
-        let status = Self::step_cell(
+        let status = self.step_cell(
             "step-status",
             StepColumn::Status,
             status.into(),
+            step,
+            locked,
             &receipt,
             selection,
             cx,
@@ -1810,6 +1872,27 @@ Normal Run and macro hotkeys ignore breakpoints."
 #[cfg(test)]
 mod tests {
     use super::{Common, MkAction, MkDelayPayload, MkMacroDocument, MkStep, add_macro, exact_step};
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_step_caption_double_click_only_edits_unlocked_action_and_detail() {
+        use super::{StepColumn, edits_caption};
+        for column in StepColumn::ALL {
+            assert_eq!(edits_caption(column, 2, false), matches!(column, StepColumn::Action | StepColumn::Detail));
+            assert!(!edits_caption(column, 1, false));
+            assert!(!edits_caption(column, 3, false));
+            assert!(!edits_caption(column, 2, true));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_detail_hover_preserves_full_comment_without_changing_other_cells() {
+        use super::{StepColumn, caption_tooltip};
+        let comment = "line one\n  line two Ω ";
+        assert_eq!(caption_tooltip(StepColumn::Detail, "≡ · Wait", comment).as_deref(), Some("≡ · Wait\nline one\n  line two Ω "));
+        assert_eq!(caption_tooltip(StepColumn::Detail, "Wait", "").as_deref(), Some("Wait"));
+        assert_eq!(caption_tooltip(StepColumn::Action, "Delay", comment).as_deref(), Some("Delay"));
+        assert_eq!(caption_tooltip(StepColumn::Status, "Pending", comment).as_deref(), Some("Pending"));
+    }
 
     #[test]
     fn mkmacro_step_table_preserves_compact_width_with_edit_and_grip() {
