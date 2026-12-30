@@ -113,6 +113,51 @@ struct GesturePadOpen {
     mount: utility_mount::MountReceipt,
 }
 
+#[derive(Clone)]
+struct RetainedPadDraft {
+    revision: u64,
+    panel_revision: u64,
+    panel: DocumentPanel,
+    conflict: Option<calculation_pad::DocumentId>,
+    basis: Option<EvaluationBasis>,
+    pending: Option<calculation_pad::PendingTransition>,
+    source: Option<String>,
+    editor: String,
+}
+
+impl RetainedPadDraft {
+    fn capture(view: &CalculationPadView, cx: &App) -> Option<Self> {
+        let session = view.session.as_ref()?;
+        let editor = view.editor.read(cx);
+        if editor.has_active_composition() { return None; }
+        Some(Self {
+            revision: view.document_revision,
+            panel_revision: view.document_panel_revision,
+            panel: view.document_panel,
+            conflict: view.document_conflict,
+            basis: session.evaluation_basis(),
+            pending: session.pending_transition(),
+            source: session.source().map(str::to_owned),
+            editor: editor.value().to_string(),
+        })
+    }
+
+    fn matches(&self, session: Option<&CalculationPadSession>, revision: u64,
+        panel_revision: u64, panel: DocumentPanel, conflict: Option<calculation_pad::DocumentId>,
+        editor: &str, composing: bool) -> bool {
+        !composing && revision == self.revision && panel_revision == self.panel_revision
+            && panel == self.panel && conflict == self.conflict && editor == self.editor
+            && session.is_some_and(|session| session.evaluation_basis() == self.basis
+                && session.pending_transition() == self.pending && session.source() == self.source.as_deref())
+    }
+
+    fn current(&self, view: &CalculationPadView, cx: &App) -> bool {
+        let editor = view.editor.read(cx);
+        self.matches(view.session.as_ref(), view.document_revision, view.document_panel_revision,
+            view.document_panel, view.document_conflict, editor.value().as_str(), editor.has_active_composition())
+    }
+}
+
 impl HostAuthorityReceipt {
     fn worker_current(&self, visibility: &RootVisibility, admission: &RestartAdmission) -> bool {
         if !self.mount.is_current()
@@ -7835,7 +7880,113 @@ impl Render for CalculationPadView {
     }
 }
 
+fn retained_pad_target_current(view: &CalculationPadView, receipt: &calculation_pad_host::HostReceipt,
+    host: AnyWindowHandle, native: NativeWindow, draft: &RetainedPadDraft, cx: &App) -> bool {
+    view.open && !view.transition_pending && view.gesture_open.is_none()
+        && view.presentation == calculation_pad_host::Presentation::Popout
+        && view.host.window_id() == host.window_id() && view.native == Some(native)
+        && gesture_pad_mount_current(&receipt.mount, &view.mount)
+        && view.native_host_receipt.as_ref().is_some_and(|live|
+            calculation_pad_host::host_receipt_matches_exact(receipt, live))
+        && draft.current(view, cx)
+}
+
 impl RootWindow {
+    fn reveal_retained_calculation_pad(&mut self, source: utility_host::ColdUtilityOrigin,
+        gesture: Option<gesture_query::GestureCalculationPadReceipt>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.calculation_pad_view.clone() else { return; };
+        let state = view.read(cx);
+        let Some(receipt) = state.native_host_receipt() else { return; };
+        let Some(draft) = RetainedPadDraft::capture(state, cx) else { return; };
+        let Some(target) = self.calculation_pad_native_host.current(&receipt, receipt.window) else { return; };
+        let (host, native, liveness) = (target.window, target.native, Arc::clone(&target.liveness));
+        if !retained_pad_target_current(state, &receipt, host, native, &draft, cx)
+            || self.root_window.is_none_or(|root| root.window_id() != source.host.window_id())
+            || window.window_handle().window_id() != source.host.window_id()
+        { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        if let Some(intent) = &gesture
+            && (!intent.current(self, cx) || self.restart_admission.claim_if_unfenced(||
+                self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(source.revision, true)
+                    && intent.claim_admitted(&self.root_visibility))).flatten() != Some(true))
+        { return; }
+        let lease = Arc::new(AtomicBool::new(true));
+        let blur = Arc::clone(&lease);
+        let focus_guard = cx.on_blur(&source.focus, window, move |_, _, _| blur.store(false, Ordering::Release));
+        let serial = self.calculation_pad_native_host.begin_reveal();
+        let owner = view.entity_id();
+        let checked_receipt = receipt.clone();
+        let checked_draft = draft.clone();
+        let checked_source = source.clone();
+        let visibility = self.root_visibility.clone();
+        let revision = source.revision;
+        let source_native = source.native;
+        let live_mount = receipt.mount.clone();
+        let delivered_draft = draft.clone();
+        let delivered_receipt = receipt.clone();
+        let worker_gesture = gesture.clone();
+        let worker_lease = Arc::clone(&lease);
+        let report = gesture.is_none();
+        let pending = utility_host::ForegroundDelivery::start_unbound(
+            cx, permit, (source.host, source.native), (host, native),
+            move |root, expected, cx| {
+                let _focus_guard = &focus_guard;
+                let departing = expected == checked_source.native.identity;
+                (departing || expected == native.identity)
+                    && (!departing || lease.load(Ordering::Acquire))
+                    && root.calculation_pad_native_host.reveal_current(serial)
+                    && root.root_window.is_some_and(|window| window.window_id() == checked_source.host.window_id())
+                    && root.native_window == Some(checked_source.native)
+                    && json_utility::native_host_current(&root.root_visibility, checked_source.revision, Some(checked_source.native), false)
+                    && gesture.as_ref().is_none_or(|intent| intent.current(root, cx))
+                    && root.calculation_pad_native_host_is_current(&checked_receipt, host.window_id(), native)
+                    && root.calculation_pad_view.as_ref().is_some_and(|view| view.entity_id() == owner
+                        && retained_pad_target_current(view.read(cx), &checked_receipt, host, native, &checked_draft, cx))
+                    && checked_source.host.update(cx, |_, window, app| {
+                        (!departing || window.is_window_active()) && !window.has_active_dialog(app) && !window.has_active_prompt()
+                            && !root.root_menu_or_dialog_open(&window.context_stack())
+                            && checked_native_window(window).ok().flatten() == Some(checked_source.native)
+                            && window.focused(app).as_ref() == Some(&checked_source.focus)
+                            && root.external_owner_is_current(Some(&checked_source.focus), window, app)
+                    }).unwrap_or(false)
+            },
+            move || {
+                let foreground = current_foreground_identity();
+                let focus_current = if foreground == Some(source_native.identity) {
+                    worker_lease.load(Ordering::Acquire)
+                } else {
+                    foreground == Some(native.identity)
+                };
+                focus_current && live_mount.is_current() && liveness.load(Ordering::Acquire)
+                    && worker_gesture.as_ref().is_none_or(|intent| intent.worker_current(&visibility))
+                    && json_utility::native_host_current(&visibility, revision, Some(source_native), false)
+            },
+            move || native_window_is_valid(native) && set_native_window_visible(native, true).is_ok(),
+            move |window, app| {
+                view.update(app, |pad, cx| {
+                    if window.window_handle().window_id() != host.window_id()
+                        || checked_native_window(window).ok().flatten() != Some(native)
+                        || !retained_pad_target_current(pad, &delivered_receipt, host, native, &delivered_draft, cx)
+                    { return false; }
+                    if !pad.owns_floating_focus(window, cx) { pad.focus_content(window, cx); }
+                    cx.notify();
+                    true
+                })
+            },
+            move |root, delivered, cx| {
+                if !root.calculation_pad_native_host.finish_reveal(serial) { return; }
+                if report && !delivered && current_foreground_identity() == Some(source_native.identity)
+                    && root.calculation_pad_native_host_is_current(&receipt, host.window_id(), native)
+                    && let Some(view) = root.calculation_pad_view.as_ref().filter(|view| view.entity_id() == owner)
+                    && retained_pad_target_current(view.read(cx), &receipt, host, native, &draft, cx)
+                {
+                    view.update(cx, |pad, cx| pad.report_host_message("The Calculation Pad window could not be raised.", cx));
+                }
+            },
+        );
+        self.calculation_pad_native_host.install_reveal(serial, pending);
+    }
+
     pub(super) fn gesture_calculation_pad_current(&self, query: &str, row: &LauncherSearchResult, generation: u64, cx: &App) -> bool {
         !self.plugin_membership_uncertain && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "calculator")
             && !self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
@@ -7864,72 +8015,7 @@ impl RootWindow {
             let pad = view.read(cx);
             if pad.transition_pending || pad.gesture_open.is_some() { return; }
             if pad.open && pad.presentation == calculation_pad_host::Presentation::Popout {
-                let Some(host_receipt) = pad.native_host_receipt() else { return; };
-                let Some(target) = self.calculation_pad_native_host.current(&host_receipt, host_receipt.window)
-                    .map(|host| (host.window, host.native)) else { return; };
-                let view = view.clone();
-                let Some(permit) = self.restart_admission.admit() else { return; };
-                if self.restart_admission.claim_if_unfenced(|| self.root_visibility.claim_without_visibility_request(||
-                    receipt.claim_admitted(&self.root_visibility))).flatten() != Some(true) { return; }
-                let lease = Arc::new(AtomicBool::new(true));
-                let blur = Arc::clone(&lease);
-                let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
-                let root = cx.entity().downgrade();
-                cx.spawn(async move |_, cx| {
-                    let _permit = permit;
-                    let _focus_guard = focus_guard;
-                    let (target_window, target_native) = target;
-                    let source_current = |root: &RootWindow, cx: &mut Context<RootWindow>| {
-                        receipt.current(root, cx) && lease.load(Ordering::Acquire)
-                            && root.calculation_pad_native_host_is_current(&host_receipt, host_receipt.window, target_native)
-                            && root.calculation_pad_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
-                            && source.host.update(cx, |_, window, app| {
-                                let modal = window.has_active_dialog(app);
-                                !modal && !window.has_active_prompt() && !root.root_menu_or_dialog_open(&window.context_stack())
-                                    && window.is_window_active() && source.focus.is_focused(window)
-                                    && checked_native_window(window).ok().flatten() == Some(native)
-                                    && current_foreground_identity() == Some(native.identity)
-                                    && root.external_owner_is_current(Some(&source.focus), window, app)
-                            }).unwrap_or(false)
-                    };
-                    let before = root.update(cx, |root, cx| source_current(root, cx)).unwrap_or(false);
-                    let target_clear = update_kit_window_content(target_window, &view, cx, |pad, window, cx| {
-                        let contexts = window.context_stack();
-                        !window.has_active_dialog(cx) && !window.has_active_prompt()
-                            && !context_stack_has_primary(&contexts, "PopupMenu")
-                            && !context_stack_has_primary(&contexts, "Dialog")
-                            && !context_stack_has_primary(&contexts, "AlertDialog")
-                            && checked_native_window(window).ok().flatten() == Some(target_native)
-                            && pad.native_host_receipt().is_some_and(|live| calculation_pad_host::host_receipt_matches_exact(&host_receipt, &live))
-                    }).unwrap_or(false);
-                    if !before || !target_clear || set_native_window_visible(target_native, true).is_err()
-                        || !root.update(cx, |root, cx| source_current(root, cx)).unwrap_or(false) { return; }
-                    let visibility = cx.update(|app| root.upgrade().map(|root| root.read(app).root_visibility.clone()));
-                    let Some(visibility) = visibility else { return; };
-                    let guard = Arc::new(AtomicU64::new(1));
-                    if !activate_for_secondary_window_if(&guard, 1, target_native, Some(native.identity), &||
-                        lease.load(Ordering::Acquire) && receipt.worker_current(&visibility)
-                            && current_foreground_identity() == Some(native.identity) && native_window_is_valid(target_native)) { return; }
-                    let settled = root.update(cx, |root, cx| receipt.current(root, cx)
-                        && root.calculation_pad_native_host_is_current(&host_receipt, host_receipt.window, target_native)
-                        && root.calculation_pad_view.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())).unwrap_or(false);
-                    if !settled || current_foreground_identity() != Some(target_native.identity) { return; }
-                    let _ = update_kit_window_content(target_window, &view, cx, |pad, window, cx| {
-                        let contexts = window.context_stack();
-                        let clear = window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                            && !context_stack_has_primary(&contexts, "PopupMenu")
-                            && !context_stack_has_primary(&contexts, "Dialog")
-                            && !context_stack_has_primary(&contexts, "AlertDialog")
-                            && current_foreground_identity() == Some(target_native.identity)
-                            && checked_native_window(window).ok().flatten() == Some(target_native)
-                            && pad.open && !pad.transition_pending && pad.presentation == calculation_pad_host::Presentation::Popout
-                            && pad.host.window_id() == target_window.window_id() && pad.native == Some(target_native)
-                            && pad.native_host_receipt().is_some_and(|live| calculation_pad_host::host_receipt_matches_exact(&host_receipt, &live));
-                        if clear && !pad.owns_floating_focus(window, cx) {
-                            pad.focus_content(window, cx);
-                        }
-                    });
-                }).detach();
+                self.reveal_retained_calculation_pad(source, Some(receipt), window, cx);
                 return;
             }
             if pad.open && (pad.presentation != calculation_pad_host::Presentation::Attached || pad.host.window_id() != host.window_id()
@@ -8009,90 +8095,8 @@ impl RootWindow {
         if view.read(cx).open
             && view.read(cx).presentation() == calculation_pad_host::Presentation::Popout
         {
-            let receipt = view.read(cx).native_host_receipt();
-            if let Some(receipt) = receipt.filter(|receipt| {
-                self.calculation_pad_native_host
-                    .current(receipt, receipt.window)
-                    .is_some()
-            }) {
-                let (Some(source_root), Some(source_native)) =
-                    (self.root_window.map(|root| root.window_id()), self.native_window)
-                else {
-                    return;
-                };
-                let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-                let editor = view.clone();
-                let root = cx.entity().downgrade();
-                cx.spawn(async move |_, cx| {
-                    let activation = root.update(cx, |root, cx| {
-                        let native = root.calculation_pad_native_host
-                            .current(&receipt, receipt.window)?.native;
-                        if !root.calculation_pad_popout_raise_is_current(
-                            &editor,
-                            &receipt,
-                            source_root,
-                            source_native,
-                            source_visibility_revision,
-                            native,
-                            source_native.identity,
-                            cx,
-                        ) {
-                            return None;
-                        }
-                        root.restart_admission.admit().map(|permit| (native, permit))
-                    }).ok().flatten();
-                    let Some((native, _permit)) = activation else {
-                        return;
-                    };
-                    let shown = current_foreground_identity() == Some(source_native.identity)
-                        && native_window_is_valid(native)
-                        && set_native_window_visible(native, true).is_ok();
-                    let activation_current = shown
-                        && current_foreground_identity() == Some(source_native.identity)
-                        && root.update(cx, |root, cx| {
-                            root.calculation_pad_popout_raise_is_current(
-                                &editor,
-                                &receipt,
-                                source_root,
-                                source_native,
-                                source_visibility_revision,
-                                native,
-                                source_native.identity,
-                                cx,
-                            )
-                        }).unwrap_or(false);
-                    let activated = activation_current
-                        && activate_native_window(native).is_ok()
-                        && current_foreground_identity() == Some(native.identity)
-                        && root.update(cx, |root, cx| {
-                            root.calculation_pad_popout_raise_is_current(
-                                &editor,
-                                &receipt,
-                                source_root,
-                                source_native,
-                                source_visibility_revision,
-                                native,
-                                native.identity,
-                                cx,
-                            )
-                        }).unwrap_or(false);
-                    if !activated {
-                        let _ = root.update(cx, |root, cx| {
-                            if root.calculation_pad_native_host_is_exact(
-                                &receipt, receipt.window, native,
-                            ) && let Some(current) = &root.calculation_pad_view
-                                && current.entity_id() == editor.entity_id()
-                            {
-                                current.update(cx, |view, cx| {
-                                    view.report_host_message(
-                                        "The Calculation Pad window could not be raised.",
-                                        cx,
-                                    );
-                                });
-                            }
-                        });
-                    }
-                }).detach();
+            if let Some(source) = self.raised_file_origin(window, cx) {
+                self.reveal_retained_calculation_pad(source, None, window, cx);
             }
             return;
         }
@@ -8607,6 +8611,29 @@ mod tests {
         let basis = session.evaluation_basis();
         session.request_new().unwrap();
         assert!(!document_receipt_current(Some(&session), basis, None, 4, 4));
+    }
+
+    #[test]
+    fn retained_pad_raise_rejects_changed_draft_focus_surface_and_composition() {
+        use super::{DocumentPanel, RetainedPadDraft};
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("a = 1").unwrap();
+        let draft = RetainedPadDraft {
+            revision: 4, panel_revision: 2, panel: DocumentPanel::Closed, conflict: None,
+            basis: session.evaluation_basis(), pending: session.pending_transition(),
+            source: session.source().map(str::to_owned), editor: "a = 1".into(),
+        };
+        assert!(draft.matches(Some(&session), 4, 2, DocumentPanel::Closed, None, "a = 1", false));
+        assert!(!draft.matches(None, 4, 2, DocumentPanel::Closed, None, "a = 1", false));
+        assert!(!draft.matches(Some(&session), 5, 2, DocumentPanel::Closed, None, "a = 1", false));
+        assert!(!draft.matches(Some(&session), 4, 3, DocumentPanel::Closed, None, "a = 1", false));
+        assert!(!draft.matches(Some(&session), 4, 2, DocumentPanel::Chooser, None, "a = 1", false));
+        assert!(!draft.matches(Some(&session), 4, 2, DocumentPanel::Closed, None, "a = 2", false));
+        assert!(!draft.matches(Some(&session), 4, 2, DocumentPanel::Closed, None, "a = 1", true));
+        session.replace_source("a = 2").unwrap();
+        assert!(!draft.matches(Some(&session), 4, 2, DocumentPanel::Closed, None, "a = 1", false));
     }
 
     #[test]

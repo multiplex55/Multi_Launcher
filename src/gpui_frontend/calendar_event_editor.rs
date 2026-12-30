@@ -164,7 +164,7 @@ pub(super) struct Editor {
 }
 
 #[derive(Clone, PartialEq)]
-struct Draft {
+pub(super) struct Draft {
     fields: [String; 10],
     notes: String,
     count: String,
@@ -368,7 +368,7 @@ impl Editor {
         }
     }
 
-    fn draft(&self, cx: &App) -> Draft {
+    pub(super) fn draft(&self, cx: &App) -> Draft {
         Draft {
             fields: self
                 .inputs
@@ -501,7 +501,7 @@ impl Editor {
         let field = |i: usize| {
             div().id(("calendar-field", i)).flex().flex_col().min_w(px(0.))
                 .child(Label::new(LABELS[i]).id(("calendar-field-label", i)))
-                .child(paint.input(LABELS[i],self.inputs[i].focus_handle(cx),Input::new(&self.inputs[i]).aria_label(LABELS[i]).disabled(busy),cx))
+                .child(paint.input(LABELS[i],self.inputs[i].focus_handle(cx),Input::new(&self.inputs[i]).aria_label(LABELS[i]).readonly(busy),cx))
                 .children(warning(i))
         };
         let pair = |i| div().flex().flex_wrap().gap_2()
@@ -590,7 +590,7 @@ impl Editor {
                 form = form.child(Label::new("Repeat count").id("calendar-count-label")).child(
                     div().flex().flex_col().child(paint.input("Repeat count",self.count.focus_handle(cx),Input::new(&self.count)
                         .aria_label("Repeat count")
-                        .disabled(busy),cx)).children(warning(COUNT)),
+                        .readonly(busy),cx)).children(warning(COUNT)),
                 );
             }
         }
@@ -1045,5 +1045,19 @@ mod tests {
         assert_eq!(rebound.fields[1], "2026-");
         assert_eq!(rebound.weekdays, [Weekday::Mon, Weekday::Wed]);
         assert!(rebound.event(None).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn calendar_return_rejects_changed_draft_fields_and_recurrence() {
+        let expected = draft();
+        let mut changed = expected.clone();
+        changed.fields[1] = "2026-".into();
+        assert!(changed != expected);
+        changed = expected.clone();
+        changed.notes.push_str(" new text");
+        assert!(changed != expected);
+        changed = expected.clone();
+        changed.weekdays.push(Weekday::Fri);
+        assert!(changed != expected);
     }
 }

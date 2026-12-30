@@ -6,6 +6,7 @@ pub(super) mod child;
 mod month;
 mod inbox;
 mod jump;
+mod child_return;
 #[path = "calendar_child_jump.rs"]
 mod child_jump;
 use super::*;
@@ -508,6 +509,7 @@ pub(super) struct CalendarView {
     _mode_subscription: Subscription,
     details: Option<Details>,
     editor: Option<Editor>,
+    child_return: Option<child_return::Pending>,
     mutation_lease: Option<Arc<AtomicBool>>,
     pending_open: Option<OpenReceipt>,
     opening_worker: Option<Arc<AtomicBool>>,
@@ -534,7 +536,7 @@ impl CalendarView {
     }
 
     fn child_current(&self, kind: child::Kind, window: &Window, cx: &App) -> bool {
-        self.root.upgrade().is_some_and(|root| {
+        self.child_return.is_none() && self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
             root.calendar_child_host.view.as_ref().is_some_and(|child| child.read(cx).current(root, window, cx, kind))
         })
@@ -544,7 +546,7 @@ impl CalendarView {
             else if self.details.as_ref().is_some_and(|d| d.lease.load(Ordering::Acquire)) {
                 Some(child::Kind::Details)
             } else { None };
-        child::transfer_allowed(kind, actual, self.busy, self.pending_open.is_some(), self.mutation_lease.is_some(),
+        self.child_return.is_none() && child::transfer_allowed(kind, actual, self.busy, self.pending_open.is_some(), self.mutation_lease.is_some(),
             self.editor.as_ref().is_some_and(|e| e.composing(cx))
                 || self.details.as_ref().is_some_and(|d| d.snooze_minutes.read(cx).has_active_composition()),
             self.editor.as_ref().is_some_and(|e| e.confirming_discard)
@@ -556,7 +558,7 @@ impl CalendarView {
     fn child_can_open(&self, kind: child::Kind, transition: bool, cx: &App) -> bool {
         self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
-            !root.restart_admission.is_fenced() && root.calendar_child_host.can_admit(cx, kind, transition)
+            self.child_return.is_none() && !root.restart_admission.is_fenced() && root.calendar_child_host.can_admit(cx, kind, transition)
         })
     }
     fn rebind_child(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -596,6 +598,13 @@ impl CalendarView {
     fn close_child(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.child_close_blocked() { return; }
         let kind = if self.editor.is_some() { child::Kind::Editor } else { child::Kind::Details };
+        // A fresh close request supersedes a return that has not reached a target frame.
+        if self.child_return.is_some() {
+            let current = self.root.upgrade().is_some_and(|root| root.read(cx).calendar_child_host.view.as_ref()
+                .is_some_and(|child| child.read(cx).current(root.read(cx), window, cx, kind)));
+            if !current || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
+            self.child_return = None;
+        }
         if !self.child_current(kind, window, cx) || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
         if self.editor.as_ref().is_some_and(|e| e.composing(cx) || e.confirming_discard)
             || self.details.as_ref().is_some_and(|d| details_close_blocked(&d.lease, d.confirming_delete,
@@ -606,47 +615,7 @@ impl CalendarView {
         self.finish_child(window, cx);
     }
     fn finish_child(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = self.editor.take() { editor.lease.store(false, Ordering::Release); }
-        if let Some(details) = self.details.take() { details.lease.store(false, Ordering::Release); }
-        let child_popup = self.root.upgrade().is_some_and(|root| root.read(cx).calendar_child_host.popup.as_ref()
-            .is_some_and(|p| p.window.window_id() == window.window_handle().window_id()));
-        let source_host = window.window_handle();
-        let source_native = checked_native_window(window).ok().flatten();
-        let target_host = self.host;
-        let target_native = self.native;
-        let parent_mount = self.mount.clone();
-        let visibility = self.root.upgrade().map(|root| root.read(cx).root_visibility.clone());
-        let _ = self.root.update(cx, |root, cx| root.retire_calendar_child(cx));
-        if target_host.window_id() == source_host.window_id() { self.focus.focus(window, cx); }
-        else if let (Some(source), Some(target), Some(visibility)) = (source_native, target_native, visibility) {
-            let revision = visibility.request_revision.load(Ordering::Acquire);
-            cx.spawn(async move |weak, cx| {
-                let guard = AtomicU64::new(1);
-                let activated = parent_mount.is_current() && current_foreground_identity() == Some(source.identity)
-                    && activate_for_secondary_window_if(&guard, 1, target, Some(source.identity), &||
-                        parent_mount.is_current() && visibility.request_revision.load(Ordering::Acquire) == revision
-                            && native_window_is_valid(target) && native_window_is_valid(source));
-                if activated {
-                    for _ in 0..100 {
-                        if current_foreground_identity() == Some(target.identity) { break; }
-                        if !parent_mount.is_current() || visibility.request_revision.load(Ordering::Acquire) != revision { break; }
-                        cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
-                    }
-                }
-                if let Some(parent) = weak.upgrade() {
-                    if activated && parent_mount.is_current() && current_foreground_identity() == Some(target.identity)
-                        && visibility.request_revision.load(Ordering::Acquire) == revision {
-                        let _ = update_kit_window_content(target_host, &parent, cx, |view, window, cx| {
-                            if view.current(window, cx) { view.focus.focus(window, cx); }
-                        });
-                    }
-                    if child_popup && native_window_is_valid(source) {
-                        let _ = update_kit_window_content(source_host, &parent, cx, |_, window, _| window.remove_window());
-                    }
-                }
-            }).detach();
-        } else if child_popup { window.remove_window(); }
-        cx.notify();
+        child_return::finish(self, window, cx);
     }
     fn render_child_panel(&mut self, window: &mut Window, cx: &mut Context<Self>, mount: utility_mount::MountReceipt) -> AnyElement {
         self.rendering_child = true;
@@ -714,11 +683,11 @@ impl CalendarView {
         MountIdentity { generation: self.mount.generation(), session_epoch: self.mount.owner_identity() }
     }
     fn transfer_ready(&self) -> bool {
-        calendar_transfer_allowed(self.open, self.mount.is_current(), self.rehosting, self.busy,
+        self.child_return.is_none() && calendar_transfer_allowed(self.open, self.mount.is_current(), self.rehosting, self.busy,
             self.editor.is_some(), self.details.is_some(), self.pending_open.is_some(), self.mutation_lease.is_some())
     }
     pub(super) fn close_blocked(&self) -> bool {
-        self.rehosting || self.busy || self.mutation_lease.is_some() || self.pending_open.is_some()
+        self.rehosting || self.busy || self.mutation_lease.is_some() || self.pending_open.is_some() || self.child_return.is_some()
     }
     fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.transfer_ready() || !self.current(window, cx) || window.has_active_prompt() || window.has_active_dialog(cx) { return; }
@@ -871,6 +840,7 @@ impl CalendarView {
             _mode_subscription: mode_subscription,
             details: None,
             editor: None,
+            child_return: None,
             mutation_lease: None,
             pending_open: None,
             opening_worker: None,

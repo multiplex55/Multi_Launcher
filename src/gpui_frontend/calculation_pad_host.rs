@@ -162,9 +162,36 @@ impl NativeHost {
 #[derive(Default)]
 pub(super) struct HostOwner {
     host: Option<NativeHost>,
+    pending_reveal: Option<utility_host::ForegroundDelivery>,
+    reveal_serial: u64,
 }
 
 impl HostOwner {
+    /// A newer raise retires the previous delivery before it can change focus.
+    pub fn begin_reveal(&mut self) -> u64 {
+        self.pending_reveal = None;
+        self.reveal_serial = self.reveal_serial.wrapping_add(1).max(1);
+        self.reveal_serial
+    }
+
+    pub fn reveal_current(&self, serial: u64) -> bool {
+        serial != 0 && self.reveal_serial == serial
+    }
+
+    pub fn install_reveal(&mut self, serial: u64, delivery: utility_host::ForegroundDelivery) {
+        if self.reveal_current(serial) {
+            self.pending_reveal = Some(delivery);
+        }
+    }
+
+    pub fn finish_reveal(&mut self, serial: u64) -> bool {
+        if !self.reveal_current(serial) {
+            return false;
+        }
+        self.begin_reveal();
+        true
+    }
+
     pub fn get(&self) -> Option<&NativeHost> {
         self.host.as_ref()
     }
@@ -209,6 +236,7 @@ impl HostOwner {
             return false;
         };
         host.liveness.store(false, Ordering::Release);
+        self.begin_reveal();
         true
     }
 
@@ -220,6 +248,7 @@ impl HostOwner {
         if let Some(host) = &removed {
             host.liveness.store(false, Ordering::Release);
             host.geometry_owner.retire();
+            self.begin_reveal();
         }
         removed
     }
@@ -233,6 +262,7 @@ impl HostOwner {
         if let Some(host) = &removed {
             host.liveness.store(false, Ordering::Release);
             host.geometry_owner.retire();
+            self.begin_reveal();
         }
         removed
     }
@@ -1183,6 +1213,20 @@ mod tests {
                 thread_id: 3,
             },
         }
+    }
+
+    #[test]
+    fn retained_raise_cannot_finish_a_superseding_delivery() {
+        let mut host = super::HostOwner::default();
+        assert!(!host.reveal_current(0));
+        let first = host.begin_reveal();
+        let second = host.begin_reveal();
+        assert!(!host.reveal_current(first));
+        assert!(!host.finish_reveal(first));
+        assert!(host.reveal_current(second));
+        assert!(host.finish_reveal(second));
+        assert!(!host.reveal_current(second));
+        assert!(!host.finish_reveal(second));
     }
 
     #[::core::prelude::v1::test]

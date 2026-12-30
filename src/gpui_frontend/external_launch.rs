@@ -7562,9 +7562,18 @@ impl RootWindow {
         let settings = &receipt.request.settings;
         let mut changed_query = None;
         let mut deferred_inline = None;
+        // Plugin Home and Query List supply the clicked label as their query override. The
+        // checked receipt above still owns the original input and focus here.
+        let home_copy_query = match &receipt.request.command {
+            RunCommand::CheckedProviderCopy { provider: "dashboard_query", dashboard_query: Some((_, origin)), guard, .. }
+                if receipt.request.source == ActivationSource::Dashboard && receipt.result.outcome.is_ok()
+                    && guard.effect_gate.is_entered() => origin.dashboard_static_copy_query(),
+            _ => None,
+        };
         let query_to_apply = match receipt.result.outcome.as_ref().ok().map(|outcome| &outcome.query) {
             _ if frequent_audit_failed => None,
             Some(multi_launcher::commands::QueryPolicy::Set(query)) => Some(query.as_str()),
+            _ if home_copy_query.is_some() => home_copy_query,
             _ if receipt.result.outcome.is_err()
                 && matches!(&receipt.request.command, RunCommand::DashboardDocument { .. } | RunCommand::DashboardTimer { .. } | RunCommand::DashboardClipboardCopy { .. } | RunCommand::SnippetRun { dashboard: Some(_), .. } | RunCommand::CheckedProviderCopy { provider: "dashboard_favorite" | "dashboard_query", .. }) => None,
             _ => receipt.request.dashboard_query_override(),

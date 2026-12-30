@@ -1001,6 +1001,25 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     #[test]
+    fn quick_tool_click_uses_the_current_recording_opener() {
+        use super::super::{ActivationSource, LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
+        use super::{Plugin, RecordingCommand, RecordingPlugin, current_activation};
+        let enabled = HashSet::from(["recording".into()]);
+        let result = LauncherSearchResult { action: RecordingPlugin.search("record").remove(0),
+            origin: LauncherResultOrigin::Provider("recording".into()), display_label: None, hide_description: false };
+        let click = |result: &LauncherSearchResult, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+            current_activation(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, "record", result, enabled, caps)
+        };
+        assert_eq!(click(&result, Some(&enabled), None), Some(RecordingCommand::Open));
+        assert_eq!(click(&result, Some(&HashSet::new()), None), None);
+        let disabled = HashMap::from([("recording".into(), Vec::new())]);
+        assert_eq!(click(&result, Some(&enabled), Some(&disabled)), None);
+        let mut saved = result.clone();
+        saved.origin = LauncherResultOrigin::Saved;
+        assert_eq!(click(&saved, Some(&enabled), None), None);
+    }
+
+    #[test]
     fn recording_membership_blocks_new_work_during_changes_or_uncertainty() {
         use super::{RecorderEntry, RecordingCommand};
         let enabled = HashSet::from(["recording".to_owned()]);

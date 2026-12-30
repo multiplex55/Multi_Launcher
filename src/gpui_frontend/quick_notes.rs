@@ -130,9 +130,18 @@ fn notes_owner_readiness(ready: bool, started: bool) -> NotesOwnerReadiness {
     else { NotesOwnerReadiness::Failed }
 }
 
-#[cfg(any(windows, test))]
 fn notes_reveal_current(mount: &utility_mount::MountReceipt, activation: &AtomicU64, attempt: u64) -> bool {
     mount.is_current() && activation.load(Ordering::Acquire) == attempt
+}
+
+fn ordinary_notes_reveal_current(
+    authority: &quick_notes_host::HostAuthority,
+    receipt: &quick_notes_host::HostReceipt,
+    window: WindowId,
+    activation: &AtomicU64,
+    attempt: u64,
+) -> bool {
+    notes_reveal_current(&receipt.mount, activation, attempt) && authority.current(receipt, window)
 }
 
 fn gesture_owns_notes_mount(owned: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
@@ -3673,90 +3682,45 @@ impl RootWindow {
         };
         let visibility = self.root_visibility.clone();
         let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
-        let admission = self.restart_admission.clone();
-        let Some(permit) = admission.admit() else { return true; };
         if !view_is_current
-            || !native_window_is_valid(native)
+            || self.restart_admission.is_fenced()
+            || !checked_hash_popup_visible(native)
             || current_foreground_identity() != Some(root_native.identity)
-            || !json_utility::native_host_current(
-                &visibility,
-                visibility_revision,
-                Some(root_native),
-                false,
-            )
+            || !json_utility::native_host_current(&visibility, visibility_revision, Some(root_native), false)
             || window.window_handle().window_id() != root_window.window_id()
-            || window.has_active_dialog(cx)
+            || checked_native_window(window).ok().flatten() != Some(root_native)
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
         {
             return true;
         }
 
-        let root = cx.entity().downgrade();
         let authority = self.quick_notes_host_authority.clone();
-        let worker_authority = authority.clone();
         let activation = view.read(cx).activation_revision.clone();
-        let request = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        let worker = activation.clone();
+        let request = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let worker_receipt = receipt.clone();
-        let worker_visibility = visibility.clone();
-        let worker_admission = admission.clone();
+        let guard = Arc::new(move || ordinary_notes_reveal_current(
+            &authority, &worker_receipt, popup_window.window_id(), &activation, request,
+        ) && json_utility::native_host_current(&visibility, visibility_revision, Some(root_native), false));
         let entity = view.entity_id();
-        cx.spawn(async move |_, cx| {
-            let _permit = permit;
-            let activated = cx.background_executor().spawn(async move {
-                activate_for_secondary_window_if(
-                    &worker,
-                    request,
-                    native,
-                    Some(root_native.identity),
-                    &|| {
-                        worker_receipt.mount.is_current()
-                            && !worker_admission.is_fenced()
-                            && native_window_is_valid(native)
-                            && json_utility::native_host_current(
-                                &worker_visibility,
-                                visibility_revision,
-                                Some(root_native),
-                                false,
-                            )
-                            && worker_authority.current(&worker_receipt, popup_window.window_id())
-                    },
-                )
-            }).await;
-            if !activated
-                || activation.load(Ordering::Acquire) != request
-                || current_foreground_identity() != Some(native.identity)
-            {
-                return;
-            }
-            let exact = root.update(cx, |root, _| {
-                root.quick_notes_view.as_ref().is_some_and(|current| current.entity_id() == entity)
-                    && root.quick_notes_popup.as_ref().is_some_and(|current| {
-                        current.window.window_id() == popup_window.window_id()
-                            && current.native == Some(native)
-                    })
-                    && !root.restart_admission.is_fenced()
-                    && root.quick_notes_host_authority.current(&receipt, popup_window.window_id())
-                    && json_utility::native_host_current(
-                        &root.root_visibility,
-                        visibility_revision,
-                        Some(root_native),
-                        false,
-                    )
-                    && current_foreground_identity() == Some(native.identity)
-            }).unwrap_or(false);
-            if exact {
-                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
-                    if receipt.mount.is_current()
-                        && view.native_host_current(window.window_handle().window_id())
-                        && !view.rehosting
-                        && !window.has_active_dialog(cx)
-                        && current_foreground_identity() == Some(native.identity)
-                    {
-                        view.focus_host(window, cx);
-                    }
-                });
-            }
-        }).detach();
+        let expected = receipt.clone();
+        self.reveal_hosted_popup_if_with_guard::<QuickNotesView>(window, cx, false, Some(guard),
+            move |root, cx| {
+                root.quick_notes_view.as_ref().is_some_and(|current| {
+                    let state = current.read(cx);
+                    current.entity_id() == entity && state.is_mounted_in(popup_window.window_id(), true)
+                        && !state.rehosting && !state.transition_pending && state.gesture_open.is_none()
+                        && state.native_host_current(popup_window.window_id())
+                        && state.host_receipt().is_some_and(|live| expected.matches(&live))
+                }) && root.quick_notes_host_authority.current(&expected, popup_window.window_id())
+            },
+            move |view, window, cx| {
+                if !view.transition_pending && view.gesture_open.is_none()
+                    && view.native_host_current(window.window_handle().window_id())
+                    && view.host_receipt().is_some_and(|live| receipt.matches(&live))
+                {
+                    view.focus_host(window, cx);
+                }
+            });
         true
     }
 
@@ -4429,6 +4393,28 @@ mod tests {
         }
         results.replace("note".into(), vec![first, second], base_layout, 2);
         assert_ne!(results.generation, generation);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ordinary_notes_reveal_requires_live_presentation_and_mount() {
+        use super::{AtomicBool, AtomicU64, Arc, WindowId, ordinary_notes_reveal_current, quick_notes_host, utility_mount::MountOwner};
+        let owner = MountOwner::default();
+        let receipt = quick_notes_host::HostReceipt {
+            mount: owner.attach(), transition: 1, presentation: 2, window: WindowId::from(7),
+        };
+        let authority = quick_notes_host::HostAuthority::default();
+        authority.install(receipt.clone(), Arc::new(AtomicBool::new(true)));
+        let activation = AtomicU64::new(3);
+        let current = |expected: &quick_notes_host::HostReceipt, window, attempt| {
+            ordinary_notes_reveal_current(&authority, expected, window, &activation, attempt)
+        };
+        assert!(current(&receipt, receipt.window, 3));
+        assert!(!current(&receipt, WindowId::from(8), 3));
+        assert!(!current(&receipt, receipt.window, 2));
+        let previous = quick_notes_host::HostReceipt { presentation: 1, ..receipt.clone() };
+        assert!(!current(&previous, receipt.window, 3));
+        owner.retire();
+        assert!(!current(&receipt, receipt.window, 3));
     }
 
     #[::core::prelude::v1::test]

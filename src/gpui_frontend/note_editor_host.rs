@@ -185,6 +185,7 @@ pub(super) struct NativeHost {
     pub view: Entity<NoteEditorNativeWindow>,
     pub receipt: HostReceipt,
     pub liveness: Arc<AtomicBool>,
+    pub pending_reveal: Option<utility_host::ForegroundDelivery>,
     pub _window_closed_subscription: Subscription,
 }
 
@@ -200,6 +201,17 @@ pub(super) struct HostOwner {
 }
 
 impl HostOwner {
+    pub fn set_reveal(
+        &mut self, expected: InheritedSource, reveal: Option<utility_host::ForegroundDelivery>,
+    ) {
+        if self.current(expected.key, expected.host, expected.host.window)
+            .is_some_and(|host| host.native == expected.native)
+            && let Some(host) = self.hosts.get_mut(&expected.key)
+        {
+            host.pending_reveal = reveal;
+        }
+    }
+
     pub fn get(&self, key: floating_workspace::NoteEditorWindowId) -> Option<&NativeHost> {
         self.hosts.get(&key)
     }
@@ -225,17 +237,19 @@ impl HostOwner {
         window: WindowId,
         native: NativeWindow,
     ) -> bool {
-        let Some(host) = self.hosts.get(&key).filter(|host| {
+        let Some(host) = self.hosts.get_mut(&key).filter(|host| {
             host.receipt == receipt && host.window.window_id() == window && host.native == native
         }) else { return false; };
         host.liveness.store(false, Ordering::Release);
+        host.pending_reveal = None;
         true
     }
 
     pub fn insert(&mut self, host: NativeHost) -> Option<NativeHost> {
-        let replaced = self.hosts.insert(host.receipt.key, host);
-        if let Some(replaced) = &replaced {
+        let mut replaced = self.hosts.insert(host.receipt.key, host);
+        if let Some(replaced) = &mut replaced {
             replaced.liveness.store(false, Ordering::Release);
+            replaced.pending_reveal = None;
         }
         replaced
     }
@@ -245,13 +259,14 @@ impl HostOwner {
         key: floating_workspace::NoteEditorWindowId,
         receipt: HostReceipt,
     ) -> Option<NativeHost> {
-        let removed = self.hosts
+        let mut removed = self.hosts
             .get(&key)
             .is_some_and(|host| host.receipt == receipt)
             .then(|| self.hosts.remove(&key))
             .flatten();
-        if let Some(host) = &removed {
+        if let Some(host) = &mut removed {
             host.liveness.store(false, Ordering::Release);
+            host.pending_reveal = None;
         }
         removed
     }

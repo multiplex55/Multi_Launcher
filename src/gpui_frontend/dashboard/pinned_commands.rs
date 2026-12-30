@@ -1,5 +1,6 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
+mod dialogs;
 mod saved_pin;
 pub(in crate::gpui_frontend) use saved_pin::SavedPinOrigin;
 use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
@@ -540,8 +541,14 @@ fn pinned_document(
 
 enum PinActivation {
     Query,
+    Dialog(dialogs::Route),
     Document(multi_launcher::commands::ExternalCommand),
     Saved(SavedActionKind, multi_launcher::commands::ExternalCommand),
+}
+
+enum CheckedPin {
+    Query(CommandOutcome),
+    Dialog(dialogs::Route),
 }
 
 fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, favorites: &[FavEntry], verified: &[Action]) -> Option<PinActivation> {
@@ -563,6 +570,12 @@ impl Origin {
         let (revision, lookup) = root.dashboard_ui.pinned_commands.lookup.as_ref()?;
         if *revision != self.catalog_revision || root.search_catalog.canonical_revision != *revision {
             return None;
+        }
+        if dialogs::Route::owns(&self.row.action) {
+            let route = dialogs::Route::resolve(&self.row, lookup, &self.favorites, &root.search_catalog.canonical_saved)?;
+            return (self.saved_favorites_current() && route.enabled(root)
+                && root.search_catalog.canonical_epoch.load(Ordering::Acquire) == self.catalog_revision)
+                .then_some(PinActivation::Dialog(route));
         }
         let activation = pin_activation(&self.row, lookup, &self.favorites, &root.search_catalog.verified_folders)?;
         if (matches!(activation, PinActivation::Saved(..))
@@ -1010,7 +1023,7 @@ impl RootWindow {
         if window.has_active_dialog(cx) || !origin.current(self, window, cx) {
             return;
         }
-        match origin.activation(self) {
+        let dialog = match origin.activation(self) {
             Some(PinActivation::Document(command)) => {
                 let origin = DocumentOrigin::new(DocumentRow::Pinned(origin), self);
                 self.start_dashboard_document(command, origin, window, cx);
@@ -1021,9 +1034,10 @@ impl RootWindow {
                 self.start_dashboard_saved_pin(command, origin, window, cx);
                 return;
             }
-            Some(PinActivation::Query) => {}
+            Some(PinActivation::Dialog(route)) => Some(route),
+            Some(PinActivation::Query) => None,
             None => return,
-        }
+        };
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let focus_lease = Arc::new(AtomicBool::new(true));
@@ -1032,11 +1046,19 @@ impl RootWindow {
             lease.store(false, Ordering::Release);
         });
         let host = window.window_handle();
+        let issued_query = self.query.read(cx).value();
         let expected_actions = self.search_catalog.canonical_saved.clone();
         let reviewed = origin.clone();
         let work = cx.background_executor().spawn(async move {
             let (lookup, favorites) = reviewed.durable_catalog(&expected_actions)?;
+            if let Some(route) = dialog {
+                anyhow::ensure!(row_is_current(&reviewed.row, &reviewed.config, &lookup, &favorites)
+                    && dialogs::Route::resolve(&reviewed.row, &lookup, &favorites, &expected_actions) == Some(route),
+                    "Pinned dialog changed.");
+                return Ok(CheckedPin::Dialog(route));
+            }
             checked_query(&reviewed.row, &reviewed.config, &lookup, &favorites)
+                .map(CheckedPin::Query)
                 .ok_or_else(|| anyhow::anyhow!("Pinned command changed."))
         });
         cx.spawn(async move |root, cx| {
@@ -1051,7 +1073,14 @@ impl RootWindow {
                     return;
                 }
                 match outcome {
-                    Ok(outcome) => {
+                    Ok(CheckedPin::Dialog(route)) => {
+                        if !window.has_active_prompt()
+                            && matches!(origin.activation(root), Some(PinActivation::Dialog(current)) if current == route)
+                        {
+                            route.open(&origin, issued_query.as_str(), root, window, cx);
+                        }
+                    }
+                    Ok(CheckedPin::Query(outcome)) => {
                         let _ = root.apply_query_set_outcome(outcome, permit, window, cx);
                     }
                     Err(error) => {

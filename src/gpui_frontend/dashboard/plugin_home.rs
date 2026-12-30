@@ -10,7 +10,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
         | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
-        | "notes" | "folders" | "bookmarks" | "todo")
+        | "notes" | "folders" | "bookmarks" | "todo") || dialog_provider(name).is_some()
+}
+
+// Only immutable stock searches are eligible. Origin also checks the exact
+// installed projection, including filters, limit and row position, on click.
+fn dialog_provider(name: &str) -> Option<&'static dyn Plugin> {
+    use multi_launcher::plugins;
+    Some(match name {
+        "settings" => &plugins::settings::SettingsPlugin,
+        "json_utility" => &plugins::json_utility::JsonUtilityPlugin,
+        "xml_toolkit" => &plugins::xml_toolkit::XmlToolkitPlugin,
+        "regex_tester" => &plugins::regex_tester::RegexTesterPlugin,
+        "markdown_studio" => &plugins::markdown_studio::MarkdownStudioPlugin,
+        "diagram_studio" => &plugins::diagram_studio::DiagramStudioPlugin,
+        "table_utility" => &plugins::table_utility::TableUtilityPlugin,
+        "csv" => &plugins::csv::CsvPlugin,
+        _ => return None,
+    })
 }
 
 fn search_rows(
@@ -115,16 +132,82 @@ fn query_outcome(action: &Action) -> Option<CommandOutcome> {
 
 enum TileAction {
     Query(CommandOutcome),
+    Settings,
+    SettingsSearch(String),
+    DashboardSettings,
+    Theme,
+    Json(multi_launcher::commands::JsonUtilityIntent),
+    Xml,
+    Regex,
+    Markdown,
+    Diagram,
+    Table(multi_launcher::table_utility::TableUtilityProfile),
     Activity,
     ConvertPanel,
+}
+
+impl TileAction {
+    fn settings_label<'a>(&self, action: &'a Action) -> Option<&'a str> {
+        match self {
+            Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) =>
+                Some(action.label.as_str()),
+            _ => None,
+        }
+    }
+}
+
+// Command Help deliberately omits the Dashboard and Theme dialogs. Plugin
+// Home can also route those entries through their dedicated Settings owners.
+fn settings_commands(config: &PluginHomeConfig, providers: &search_providers::InstalledLauncherProviders,
+    help: &[CommandHelpProvider], enabled: Option<&HashSet<String>>) -> Result<Vec<Action>, String> {
+    let plugin = installed_plugin(config, providers, help, enabled)?;
+    if plugin.name() != "settings" { return Err("Settings is unavailable.".into()); }
+    Ok(plugin.commands().into_iter().take(config.limit.max(1)).collect())
+}
+
+fn search_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> Option<TileAction> {
+    use multi_launcher::commands::{JsonUtilityCommand, TableUtilityCommand, XmlToolkitCommand};
+    let plugin = dialog_provider(name)?;
+    if !search_providers::search_routed([plugin], seed, enabled, caps).into_iter()
+        .any(|(provider, row)| provider == name && row == *action)
+    { return None; }
+    match (name, parse_action(action).ok()?) {
+        ("settings", Command::Dialog(DialogCommand::Settings)) => Some(TileAction::Settings),
+        ("settings", Command::Dialog(DialogCommand::SettingsSearch { query })) => Some(TileAction::SettingsSearch(query)),
+        ("settings", Command::Dialog(DialogCommand::DashboardSettings)) => Some(TileAction::DashboardSettings),
+        ("settings", Command::Dialog(DialogCommand::Theme)) => Some(TileAction::Theme),
+        ("json_utility", Command::JsonUtility(JsonUtilityCommand::Open { intent })) => Some(TileAction::Json(intent)),
+        ("xml_toolkit", Command::XmlToolkit(XmlToolkitCommand::Open)) => Some(TileAction::Xml),
+        ("regex_tester", Command::Dialog(DialogCommand::RegexTester)) => Some(TileAction::Regex),
+        ("markdown_studio", Command::Dialog(DialogCommand::MarkdownStudio)) => Some(TileAction::Markdown),
+        ("diagram_studio", Command::Dialog(DialogCommand::DiagramStudio)) => Some(TileAction::Diagram),
+        ("table_utility" | "csv", Command::TableUtility(TableUtilityCommand::Open { profile })) => Some(TileAction::Table(profile)),
+        _ => None,
+    }
 }
 
 fn tile_action(
     mode: PluginHomeMode, name: &str, seed: Option<&str>, action: &Action,
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<TileAction> {
+    if mode == PluginHomeMode::Search && dialog_provider(name).is_some() {
+        return search_dialog(name, seed?, action, enabled, caps);
+    }
     if let Some(outcome) = query_outcome(action) {
         return Some(TileAction::Query(outcome));
+    }
+    if mode == PluginHomeMode::Commands && name == "settings" && action.args.is_none()
+        && enabled.is_none_or(|plugins| plugins.contains(name))
+        && multi_launcher::settings::provider_search_capability_enabled(caps, name)
+        && multi_launcher::plugins::settings::SettingsPlugin.commands().contains(action)
+    {
+        return match parse_action(action).ok()? {
+            Command::Dialog(DialogCommand::Settings) => Some(TileAction::Settings),
+            Command::Dialog(DialogCommand::DashboardSettings) => Some(TileAction::DashboardSettings),
+            Command::Dialog(DialogCommand::Theme) => Some(TileAction::Theme),
+            _ => None,
+        };
     }
     if mode != PluginHomeMode::Search || action.args.is_some() { return None; }
     let query = seed?;
@@ -156,6 +239,10 @@ impl Origin {
         if !root.dashboard_action_current(self.generation, &self.slot, self.epoch, self.revision, window, cx) {
             return false;
         }
+        self.row_current(root)
+    }
+
+    fn row_current(&self, root: &RootWindow) -> bool {
         let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
         root.dashboard_source.claim(|snapshot| {
             snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
@@ -163,7 +250,11 @@ impl Origin {
                 if slot.identity != self.slot || config.mode != self.mode || config.query_seed != self.seed { return false; }
                 match self.mode {
                     PluginHomeMode::Commands => provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
-                        provider.name == self.provider && command_current(provider, config.limit, self.index, &self.action)),
+                        provider.name == self.provider && if self.provider == "settings" {
+                            !root.plugin_membership_uncertain && !root.pending_search_save.pending_for("settings")
+                                && settings_commands(config, &root.search_catalog.providers, &root.search_catalog.command_help_providers,
+                                    enabled.as_deref()).is_ok_and(|rows| rows.get(self.index) == Some(&self.action))
+                        } else { command_current(provider, config.limit, self.index, &self.action) }),
                     PluginHomeMode::Search => installed_plugin(config, &root.search_catalog.providers, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|plugin|
                         !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(plugin.name())
                         && plugin.name() == self.provider
@@ -186,6 +277,11 @@ impl RootWindow {
         let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         let (name, rows) = match config.mode {
             PluginHomeMode::Commands => match provider(config, &self.search_catalog.command_help_providers, enabled.as_deref()) {
+                Ok(selected) if selected.name == "settings" => match settings_commands(config, &self.search_catalog.providers,
+                    &self.search_catalog.command_help_providers, enabled.as_deref()) {
+                    Ok(rows) => (selected.name.clone(), rows),
+                    Err(error) => return tile.child(Label::new(error)).into_any_element(),
+                },
                 Ok(selected) => (selected.name.clone(), commands(selected, config.limit).to_vec()),
                 Err(error) => return tile.child(Label::new(error)).into_any_element(),
             },
@@ -215,13 +311,14 @@ impl RootWindow {
                 .filter(|origin| origin.folder_command().is_some() || origin.bookmark_command().is_some()
                     || origin.note_source().is_some() || origin.static_copy_text().is_some()
                     || origin.todo_source().is_some() || origin.todo_navigation().is_some());
-            let supported = (config.mode != PluginHomeMode::Search
+            let supported = ((config.mode != PluginHomeMode::Search && name != "settings")
                 || (!self.plugin_membership_uncertain && !self.pending_search_save.pending_for(&name)))
                 && (checked.is_some() || tile_action(config.mode, &name, config.query_seed.as_deref(), action,
                     enabled.as_deref(), self.enabled_capabilities.as_ref()).is_some());
             let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
                 provider: name.clone(), index, action: action.clone(), mode: config.mode,
                 seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
+            let painted_query = self.query.read(cx).value();
             tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
                 .small().label(action.label.clone()).tab_stop(true).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
@@ -262,7 +359,61 @@ impl RootWindow {
                         &origin.action, enabled.as_deref(), root.enabled_capabilities.as_ref()) else { return; };
                     let Some(permit) = root.restart_admission.admit() else { return; };
                     if !origin.claim() { return; }
+                    if let Some(label) = route.settings_label(&origin.action) {
+                        if !root.publish_dashboard_dialog_label(painted_query.as_str(), label, origin.revision, window, cx)
+                            || !origin.row_current(root)
+                        { return; }
+                    }
                     match route {
+                        TileAction::Settings => {
+                            let epoch = root.claim_search_command_epoch();
+                            root.open_settings_from_result(epoch, window, cx);
+                        }
+                        TileAction::DashboardSettings => {
+                            root.claim_search_command_epoch();
+                            root.open_dashboard_editor(window, cx);
+                        }
+                        TileAction::SettingsSearch(term) => {
+                            let epoch = root.claim_search_command_epoch();
+                            let was_open = root.settings_editor.open;
+                            if root.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
+                                root.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
+                                if let Some(navigation) = root.settings_navigation.clone() {
+                                    navigation.update(cx, |navigation, cx| navigation.set_query(term.clone(), window, cx));
+                                }
+                                if !was_open {
+                                    root.schedule_remembered_settings_popout(Some(epoch), Some(term), window, cx);
+                                }
+                            } else {
+                                root.request_settings_popup_entry(settings_host::PopupEntry::Search(term), Some(epoch), window, cx);
+                            }
+                        }
+                        TileAction::Json(intent) => root.open_json_utility(intent, window.focused(cx), window, cx),
+                        TileAction::Xml => root.open_xml_toolkit(window, cx),
+                        TileAction::Regex => root.open_regex_tester(window, cx),
+                        TileAction::Markdown => root.open_markdown_studio(window, cx),
+                        TileAction::Diagram => root.open_diagram_studio(window, cx),
+                        TileAction::Table(profile) => {
+                            if let Err(error) = root.open_table_utility(profile, window, cx) {
+                                root.launcher_search_error = Some(error);
+                                cx.notify();
+                            }
+                        }
+                        TileAction::Theme => {
+                            let epoch = root.claim_search_command_epoch();
+                            let was_open = root.settings_editor.open;
+                            if root.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
+                                if !was_open {
+                                    root.standalone_theme = root.settings_theme.as_ref().map(|view| view.entity_id());
+                                }
+                                root.open_settings_theme_section(window, cx);
+                                if !was_open {
+                                    root.schedule_remembered_settings_popout(Some(epoch), None, window, cx);
+                                }
+                            } else {
+                                root.request_settings_popup_entry(settings_host::PopupEntry::Theme, Some(epoch), window, cx);
+                            }
+                        }
                         TileAction::Activity => root.open_activity(window.focused(cx), window, cx),
                         TileAction::ConvertPanel => root.open_convert_panel(window, cx),
                         TileAction::Query(outcome) => {
@@ -282,6 +433,96 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn settings_entries_publish_the_label_and_keep_the_navigation_term_separate() {
+        let rows = multi_launcher::plugins::settings::SettingsPlugin.commands();
+        for (row, expected) in rows.iter().zip(["settings", "Dashboard Settings", "Theme settings"]) {
+            let route = tile_action(PluginHomeMode::Commands, "settings", None, row, None, None).unwrap();
+            assert_eq!(route.settings_label(row), Some(expected));
+        }
+        let seed = "settings shell";
+        let row = multi_launcher::plugins::settings::SettingsPlugin.search(seed).remove(0);
+        let route = search_dialog("settings", seed, &row, None, None).unwrap();
+        assert_eq!(route.settings_label(&row), Some("Search Settings"));
+        assert!(matches!(route, TileAction::SettingsSearch(term) if term == "shell"));
+        for (name, seed) in [("json_utility", "json format"), ("xml_toolkit", "xml"),
+            ("markdown_studio", "markdown studio")] {
+            let row = dialog_provider(name).unwrap().search(seed).remove(0);
+            assert!(search_dialog(name, seed, &row, None, None).unwrap().settings_label(&row).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_home_commands_use_installed_rows_beyond_filtered_help() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let stock = multi_launcher::plugins::settings::SettingsPlugin.commands();
+        let mut help = entry("settings", &[]);
+        help.commands.push(stock[0].clone());
+        let help = [help];
+        let mut config = PluginHomeConfig { plugin: Some("settings".into()), limit: 3, ..Default::default() };
+        assert_eq!(settings_commands(&config, &providers, &help, None).unwrap(), stock);
+        config.limit = 2;
+        assert_eq!(settings_commands(&config, &providers, &help, None).unwrap(), stock[..2]);
+        assert!(settings_commands(&config, &providers, &help, Some(&HashSet::new())).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn home_search_dialogs_bind_installed_filtered_rows_and_typed_payloads() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (name, seed) in [
+            ("settings", "settings"), ("settings", "dashboard"), ("settings", "theme"),
+            ("settings", "settings theme colors"), ("json_utility", "json minify"),
+            ("xml_toolkit", "xml"), ("regex_tester", "regex"),
+            ("markdown_studio", "markdown studio"), ("diagram_studio", "diagram studio"),
+            ("table_utility", "table"), ("csv", "csv"),
+        ] {
+            let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
+            let mut row = search_rows(&providers, plugin, seed, 1).unwrap().remove(0);
+            let route = |query: &str, action: &Action| tile_action(PluginHomeMode::Search, name, Some(query), action, None, None);
+            let selected = route(seed, &row);
+            assert!(selected.is_some(), "{seed}");
+            if seed == "settings theme colors" {
+                assert!(matches!(selected, Some(TileAction::SettingsSearch(term)) if term == "theme colors"));
+            } else if seed == "json minify" {
+                assert!(matches!(selected, Some(TileAction::Json(multi_launcher::commands::JsonUtilityIntent::Minify))));
+            }
+            let filtered = format!("{seed} !id:{}", row.action);
+            assert!(search_rows(&providers, plugin, &filtered, 1).unwrap().is_empty());
+            assert!(route(&filtered, &row).is_none());
+            assert!(route("different", &row).is_none());
+            assert!(search_dialog("activity", seed, &row, None, None).is_none());
+            assert!(search_dialog(name, seed, &row, Some(&HashSet::new()), None).is_none());
+            let disabled = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(search_dialog(name, seed, &row, None, Some(&disabled)).is_none());
+            row.args = Some("forged".into());
+            assert!(route(seed, &row).is_none());
+            row.action = "query:settings".into();
+            assert!(route(seed, &row).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_commands_bind_exact_stock_metadata_and_live_permissions() {
+        let rows = multi_launcher::plugins::settings::SettingsPlugin.commands();
+        let route = |name: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>|
+            tile_action(PluginHomeMode::Commands, name, None, row, enabled, caps);
+        assert!(matches!(route("settings", &rows[0], None, None), Some(TileAction::Settings)));
+        assert!(matches!(route("settings", &rows[1], None, None), Some(TileAction::DashboardSettings)));
+        assert!(matches!(route("settings", &rows[2], None, None), Some(TileAction::Theme)));
+        let disabled = HashMap::from([("settings".to_owned(), Vec::new())]);
+        for mut row in rows {
+            assert!(route("other", &row, None, None).is_none());
+            assert!(route("settings", &row, Some(&HashSet::new()), None).is_none());
+            assert!(route("settings", &row, None, Some(&disabled)).is_none());
+            assert!(tile_action(PluginHomeMode::Search, "settings", Some("settings"), &row, None, None).is_none());
+            row.args = Some(String::new());
+            assert!(route("settings", &row, None, None).is_none());
+            row.args = None;
+            row.desc.push('!');
+            assert!(route("settings", &row, None, None).is_none());
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn todo_home_search_keeps_filters_and_limit_on_checked_rows() {

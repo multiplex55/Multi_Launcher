@@ -23699,46 +23699,6 @@ impl RootWindow {
         self.calculation_pad_native_host.exact(receipt, window, native)
     }
 
-    fn calculation_pad_popout_raise_is_current(
-        &self,
-        editor: &Entity<calculation_pad::CalculationPadView>,
-        receipt: &calculation_pad_host::HostReceipt,
-        source_window: WindowId,
-        source_native: NativeWindow,
-        source_visibility_revision: u64,
-        popup_native: NativeWindow,
-        expected_foreground: ForegroundIdentity,
-        cx: &App,
-    ) -> bool {
-        self.root_window.is_some_and(|root| root.window_id() == source_window)
-            && self.native_window == Some(source_native)
-            && self.root_visibility.request_revision.load(Ordering::Acquire)
-                == source_visibility_revision
-            && json_utility::native_host_current(
-                &self.root_visibility,
-                source_visibility_revision,
-                Some(source_native),
-                false,
-            )
-            && current_foreground_identity() == Some(expected_foreground)
-            && !self.restart_admission.is_fenced()
-            && native_window_is_valid(popup_native)
-            && self.calculation_pad_native_host_is_current(
-                receipt,
-                receipt.window,
-                popup_native,
-            )
-            && self.calculation_pad_view.as_ref().is_some_and(|current| {
-                current.entity_id() == editor.entity_id()
-                    && current.read(cx).open
-                    && current.read(cx).presentation()
-                        == calculation_pad_host::Presentation::Popout
-                    && current.read(cx).native_host_receipt().is_some_and(|live| {
-                        calculation_pad_host::host_receipt_matches_exact(receipt, &live)
-                    })
-            })
-    }
-
     #[cfg(windows)]
     fn restore_calculation_pad_focus_after_dock(
         &mut self,
@@ -29773,6 +29733,9 @@ mod tests {
             };
             assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result));
             assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result));
+            assert!(!activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result));
+            assert!(!convert_panel::current_activation(Origin::ResultWidget, ActivationSource::Click,
+                query, &result, Some(&enabled), Some(&denied)));
             assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result));
             result.origin = LauncherResultOrigin::CachedCommand;
             assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
@@ -32340,6 +32303,9 @@ mod tests {
         };
         assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result));
         assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result));
+        assert!(!activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result));
+        assert!(!volume_host::current_activation(Origin::ResultWidget, ActivationSource::Click,
+            query, &result, Some(&enabled), Some(&denied)));
         assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result));
         result.origin = LauncherResultOrigin::CachedCommand;
         assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
@@ -32432,6 +32398,9 @@ mod tests {
         };
         assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result));
         assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result));
+        assert!(!activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result));
+        assert!(!image_compare::current_activation(Origin::ResultWidget, ActivationSource::Click,
+            query, &result, Some(&enabled), Some(&denied)));
         assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result));
         result.origin = LauncherResultOrigin::CachedCommand;
         assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));
@@ -32495,6 +32464,9 @@ mod tests {
         };
         assert!(activate(Origin::DeferredSearchEnter, ActivationSource::Enter, &result));
         assert!(activate(Origin::ResultWidget, ActivationSource::Click, &result));
+        assert!(!activate(Origin::DashboardQuickTool, ActivationSource::Dashboard, &result));
+        assert!(!date_search::studio_activation(Origin::ResultWidget, ActivationSource::Click,
+            query, &result, Some(&enabled), Some(&denied)));
         assert!(!activate(Origin::DeferredGesture, ActivationSource::Gesture, &result));
         result.origin = LauncherResultOrigin::CachedCommand;
         assert!(!activate(Origin::ResultWidget, ActivationSource::Click, &result));

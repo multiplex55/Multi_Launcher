@@ -409,10 +409,15 @@ impl CalendarView {
         } else {
             presentation.into_any_element()
         });
+        let busy = self.mutation_lease.is_some() || self.child_return.is_some();
+        let panel = if self.child_return.is_some() {
+            panel.child(Button::new("calendar-cancel-return").label("Cancel closing")
+                .on_click(cx.listener(|view, _, window, cx| { child_return::cancel(view, window, cx); })))
+        } else { panel };
         let state = self.owner.lock().ok().and_then(|slot| slot.clone());
         if let Some(editor) = &self.editor {
             return panel
-                .child(editor.render(self.mutation_lease.is_some(), &paint, cx))
+                .child(editor.render(busy, &paint, cx))
                 .children(paint.publish(cx))
                 .into_any_element();
         }
@@ -492,7 +497,7 @@ impl CalendarView {
                                             scope.label()
                                         ))
                                         .disabled(
-                                            self.mutation_lease.is_some()
+                                            busy
                                                 || details.confirming_delete,
                                         )
                                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -522,7 +527,7 @@ impl CalendarView {
                                 "Confirm delete",
                                 Button::new("calendar-confirm-delete")
                                     .label("Confirm delete")
-                                    .disabled(self.mutation_lease.is_some())
+                                    .disabled(busy)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.details_action(
                                             &receipt,
@@ -540,7 +545,7 @@ impl CalendarView {
                                 "Cancel delete",
                                 Button::new("calendar-cancel-delete")
                                     .label("Cancel")
-                                    .disabled(self.mutation_lease.is_some())
+                                    .disabled(busy)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.details_action(
                                             &cancel,
@@ -570,7 +575,7 @@ impl CalendarView {
                                     "Edit",
                                     Button::new("calendar-edit-event")
                                         .label("Edit")
-                                        .disabled(self.mutation_lease.is_some())
+                                        .disabled(busy)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.details_action(
                                                 &edit,
@@ -588,7 +593,7 @@ impl CalendarView {
                                     "Duplicate",
                                     Button::new("calendar-duplicate-event")
                                         .label("Duplicate")
-                                        .disabled(self.mutation_lease.is_some())
+                                        .disabled(busy)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.details_action(
                                                 &duplicate,
@@ -606,7 +611,7 @@ impl CalendarView {
                                     "Delete",
                                     Button::new("calendar-delete-event")
                                         .label("Delete")
-                                        .disabled(self.mutation_lease.is_some())
+                                        .disabled(busy)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.details_action(
                                                 &delete,
@@ -636,7 +641,7 @@ impl CalendarView {
                                         details.snooze_minutes.focus_handle(cx),
                                         Input::new(&details.snooze_minutes)
                                             .aria_label("Snooze minutes")
-                                            .disabled(self.mutation_lease.is_some()),
+                                            .readonly(busy),
                                         cx,
                                     ),
                                 ),
@@ -646,7 +651,7 @@ impl CalendarView {
                                     "Snooze",
                                     Button::new("calendar-snooze")
                                         .label("Snooze")
-                                        .disabled(self.mutation_lease.is_some())
+                                        .disabled(busy)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.details_action(
                                                 &snooze,
@@ -683,7 +688,7 @@ impl CalendarView {
                                     "Close details",
                                     Button::new("calendar-details-close")
                                         .label("Close details")
-                                        .disabled(self.mutation_lease.is_some())
+                                        .disabled(busy)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             let live = owner.snapshot();
                                             if view.mutation_lease.is_none()

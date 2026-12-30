@@ -2013,3 +2013,26 @@ fn failure_kind_label(kind: BrightnessFailureKind) -> &'static str {
         BrightnessFailureKind::ServiceShutdown => "service shutdown",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quick_tool_click_uses_the_current_brightness_opener() {
+        use super::super::{ActivationSource, LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
+        use super::{BrightnessPlugin, Plugin, current_activation};
+        use std::collections::{HashMap, HashSet};
+        let enabled = HashSet::from(["brightness".into()]);
+        let result = LauncherSearchResult { action: BrightnessPlugin.search("bright").remove(0),
+            origin: LauncherResultOrigin::Provider("brightness".into()), display_label: None, hide_description: false };
+        let click = |result: &LauncherSearchResult, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+            current_activation(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, "bright", result, enabled, caps)
+        };
+        assert!(click(&result, Some(&enabled), None));
+        assert!(!click(&result, Some(&HashSet::new()), None));
+        let disabled = HashMap::from([("brightness".into(), Vec::new())]);
+        assert!(!click(&result, Some(&enabled), Some(&disabled)));
+        let mut saved = result.clone();
+        saved.origin = LauncherResultOrigin::Saved;
+        assert!(!click(&saved, Some(&enabled), None));
+    }
+}

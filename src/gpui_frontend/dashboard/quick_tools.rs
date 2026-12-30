@@ -23,6 +23,10 @@ pub(super) struct SearchEcho {
 }
 
 impl SearchEcho {
+    fn new(query: String, generation: u64) -> Self {
+        Self { query, generation }
+    }
+
     fn consume(slot: &mut Option<Self>, query: &str, generation: u64) -> bool {
         slot.take().is_some_and(|echo| echo.generation == generation && echo.query == query)
     }
@@ -737,6 +741,36 @@ impl RootWindow {
         self.dispatch_quick_tool_first(request.submission, &actual, true, window, cx);
     }
 
+    // Pinned Commands and Plugin Home both publish a label before a dialog
+    // captures the Search generation. Callers revalidate their own saved row
+    // after publication, which intentionally advances the Dashboard epoch.
+    pub(super) fn publish_dashboard_dialog_label(
+        &mut self, issued_query: &str, label: &str, revision: u64,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(native) = self.native_window else { return false; };
+        if self.dashboard_ui.quick_tool_echo.is_some() || self.saved_query_echo.is_some()
+            || self.query.read(cx).value().as_str() != issued_query
+            || !self.quick_tool_host_current(native, revision, window, cx)
+        { return false; }
+        let Some(permit) = self.restart_admission.admit() else { return false; };
+        if let Err(error) = self.apply_query_set_outcome(
+            CommandOutcome::query(label.to_owned()), permit, window, cx,
+        ) {
+            self.launcher_search_error = Some(error);
+            cx.notify();
+            return false;
+        }
+        let actual = self.query.read(cx).value().to_string();
+        self.calendar_results.retire();
+        self.apply_launcher_query_change(actual.clone(), cx);
+        self.dashboard_ui.quick_tool_echo = Some(SearchEcho::new(
+            actual.clone(), self.launcher_results.generation,
+        ));
+        actual == label && self.query.read(cx).value().as_str() == label
+            && self.quick_tool_host_current(native, revision, window, cx)
+    }
+
     fn quick_tool_host_current(
         &self, native: NativeWindow, revision: u64, window: &mut Window, cx: &mut App,
     ) -> bool {
@@ -812,9 +846,9 @@ impl RootWindow {
         let actual = self.query.read(cx).value().to_string();
         self.calendar_results.retire();
         let terminal = self.apply_launcher_query_change(actual.clone(), cx);
-        self.dashboard_ui.quick_tool_echo = Some(SearchEcho {
-            query: actual.clone(), generation: self.launcher_results.generation,
-        });
+        self.dashboard_ui.quick_tool_echo = Some(SearchEcho::new(
+            actual.clone(), self.launcher_results.generation,
+        ));
         if actual != submission.query
             || !self.launcher_result_activation_is_live(LauncherResultActivationOrigin::DashboardQuickTool, window, cx)
             || !self.quick_tool_host_current(native, revision, window, cx)

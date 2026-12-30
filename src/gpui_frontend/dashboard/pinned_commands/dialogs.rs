@@ -1,0 +1,254 @@
+//! Only payload-free dialog pins may enter these typed owners.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Settings,
+    Help,
+    Activity,
+    Markdown,
+    Diagram,
+    Regex,
+}
+
+impl Route {
+    pub(super) fn owns(action: &Action) -> bool {
+        matches!(
+            action.action.as_str(),
+            "settings:dialog"
+                | "help:show"
+                | "activity:open"
+                | "markdown:studio"
+                | "diagram:studio"
+                | "regex:open"
+        )
+    }
+
+    fn classify(action: &Action) -> Option<Self> {
+        if action.args.is_some() || !Self::owns(action) {
+            return None;
+        }
+        match parse_action(action).ok()? {
+            Command::Dialog(DialogCommand::Settings) => Some(Self::Settings),
+            Command::Dialog(DialogCommand::Help) => Some(Self::Help),
+            Command::Dialog(DialogCommand::Activity) => Some(Self::Activity),
+            Command::Dialog(DialogCommand::MarkdownStudio) => Some(Self::Markdown),
+            Command::Dialog(DialogCommand::DiagramStudio) => Some(Self::Diagram),
+            Command::Dialog(DialogCommand::RegexTester) => Some(Self::Regex),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve(
+        row: &PinnedRow,
+        lookup: &ActionIdLookup,
+        favorites: &[FavEntry],
+        catalog: &[Action],
+    ) -> Option<Self> {
+        let route = Self::classify(&row.action)?;
+        if resolve_pinned_action(lookup, favorites, &row.key).as_ref() != Some(&row.action) {
+            return None;
+        }
+        // The stock lookup collapses duplicate IDs. Check the original catalog
+        // before accepting its winner, including identical duplicate records.
+        let unique = if let Some(name) = row.key.strip_prefix("fav:") {
+            favorites
+                .iter()
+                .filter(|f| f.label.eq_ignore_ascii_case(name))
+                .count()
+                == 1
+        } else if lookup.get(&row.key).is_some() {
+            let mut matches = catalog.iter().filter(|a| a.action == row.key);
+            matches.next() == Some(&row.action) && matches.next().is_none()
+        } else {
+            favorites.iter().filter(|f| f.action == row.key).count() == 1
+        };
+        unique.then_some(route)
+    }
+
+    fn provider(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Help => "help",
+            Self::Activity => "activity",
+            Self::Markdown => "markdown_studio",
+            Self::Diagram => "diagram_studio",
+            Self::Regex => "regex_tester",
+        }
+    }
+
+    fn permitted(
+        self,
+        membership: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        membership.is_none_or(|enabled| enabled.contains(self.provider()))
+            && multi_launcher::settings::provider_search_capability_enabled(caps, self.provider())
+    }
+
+    pub(super) fn enabled(self, root: &RootWindow) -> bool {
+        let membership = plugin_editor::effective_membership(
+            root.enabled_plugins.as_ref(),
+            root.plugin_membership_pending,
+        );
+        !root.plugin_membership_uncertain
+            && !root.pending_search_save.pending_for(self.provider())
+            && self.permitted(membership.as_deref(), root.enabled_capabilities.as_ref())
+            && root
+                .search_catalog
+                .providers
+                .plugins()
+                .filter(|p| p.name() == self.provider())
+                .count()
+                == 1
+    }
+
+    fn search_label(self, action: &Action) -> Option<&str> {
+        match self {
+            Self::Settings | Self::Help | Self::Activity => Some(&action.label),
+            Self::Markdown | Self::Diagram | Self::Regex => None,
+        }
+    }
+
+    pub(super) fn open(
+        self,
+        origin: &Origin,
+        issued_query: &str,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        if let Some(label) = self.search_label(&origin.row.action) {
+            if !root.publish_dashboard_dialog_label(issued_query, label, origin.revision, window, cx)
+                || !Arc::ptr_eq(&origin.source, &root.dashboard_source)
+                || !origin.layout_current()
+                || !matches!(origin.activation(root), Some(PinActivation::Dialog(route)) if route == self)
+            {
+                return;
+            }
+        }
+        match self {
+            Self::Settings => {
+                let epoch = root.claim_search_command_epoch();
+                root.open_settings_from_result(epoch, window, cx);
+            }
+            Self::Help => root.open_command_help(window, cx, CommandHelpOpenOrigin::Search, None),
+            Self::Activity => root.open_activity(window.focused(cx), window, cx),
+            Self::Markdown => root.open_markdown_studio(window, cx),
+            Self::Diagram => root.open_diagram_studio(window, cx),
+            Self::Regex => root.open_regex_tester(window, cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(wire: &str) -> Action {
+        Action {
+            label: "Pinned".into(),
+            desc: "Test".into(),
+            action: wire.into(),
+            args: None,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn pinned_dialog_search_override_preserves_the_resolved_label_only_for_stock_routes() {
+        for wire in ["settings:dialog", "help:show", "activity:open"] {
+            let mut action = pin(wire);
+            action.label = "  Café • saved label  ".into();
+            let route = Route::classify(&action).unwrap();
+            assert_eq!(route.search_label(&action), Some("  Café • saved label  "));
+            let query = CommandOutcome::query(route.search_label(&action).unwrap().to_owned());
+            assert_eq!(query_set_outcome_text(&query), Some(action.label.as_str()));
+        }
+        for wire in ["markdown:studio", "diagram:studio", "regex:open"] {
+            let action = pin(wire);
+            assert_eq!(
+                Route::classify(&action).unwrap().search_label(&action),
+                None
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dialog_pins_allow_only_exact_payload_free_enabled_commands() {
+        for (wire, route) in [
+            ("settings:dialog", Route::Settings),
+            ("help:show", Route::Help),
+            ("activity:open", Route::Activity),
+            ("markdown:studio", Route::Markdown),
+            ("diagram:studio", Route::Diagram),
+            ("regex:open", Route::Regex),
+        ] {
+            let mut action = pin(wire);
+            assert_eq!(Route::classify(&action), Some(route));
+            assert!(matches!(
+                multi_launcher::commands::parse_action(&action),
+                Ok(Command::Dialog(_))
+            ));
+            let enabled = HashSet::from([route.provider().to_owned()]);
+            assert!(route.permitted(Some(&enabled), None));
+            assert!(!route.permitted(Some(&HashSet::new()), None));
+            let denied = HashMap::from([(route.provider().to_owned(), Vec::new())]);
+            assert!(!route.permitted(Some(&enabled), Some(&denied)));
+            action.args = Some(String::new());
+            assert_eq!(Route::classify(&action), None);
+        }
+        for wire in [
+            "settings:search",
+            "help:show ",
+            "regex:run",
+            "launcher:hide",
+            "query:help",
+        ] {
+            assert_eq!(Route::classify(&pin(wire)), None);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dialog_pins_reject_duplicate_ids_ambiguous_aliases_and_changed_rows() {
+        let action = pin("help:show");
+        let config = PinnedCommandsConfig {
+            action_ids: vec!["help:show".into(), "fav:PINNED".into()],
+            layout: PinnedLayout::List,
+        };
+        let saved = vec![action.clone()];
+        let lookup = ActionIdLookup::new(Arc::new(saved.clone()));
+        let favorites = vec![FavEntry {
+            label: "Pinned".into(),
+            action: action.action.clone(),
+            args: None,
+        }];
+        let rows = project(&config, &lookup, &favorites);
+        for row in &rows {
+            assert_eq!(
+                Route::resolve(row, &lookup, &favorites, &saved),
+                Some(Route::Help)
+            );
+        }
+        let duplicates = vec![action.clone(), action];
+        assert_eq!(
+            Route::resolve(&rows[0], &lookup, &favorites, &duplicates),
+            None
+        );
+        let mut aliases = favorites.clone();
+        aliases.push(FavEntry {
+            label: "pinned".into(),
+            ..favorites[0].clone()
+        });
+        assert_eq!(Route::resolve(&rows[1], &lookup, &aliases, &saved), None);
+        let empty = ActionIdLookup::default();
+        let legacy = project(&config, &empty, &favorites);
+        assert_eq!(
+            Route::resolve(&legacy[0], &empty, &favorites, &[]),
+            Some(Route::Help)
+        );
+        assert_eq!(Route::resolve(&legacy[0], &empty, &aliases, &[]), None);
+        let mut changed = rows[1].clone();
+        changed.action.label.push('!');
+        assert_eq!(Route::resolve(&changed, &lookup, &favorites, &saved), None);
+    }
+}

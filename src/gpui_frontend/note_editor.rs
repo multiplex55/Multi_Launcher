@@ -39,6 +39,9 @@ pub(super) mod number_drag;
 mod tags;
 #[path = "note_editor_menu_jump.rs"]
 mod menu_jump;
+#[cfg(windows)]
+#[path = "note_editor_reveal.rs"]
+mod reveal;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
@@ -345,6 +348,19 @@ enum NoteLinkOrigin {
     Preview,
     Details(details::DetailsReceipt),
     Backlink(backlinks::RowReceipt),
+}
+
+// Keep the clicked link's focus and input revision through a retained
+// destination handoff, including links opened from a detached editor.
+struct LinkedOpen {
+    source: Option<note_editor_host::InheritedSource>,
+    editor: WeakEntity<NoteEditor>,
+    focus: FocusHandle,
+    lease: Arc<AtomicBool>,
+    signal: Arc<AtomicU64>,
+    revision: u64,
+    mount: utility_mount::MountReceipt,
+    _guard: Subscription,
 }
 
 enum NoteLinkDestination {
@@ -3354,6 +3370,10 @@ impl NoteEditor {
                         view.report_broken_details_link(notice, inline, toast, window, cx);
                     });
                 }
+                let link = LinkedOpen {
+                    source: inherited_source, editor: weak.clone(), focus, lease, signal: epoch,
+                    revision: attempt, mount: receipt, _guard,
+                };
                 if source_presentation == note_editor_host::Presentation::Docked {
                     let _ = root_entity.update(cx, |root, cx| {
                         if note::note_version() == version
@@ -3362,7 +3382,7 @@ impl NoteEditor {
                             && json_utility::native_host_current(&root.root_visibility, host_revision, Some(native), false)
                             && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
                         {
-                            root.mount_note_destination(destination, native, window, cx, None, None, None);
+                            root.mount_note_destination(destination, native, window, cx, Some(link), None, None);
                         }
                     });
                 } else if let Some(inherited_source) = inherited_source {
@@ -3390,7 +3410,7 @@ impl NoteEditor {
                                 root_native,
                                 root_window,
                                 cx,
-                                Some(inherited_source),
+                                Some(link),
                                 None,
                                 None,
                             );
@@ -5167,29 +5187,9 @@ impl RootWindow {
                 }
                 let floating_workspace::FloatingWindowKey::NoteEditor(key) = view.floating_key else { return; };
                 let Some(host) = self.note_native_hosts.get(key) else { return; };
-                let (target_window, target_native, host_receipt) = (host.window, host.native, host.receipt);
-                if !self.inherited_note_host_current(note_editor_host::InheritedSource { key, native: target_native, host: host_receipt }, cx)
-                    || !native_window_is_valid(target_native) { return; }
-                let visibility = self.root_visibility.clone();
-                let admission = self.restart_admission.clone();
-                if !activate_for_secondary_window_if(open_epoch, attempt, target_native, Some(native.identity), &|| {
-                    witness.mount.is_current() && receipt.identity_current() && !admission.is_fenced()
-                        && json_utility::native_host_current(&visibility, receipt.revision(), Some(native), false)
-                        && !visibility.has_current_visibility_request()
-                }) || current_foreground_identity() != Some(target_native.identity)
-                    || !receipt.root_current(self, cx) || !witness.current(&editor, cx)
-                    || !self.inherited_note_host_current(note_editor_host::InheritedSource {
-                        key, native: target_native, host: host_receipt,
-                    }, cx) { return; }
-                let _ = update_kit_window_content(target_window, &editor, cx, |view, window, cx| {
-                    if witness.mount.is_current() && witness.mount.matches(&view.mount)
-                        && view.transition == witness.transition && view.presentation_epoch == witness.presentation
-                        && view.host.window_id() == window.window_handle().window_id() && view.native == Some(target_native)
-                        && window.is_window_active() && !window.has_active_dialog(cx) && !window.has_active_prompt()
-                        && current_foreground_identity() == Some(target_native.identity) && receipt.identity_current() {
-                        view.focus_existing(None, window, cx);
-                    }
-                });
+                let target = note_editor_host::InheritedSource { key, native: host.native, host: host.receipt };
+                self.reveal_existing_note_editor(editor, target, native, None, None, None,
+                    Some(receipt), witness.clone(), window, cx);
             }
             (None, None) => {
                 let retained = destination.clone();
@@ -6493,6 +6493,7 @@ impl RootWindow {
                             window: candidate_window.window_id(),
                         };
                         let host = note_editor_host::NativeHost {
+                            pending_reveal: None,
                             window: candidate_window,
                             native: candidate_native,
                             view: candidate_view.clone(),
@@ -6582,12 +6583,13 @@ impl RootWindow {
         view: Entity<NoteEditor>,
         destination: &Destination,
         source_native: NativeWindow,
-        inherited_source: Option<note_editor_host::InheritedSource>,
+        link: Option<LinkedOpen>,
         native_parent: Option<NativeNoteParent>,
         native_parent_focus_guard: Option<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let inherited_source = link.as_ref().and_then(|link| link.source);
         let key = view.read(cx).floating_key;
         let mount = view.read(cx).floating_mount_identity();
         let presentation = view.read(cx).presentation();
@@ -6808,111 +6810,12 @@ impl RootWindow {
             }
         } else {
             #[cfg(windows)]
-            if let Some((host, native, receipt)) = native_host {
-                let root = cx.entity().downgrade();
-                let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
-                let source_window_id = self.root_window.map(|window| window.window_id());
-                let quick_parent_host_authority = self.quick_notes_host_authority.clone();
-                let note_open_epoch = self.note_open_epoch.clone();
-                let admission = self.restart_admission.clone();
-                let editor = view.clone();
-                cx.spawn(async move |_, cx| {
-                    let _native_parent_focus_guard = native_parent_focus_guard;
-                    let activation_origin = native_parent.as_ref().map_or(source_native, NativeNoteParent::native);
-                    let authorized = |root: &RootWindow, cx: &App| {
-                        let source_current = if let Some(source) = native_parent.as_ref() {
-                            root.native_note_parent_current(source, cx, true)
-                        } else if let Some(source) = inherited_source {
-                            root.inherited_note_host_current(source, cx)
-                                && current_foreground_identity() == Some(source.native.identity)
-                        } else {
-                            root.root_window.map(|window| window.window_id()) == source_window_id
-                                && root.native_window == Some(source_native)
-                                && root.root_visibility.is_current_visible_revision(source_visibility_revision, source_native)
-                                && current_foreground_identity() == Some(source_native.identity)
-                        };
-                        let target_current = root.note_native_hosts.current(receipt.key, receipt, host.window_id())
-                            .is_some_and(|host| host.native == native)
-                            && root.inherited_note_host_current(
-                                note_editor_host::InheritedSource { key: receipt.key, native, host: receipt },
-                                cx,
-                            )
-                            && root.note_editors.editor_by_window_key(
-                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
-                            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
-                            && editor.read(cx).floating_mount_identity() == mount;
-                        source_current && target_current && !root.restart_admission.is_fenced()
-                    };
-                    let authority = root.update(cx, |root, cx| {
-                        authorized(root, cx)
-                            .then(|| root.restart_admission.admit())
-                            .flatten()
-                    }).ok().flatten();
-                    let Some(_permit) = authority else { return; };
-                    if !NativeNoteParent::durable_current(
-                        native_parent.as_ref(), &note_open_epoch, &admission, cx,
-                    ).await
-                        || !root.update(cx, |root, cx| authorized(root, cx)).unwrap_or(false)
-                        || current_foreground_identity() != Some(activation_origin.identity)
-                        || !native_window_is_valid(native)
-                        || set_native_window_visible(native, true).is_err()
-                    {
-                        return;
-                    }
-                    let still_authorized = root.update(cx, |root, cx| authorized(root, cx)).unwrap_or(false);
-                    let activated = still_authorized
-                        && current_foreground_identity() == Some(activation_origin.identity)
-                        && native_window_is_valid(native)
-                        && if let Some(source) = native_parent.as_ref() {
-                            activate_for_secondary_window_if(
-                                &note_open_epoch,
-                                source.attempt(),
-                                native,
-                                Some(activation_origin.identity),
-                                &|| {
-                                    source.activation_current(
-                                        &quick_parent_host_authority,
-                                        &note_open_epoch,
-                                        &admission,
-                                    ) && native_window_is_valid(native)
-                                },
-                            )
-                        } else {
-                            activate_native_window(native).is_ok()
-                        };
-                    if !activated || current_foreground_identity() != Some(native.identity) {
-                        return;
-                    }
-                    let still_current = root.update(cx, |root, cx| {
-                        root.note_native_hosts.current(receipt.key, receipt, host.window_id())
-                            .is_some_and(|host| host.native == native)
-                            && root.inherited_note_host_current(
-                                note_editor_host::InheritedSource { key: receipt.key, native, host: receipt },
-                                cx,
-                            )
-                            && root.note_editors.editor_by_window_key(
-                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
-                            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
-                            && editor.read(cx).floating_mount_identity() == mount
-                            && native_parent.as_ref().is_none_or(|source| {
-                                root.native_note_parent_current(source, cx, false)
-                            })
-                            && current_foreground_identity() == Some(native.identity)
-                    }).unwrap_or(false);
-                    if !still_current { return; }
-                    if !matches!(&native_parent, Some(NativeNoteParent::QuickNotes(_))) {
-                        let _ = update_kit_window_content(host, &editor, cx, |view, window, cx| {
-                            if view.host_window().window_id() == window.window_handle().window_id()
-                                && view.floating_mount_identity() == mount
-                                && view.native_window() == Some(native)
-                                && !window.has_active_dialog(cx)
-                                && (native_parent.is_none() || view.capture_focus(window, cx).is_none())
-                            {
-                                view.focus_content(window, cx);
-                            }
-                        });
-                    }
-                }).detach();
+            if let Some((_, native, receipt)) = native_host
+                && let Some(witness) = GestureNotePresentation::capture(&view, cx)
+            {
+                let target = note_editor_host::InheritedSource { key: receipt.key, native, host: receipt };
+                self.reveal_existing_note_editor(view, target, source_native, link, native_parent,
+                    native_parent_focus_guard, None, witness, window, cx);
             }
             #[cfg(not(windows))]
             let _ = native_host;
@@ -6935,10 +6838,11 @@ impl RootWindow {
         native: NativeWindow,
         window: &mut Window,
         cx: &mut Context<Self>,
-        inherited_source: Option<note_editor_host::InheritedSource>,
+        link: Option<LinkedOpen>,
         native_parent: Option<NativeNoteParent>,
         native_parent_focus_guard: Option<Subscription>,
     ) {
+        let inherited_source = link.as_ref().and_then(|link| link.source);
         if inherited_source.is_some() {
             self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -6965,7 +6869,7 @@ impl RootWindow {
                     view,
                     &destination,
                     native,
-                    inherited_source,
+                    link,
                     native_parent,
                     native_parent_focus_guard,
                     window,
@@ -6993,7 +6897,7 @@ impl RootWindow {
                     view,
                     &destination,
                     native,
-                    inherited_source,
+                    link,
                     native_parent,
                     native_parent_focus_guard,
                     window,

@@ -154,15 +154,24 @@ impl Apps {
 pub(in crate::gpui_frontend) enum StaticEngine {
     TextCase,
     UnitConvert,
+    BaseConvert,
+    Timestamp,
+    Emoji,
+    AsciiArt,
 }
 
 impl StaticEngine {
-    pub(in crate::gpui_frontend) const ALL: [Self; 2] = [Self::TextCase, Self::UnitConvert];
+    pub(in crate::gpui_frontend) const ALL: [Self; 6] = [Self::TextCase, Self::UnitConvert,
+        Self::BaseConvert, Self::Timestamp, Self::Emoji, Self::AsciiArt];
 
     pub(in crate::gpui_frontend) fn name(self) -> &'static str {
         match self {
             Self::TextCase => "text_case",
             Self::UnitConvert => "unit_convert",
+            Self::BaseConvert => "base_convert",
+            Self::Timestamp => "timestamp",
+            Self::Emoji => "emoji",
+            Self::AsciiArt => "asciiart",
         }
     }
 
@@ -178,6 +187,18 @@ impl StaticEngine {
             Self::UnitConvert => multi_launcher::plugin::Plugin::search(
                 &multi_launcher::plugins::unit_convert::UnitConvertPlugin, query,
             ),
+            Self::BaseConvert => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::base_convert::BaseConvertPlugin, query,
+            ),
+            Self::Timestamp => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::timestamp::TimestampPlugin, query,
+            ),
+            Self::Emoji => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::emoji::EmojiPlugin::default(), query,
+            ),
+            Self::AsciiArt => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::asciiart::AsciiArtPlugin::default(), query,
+            ),
         }
     }
 }
@@ -185,6 +206,7 @@ impl StaticEngine {
 #[derive(Clone)]
 enum Engine {
     Static(StaticEngine),
+    QueryStatic { primary: &'static str, engines: Vec<StaticEngine>, panel: bool, settings: Arc<AtomicU64>, revision: u64 },
     Calendar(Arc<AtomicU64>, u64),
     History {
         canonical: Arc<[Action]>,
@@ -207,6 +229,7 @@ enum Engine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stamp {
     Static,
+    QueryStatic(u8, u64),
     Calendar(u64),
     History(u64),
     Disabled,
@@ -244,16 +267,49 @@ fn association_membership_current(id: &str, click: ClickBehavior, uncertain: boo
     !uncertain || click != ClickBehavior::RunAction || !matches!(id, "bookmarks" | "folders")
 }
 
+fn query_static_engines(primary: &str, mut available: impl FnMut(StaticEngine) -> bool) -> Vec<StaticEngine> {
+    multi_launcher::plugin::builtin_plugin_ids().iter().filter_map(|id| {
+        let engine = StaticEngine::from_name(id)?;
+        let relevant = match primary {
+            "text_case" => engine == StaticEngine::TextCase,
+            "unit_convert" => matches!(engine, StaticEngine::UnitConvert | StaticEngine::BaseConvert),
+            "timestamp" => engine == StaticEngine::Timestamp,
+            "emoji" => engine == StaticEngine::Emoji,
+            "asciiart" => engine == StaticEngine::AsciiArt,
+            _ => false,
+        };
+        (relevant && available(engine)).then_some(engine)
+    }).collect()
+}
+
+fn query_static_stamp(engines: &[StaticEngine]) -> u8 {
+    engines.iter().fold(0, |mask, engine| mask | (1 << (*engine as u8)))
+}
+
 impl Provider {
     fn installed(root: &RootWindow, cfg: &Spec) -> Self {
         let providers = &root.search_catalog.providers;
         let id = cfg.engine().unwrap_or_default();
         let query_omni = matches!(cfg, Spec::QueryList(_)) && id == "omni_search";
-        let enabled = plugin_editor::effective_membership(
+        let membership = plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
-        )
-        .as_deref()
+        );
+        let query_static = (matches!(cfg, Spec::QueryList(_)) && matches!(id, "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart"))
+            .then(|| query_static_engines(id, |engine| {
+                let name = engine.name();
+                !root.plugin_membership_uncertain
+                    && !root.pending_search_save.pending_for(name)
+                    && membership.as_deref().is_none_or(|set| set.contains(name))
+                    && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), name)
+                    && providers.plugins().filter(|plugin| plugin.name() == name).count() == 1
+            }));
+        let query_panel = query_static.is_some() && id == "unit_convert" && !root.plugin_membership_uncertain
+            && !root.pending_search_save.pending_for("convert_panel")
+            && membership.as_deref().is_none_or(|set| set.contains("convert_panel"))
+            && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "convert_panel")
+            && providers.plugins().filter(|plugin| plugin.name() == "convert_panel").count() == 1;
+        let enabled = query_static.as_ref().map_or_else(|| membership.as_deref()
         .is_none_or(|set| set.contains(id))
             && association_membership_current(id, cfg.click(), root.plugin_membership_uncertain)
             && (!query_omni
@@ -263,10 +319,15 @@ impl Provider {
                         .as_ref()
                         .is_none_or(|set| set.contains(id))))
             && multi_launcher::settings::provider_search_capability_enabled(
-                root.enabled_capabilities.as_ref(),
-                id,
-            );
+                root.enabled_capabilities.as_ref(), id), |engines| !engines.is_empty() || query_panel);
         let engine = match id {
+            "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart" if query_static.is_some() => Engine::QueryStatic {
+                primary: StaticEngine::from_name(id).map(StaticEngine::name).unwrap_or_default(),
+                engines: query_static.unwrap_or_default(),
+                panel: query_panel,
+                settings: root.favorite_effect_settings_epoch.clone(),
+                revision: root.favorite_effect_settings_epoch.load(Ordering::Acquire),
+            },
             "calendar" if enabled && root.calendar_membership_enabled() => Engine::Calendar(
                 root.calendar_membership_epoch.clone(), root.calendar_membership_epoch.load(Ordering::Acquire)),
             "history" => Engine::History {
@@ -322,6 +383,9 @@ impl Provider {
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
             Engine::Static(_) => Stamp::Static,
+            Engine::QueryStatic { engines, panel, settings, revision, .. } if settings.load(Ordering::Acquire) == *revision =>
+                Stamp::QueryStatic(query_static_stamp(engines) | if *panel { 128 } else { 0 }, *revision),
+            Engine::QueryStatic { .. } => Stamp::Unavailable,
             Engine::Calendar(epoch, revision) if epoch.load(Ordering::Acquire) == *revision =>
                 Stamp::Calendar(multi_launcher::plugins::calendar::calendar_version()),
             Engine::Calendar(..) => Stamp::Unavailable,
@@ -403,9 +467,30 @@ impl Provider {
         let mut notes = Vec::new();
         let mut todos = Vec::new();
         let mut history = Vec::new();
+        let mut static_rows = Vec::new();
+        let mut panel_row = None;
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::Static(engine) if engine.name() == id => Ok((engine.search(query), None)),
+                Engine::QueryStatic { primary, engines, panel, settings, revision }
+                    if *primary == id && settings.load(Ordering::Acquire) == *revision => {
+                    let mut actions = Vec::new();
+                    for engine in engines {
+                        for action in engine.search(query) {
+                            static_rows.push((*engine, action.clone()));
+                            actions.push(action);
+                        }
+                    }
+                    if *panel {
+                        for action in multi_launcher::plugin::Plugin::search(
+                            &multi_launcher::plugins::convert_panel::ConvertPanelPlugin, query,
+                        ) {
+                            panel_row = Some(action.clone());
+                            actions.push(action);
+                        }
+                    }
+                    Ok((actions, None))
+                }
                 Engine::Calendar(epoch, revision) if id == "calendar" && epoch.load(Ordering::Acquire) == *revision => {
                     Ok((multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query), None))
                 }
@@ -503,8 +588,16 @@ impl Provider {
                     .or_else(|| direct_folder_source(folders.as_ref()?, &action))
                     .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
                 let source = source.or_else(|| {
-                    let Engine::Static(_) = self.engine else { return None; };
-                    static_copy(&action).map(RowSource::StaticCopy)
+                    let Engine::Static(engine) = self.engine else { return None; };
+                    static_engine_copy(engine, &action).map(RowSource::StaticCopy)
+                });
+                let source = source.or_else(|| (panel_row.as_ref() == Some(&action)
+                    && action.action == "convert:panel" && action.args.is_none()).then_some(RowSource::QueryConvertPanel));
+                let source = source.or_else(|| {
+                    let mut matches = static_rows.iter().filter(|(_, row)| row == &action);
+                    let (engine, _) = matches.next()?;
+                    if matches.next().is_some() { return None; }
+                    static_engine_copy(*engine, &action).map(|text| RowSource::QueryStaticCopy(*engine, text))
                 });
                 let source = source.or_else(|| {
                     let (_, snapshot, receipt) = history.iter().find(|(row, _, _)| row == &action)?;
@@ -608,6 +701,8 @@ impl std::fmt::Debug for QueryCalendar {
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     StaticCopy(String),
+    QueryStaticCopy(StaticEngine, String),
+    QueryConvertPanel,
     CalendarOpen,
     QueryCalendar(QueryCalendar),
     History {
@@ -635,17 +730,21 @@ fn persisted_bookmarks_match(store: &str, page: &[BookmarkEntry]) -> bool {
     matches!(bookmarks::load_bookmarks_typed(store), Ok(LoadState::Loaded(rows)) if rows == page)
 }
 
-fn static_copy(action: &Action) -> Option<String> {
+// These providers emit literal clipboard payloads. Preserve their text even
+// when it resembles a clipboard command, and reject errors and other providers.
+fn static_engine_copy(engine: StaticEngine, action: &Action) -> Option<String> {
     if action.args.is_some() { return None; }
-    if let Some(text) = text_emoji_search::classify("text_case", action) {
-        return (!text.contains('\0')).then(|| text.to_owned());
-    }
-    match multi_launcher::commands::parse_action(action).ok()? {
-        multi_launcher::commands::Command::Clipboard(
-            multi_launcher::commands::ClipboardCommand::SetText { text }
-        ) if !text.contains('\0') && action.action.strip_prefix("clipboard:") == Some(text.as_str()) => Some(text),
-        _ => None,
-    }
+    let valid = match engine {
+        StaticEngine::TextCase | StaticEngine::Emoji | StaticEngine::AsciiArt =>
+            text_emoji_search::classify(engine.name(), action).is_some(),
+        StaticEngine::UnitConvert => matches!(action.desc.as_str(), "Unit convert" | "Approximate unit conversion"),
+        StaticEngine::BaseConvert => action.desc == "Base Convert",
+        StaticEngine::Timestamp => matches!(action.desc.as_str(), "Timestamp" | "Midnight TS")
+            && action.action.strip_prefix("clipboard:") == Some(action.label.as_str()),
+    };
+    if !valid { return None; }
+    let text = action.action.strip_prefix("clipboard:")?;
+    (!text.is_empty() && !text.contains('\0')).then(|| text.to_owned())
 }
 
 fn static_copy_allowed(config: &Spec) -> bool {
@@ -715,6 +814,11 @@ struct Publication {
     provider: Provider,
     stamp: Stamp,
     rows: Result<Vec<Arc<Row>>, String>,
+}
+
+fn static_row_matches(provider: &Provider, config: &Spec, index: usize, row: &Row) -> bool {
+    provider.query(config).ok().and_then(|rows| rows.get(index).cloned())
+        .is_some_and(|fresh| fresh.as_ref() == row)
 }
 
 impl Publication {
@@ -996,7 +1100,9 @@ impl HomePage {
     {
         let provider = match provider {
             "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks", "todo" => "todo",
-            "text_case" => "text_case", "unit_convert" => "unit_convert", _ => return None,
+            "text_case" => "text_case", "unit_convert" => "unit_convert",
+            "base_convert" => "base_convert", "timestamp" => "timestamp", "emoji" => "emoji",
+            "asciiart" => "asciiart", _ => return None,
         };
         let spec = Arc::new(Spec::Home { plugin: config.plugin.clone(), provider,
             query: config.query_seed.clone()?, limit: config.limit });
@@ -1024,9 +1130,31 @@ fn home_todo_query(config: &Spec, action: &Action) -> Option<String> {
     (matches!(config, Spec::Home { provider: "todo", .. })).then(|| action.label.clone())
 }
 
+fn dashboard_static_copy_label<'a>(config: &Spec, engine: StaticEngine, action: &'a Action) -> Option<&'a str> {
+    let matches_provider = match config {
+        Spec::Home { provider, .. } => *provider == engine.name(),
+        Spec::QueryList(config) => query_list::route(&config.query).is_some_and(|route|
+            !query_static_engines(route.engine(), |candidate| candidate == engine).is_empty()),
+        _ => false,
+    };
+    if !matches_provider { return None; }
+    static_engine_copy(engine, action)?;
+    Some(action.label.as_str())
+}
+
 impl Origin {
     pub(super) fn home_todo_query(&self) -> Option<String> {
         home_todo_query(&self.scope.config, self.action())
+    }
+
+    pub(in crate::gpui_frontend) fn dashboard_static_copy_query(&self) -> Option<&str> {
+        self.static_copy_text()?;
+        let engine = match (&self.publication.provider.engine, self.row.source.as_ref()?) {
+            (Engine::Static(engine), RowSource::StaticCopy(_)) => *engine,
+            (Engine::QueryStatic { .. }, RowSource::QueryStaticCopy(engine, _)) => *engine,
+            _ => return None,
+        };
+        dashboard_static_copy_label(&self.scope.config, engine, self.action())
     }
     pub(in crate::gpui_frontend) fn revision(&self) -> u64 {
         self.scope.revision
@@ -1039,6 +1167,14 @@ impl Origin {
             && Arc::ptr_eq(&self.publication.config, &self.scope.config)
             && self.publication.provider.stamp() == self.publication.stamp
             && self.scope.live()
+            && self.static_projection_current()
+    }
+
+    // Local timezone settings can change while a timestamp card remains open.
+    // Compare the exact published row against a fresh projection before copying.
+    fn static_projection_current(&self) -> bool {
+        if !matches!(self.publication.provider.engine, Engine::Static(_) | Engine::QueryStatic { .. }) { return true; }
+        static_row_matches(&self.publication.provider, &self.scope.config, self.index, &self.row)
     }
 
     pub(in crate::gpui_frontend) fn history_snapshot_current(&self) -> bool {
@@ -1078,6 +1214,7 @@ impl Origin {
         cx: &App,
     ) -> bool {
         self.scope.current(root, window, cx)
+            && self.static_projection_current()
             && (if let Spec::Home { provider, .. } = self.scope.config.as_ref() {
                 !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(provider)
             } else { root
@@ -1115,6 +1252,7 @@ impl Origin {
                 || self.query_calendar().is_some()
                 || self.history_receipt().is_some()
                 || self.static_copy_text().is_some()
+                || self.query_convert_panel()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -1131,12 +1269,23 @@ impl Origin {
     }
 
     pub(in crate::gpui_frontend) fn static_copy_text(&self) -> Option<&str> {
-        let RowSource::StaticCopy(text) = self.row.source.as_ref()? else { return None; };
+        let (engine, text) = match (self.row.source.as_ref()?, &self.publication.provider.engine) {
+            (RowSource::StaticCopy(text), Engine::Static(engine)) => (*engine, text),
+            (RowSource::QueryStaticCopy(engine, text), Engine::QueryStatic { engines, .. })
+                if engines.contains(engine) => (*engine, text),
+            _ => return None,
+        };
         (self.published_row()
             && static_copy_allowed(&self.scope.config)
-            && matches!(self.publication.provider.engine, Engine::Static(_))
-            && static_copy(self.action()).as_ref() == Some(text))
+            && static_engine_copy(engine, self.action()).as_ref() == Some(text))
             .then_some(text.as_str())
+    }
+
+    fn query_convert_panel(&self) -> bool {
+        matches!(self.scope.config.as_ref(), Spec::QueryList(_)) && self.published_row()
+            && matches!(self.row.source, Some(RowSource::QueryConvertPanel))
+            && matches!(self.publication.provider.engine, Engine::QueryStatic { panel: true, .. })
+            && self.action().action == "convert:panel" && self.action().args.is_none()
     }
 
     fn query_calendar(&self) -> Option<(&QueryCalendar, CalendarCommand)> {
@@ -1733,12 +1882,19 @@ impl RootWindow {
         }
         match origin.scope.config.click() {
             ClickBehavior::RunAction => {
-                if let Some(text) = origin.static_copy_text().map(str::to_owned) {
-                    let scope = origin.scope.clone();
-                    let authority = origin.authority.clone();
+                if origin.query_convert_panel() {
+                    if !self.floating_workspace_host_is_current() || !window.is_window_active()
+                        || window.has_active_prompt() || window.has_active_dialog(cx)
+                        || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+                    let Some(permit) = self.restart_admission.admit() else { return; };
+                    let label = origin.action().label.clone();
+                    self.open_convert_panel(window, cx);
+                    let _ = self.apply_query_set_outcome(CommandOutcome::query(label), permit, window, cx);
+                } else if let Some(text) = origin.static_copy_text().map(str::to_owned) {
+                    let authority = origin.clone();
                     let query = origin.scope.config.query().to_owned();
                     self.start_dashboard_query_copy(origin.action().clone(), text, query, origin.clone(), Arc::new(move ||
-                        authority.load(Ordering::Acquire) && scope.live()), window, cx);
+                        authority.layout_current()), window, cx);
                 } else if let Some(command) = origin.folder_command().cloned() {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
                 } else if let Some(command) = origin.bookmark_command().cloned() {
@@ -1817,6 +1973,10 @@ mod tests {
         for (engine, query) in [
             (super::StaticEngine::TextCase, "case hello world"),
             (super::StaticEngine::UnitConvert, "conv 1 m to cm"),
+            (super::StaticEngine::BaseConvert, "conv 1010 bin to hex"),
+            (super::StaticEngine::Timestamp, "ts 1700000000"),
+            (super::StaticEngine::Emoji, "emoji thumbs"),
+            (super::StaticEngine::AsciiArt, "ascii Parity"),
         ] {
             let config = PinnedQueryResultsConfig {
                 engine: engine.name().into(),
@@ -1832,16 +1992,107 @@ mod tests {
             assert!(!expected.is_empty());
             assert_eq!(rows.iter().map(|row| row.action.clone()).collect::<Vec<_>>(), expected);
             assert!(rows.iter().all(|row| matches!(row.source.as_ref(), Some(super::RowSource::StaticCopy(_)))));
+            assert!(super::static_row_matches(&owner, &spec, 0, &rows[0]));
+            for other in super::StaticEngine::ALL {
+                if other != engine {
+                    assert!(super::static_engine_copy(other, &rows[0].action).is_none(),
+                        "{} must reject {}", other.name(), engine.name());
+                }
+            }
 
-            let other = match engine {
-                super::StaticEngine::TextCase => super::StaticEngine::UnitConvert,
-                super::StaticEngine::UnitConvert => super::StaticEngine::TextCase,
-            };
+            let other = if engine == super::StaticEngine::TextCase { super::StaticEngine::UnitConvert }
+                else { super::StaticEngine::TextCase };
             let wrong = Spec::Pinned(PinnedQueryResultsConfig { engine: other.name().into(), ..config });
             assert!(owner.query(&wrong).is_err());
             owner.enabled = false;
             assert!(owner.query(&spec).is_err());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn timestamp_reprojection_rejects_a_changed_result() {
+        use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
+        let mut owner = provider();
+        owner.engine = Engine::Static(super::StaticEngine::Timestamp);
+        let config = PinnedQueryResultsConfig { engine: "timestamp".into(), query: "ts 1700000000".into(), ..Default::default() };
+        let original = Spec::Pinned(config.clone());
+        let rows = owner.query(&original).unwrap();
+        let changed = Spec::Pinned(PinnedQueryResultsConfig { query: "ts 1700000001".into(), ..config });
+        assert!(super::static_row_matches(&owner, &original, 0, &rows[0]));
+        assert!(!super::static_row_matches(&owner, &changed, 0, &rows[0]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn query_list_static_search_matches_stock_order_filters_and_independent_membership() {
+        use super::{StaticEngine, QueryListConfig};
+        use multi_launcher::plugin::{Plugin, search_filtered_plugins_with_origin};
+        use multi_launcher::plugins::{asciiart::AsciiArtPlugin, base_convert::BaseConvertPlugin, convert_panel::ConvertPanelPlugin,
+            emoji::EmojiPlugin, text_case::TextCasePlugin, timestamp::TimestampPlugin, unit_convert::UnitConvertPlugin};
+        use std::collections::{HashMap, HashSet};
+        let unit = UnitConvertPlugin;
+        let base = BaseConvertPlugin;
+        let panel_plugin = ConvertPanelPlugin;
+        let case = TextCasePlugin;
+        let timestamp = TimestampPlugin;
+        let emoji = EmojiPlugin::default();
+        let ascii = AsciiArtPlugin::default();
+        let stock: [&dyn Plugin; 7] = [&unit, &base, &case, &timestamp, &ascii, &emoji, &panel_plugin];
+        let cases = ["conv 1010 bin to hex", "conv 1 m to cm", "case hello world", "conv 1010 bin to hex kind:base_convert",
+            "ts 1700000000", "tsm 12345", "emoji thumbs", "ascii Parity", "emoji thumbs kind:emoji"];
+        for query in cases {
+            for enabled in [None, Some(HashSet::from(["base_convert".to_owned()])), Some(HashSet::from(["unit_convert".to_owned()])), Some(HashSet::from(["convert_panel".to_owned()]))] {
+                let caps = HashMap::from([("unit_convert".to_owned(), vec![])]);
+                for capabilities in [None, Some(&caps)] {
+                    let spec = Spec::QueryList(QueryListConfig { query: query.into(), count: 1, ..Default::default() });
+                    let primary = spec.engine().unwrap();
+                    let engines = super::query_static_engines(primary, |engine| {
+                        enabled.as_ref().is_none_or(|set| set.contains(engine.name()))
+                            && multi_launcher::settings::provider_search_capability_enabled(capabilities, engine.name())
+                    });
+                    let panel = primary == "unit_convert" && enabled.as_ref().is_none_or(|set| set.contains("convert_panel"))
+                        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "convert_panel");
+                    let expected = search_filtered_plugins_with_origin(stock, query, enabled.as_ref(), capabilities);
+                    let epoch = Arc::new(AtomicU64::new(4));
+                    let mut owner = provider();
+                    owner.enabled = !engines.is_empty() || panel;
+                    owner.engine = Engine::QueryStatic { primary: StaticEngine::from_name(primary).unwrap().name(),
+                        engines, panel, settings: epoch.clone(), revision: 4 };
+                    if !owner.enabled { assert!(expected.is_empty()); continue; }
+                    let rows = owner.query(&spec).unwrap();
+                    assert_eq!(rows.iter().map(|r| r.action.clone()).collect::<Vec<_>>(),
+                        expected.iter().map(|(_, action)| action.clone()).collect::<Vec<_>>(), "{query}");
+                    for (row, (name, _)) in rows.iter().zip(&expected) {
+                        if let Some(super::RowSource::QueryStaticCopy(engine, _)) = &row.source {
+                            assert_eq!(engine.name(), name);
+                        }
+                        if matches!(row.source, Some(super::RowSource::QueryConvertPanel)) { assert_eq!(name, "convert_panel"); }
+                    }
+                    assert_eq!(spec.visible_rows(rows.len()), rows.len().min(1));
+                    if let Some(row) = rows.first() {
+                        assert!(super::static_row_matches(&owner, &spec, 0, row));
+                        epoch.fetch_add(1, Ordering::AcqRel);
+                        assert_eq!(owner.stamp(), Stamp::Unavailable);
+                        assert!(!super::static_row_matches(&owner, &spec, 0, row));
+                    }
+                }
+            }
+        }
+        assert_eq!(super::query_static_engines("unit_convert", |_| true), [StaticEngine::UnitConvert, StaticEngine::BaseConvert]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn home_static_copy_uses_label_only_for_matching_provider_and_home() {
+        let home = Spec::Home { plugin: Some("base_convert".into()), provider: "base_convert",
+            query: "conv 1010 bin to hex".into(), limit: 5 };
+        let action = super::StaticEngine::BaseConvert.search("conv 1010 bin to hex").remove(0);
+        assert_eq!(super::dashboard_static_copy_label(&home, super::StaticEngine::BaseConvert, &action), Some("1010 bin = a hex"));
+        assert!(super::dashboard_static_copy_label(&home, super::StaticEngine::Timestamp, &action).is_none());
+        let list = Spec::QueryList(super::QueryListConfig { query: "conv 1010 bin to hex".into(), ..Default::default() });
+        assert_eq!(super::dashboard_static_copy_label(&list, super::StaticEngine::BaseConvert, &action), Some("1010 bin = a hex"));
+        let other = Spec::Pinned(multi_launcher::dashboard::widgets::PinnedQueryResultsConfig::default());
+        assert!(super::dashboard_static_copy_label(&other, super::StaticEngine::BaseConvert, &action).is_none());
+        let forged = Action { args: Some("changed".into()), ..action };
+        assert!(super::dashboard_static_copy_label(&home, super::StaticEngine::BaseConvert, &forged).is_none());
     }
 
     #[test]
@@ -1854,8 +2105,9 @@ mod tests {
         assert!(!super::static_copy_allowed(&super::Spec::Pinned(config)));
         let action = super::Action { label: "Hello".into(), desc: "Case".into(),
             action: "clipboard:Hello".into(), args: None };
-        assert_eq!(super::static_copy(&action).as_deref(), Some("Hello"));
-        assert!(super::static_copy(&super::Action { args: Some("changed".into()), ..action }).is_none());
+        let action = super::Action { desc: "Text Case-Title".into(), ..action };
+        assert_eq!(super::static_engine_copy(super::StaticEngine::TextCase, &action).as_deref(), Some("Hello"));
+        assert!(super::static_engine_copy(super::StaticEngine::TextCase, &super::Action { args: Some("changed".into()), ..action }).is_none());
     }
     #[test]
     fn plugin_home_scope_rejects_changed_configuration() {
@@ -1878,16 +2130,17 @@ mod tests {
     }
     #[test]
     fn static_copy_accepts_only_exact_plain_clipboard_actions() {
-        let mut action = super::Action { label: "Hello".into(), desc: "Case".into(),
+        let mut action = super::Action { label: "Hello".into(), desc: "Timestamp".into(),
             action: "clipboard:Hello".into(), args: None };
-        assert_eq!(super::static_copy(&action).as_deref(), Some("Hello"));
+        let copy = |action: &super::Action| super::static_engine_copy(super::StaticEngine::Timestamp, action);
+        assert_eq!(copy(&action).as_deref(), Some("Hello"));
         action.args = Some("{}".into());
-        assert!(super::static_copy(&action).is_none());
+        assert!(copy(&action).is_none());
         action.args = None;
         action.action = "query:Hello".into();
-        assert!(super::static_copy(&action).is_none());
+        assert!(copy(&action).is_none());
         action.action = "clipboard:bad\0text".into();
-        assert!(super::static_copy(&action).is_none());
+        assert!(copy(&action).is_none());
     }
     use super::{
         Card, Engine, Provider, Publication, Spec, Stamp, Ticket, checked_document, fill_query,

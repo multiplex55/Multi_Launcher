@@ -1623,6 +1623,28 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     #[test]
+    fn quick_tool_click_uses_current_data_openers() {
+        use super::super::{ActivationSource, LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
+        use super::{current_activation, DataCommand};
+        let enabled = HashSet::from(["data".into()]);
+        let disabled = HashMap::from([("data".into(), Vec::new())]);
+        let actions = DataPlugin.search("data");
+        for (action, expected) in actions.into_iter().take(2).zip([DataCommand::Dialog, DataCommand::Health]) {
+            let result = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider("data".into()),
+                display_label: None, hide_description: false };
+            let click = |result: &LauncherSearchResult, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+                current_activation(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, "data", result, enabled, caps)
+            };
+            assert_eq!(click(&result, Some(&enabled), None), Some(expected));
+            assert_eq!(click(&result, Some(&HashSet::new()), None), None);
+            assert_eq!(click(&result, Some(&enabled), Some(&disabled)), None);
+            let mut saved = result.clone();
+            saved.origin = LauncherResultOrigin::Saved;
+            assert_eq!(click(&saved, Some(&enabled), None), None);
+        }
+    }
+
+    #[test]
     fn folder_completion_accepts_only_owned_focus_or_successful_entered_shell_handoff() {
         use super::folder_focus_current;
         assert!(folder_focus_current(true, true, false, false, false));

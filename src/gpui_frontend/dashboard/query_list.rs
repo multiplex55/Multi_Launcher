@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case and unit conversion.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, emoji and ascii.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
@@ -67,6 +67,15 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
         || provider.eq_ignore_ascii_case("convert")
     {
         let id = if provider.eq_ignore_ascii_case("case") { "text_case" } else { "unit_convert" };
+        return Some((Route::Static(id), clean, filters));
+    }
+    let static_id = match provider.to_ascii_lowercase().as_str() {
+        "ts" | "tsm" => Some("timestamp"),
+        "emoji" => Some("emoji"),
+        "ascii" => Some("asciiart"),
+        _ => None,
+    };
+    if let Some(id) = static_id {
         return Some((Route::Static(id), clean, filters));
     }
     let verb = tokens.next()?;
@@ -240,6 +249,26 @@ mod tests {
     };
     use multi_launcher::dashboard::widgets::RefreshMode;
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn additional_static_prefixes_keep_literal_terms_and_filters() {
+        for (input, engine, wire) in [
+            (" Ts 1700000000 kind:timestamp ", "timestamp", "Ts 1700000000"),
+            ("tSm 12345", "timestamp", "tSm 12345"),
+            (" EMOJI list \"Café Alpha\" !id:other ", "emoji", "EMOJI list \"Café Alpha\""),
+            (" ASCII Hello World ", "asciiart", "ASCII Hello World"),
+        ] {
+            let config = QueryListConfig { query: input.into(), count: 1, ..Default::default() };
+            let _ = read(&config, true, |name, query| {
+                assert_eq!((name, query), (engine, wire));
+                Ok((Vec::new(), ()))
+            }).unwrap();
+            assert_eq!(config.query, input);
+        }
+        for input in ["tsx 12", "tsmfoo 12", "emojiX smile", "asciiart Hello", "unknown ts 12"] {
+            assert!(super::route(input).is_none(), "{input}");
+        }
+    }
 
     #[test]
     fn static_searches_keep_filters_and_never_admit_other_prefixes() {

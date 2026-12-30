@@ -1257,6 +1257,26 @@ pub(super) fn handle_escape(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quick_tool_click_uses_the_current_inbox_opener() {
+        use super::super::{ActivationSource, LauncherResultActivationOrigin, LauncherResultOrigin, LauncherSearchResult};
+        use super::{NotificationInboxPlugin, Plugin, current_activation};
+        use std::collections::{HashMap, HashSet};
+        let enabled = HashSet::from(["notification_inbox".into()]);
+        let result = LauncherSearchResult { action: NotificationInboxPlugin.search("inbox").pop().unwrap(),
+            origin: LauncherResultOrigin::Provider("notification_inbox".into()), display_label: None, hide_description: false };
+        let click = |result: &LauncherSearchResult, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>| {
+            current_activation(LauncherResultActivationOrigin::ResultWidget, ActivationSource::Click, "inbox", result, enabled, caps)
+        };
+        assert!(click(&result, Some(&enabled), None));
+        assert!(!click(&result, Some(&HashSet::new()), None));
+        let disabled = HashMap::from([("notification_inbox".into(), Vec::new())]);
+        assert!(!click(&result, Some(&enabled), Some(&disabled)));
+        let mut saved = result.clone();
+        saved.origin = LauncherResultOrigin::Saved;
+        assert!(!click(&saved, Some(&enabled), None));
+    }
+
     #[::core::prelude::v1::test]
     fn inbox_page_label_uses_filtered_count_and_one_based_position() {
         assert_eq!(super::page_label(0, 0, 1), "0 notifications · page 1 / 1");
