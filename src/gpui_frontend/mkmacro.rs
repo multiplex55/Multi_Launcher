@@ -2277,7 +2277,8 @@ impl Manager {
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll);
-        for (folder, title) in folder_groups(&self.draft) {
+        let destinations = Rc::new(folder_groups(&self.draft));
+        for (folder, title) in destinations.iter().cloned() {
             let rows = self
                 .draft
                 .macros
@@ -2310,7 +2311,7 @@ impl Manager {
             }
             for item in rows {
                 let id = item.id;
-                group = group.child(self.jump.button(
+                let row = self.jump.button(
                     self.button(
                         ("mkmacro-row", id),
                         item.name.clone(),
@@ -2328,7 +2329,12 @@ impl Manager {
                     )
                     .selected(self.selected == Some(id)),
                     format!("macro/{id}"), &item.name, !pending_number, cx,
-                ));
+                );
+                group = group.child(if pending_number || !self.authoring_unblocked(cx) || self.baseline.is_none() {
+                    row
+                } else {
+                    self.macro_row_menu(row, item, destinations.clone(), cx)
+                });
             }
             list = list.child(group);
         }

@@ -31,6 +31,71 @@ pub(in crate::gpui_frontend) const MAX_SIZE: PreferredWindowSize = PreferredWind
 };
 const STALE: &str = "The Pad changed. Review the current chart.";
 const MAX_SELECTED_SERIES: usize = 8;
+const MAX_REFERENCES: usize = 16;
+const REFERENCE_SEARCH_FIELD: usize = 27;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReferenceEdit {
+    id: Option<u64>,
+    axis: ChartReferenceAxis,
+    named: bool,
+}
+
+fn reference_scalars(runtime: &ChartRuntime) -> Vec<(String, f64)> {
+    let Some(evaluation) = runtime.evaluation.as_ref().filter(|e|
+        Some(e.basis) == runtime.basis && e.diagnostic.is_none()
+    ) else { return Vec::new(); };
+    let mut names = evaluation.lines.iter().filter_map(|line| line.assignment_name.clone()).collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    // Resolve through the shared adapter so overwritten or failed bindings are excluded.
+    let mut probe = ChartDefinition {
+        source: ChartSource::Vectors { x: None, y: Vec::new() }, kind: ChartKind::Line,
+        x_label: String::new(), y_label: String::new(), hidden: Vec::new(), bar_labels: Vec::new(),
+        distribution: None, options: Default::default(),
+    };
+    names.into_iter().filter_map(|name| {
+        probe.options.references = vec![ChartReferenceLine {
+            id: 1, axis: ChartReferenceAxis::Y, value: ChartReferenceValue::Named(name.clone()), label: String::new(),
+        }];
+        chart_adapter::resolve_references(runtime, &probe).ok()
+            .and_then(|resolved| resolved.first().map(|line| (name, line.value)))
+    }).collect()
+}
+
+fn stage_reference(
+    definition: &mut ChartDefinition, edit: ReferenceEdit, value: &str, label: &str,
+) -> Result<(), String> {
+    if label.len() > 128 || label.chars().any(char::is_control) {
+        return Err("Reference labels must be at most 128 bytes without control characters.".into());
+    }
+    let value = value.trim();
+    let value = if edit.named {
+        if calculation_pad::watch_name(&format!("{{{value}}}")).as_deref() != Some(value) {
+            return Err("Enter a valid scalar name.".into());
+        }
+        ChartReferenceValue::Named(value.to_owned())
+    } else {
+        let number = value.parse::<f64>().map_err(|_| "Enter a finite reference value.")?;
+        ChartReferenceValue::Literal(ChartFiniteValue::try_from(number).map_err(str::to_owned)?)
+    };
+    if let Some(id) = edit.id {
+        let reference = definition.options.references.iter_mut().find(|r| r.id == id)
+            .ok_or("The reference line is no longer available.")?;
+        reference.axis = edit.axis;
+        reference.value = value;
+        reference.label = label.to_owned();
+    } else {
+        if definition.options.references.len() >= MAX_REFERENCES {
+            return Err("A chart can contain at most 16 reference lines.".into());
+        }
+        let id = definition.options.allocate_reference_id().map_err(str::to_owned)?;
+        definition.options.references.push(ChartReferenceLine {
+            id, axis: edit.axis, value, label: label.to_owned(),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectorKind { X, Y, Outputs }
@@ -638,6 +703,7 @@ impl Render for ChartsView {
             .into_iter()
             .enumerate()
             {
+                if matches!(i, 7 | 10) { continue; }
                 body = body.child(
                     div()
                         .flex()
@@ -676,12 +742,6 @@ impl Render for ChartsView {
                             i,
                             format!("Ticks: {:?}", axis.ticks),
                             ChartAction::CycleTicks(x),
-                        ))
-                        .child(button(
-                            "chart-reference-add",
-                            i,
-                            format!("Add {} reference", if x { "X" } else { "Y" }),
-                            ChartAction::AddReference(x),
                         )),
                 );
             }
@@ -714,12 +774,53 @@ impl Render for ChartsView {
                 ));
             }
             for reference in &definition.options.references {
-                body = body.child(button(
-                    "chart-reference-remove",
-                    reference.id as usize,
-                    format!("Remove {:?} reference {}", reference.axis, reference.id),
-                    ChartAction::RemoveReference(reference.id),
-                ));
+                let value = match &reference.value {
+                    ChartReferenceValue::Literal(value) => value.get().to_string(),
+                    ChartReferenceValue::Named(name) => name.clone(),
+                };
+                body = body.child(div().flex().gap_1().items_center()
+                    .child(Label::new(format!("{:?} · {value} · {}", reference.axis, reference.label))
+                        .id(("chart-reference-label", reference.id)))
+                    .when(self.reference_edit.is_none(), |row| row
+                        .child(button("chart-reference-edit", reference.id as usize, "Edit".into(), ChartAction::EditReference(reference.id)))
+                        .child(button("chart-reference-remove", reference.id as usize, "Remove".into(), ChartAction::RemoveReference(reference.id)))));
+            }
+            if let Some(edit) = self.reference_edit {
+                body = body.child(div().flex().flex_col().gap_1()
+                    .child(div().flex().gap_1()
+                        .child(button("chart-reference-axis", 0, format!("{} Vertical X", if edit.axis == ChartReferenceAxis::X { "●" } else { "○" }), ChartAction::ReferenceAxis(ChartReferenceAxis::X)))
+                        .child(button("chart-reference-axis", 1, format!("{} Horizontal Y", if edit.axis == ChartReferenceAxis::Y { "●" } else { "○" }), ChartAction::ReferenceAxis(ChartReferenceAxis::Y))))
+                    .child(div().flex().gap_1()
+                        .child(button("chart-reference-kind", 0, format!("{} Literal", if !edit.named { "●" } else { "○" }), ChartAction::ReferenceKind(false)))
+                        .child(button("chart-reference-kind", 1, format!("{} Named scalar", if edit.named { "●" } else { "○" }), ChartAction::ReferenceKind(true))))
+                    .child(input(7, 140., if edit.named { "Scalar name" } else { "Reference value" }.into()))
+                    .child(input(10, 140., "Reference label".into())));
+                if edit.named {
+                    body = body.child(input(REFERENCE_SEARCH_FIELD, 160., "Search scalar names".into()));
+                    let query = self.field(REFERENCE_SEARCH_FIELD, cx).to_lowercase();
+                    let selected = self.field(7, cx);
+                    let choices = reference_scalars(data).into_iter().enumerate()
+                        .filter(|(_, (name, _))| name.to_lowercase().contains(&query)).collect::<Vec<_>>();
+                    if let Some((_, value)) = reference_scalars(data).iter().find(|(name, _)| name == &selected) {
+                        body = body.child(Label::new(format!("Current value: {value}")).id("chart-reference-current"));
+                    } else {
+                        body = body.child(Label::new("Named scalar is unavailable, invalid, or outdated.").id("chart-reference-unavailable"));
+                    }
+                    let total = choices.len();
+                    let mut rows = div().id("chart-reference-scalar-list").flex().flex_col().gap_1()
+                        .max_h(px(100.)).overflow_y_scroll().track_scroll(&self.reference_scroll);
+                    for (index, (name, value)) in choices.into_iter().take(40) {
+                        rows = rows.child(button("chart-reference-scalar", index,
+                            format!("{} {name} = {value}", if name == selected { "●" } else { "○" }), ChartAction::ReferenceName(name)));
+                    }
+                    body = body.child(rows);
+                    if total > 40 { body = body.child(Label::new("Refine the search to show more scalars.").id("chart-reference-search-more")); }
+                }
+                body = body.child(div().flex().gap_1()
+                    .child(button("chart-reference-apply", 0, "Apply reference".into(), ChartAction::ApplyReference))
+                    .child(button("chart-reference-cancel", 0, "Cancel reference".into(), ChartAction::CancelReference)));
+            } else if definition.options.references.len() < MAX_REFERENCES {
+                body = body.child(button("chart-reference-add", 0, "Add reference".into(), ChartAction::AddReference(false)));
             }
             for (i, key) in series_keys(&definition).into_iter().enumerate() {
                 let style = style_for(&definition, i, key);
@@ -1172,6 +1273,27 @@ mod chart_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reference_edits_preserve_identity_and_reject_invalid_values() {
+        use super::{ReferenceEdit, stage_reference};
+        let mut chart = definition();
+        let add = ReferenceEdit { id: None, axis: ChartReferenceAxis::Y, named: false };
+        stage_reference(&mut chart, add, "2.5", "Threshold").unwrap();
+        let id = chart.options.references[0].id;
+        let next_id = chart.options.next_reference_id;
+        let edit = ReferenceEdit { id: Some(id), axis: ChartReferenceAxis::X, named: true };
+        let before = chart.options.references.clone();
+        assert!(stage_reference(&mut chart, edit, "", "bad").is_err());
+        assert_eq!(chart.options.references, before);
+        stage_reference(&mut chart, edit, "limit", "Updated").unwrap();
+        assert_eq!(chart.options.references[0].id, id);
+        assert_eq!(chart.options.references[0].axis, ChartReferenceAxis::X);
+        assert_eq!(chart.options.references[0].value, ChartReferenceValue::Named("limit".into()));
+        assert_eq!(chart.options.next_reference_id, next_id);
+        assert!(stage_reference(&mut chart, add, "NaN", "").is_err());
+        assert!(stage_reference(&mut chart, ReferenceEdit { id: Some(id + 1), ..edit }, "limit", "").is_err());
+    }
+
+    #[::core::prelude::v1::test]
     fn selector_keeps_missing_y_until_it_is_removed() {
         let named = |name: &str| ChartVectorReference::Named { name: name.into() };
         let mut source = ChartSource::Vectors {
@@ -1365,6 +1487,12 @@ enum ChartAction {
     Legend(ChartLegendPlacement),
     Grid,
     AddReference(bool),
+    EditReference(u64),
+    ReferenceAxis(ChartReferenceAxis),
+    ReferenceKind(bool),
+    ReferenceName(String),
+    ApplyReference,
+    CancelReference,
     RemoveReference(u64),
     Style(usize, u8),
     BinMode(u8),
@@ -1486,6 +1614,7 @@ impl ChartsView {
             ChartAction::Options => {
                 self.bin_draft = None;
                 self.bar_edit = None;
+                self.reference_edit = None;
                 let definition = self.definition();
                 let o = &definition.options;
                 let bounds = |b| match b {
@@ -1534,7 +1663,68 @@ impl ChartsView {
             }
             ChartAction::CancelOptions => {
                 self.draft = None;
+                self.reference_edit = None;
             }
+            ChartAction::AddReference(x) => {
+                if self.draft.as_ref().is_some_and(|d| d.options.references.len() < MAX_REFERENCES)
+                    && self.reference_edit.is_none()
+                {
+                    self.reference_edit = Some(ReferenceEdit {
+                        id: None, axis: if x { ChartReferenceAxis::X } else { ChartReferenceAxis::Y }, named: false,
+                    });
+                    self.set_field(7, "0".to_owned(), window, cx);
+                    self.set_field(10, String::new(), window, cx);
+                    self.set_field(REFERENCE_SEARCH_FIELD, String::new(), window, cx);
+                }
+            }
+            ChartAction::EditReference(id) => {
+                if self.reference_edit.is_some() { return; }
+                let reference = self.draft.as_ref().and_then(|d|
+                    d.options.references.iter().find(|r| r.id == id)).cloned();
+                if let Some(reference) = reference {
+                    let (named, value) = match reference.value {
+                        ChartReferenceValue::Literal(value) => (false, value.get().to_string()),
+                        ChartReferenceValue::Named(name) => (true, name),
+                    };
+                    self.reference_edit = Some(ReferenceEdit { id: Some(id), axis: reference.axis, named });
+                    self.set_field(7, value, window, cx);
+                    self.set_field(10, reference.label, window, cx);
+                    self.set_field(REFERENCE_SEARCH_FIELD, String::new(), window, cx);
+                }
+            }
+            ChartAction::ReferenceAxis(axis) => {
+                if let Some(edit) = self.reference_edit.as_mut() { edit.axis = axis; }
+            }
+            ChartAction::ReferenceKind(named) => {
+                if self.reference_edit.is_some_and(|edit| edit.named != named) {
+                    if let Some(edit) = self.reference_edit.as_mut() { edit.named = named; }
+                    let value = if named {
+                        reference_scalars(&self.runtime.data).first().map_or_else(String::new, |(name, _)| name.clone())
+                    } else { "0".into() };
+                    self.set_field(7, value, window, cx);
+                    self.set_field(REFERENCE_SEARCH_FIELD, String::new(), window, cx);
+                }
+            }
+            ChartAction::ReferenceName(name) => {
+                if self.reference_edit.is_some_and(|edit| edit.named)
+                    && reference_scalars(&self.runtime.data).iter().any(|(current, _)| current == &name)
+                {
+                    self.set_field(7, name, window, cx);
+                }
+            }
+            ChartAction::ApplyReference => {
+                if let Some(edit) = self.reference_edit {
+                    let value = self.field(7, cx);
+                    let label = self.field(10, cx);
+                    let result = self.draft.as_mut().ok_or_else(|| STALE.to_owned())
+                        .and_then(|draft| stage_reference(draft, edit, &value, &label));
+                    match result {
+                        Ok(()) => self.reference_edit = None,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+            ChartAction::CancelReference => { self.reference_edit = None; }
             ChartAction::ResetAxes => {
                 if self.draft.is_some() {
                     if let Err(error) = self.with_session(cx, |_| Ok(())) {
@@ -1549,6 +1739,11 @@ impl ChartsView {
                 }
             }
             ChartAction::ApplyOptions => {
+                if self.reference_edit.is_some() {
+                    self.error = Some("Apply or cancel the reference edit first.".into());
+                    cx.notify();
+                    return;
+                }
                 let mut d = self.definition();
                 let fields: Vec<_> = (0..27).map(|i| self.field(i, cx)).collect();
                 d.options.title = fields[0].clone();
@@ -1876,44 +2071,6 @@ impl ChartsView {
                     }
                     ChartAction::Legend(v) => d.options.legend = v,
                     ChartAction::Grid => d.options.grid = !d.options.grid,
-                    ChartAction::AddReference(x) => {
-                        let value = self.field(7, cx);
-                        let value = match value.trim().parse::<f64>() {
-                            Ok(n) => ChartFiniteValue::try_from(n)
-                                .map(ChartReferenceValue::Literal)
-                                .map_err(str::to_owned),
-                            Err(_)
-                                if calculation_pad::watch_name(&format!("{{{value}}}"))
-                                    .as_deref()
-                                    == Some(value.trim()) =>
-                            {
-                                Ok(ChartReferenceValue::Named(value.trim().into()))
-                            }
-                            Err(_) => Err("Enter a finite number or a named reference.".into()),
-                        };
-                        match (d.options.allocate_reference_id(), value) {
-                            (Ok(id), Ok(value)) => d.options.references.push(ChartReferenceLine {
-                                id,
-                                axis: if x {
-                                    ChartReferenceAxis::X
-                                } else {
-                                    ChartReferenceAxis::Y
-                                },
-                                value,
-                                label: self.field(10, cx),
-                            }),
-                            (_, Err(e)) => {
-                                self.error = Some(e);
-                                cx.notify();
-                                return;
-                            }
-                            (Err(e), _) => {
-                                self.error = Some(e.into());
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
                     ChartAction::RemoveReference(id) => d.options.references.retain(|r| r.id != id),
                     ChartAction::Style(i, change) => {
                         let Some(key) = series_keys(&d).get(i).cloned() else {
@@ -2115,6 +2272,9 @@ pub(in crate::gpui_frontend) struct ChartsView {
     scroll: ScrollHandle,
     runtime: Runtime,
     inputs: Vec<Entity<InputState>>,
+    _reference_search_observer: Subscription,
+    reference_scroll: ScrollHandle,
+    reference_edit: Option<ReferenceEdit>,
     draft: Option<ChartDefinition>,
     error: Option<String>,
     chart_view: ChartView,
@@ -2222,6 +2382,7 @@ impl ChartsView {
                 || view.runtime.definition != runtime.definition
             {
                 view.draft = None;
+                view.reference_edit = None;
                 view.bin_draft = None;
                 view.bar_edit = None;
                 if view.runtime.identity != runtime.identity {
@@ -2238,9 +2399,10 @@ impl ChartsView {
             view.revision = view.revision.wrapping_add(1);
             cx.notify();
         });
-        let inputs = (0..27)
+        let inputs: Vec<Entity<InputState>> = (0..=REFERENCE_SEARCH_FIELD)
             .map(|_| cx.new(|cx| InputState::new(window, cx)))
             .collect();
+        let reference_search_observer = cx.observe(&inputs[REFERENCE_SEARCH_FIELD], |_, _, cx| cx.notify());
         let owner = utility_mount::MountOwner::default();
         Self {
             root,
@@ -2266,6 +2428,9 @@ impl ChartsView {
             scroll: ScrollHandle::new(),
             runtime,
             inputs,
+            _reference_search_observer: reference_search_observer,
+            reference_scroll: ScrollHandle::new(),
+            reference_edit: None,
             draft: None,
             error: None,
             chart_view: Default::default(),
@@ -2367,6 +2532,7 @@ impl ChartsView {
                 })
             })
             .collect();
+        self._reference_search_observer = cx.observe(&self.inputs[REFERENCE_SEARCH_FIELD], |_, _, cx| cx.notify());
         self.mount = self.owner.attach();
         self.host = window.window_handle();
         self.identity = checked_native_window(window).ok().flatten();

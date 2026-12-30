@@ -3461,7 +3461,7 @@ fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
     if super::is_downloads_kind(kind)
         || matches!(kind, utility_mount::UtilityKind::NotificationInbox | utility_mount::UtilityKind::NoteTemplates)
     { return true; }
-    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
+    if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::ExplorerTabs | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
     super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::MkMacroRecordingReview | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::HotkeyDirectory | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::MouseSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
@@ -3854,6 +3854,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::ScreenRecorderSetup => &mut root.screen_recorder.retiring,
         utility_mount::UtilityKind::ImageCompare => &mut root.image_compare.retiring,
         utility_mount::UtilityKind::Diff => &mut root.diff_host.retiring,
+        utility_mount::UtilityKind::ExplorerTabs => &mut root.explorer_tabs_host.retiring,
         utility_mount::UtilityKind::Calendar => &mut root.calendar_host.retiring,
         utility_mount::UtilityKind::CalendarChild => &mut root.calendar_child_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
@@ -4041,6 +4042,7 @@ impl RootWindow {
             super::duplicate_finder::DuplicateFinderView, super::quick_notes::QuickNotesView,
             super::timer_view::TimerView, super::calendar_view::CalendarView,
             super::diff_view::DiffView, super::date_time_studio::BetweenPresenter,
+            super::explorer_tabs::ExplorerTabsView,
             super::screen_recorder_setup::ScreenRecorderSetup,
             super::image_compare::CompareView, super::mouse_settings::Panel,
             super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
@@ -4661,6 +4663,8 @@ impl RootWindow {
             } else if UtilityToolKey::parse("zip-extractor").ok() == Some(key) {
                 #[cfg(windows)]
                 if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
+            } else if UtilityToolKey::parse("explorer-tabs").ok() == Some(key) {
+                if let Some(view) = self.explorer_tabs_view.clone() { view.update(cx, |view, cx| { HostedUtility::set_error(view, Some(error)); cx.notify(); }); }
             } else if UtilityToolKey::parse("folder-size").ok() == Some(key) {
                 if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("file-search").ok() == Some(key) {
@@ -6522,7 +6526,8 @@ impl RootWindow {
                     // Restoring the source issued a fresh mount. Rebind its floating owner too.
                     if inherited.is_none() && matches!(T::KIND,
                         utility_mount::UtilityKind::FileOperationsCenter
-                            | utility_mount::UtilityKind::NotificationInbox)
+                            | utility_mount::UtilityKind::NotificationInbox
+                            | utility_mount::UtilityKind::ExplorerTabs)
                     {
                         let _ = root.update(cx, |root, cx| T::recover_to_dock(root, cx));
                     }

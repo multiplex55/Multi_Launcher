@@ -14,8 +14,25 @@ use multi_launcher::{
     plugins::ExplorerTabsManager,
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use utility_host::HostedUtility;
+use utility_mount::{MountOwner, MountReceipt};
 
 mod jump;
+
+#[derive(Default)]
+pub(super) struct Host {
+    pub(super) owner: MountOwner,
+    pub(super) popup: Option<utility_mount::UtilityPopup>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
+}
+
+impl Host {
+    pub(super) fn blocks_close(&self) -> bool {
+        self.retiring
+            .iter()
+            .any(|window| window.native_window.is_none_or(native_window_is_valid))
+    }
+}
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ExplorerTabs;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -309,6 +326,28 @@ struct Editor {
     subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy)]
+enum HostFocus {
+    Pane,
+    Name,
+    Folder(usize),
+    Picker,
+}
+
+struct TransferSource {
+    host: WindowId,
+    gesture: hash_dock::Gesture,
+    popout: bool,
+    mount: MountIdentity,
+    focus: FocusHandle,
+}
+
+impl TransferSource {
+    fn dock_mount_is_current(&self, workspace: &floating_workspace::FloatingWorkspace) -> bool {
+        !self.popout && workspace.is_mounted(KEY, self.mount)
+    }
+}
+
 struct Run {
     id: u64,
     snapshot: FolderListRunSnapshot,
@@ -516,6 +555,30 @@ impl Editor {
         editor
     }
 
+    fn restore(
+        baseline: Option<SavedFolderList>,
+        draft: Draft,
+        decision: Option<Replacement>,
+        window: &mut Window,
+        cx: &mut Context<ExplorerTabsView>,
+    ) -> Self {
+        let name = Self::field(&draft.name, 128, window, cx);
+        let folders = draft
+            .folders
+            .iter()
+            .map(|path| Self::field(path, 32767, window, cx))
+            .collect::<Vec<_>>();
+        let mut subscriptions = vec![Self::watch(&name, cx)];
+        subscriptions.extend(folders.iter().map(|field| Self::watch(field, cx)));
+        Self {
+            baseline,
+            name,
+            folders,
+            decision: Decision(decision),
+            subscriptions,
+        }
+    }
+
     fn draft(&self, cx: &App) -> Draft {
         Draft {
             name: self.name.read(cx).value().to_string(),
@@ -537,6 +600,17 @@ pub(super) struct ExplorerTabsView {
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
     focus: FocusHandle,
+    popout_focus: FocusHandle,
+    owner: MountOwner,
+    mount_receipt: MountReceipt,
+    host: WindowId,
+    native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    rehosting: bool,
+    transfer_source: Option<TransferSource>,
+    restore_focus: Option<HostFocus>,
+    remembered_popout_pending: bool,
+    presentation_error: Option<String>,
     root: WeakEntity<RootWindow>,
     admission: Arc<RestartAdmission>,
     profile: AppDataRoot,
@@ -561,6 +635,8 @@ impl ExplorerTabsView {
         admission: Arc<RestartAdmission>,
         profile: AppDataRoot,
         mount: MountIdentity,
+        owner: MountOwner,
+        mount_receipt: MountReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -572,6 +648,17 @@ impl ExplorerTabsView {
             profile,
             resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
+            popout_focus: cx.focus_handle(),
+            owner,
+            mount_receipt,
+            host: window.window_handle().window_id(),
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
+            restore_focus: None,
+            remembered_popout_pending: false,
+            presentation_error: None,
             store: None,
             editor: Editor::new(None, window, cx),
             picker: None,
@@ -611,7 +698,227 @@ impl ExplorerTabsView {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open
-            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+            && (self.focus.contains_focused(window, cx)
+                || self.resize_focus.is_focused(window)
+                || (!self.popout && self.popout_focus.is_focused(window)))
+    }
+
+    pub(super) fn focus_dock_anchor(
+        &self,
+        receipt: &MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_mounted_in(window.window_handle().window_id(), false)
+            || !receipt.matches(&self.mount_receipt)
+            || !receipt.is_current()
+        {
+            return false;
+        }
+        // The attached pane may not have painted since the source was replaced.
+        self.focus.focus(window, cx);
+        self.focus.is_focused(window)
+    }
+
+    pub(super) fn is_mounted_in(&self, host: WindowId, popout: bool) -> bool {
+        self.open && self.mount_receipt.is_current() && self.host == host && self.popout == popout
+    }
+
+    fn composing(&self, cx: &App) -> bool {
+        self.editor.name.read(cx).has_active_composition()
+            || self
+                .editor
+                .folders
+                .iter()
+                .any(|field| field.read(cx).has_active_composition())
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.query.read(cx).has_active_composition())
+    }
+
+    fn transfer_ready(&self, cx: &App) -> bool {
+        self.open
+            && self.mount_receipt.is_current()
+            && !self.rehosting
+            && !self.loading
+            && !self.saving
+            && !self.starting
+            && !self.run.as_ref().is_some_and(|run| run.active)
+            && self.editor.decision.0.is_none()
+            && !self.composing(cx)
+    }
+
+    fn focus_role(&self, window: &Window, cx: &App) -> HostFocus {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.query.read(cx).focus_handle(cx).is_focused(window))
+        {
+            HostFocus::Picker
+        } else if self
+            .editor
+            .name
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            HostFocus::Name
+        } else if let Some(index) = self
+            .editor
+            .folders
+            .iter()
+            .position(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        {
+            HostFocus::Folder(index)
+        } else {
+            HostFocus::Pane
+        }
+    }
+
+    fn restore_host_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = match self.restore_focus.take() {
+            Some(HostFocus::Picker) => self
+                .picker
+                .as_ref()
+                .map(|p| p.query.read(cx).focus_handle(cx)),
+            Some(HostFocus::Name) => Some(self.editor.name.read(cx).focus_handle(cx)),
+            Some(HostFocus::Folder(index)) => self
+                .editor
+                .folders
+                .get(index)
+                .map(|field| field.read(cx).focus_handle(cx)),
+            _ => None,
+        };
+        focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn replace_host(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restoring_source = self.transfer_source.as_ref().is_some_and(|source| {
+            source.host == host.window_id()
+                && native == Some(source.gesture.source)
+                && window.is_window_active()
+                && current_foreground_identity() == Some(source.gesture.source.identity)
+        });
+        let draft = self.editor.draft(cx);
+        let baseline = self.editor.baseline.clone();
+        let decision = self.editor.decision.0;
+        let picker_query = self
+            .picker
+            .as_ref()
+            .map(|picker| picker.query.read(cx).value().to_string());
+        self.mount_receipt = self.owner.attach();
+        self.mount = MountIdentity {
+            generation: self.mount_receipt.generation(),
+            session_epoch: self.mount_receipt.owner_identity(),
+        };
+        self.host = host.window_id();
+        self.native = native;
+        self.revision = self.revision.wrapping_add(1);
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.popout_focus = cx.focus_handle();
+        self.editor = Editor::restore(baseline, draft, decision, window, cx);
+        if let Some(query) = picker_query {
+            let query = Editor::field(&query, 256, window, cx);
+            let subscription = Self::watch_picker(&query, cx);
+            if let Some(picker) = self.picker.as_mut() {
+                picker.query = query;
+                picker._subscription = subscription;
+                picker.scroll = gpui_kit::UniformListScrollHandle::new();
+                picker.result_focus = Rc::new(RefCell::new(HashMap::new()));
+                picker.navigation_focus = None;
+            }
+        }
+        self.jump = jump::Paint::default();
+        self.body_scroll = ScrollHandle::new();
+        if restoring_source {
+            self.restore_host_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn request_rehost(
+        &mut self,
+        expected: &MountReceipt,
+        popout: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mount_receipt.matches(expected)
+            || self.popout != popout
+            || !self.transfer_ready(cx)
+            || !self.current(self.receipt(), window, cx)
+            || !window.is_window_active()
+            || window.has_active_prompt()
+            || window.has_active_dialog(cx)
+            || !self.owns_focus(window, cx)
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let Some(source) = self.native.filter(|n| {
+            native_window_is_valid(*n) && current_foreground_identity() == Some(n.identity)
+        }) else {
+            return;
+        };
+        let root_state = root.read(cx);
+        if !self.popout
+            && (root_state.floating_workspace.focused_window() != Some(KEY)
+                || root_state.root_menu_or_dialog_open(&window.context_stack())
+                || !root_state.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+        {
+            return;
+        }
+        let gesture = hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision: root_state
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        };
+        let Some(source_focus) = window.focused(cx) else {
+            return;
+        };
+        let target = !self.popout;
+        let outgoing_focus = target.then(|| source_focus.clone());
+        self.restore_focus = Some(self.focus_role(window, cx));
+        let receipt = self.mount_receipt.clone();
+        self.rehosting = true;
+        self.transfer_source = Some(TransferSource {
+            host: self.host,
+            gesture,
+            popout: self.popout,
+            mount: self.mount,
+            focus: source_focus,
+        });
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_hosted_rehost_with_focus::<ExplorerTabsView>(
+                    target,
+                    Some(gesture),
+                    receipt,
+                    None,
+                    None,
+                    outgoing_focus,
+                    cx,
+                );
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn receipt(&self) -> Receipt {
@@ -622,18 +929,37 @@ impl ExplorerTabsView {
     }
 
     fn current(&self, receipt: Receipt, window: &Window, cx: &Context<Self>) -> bool {
-        receipt.accepts(self.open, self.receipt())
-            && !self.admission.is_fenced()
+        self.owned(receipt, window, cx) && !self.rehosting && !self.admission.is_fenced()
+    }
+
+    fn owned(&self, receipt: Receipt, window: &Window, cx: &Context<Self>) -> bool {
+        receipt.accepts(self.open && self.mount_receipt.is_current(), self.receipt())
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.root_window
-                    .is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                    && root.floating_workspace.is_mounted(KEY, receipt.mount)
+                self.host_current_in_root(root, window)
                     && root
                         .explorer_tabs_view
                         .as_ref()
                         .is_some_and(|owner| owner.entity_id() == cx.entity_id())
             })
+    }
+
+    fn host_current_in_root(&self, root: &RootWindow, window: &Window) -> bool {
+        self.open
+            && self.mount_receipt.is_current()
+            && self.host == window.window_handle().window_id()
+            && self
+                .native
+                .is_none_or(|native| checked_native_window(window).ok().flatten() == Some(native))
+            && if self.popout {
+                root.explorer_tabs_host.popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == self.host && popup.native == self.native
+                })
+            } else {
+                root.root_window
+                    .is_some_and(|host| host.window_id() == self.host)
+                    && root.floating_workspace.is_mounted(KEY, self.mount)
+            }
     }
 
     // Focus and foreground authority are required to initiate a write. An admitted
@@ -647,11 +973,16 @@ impl ExplorerTabsView {
             return false;
         };
         let root = root.read(cx);
-        root.floating_workspace.focused_window() == Some(KEY)
-            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            && root.floating_workspace_host_is_current()
-            && checked_active_dialog_owner(window)
-                .is_ok_and(|native| native.is_some() && native == root.native_window)
+        self.current(self.receipt(), window, cx)
+            && self.native.is_some()
+            && checked_active_dialog_owner(window).is_ok_and(|native| native == self.native)
+            && if self.popout {
+                true
+            } else {
+                root.floating_workspace.focused_window() == Some(KEY)
+                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                    && root.floating_workspace_host_is_current()
+            }
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -668,7 +999,7 @@ impl ExplorerTabsView {
             let _permit = permit;
             let result = task.await;
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.loading || !view.current(receipt, window, cx) {
+                if !view.loading || !view.owned(receipt, window, cx) {
                     return;
                 }
                 view.loading = false;
@@ -680,6 +1011,10 @@ impl ExplorerTabsView {
                         view.editor = Editor::new(None, window, cx);
                     }
                     Err(error) => view.notice = Some(error.to_string()),
+                }
+                if std::mem::take(&mut view.remembered_popout_pending) {
+                    let receipt = view.mount_receipt.clone();
+                    view.request_rehost(&receipt, false, window, cx);
                 }
                 cx.notify();
             });
@@ -728,7 +1063,7 @@ impl ExplorerTabsView {
             let _permit = permit;
             let (store, result, issued) = task.await;
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.saving || !view.current(receipt, window, cx) {
+                if !view.saving || !view.owned(receipt, window, cx) {
                     return;
                 }
                 view.saving = false;
@@ -792,7 +1127,7 @@ impl ExplorerTabsView {
             let _permit = permit;
             let (store, result) = task.await;
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.saving || !view.current(receipt, window, cx) {
+                if !view.saving || !view.owned(receipt, window, cx) {
                     return;
                 }
                 view.saving = false;
@@ -843,7 +1178,7 @@ impl ExplorerTabsView {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |view, window, cx| {
-                if !view.starting || !view.current(receipt, window, cx) {
+                if !view.starting || !view.owned(receipt, window, cx) {
                     return;
                 }
                 view.starting = false;
@@ -947,9 +1282,8 @@ impl ExplorerTabsView {
         }
     }
 
-    fn open_picker(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let query = Editor::field("", 256, window, cx);
-        let subscription = cx.subscribe(&query, |view, entity, event: &InputEvent, cx| {
+    fn watch_picker(query: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(query, |view, entity, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && view
                     .picker
@@ -963,7 +1297,12 @@ impl ExplorerTabsView {
                 view.revision = view.revision.wrapping_add(1);
                 cx.notify();
             }
-        });
+        })
+    }
+
+    fn open_picker(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = Editor::field("", 256, window, cx);
+        let subscription = Self::watch_picker(&query, cx);
         let (snapshot, error) = match folders::saved_folders_snapshot(path) {
             Ok(snapshot) => (Some(snapshot), None),
             Err(error) => (None, Some(error.to_string())),
@@ -1239,10 +1578,271 @@ impl ExplorerTabsView {
     }
 }
 
+impl HostedUtility for ExplorerTabsView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::ExplorerTabs;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "explorer-tabs";
+    const TITLE: &'static str = "Explorer Tabs";
+    const INITIAL: (f32, f32) = (640., 520.);
+    const MINIMUM: (f32, f32) = (320., 240.);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> {
+        root.explorer_tabs_view.clone()
+    }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> {
+        root.explorer_tabs_host.popup.as_ref()
+    }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> {
+        &mut root.explorer_tabs_host.popup
+    }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> {
+        &mut root.explorer_tabs_host.retiring
+    }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) {
+        root.drain_host_geometry::<Self>(cx, detach);
+    }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.reattach_host_geometry::<Self>(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.explorer_tabs_view.clone() {
+            view.update(cx, |view, cx| {
+                view.presentation_error = message;
+                cx.notify();
+            });
+        }
+    }
+    fn remember(
+        root: &mut RootWindow,
+        mode: multi_launcher::settings::RememberedPresentation,
+        cx: &mut Context<RootWindow>,
+    ) {
+        if mode == multi_launcher::settings::RememberedPresentation::Popout {
+            root.floating_workspace.unmount(KEY);
+        } else {
+            root.sync_explorer_tabs_mount(cx);
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(
+        root: &mut RootWindow,
+        destination: &MountReceipt,
+        cx: &mut Context<RootWindow>,
+    ) -> bool {
+        root.explorer_tabs_view
+            .as_ref()
+            .is_some_and(|view| destination.matches(&view.read(cx).mount_receipt))
+            && root.sync_explorer_tabs_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.explorer_tabs_view.as_ref().map(|view| view.read(cx))
+            && view.open
+            && !view.popout
+            && view.mount_receipt.is_current()
+        {
+            root.floating_workspace
+                .mount_preserving_focus(KEY, view.mount);
+        }
+        cx.notify();
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.explorer_tabs_host.owner.retire();
+        if let Some(popup) = root.explorer_tabs_host.popup.take() {
+            root.explorer_tabs_host.retiring.push(RetiringHashWindow {
+                window: popup.window,
+                native_window: popup.native,
+            });
+        }
+        if let Some(view) = &root.explorer_tabs_view {
+            view.update(cx, |view, cx| view.shutdown(cx));
+        }
+        root.floating_workspace.unmount(KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> {
+        self.root.clone()
+    }
+    fn open(&self) -> bool {
+        self.open
+    }
+    fn rehosting(&self) -> bool {
+        self.rehosting
+    }
+    fn transfer_requires_activation(&self) -> bool {
+        true
+    }
+    fn transfer_source_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        cx: &App,
+        modal: bool,
+    ) -> bool {
+        self.transfer_source.as_ref().is_some_and(|source| {
+            let TransferSource {
+                host,
+                gesture,
+                popout,
+                focus,
+                ..
+            } = source;
+            !modal
+                && !window.has_active_prompt()
+                && self.rehosting
+                && self.open
+                && self.mount_receipt.is_current()
+                && !self.composing(cx)
+                && !self.loading
+                && !self.saving
+                && !self.starting
+                && !self.run.as_ref().is_some_and(|run| run.active)
+                && self.editor.decision.0.is_none()
+                // The view may already be mounted in the destination. The source
+                // remains owned by its captured dock mount or tracked popup.
+                && *host == window.window_handle().window_id()
+                && focus.is_focused(window)
+                && checked_native_window(window).ok().flatten() == Some(gesture.source)
+                && current_foreground_identity() == Some(gesture.source.identity)
+                && json_utility::native_host_current(
+                    &root.root_visibility,
+                    gesture.visibility_revision,
+                    Some(gesture.source),
+                    *popout,
+                )
+                && !root.restart_admission.is_fenced()
+                && if *popout {
+                    root.explorer_tabs_host.popup.as_ref().is_some_and(|p| {
+                        p.window.window_id() == *host && p.native == Some(gesture.source)
+                    })
+                } else {
+                    root.root_window.is_some_and(|w| w.window_id() == *host)
+                        && source.dock_mount_is_current(&root.floating_workspace)
+                        && root.floating_workspace.focused_window() == Some(KEY)
+                        && !root.root_menu_or_dialog_open(&window.context_stack())
+                        && root.external_owner_is_current(Some(focus), window, cx)
+                }
+        })
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.open
+            && self.popout
+            && self.rehosting
+            && self.mount_receipt.is_current()
+            && root
+                .explorer_tabs_host
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.window.window_id() == self.host && p.native == self.native)
+            && self.native.is_some_and(|n| {
+                native_window_is_valid(n) && current_foreground_identity() == Some(n.identity)
+            })
+    }
+    fn editor_rehost_ready(&self, cx: &App) -> bool {
+        !self.composing(cx)
+            && !self.loading
+            && !self.saving
+            && !self.starting
+            && !self.run.as_ref().is_some_and(|run| run.active)
+            && self.editor.decision.0.is_none()
+    }
+    fn close_blocked(&self, _: &App) -> bool {
+        self.saving || self.rehosting
+    }
+    fn close_observer_current(
+        root: &RootWindow,
+        id: WindowId,
+        native: Option<NativeWindow>,
+        cx: &App,
+    ) -> bool {
+        root.explorer_tabs_view
+            .as_ref()
+            .is_some_and(|v| v.read(cx).is_mounted_in(id, true))
+            && root
+                .explorer_tabs_host
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.window.window_id() == id && p.native == native)
+    }
+    fn popout(&self) -> bool {
+        self.popout
+    }
+    fn fenced(&self) -> bool {
+        self.admission.is_fenced() || self.root.upgrade().is_none()
+    }
+    fn receipt(&self) -> MountReceipt {
+        self.mount_receipt.clone()
+    }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.is_mounted_in(id, popout)
+    }
+    fn replace(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_host(host, native, window, cx);
+    }
+    fn set_popout(&mut self, value: bool) {
+        self.popout = value;
+    }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value {
+            if self
+                .transfer_source
+                .as_ref()
+                .is_some_and(|source| source.host == self.host)
+            {
+                self.restore_focus = None;
+            }
+            self.transfer_source = None;
+        }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) {
+        self.presentation_error = value;
+    }
+    fn set_geometry_error(&mut self, value: Option<String>) {
+        self.presentation_error = value;
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_host_focus(window, cx);
+    }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_host_focus(window, cx);
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        ExplorerTabsView::focus(self, window, cx);
+    }
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.owner.retire();
+        self.retire_picker();
+        self.loading = false;
+        self.starting = false;
+        self.remembered_popout_pending = false;
+        self.rehosting = false;
+        self.transfer_source = None;
+        self.restore_focus = None;
+        cx.notify();
+    }
+    fn pinned(_: &RootWindow) -> bool {
+        false
+    }
+}
+
 impl Render for ExplorerTabsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let publisher = self.prepare_jump(cx);
         let jump = self.jump.clone();
+        let host_receipt = self.mount_receipt.clone();
+        let popout = self.popout;
         macro_rules! finish {
             ($body:expr) => {
                 $body.children(publisher).into_any_element()
@@ -1267,7 +1867,24 @@ impl Render for ExplorerTabsView {
             .min_w(px(0.))
             .p_2()
             .overflow_y_scroll()
-            .track_scroll(&self.body_scroll);
+            .track_scroll(&self.body_scroll)
+            .child(
+                jump.presentation(
+                    Button::new("explorer-tabs-presentation")
+                        .small()
+                        .label(if popout { "Dock" } else { "Pop Out" })
+                        .disabled(!self.transfer_ready(cx))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.request_rehost(&host_receipt, popout, window, cx)
+                        })),
+                    self.popout_focus.clone(),
+                    self.transfer_ready(cx),
+                    cx,
+                ),
+            )
+            .when_some(self.presentation_error.clone(), |body, error| {
+                body.child(Label::new(error))
+            });
         if self.loading || self.saving || self.starting {
             return finish!(body.child(Label::new(if self.loading {
                 "Loading folder lists…"
@@ -1793,6 +2410,30 @@ impl Render for ExplorerTabsView {
 }
 
 impl RootWindow {
+    pub(super) fn sync_explorer_tabs_mount(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<MountIdentity> {
+        let view = self.explorer_tabs_view.as_ref()?.read(cx);
+        if !view.open || view.popout || !view.mount_receipt.is_current() {
+            return None;
+        }
+        let mount = view.mount;
+        if !self.floating_workspace.is_mounted(KEY, mount) {
+            self.floating_workspace.mount(KEY, mount);
+            self.seed_attached_utility_size(KEY, cx);
+        }
+        Some(mount)
+    }
+
+    pub(super) fn explorer_tabs_blocks_root_close(&self, cx: &App) -> bool {
+        self.explorer_tabs_host.blocks_close()
+            || self.explorer_tabs_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.saving || view.rehosting
+            })
+    }
+
     #[inline(never)]
     pub(super) fn open_explorer_tabs_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
@@ -1803,16 +2444,33 @@ impl RootWindow {
         {
             return;
         }
-        let mount = if let Some(view) = &self.explorer_tabs_view {
+        if self.explorer_tabs_host.popup.is_some() {
+            self.reveal_hosted_popup_if::<ExplorerTabsView>(
+                window,
+                cx,
+                |_, _| true,
+                |view, window, cx| view.focus(window, cx),
+            );
+            return;
+        }
+        if self.explorer_tabs_host.blocks_close() {
+            return;
+        }
+        let fresh = self
+            .explorer_tabs_view
+            .as_ref()
+            .is_none_or(|view| !view.read(cx).open);
+        let mount = if let Some(view) = self.explorer_tabs_view.clone() {
             view.update(cx, |view, cx| {
                 if !view.open {
-                    view.retire_picker();
-                    let next = view.mount.generation.wrapping_add(1).max(1);
-                    view.mount = MountIdentity {
-                        generation: next,
-                        session_epoch: next,
-                    };
+                    view.replace_host(
+                        window.window_handle(),
+                        checked_native_window(window).ok().flatten(),
+                        window,
+                        cx,
+                    );
                     view.open = true;
+                    view.popout = false;
                     if view.store.is_none() && !view.editor.dirty(cx) {
                         view.load(window, cx);
                     }
@@ -1821,16 +2479,18 @@ impl RootWindow {
                 view.mount
             })
         } else {
+            let owner = self.explorer_tabs_host.owner.clone();
+            let receipt = owner.attach();
             let mount = MountIdentity {
-                generation: 1,
-                session_epoch: 1,
+                generation: receipt.generation(),
+                session_epoch: receipt.owner_identity(),
             };
             let root = cx.weak_entity();
             let profile = self.app_data_root.clone();
             let admission = self.restart_admission.clone();
-            self.explorer_tabs_view = Some(
-                cx.new(|cx| ExplorerTabsView::new(root, admission, profile, mount, window, cx)),
-            );
+            self.explorer_tabs_view = Some(cx.new(|cx| {
+                ExplorerTabsView::new(root, admission, profile, mount, owner, receipt, window, cx)
+            }));
             mount
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
@@ -1838,6 +2498,27 @@ impl RootWindow {
             self.seed_attached_utility_size(KEY, cx);
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
+        if fresh
+            && multi_launcher::settings::UtilityToolKey::parse("explorer-tabs")
+                .ok()
+                .is_some_and(|key| {
+                    self.utility_presentations.preference(key)
+                        == Some(multi_launcher::settings::RememberedPresentation::Popout)
+                })
+            && let Some(view) = self.explorer_tabs_view.clone()
+        {
+            if view.read(cx).loading {
+                view.update(cx, |view, _| view.remembered_popout_pending = true);
+            } else {
+                let weak = view.downgrade();
+                let receipt = view.read(cx).mount_receipt.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = weak.update(app, |view, cx| {
+                        view.request_rehost(&receipt, false, window, cx)
+                    });
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -1851,15 +2532,11 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.explorer_tabs_view {
-            if view.read(cx).saving {
+            if view.read(cx).saving || view.read(cx).rehosting {
                 return;
             }
             view.update(cx, |view, cx| {
-                view.retire_picker();
-                view.open = false;
-                view.loading = false;
-                view.starting = false;
-                cx.notify();
+                view.shutdown(cx);
             });
         }
         self.floating_workspace.unmount(KEY);
@@ -1882,7 +2559,8 @@ impl RootWindow {
         let view = owner.read(cx);
         let mount = view.mount;
         if !view.owns_focus(window, cx)
-            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || !view.host_current_in_root(self, window)
+            || !window.is_window_active()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
             return false;
@@ -1890,11 +2568,11 @@ impl RootWindow {
         // GPUI still dispatches key-down capture after a stopped native interceptor.
         // Both routes must consume the same press before changing the decision.
         window.prevent_default();
-        match view
-            .editor
-            .decision
-            .escape(&mut self.pane_escape_latched, held, view.saving)
-        {
+        match view.editor.decision.escape(
+            &mut self.pane_escape_latched,
+            held,
+            view.saving || view.rehosting,
+        ) {
             EscapeAction::CancelDecision => {
                 owner.update(cx, |view, cx| {
                     view.editor.decision.cancel();
@@ -1911,6 +2589,10 @@ impl RootWindow {
                     cx.notify();
                 });
             }
+            EscapeAction::Close if view.popout => {
+                self.drain_host_geometry::<ExplorerTabsView>(cx, false);
+                window.remove_window();
+            }
             EscapeAction::Close => self.close_explorer_tabs_view(mount, window, cx),
             EscapeAction::Consume => {}
         }
@@ -1925,7 +2607,7 @@ pub(super) fn render_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.explorer_tabs_view.as_ref()?.read(cx);
-    if !view.open {
+    if !view.open || view.popout || !view.mount_receipt.is_current() {
         return None;
     }
     let mount = view.mount;
@@ -2090,6 +2772,52 @@ mod tests {
     use std::sync::Arc;
 
     #[::core::prelude::v1::test]
+    fn transfer_source_tracks_the_captured_dock_mount() {
+        use super::*;
+
+        struct EmptyView;
+        impl Render for EmptyView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        let host = app.open_window(size(px(400.), px(300.)), |_, _| EmptyView);
+        let focus = host.update(&mut app, |_, _, cx| cx.focus_handle()).unwrap();
+        let mount = MountIdentity {
+            generation: 1,
+            session_epoch: 1,
+        };
+        let replacement = MountIdentity {
+            generation: 2,
+            session_epoch: 1,
+        };
+        let source = TransferSource {
+            host: host.window_id(),
+            gesture: hash_dock::Gesture {
+                source: NativeWindow {
+                    identity: ForegroundIdentity {
+                        hwnd: 1,
+                        process_id: 1,
+                        thread_id: 1,
+                    },
+                },
+                foreground_authorized: true,
+                visibility_revision: 1,
+            },
+            popout: false,
+            mount,
+            focus,
+        };
+        let mut workspace = floating_workspace::FloatingWorkspace::default();
+        workspace.mount(KEY, mount);
+        assert!(source.dock_mount_is_current(&workspace));
+        workspace.mount_preserving_focus(KEY, replacement);
+        assert!(!source.dock_mount_is_current(&workspace));
+    }
+
+    #[::core::prelude::v1::test]
     fn picker_navigation_requires_a_current_result_focus() {
         use super::{PickerKey, picker_position, picker_result_key};
 
@@ -2134,11 +2862,24 @@ mod tests {
             generation: 1,
             session_epoch: 1,
         };
+        let owner = MountOwner::default();
+        let mount_receipt = owner.attach();
         let handle = app.open_window(size(px(800.), px(650.)), |window, cx| ExplorerTabsView {
             open: true,
             mount,
             resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
+            popout_focus: cx.focus_handle(),
+            owner,
+            mount_receipt,
+            host: window.window_handle().window_id(),
+            native: None,
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
+            restore_focus: None,
+            remembered_popout_pending: false,
+            presentation_error: None,
             root: WeakEntity::new_invalid(),
             admission: Arc::new(RestartAdmission::default()),
             profile,
@@ -2158,6 +2899,12 @@ mod tests {
         });
         handle
             .update(&mut app, |view, window, cx| {
+                view.rehosting = true;
+                let receipt = view.mount_receipt.clone();
+                let foreign = MountOwner::default().attach();
+                assert!(!view.focus_dock_anchor(&foreign, window, cx));
+                assert!(view.focus_dock_anchor(&receipt, window, cx));
+                view.rehosting = false;
                 view.editor.name = Editor::field("Unsaved", 128, window, cx);
                 view.editor
                     .folders

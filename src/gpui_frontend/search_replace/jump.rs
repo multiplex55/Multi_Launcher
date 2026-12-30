@@ -19,14 +19,14 @@ struct Scope {
     candidate: Option<(ReplacementRevision, ReplacementCandidateReadiness)>,
     pending: Option<SearchGeneration>,
     preview_running: bool,
-    confirmation: Option<u64>,
+    confirmation: Option<(u64, usize)>,
     confirming: bool,
     runtime: (bool, bool, Vec<(String, ReplaceTransactionStatus)>),
 }
 
 struct Panel {
     scope: Scope,
-    offsets: Option<(Pixels, Pixels, Pixels)>,
+    offsets: Option<(Pixels, Pixels, Pixels, Pixels)>,
     core: scoped_jump::ScopedJump,
     focus: HashMap<String, FocusHandle>,
 }
@@ -127,17 +127,18 @@ impl SearchReplaceView {
                 .map(|c| (c.replacement_revision(), c.readiness())),
             pending: self.pending.as_ref().map(|ticket| ticket.generation()),
             preview_running: self.preview_running,
-            confirmation: self.confirmation.as_ref().map(|_| self.confirmation_revision),
+            confirmation: self.confirmation.as_ref().map(|_| (self.confirmation_revision, self.confirmation_page)),
             confirming: self.confirming,
             runtime: (runtime.busy, runtime.error.is_some(),
                 runtime.receipts.iter().map(|r| (r.id().to_owned(), r.status())).collect()),
         })
     }
 
-    fn jump_offsets(&self) -> (Pixels, Pixels, Pixels) {
+    fn jump_offsets(&self) -> (Pixels, Pixels, Pixels, Pixels) {
         (self.body_scroll.offset().y,
             self.files_scroll.0.borrow().base_handle.offset().y,
-            self.matches_scroll.0.borrow().base_handle.offset().y)
+            self.matches_scroll.0.borrow().base_handle.offset().y,
+            self.confirmation_scroll.offset().y)
     }
 
     pub(super) fn prepare_jump(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -243,8 +244,11 @@ mod tests {
             runtime: (false, false, Vec::new()),
         };
         let mut changed = scope.clone();
-        changed.confirmation = Some(1);
+        changed.confirmation = Some((1, 0));
         assert!(scope != changed);
+        let mut next_page = changed.clone();
+        next_page.confirmation = Some((1, 1));
+        assert!(changed != next_page);
         changed = scope.clone();
         changed.fields[0] = "changed".into();
         assert!(scope != changed);

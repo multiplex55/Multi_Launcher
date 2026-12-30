@@ -7,7 +7,8 @@ use multi_launcher::table_utility::{
     DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
     TableFileParseOptions, TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
     TableSortDirection, TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
-    TableFileProjectedPage, TableFileRowId, TableResourceOwned, TABLE_FILE_PAGE_MAX_ROWS,
+    TableFileProjectedPage, TableFileRowId, TableObjectShapeAvailability, TableResourceOwned,
+    TABLE_FILE_PAGE_MAX_ROWS,
 };
 use multi_launcher::table_utility_session::{
     TableExportKind, TableExportOperation, TableExportPayload, TableParseState,
@@ -385,9 +386,9 @@ impl TableUtilityView {
             && let Some(target) = self.jump.target(&id)
         {
             match target {
-                super::table_jump::Target::Source if self.pending_overwrite.is_none() =>
+                super::table_jump::Target::Source if self.pending_overwrite.is_none() && source_editor_visible(&snapshot) =>
                     self.editors.as_ref().unwrap().source.focus_handle(cx).focus(window, cx),
-                super::table_jump::Target::Filter if self.pending_overwrite.is_none() =>
+                super::table_jump::Target::Filter if self.pending_overwrite.is_none() && !file_backed(&snapshot) =>
                     self.editors.as_ref().unwrap().filter.focus_handle(cx).focus(window, cx),
                 super::table_jump::Target::Delimiter if self.pending_overwrite.is_none() =>
                     self.editors.as_ref().unwrap().delimiter.focus_handle(cx).focus(window, cx),
@@ -538,18 +539,26 @@ impl TableUtilityView {
         }
     }
 
-    fn handoff_source_focus(
+    fn handoff_hidden_input_focus(
         &self, presentation: Presentation, replacing_with_large_file: bool,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(editors) = &self.editors else { return; };
         if !self.current(presentation, window, cx)
             || self.active_picker.is_some() || self.picker.is_some()
-            || !source_focus_handoff_required(
-                source_editor_visible(&self.session.snapshot()) && !replacing_with_large_file,
-                editors.source.focus_handle(cx).is_focused(window),
-                self.composing(cx),
-            )
+            || {
+                let snapshot = self.session.snapshot();
+                let composing = self.composing(cx);
+                let source = source_focus_handoff_required(
+                    source_editor_visible(&snapshot) && !replacing_with_large_file,
+                    editors.source.focus_handle(cx).is_focused(window), composing,
+                );
+                let filter = source_focus_handoff_required(
+                    !file_backed(&snapshot) && !replacing_with_large_file,
+                    editors.filter.focus_handle(cx).is_focused(window), composing,
+                );
+                !source && !filter
+            }
         {
             return;
         }
@@ -656,6 +665,7 @@ impl TableUtilityView {
                 move |view, editor, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change)
                         && view.editors.as_ref().is_some_and(|e| e.filter == *editor)
+                        && !file_backed(&view.session.snapshot())
                     {
                         let next = editor.read(cx).value().to_string();
                         if next == view.session.view_options().filter {
@@ -940,7 +950,7 @@ impl TableUtilityView {
                     && let Some(path) = selected {
                     if let Some(large) = large {
                         match request_open_file(&mut view.session, view.profile, path, large) {
-                            Ok(()) if large => view.handoff_source_focus(basis.presentation, true, window, cx),
+                            Ok(()) if large => view.handoff_hidden_input_focus(basis.presentation, true, window, cx),
                             Ok(()) => {}
                             Err(message) => view.session.set_message(message),
                         }
@@ -1122,17 +1132,7 @@ impl TableUtilityView {
                     Action::Copy(TableExportKind::Tsv),
                 ));
         }
-        let objects_available = snapshot
-            .document
-            .as_deref()
-            .zip(snapshot.projection.as_deref())
-            .is_some_and(|(document, projection)| {
-                matches!(
-                    projection
-                        .json_objects_availability(document, &snapshot.selected_column_indices()),
-                    Ok(multi_launcher::table_utility::TableObjectShapeAvailability::Available)
-                )
-            });
+        let objects_available = json_object_availability(snapshot) == Some(TableObjectShapeAvailability::Available);
         for (id, label, shape) in [
             ("table-json-auto", "Auto", TableJsonShape::Auto),
             ("table-json-objects", "Objects", TableJsonShape::Objects),
@@ -1285,6 +1285,11 @@ fn fallback_reason_text(
     }
 }
 
+fn json_object_availability(snapshot: &TableSessionSnapshot) -> Option<TableObjectShapeAvailability> {
+    let (document, projection) = snapshot.document.as_deref().zip(snapshot.projection.as_deref())?;
+    projection.json_objects_availability(document, &snapshot.selected_column_indices()).ok()
+}
+
 fn paste_source(
     session: &mut TableUtilitySession,
     clipboard: &dyn ClipboardBackend,
@@ -1434,6 +1439,16 @@ impl TableUtilityView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_1();
+        if let Some(TableObjectShapeAvailability::Unavailable(reason)) = json_object_availability(s) {
+            body = body.child(format!("JSON Objects unavailable: {}. Arrays remain available.", fallback_reason_text(reason)));
+        }
+        if self.json_shape == TableJsonShape::Auto
+            && let Some((_, _, receipt)) = &self.pending_overwrite
+            && let TableExportPayload::Json(json) = receipt.payload.as_ref()
+            && let Some(reason) = json.fallback_reason
+        {
+            body = body.child(format!("JSON Auto used arrays: {}.", fallback_reason_text(reason)));
+        }
         if let Some(doc) = &s.document {
             let delim = match doc.delimiter() {
                 TableDelimiter::Comma => "comma-delimited",
@@ -1748,8 +1763,12 @@ fn source_display_replacement(editor: &str, source: &str, editable: bool) -> Opt
 
 fn source_editor_visible(snapshot: &TableSessionSnapshot) -> bool {
     snapshot.file_scan_progress.is_none()
-        && snapshot.accepted_source.as_ref().and_then(|source| source.file_source()).is_none()
+        && !file_backed(snapshot)
         && snapshot.source_is_editable()
+}
+
+fn file_backed(snapshot: &TableSessionSnapshot) -> bool {
+    snapshot.accepted_source.as_ref().and_then(|source| source.file_source()).is_some()
 }
 
 fn source_focus_handoff_required(visible: bool, focused: bool, composing: bool) -> bool {
@@ -1786,13 +1805,14 @@ impl Render for TableUtilityView {
         let s = self.session.snapshot();
         let lifetime = s.lifetime;
         let receipt = e.receipt.clone();
-        if source_focus_handoff_required(
-            source_editor_visible(&s), e.source.focus_handle(cx).is_focused(window), self.composing(cx),
-        ) {
+        let composing = self.composing(cx);
+        if source_focus_handoff_required(source_editor_visible(&s), e.source.focus_handle(cx).is_focused(window), composing)
+            || source_focus_handoff_required(!file_backed(&s), e.filter.focus_handle(cx).is_focused(window), composing)
+        {
             let view = cx.weak_entity();
             let presentation = Presentation::capture(&receipt);
             window.defer(cx, move |window, app| {
-                let _ = view.update(app, |view, cx| view.handoff_source_focus(presentation, false, window, cx));
+                let _ = view.update(app, |view, cx| view.handoff_hidden_input_focus(presentation, false, window, cx));
             });
         }
         let basis = Basis::capture(&s, &receipt);
@@ -1847,7 +1867,7 @@ impl Render for TableUtilityView {
             .child(source_controls)
             .child(self.summary(&s, basis, cx))
             .child(self.source_panel(e, &s, cx))
-            .child(
+            .when(!file_backed(&s), |body| body.child(
                 div()
                     .flex()
                     .items_center()
@@ -1866,7 +1886,7 @@ impl Render for TableUtilityView {
                         ),
                     )
                     .child(mode),
-            )
+            ))
             .child(self.grid(&s, basis, cx))
             .child(output_controls)
             .child(
@@ -1883,12 +1903,12 @@ impl Render for TableUtilityView {
                         })), "close".into(), "Close", super::table_jump::Target::Close, 999, cx),
                 ),
             )
-            .child(format!(
-                "Output selection: {} visible rows × {} columns.",
-                s.selected_visible_row_count,
-                s.selected_columns.len()
-            ));
-        if s.selected_visible_row_count == 0 || s.selected_columns.is_empty() {
+            .child(if file_backed(&s) {
+                "File-backed mode supports bounded page browsing and row/column selection; filtering, sorting, and full-file export are unavailable.".to_owned()
+            } else {
+                format!("Output selection: {} visible rows × {} columns.", s.selected_visible_row_count, s.selected_columns.len())
+            });
+        if !file_backed(&s) && (s.selected_visible_row_count == 0 || s.selected_columns.is_empty()) {
             body = body
                 .child("Select at least one visible row and one column to copy or save output.");
         }
@@ -2760,6 +2780,9 @@ mod tests {
             session.poll();
         };
         let first = initial.file_page.as_ref().unwrap();
+        assert!(super::file_backed(&initial));
+        assert!(!super::source_editor_visible(&initial));
+        assert_eq!(super::json_object_availability(&initial), None);
         let row = first.rows()[0].id();
         let identity = super::FilePageIdentity(first.clone());
         assert!(identity.current(&initial, row));

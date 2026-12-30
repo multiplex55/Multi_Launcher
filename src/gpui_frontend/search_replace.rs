@@ -53,6 +53,12 @@ pub(super) fn provider_is_current(
 }
 
 const EXTENSIONS: &str = "rs, txt, md, toml, json";
+const CONFIRMATION_PAGE_SIZE: usize = 32;
+
+fn confirmation_page_range(total: usize, page: usize) -> std::ops::Range<usize> {
+    let start = page.min(total.saturating_sub(1) / CONFIRMATION_PAGE_SIZE) * CONFIRMATION_PAGE_SIZE;
+    start..start.saturating_add(CONFIRMATION_PAGE_SIZE).min(total)
+}
 
 fn confirmation_files(candidate: &ReplacementCandidate) -> impl Iterator<Item = &ReplacementFileCandidate> {
     candidate.files().iter().filter(|file| {
@@ -334,7 +340,7 @@ pub(super) fn shutdown_replace_runtime(slot: &ReplaceSlot) {
 
 enum Confirmation {
     Apply { mount: MountIdentity, revision: u64, candidate: ReplacementCandidate },
-    Restore { mount: MountIdentity, id: String, status: ReplaceTransactionStatus, recovery: bool },
+    Restore { mount: MountIdentity, receipt: Arc<ReplaceRecoveryReceipt>, recovery: bool },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -376,6 +382,8 @@ pub(super) struct SearchReplaceView {
     runtime: ReplaceSlot,
     confirmation: Option<Confirmation>,
     confirmation_revision: u64,
+    confirmation_page: usize,
+    confirmation_scroll: ScrollHandle,
     confirmation_cancel_focus: FocusHandle,
     confirming: bool,
     scope: Scope,
@@ -419,6 +427,8 @@ impl SearchReplaceView {
         else { return; };
         self.confirmation = Some(Confirmation::Apply { mount, revision: self.revision, candidate: candidate.clone() });
         self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        self.confirmation_page = 0;
+        self.confirmation_scroll.set_offset(Default::default());
         cx.notify();
     }
 
@@ -431,8 +441,10 @@ impl SearchReplaceView {
         if if recovery { !status.blocks_new_apply() } else {
             !matches!(status, ReplaceTransactionStatus::Applied | ReplaceTransactionStatus::Partial)
         } { return; }
-        self.confirmation = Some(Confirmation::Restore { mount, id: id.into(), status, recovery });
+        self.confirmation = Some(Confirmation::Restore { mount, receipt: Arc::new(receipt.clone()), recovery });
         self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        self.confirmation_page = 0;
+        self.confirmation_scroll.set_offset(Default::default());
         cx.notify();
     }
 
@@ -447,18 +459,22 @@ impl SearchReplaceView {
                 let generation = candidate.search_generation();
                 let replacement_revision = candidate.replacement_revision();
                 let selected = candidate.selected_match_ids().to_vec();
+                let confirmation_revision = self.confirmation_revision;
                 self.confirming = true;
                 let task = cx.background_executor().spawn(async move { ConfirmedReplacementRequest::confirm(candidate) });
                 cx.spawn(async move |weak, cx| {
                     let request = task.await;
                     let _ = weak.update(cx, |view, cx| {
+                        // A cancelled review must never submit or clear a newer review.
+                        if !view.confirming || view.confirmation_revision != confirmation_revision { return; }
                         view.confirming = false;
                         let matches = view.review.as_ref().and_then(|review| review.candidate.as_ref())
                             .is_some_and(|current| current.search_revision() == search_revision
                                 && current.search_generation() == generation
                                 && current.replacement_revision() == replacement_revision
                                 && current.selected_match_ids() == selected);
-                        if !view.current(mount) || view.revision != revision || !matches { cx.notify(); return; }
+                        let blocked = view.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).blocks_apply();
+                        if !view.current(mount) || view.revision != revision || !matches || blocked { cx.notify(); return; }
                         match request {
                             Ok(request) => view.submit_operation(permit, |worker| worker.submit_apply(request), cx),
                             Err(error) => { view.error = Some(error.to_string()); cx.notify(); }
@@ -466,15 +482,38 @@ impl SearchReplaceView {
                     });
                 }).detach();
             }
-            Confirmation::Restore { mount: owner, id, status, recovery } => {
+            Confirmation::Restore { mount: owner, receipt, recovery } => {
                 if owner != mount { return; }
                 let current = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .receipts.iter().any(|r| r.id() == id && r.status() == status);
+                    .receipts.iter().any(|r| r == receipt.as_ref());
                 if !current { return; }
+                let id = receipt.id().to_owned();
                 self.submit_operation(permit, |worker| if recovery { worker.submit_recovery(id) } else { worker.submit_restore(id) }, cx);
             }
         }
         cx.notify();
+    }
+
+    fn cancel_pending_confirmation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) -> bool {
+        if !self.current(mount) || !self.confirming || self.confirmation_revision != revision { return false; }
+        self.confirming = false;
+        self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        self.status = "Replacement confirmation cancelled before submission.".into();
+        cx.notify();
+        true
+    }
+
+    fn pending_confirmation_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount;
+        let revision = self.confirmation_revision;
+        let cancel = self.jump.fixed_button(Button::new("replace-cancel-before-submission").label("Cancel before submission")
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.cancel_pending_confirmation(mount, revision, cx) { view.focus.focus(window, cx); }
+            })), "confirmation/pending-cancel", "Cancel before submission", 0, &self.confirmation_cancel_focus, cx);
+        div().flex().flex_col().gap_2()
+            .child(Label::new("Confirm Search and Replace"))
+            .child(Label::new("Freezing the reviewed candidate on a worker before submitting it to the guarded executor…"))
+            .child(cancel).into_any_element()
     }
 
     fn submit_operation(&mut self, permit: EffectPermit, submit: impl FnOnce(&ReplaceExecutorWorker) -> std::io::Result<()>, cx: &mut Context<Self>) {
@@ -553,7 +592,7 @@ impl SearchReplaceView {
                 view.begin_apply(mount, cx);
                 if view.confirmation.is_some() { view.confirmation_cancel_focus.focus(window, cx); }
             }));
-        let mut panel = div().flex().flex_col().gap_2()
+        let mut panel = div().flex().flex_col().gap_2().w_full().min_w_0()
             .child(self.jump.button(apply, "review-apply", "Review Apply", 9000, can_apply, cx));
         if let Some(error) = &runtime.error {
             panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")));
@@ -574,12 +613,11 @@ impl SearchReplaceView {
             let id = receipt.id().to_owned();
             let recovery = receipt.status().blocks_new_apply();
             let eligible = recovery || matches!(receipt.status(), ReplaceTransactionStatus::Applied | ReplaceTransactionStatus::Partial);
-            let mut row = div().id(("replace-receipt", index)).flex().flex_col()
-                .child(Label::new(format!("{} — {:?} — {}", receipt.id(), receipt.status(), receipt.message())).id("summary"));
-            for (entry_index, entry) in receipt.entries().iter().enumerate() {
-                row = row.child(Label::new(format!("{} — {:?}", entry.path().display(), entry.outcome()))
-                    .id(("replace-receipt-entry", entry_index)));
-            }
+            let parent_count = receipt.entries().iter().map(|entry| {
+                entry.path().parent().unwrap_or(std::path::Path::new(".")).to_path_buf()
+            }).collect::<HashSet<_>>().len();
+            let mut row = div().id(("replace-receipt", index)).flex().flex_col().gap_1().w_full().min_w_0()
+                .child(Label::new(format!("{} — {:?}", receipt.id(), receipt.status())).id("summary").w_full().min_w_0().whitespace_normal());
             if eligible {
                 row = row.child(self.jump.button(Button::new(("replace-receipt-action", index))
                     .label(if recovery { "Recover…" } else { "Restore…" }).disabled(runtime.busy)
@@ -589,65 +627,105 @@ impl SearchReplaceView {
                     })), format!("receipt/{index}/action"), if recovery { "Recover receipt" } else { "Restore receipt" },
                     9100 + index as u64, !runtime.busy, cx));
             }
+            row = row.child(Label::new(receipt.message().to_owned()).id("message").w_full().min_w_0().whitespace_normal())
+                .child(Label::new(format!("Recorded parent folders: {parent_count}")).id("parents").w_full().min_w_0().whitespace_normal());
+            for (entry_index, entry) in receipt.entries().iter().enumerate() {
+                row = row.child(Label::new(format!("{} — {:?}", entry.path().display(), entry.outcome()))
+                    .id(("replace-receipt-entry", entry_index)).w_full().min_w_0().whitespace_normal());
+            }
             panel = panel.child(row);
         }
-        if self.confirming {
-            panel = panel.child(Label::new("Validating confirmed replacement…"));
-        }
         panel.into_any_element()
+    }
+
+    fn set_confirmation_page(&mut self, mount: MountIdentity, revision: u64, from: usize, to: usize, total: usize, cx: &mut Context<Self>) {
+        if !self.current(mount) || self.confirmation.is_none() || self.confirmation_revision != revision
+            || self.confirmation_page != from || confirmation_page_range(total, to).is_empty()
+        { return; }
+        self.confirmation_page = confirmation_page_range(total, to).start / CONFIRMATION_PAGE_SIZE;
+        self.confirmation_scroll.set_offset(Default::default());
+        cx.notify();
     }
 
     fn confirmation_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(confirmation) = &self.confirmation else { return div().into_any_element(); };
         let mount = self.mount;
         let revision = self.confirmation_revision;
-        let mut details = div().flex().flex_col().gap_2();
+        let total = match confirmation {
+            Confirmation::Apply { candidate, .. } => confirmation_files(candidate).count(),
+            Confirmation::Restore { receipt, .. } => receipt.entries().len(),
+        };
+        let range = confirmation_page_range(total, self.confirmation_page);
+        let mut pagination = div().flex().flex_wrap().gap_2().items_center().w_full().min_w_0();
+        if total > CONFIRMATION_PAGE_SIZE {
+            let page = self.confirmation_page;
+            let previous = page > 0;
+            let next = range.end < total;
+            pagination = pagination
+                .child(Label::new(format!("Files {}–{} of {total}", range.start + 1, range.end)))
+                .child(self.jump.button(Button::new("replace-confirm-prev").label("Previous").disabled(!previous)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_confirmation_page(mount, revision, page, page.saturating_sub(1), total, cx);
+                    })), "confirmation/previous", "Previous files", 0, previous, cx))
+                .child(self.jump.button(Button::new("replace-confirm-next").label("Next").disabled(!next)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_confirmation_page(mount, revision, page, page.saturating_add(1), total, cx);
+                    })), "confirmation/next", "Next files", 1, next, cx));
+        }
+        let mut details = div().flex().flex_col().gap_2().w_full().min_w_0();
         let confirm_label = match confirmation {
             Confirmation::Apply { candidate, .. } => {
                 let summary = candidate.summary();
+                let directory = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).directory.clone();
                 details = details
-                    .child(Label::new("This confirmation freezes the exact candidate bytes and approved matches."))
+                    .child(Label::new("This confirmation freezes the exact candidate bytes and approved matches.").w_full().min_w_0().whitespace_normal())
                     .child(Label::new(format!("Files: {} · approved matches: {} · estimated changed bytes: {} · search generation: {} · replacement revision: {}",
                         summary.affected_files(), summary.approved_matches(), summary.estimated_changed_bytes(),
-                        candidate.search_generation().0, candidate.replacement_revision().0)))
-                    .child(Label::new("Apply rechecks source identities and bytes. Stale files are skipped. Recovery copies and durable receipts are recorded before changes. Cancellation and failures can leave a partial batch."));
+                        candidate.search_generation().0, candidate.replacement_revision().0)).w_full().min_w_0().whitespace_normal())
+                    .child(Label::new(format!("Recovery storage: {}", directory.display())).w_full().min_w_0().whitespace_normal())
+                    .child(Label::new("Apply rechecks source identities and bytes. Stale files are skipped. Recovery copies and durable receipts are recorded before changes. Cancellation and failures can leave a partial batch.").w_full().min_w_0().whitespace_normal());
                 let mut roots = HashSet::new();
-                for (index, file) in confirmation_files(candidate).enumerate() {
+                for (index, file) in confirmation_files(candidate).enumerate().skip(range.start).take(range.len()) {
                     let original = file.original_snapshot();
                     if roots.insert(original.root()) {
                         details = details.child(Label::new(format!("Root: {}", original.root().display()))
-                            .id(("replace-confirm-root", index)));
+                            .id(("replace-confirm-root", index)).w_full().min_w_0().whitespace_normal());
                     }
                     let selected: HashSet<_> = file.selected_match_ids().iter().collect();
                     let lines: Vec<_> = original.matches().iter()
                         .filter(|span| selected.contains(span.id()))
                         .map(|span| span.first_line().to_string()).collect();
-                    details = details.child(div().id(("replace-confirm-file", index)).flex().flex_col()
-                        .child(Label::new(original.path().display().to_string()).id("path"))
+                    details = details.child(div().id(("replace-confirm-file", index)).flex().flex_col().w_full().min_w_0()
+                        .child(Label::new(original.path().display().to_string()).id("path").w_full().min_w_0().whitespace_normal())
                         .child(Label::new(format!("{} approved matches · lines {} · source {} bytes · proposed {} bytes",
-                            file.selected_match_ids().len(), lines.join(", "), original.length(), file.output_bytes().len())).id("summary"))
+                            file.selected_match_ids().len(), lines.join(", "), original.length(), file.output_bytes().len())).id("summary").w_full().min_w_0().whitespace_normal())
                         .child(Label::new(format!("Source SHA-256 {:02x?} · proposed SHA-256 {:02x?}",
-                            original.content_sha256(), file.output_sha256())).id("hashes")));
+                            original.content_sha256(), file.output_sha256())).id("hashes").w_full().min_w_0().whitespace_normal()));
                 }
                 "Confirm and Apply"
             }
-            Confirmation::Restore { id, recovery, .. } => {
+            Confirmation::Restore { receipt, recovery, .. } => {
                 details = details
-                    .child(Label::new(format!("Receipt: {id}")))
+                    .child(Label::new(format!("Receipt: {} · {:?} · {} file entries", receipt.id(), receipt.status(), receipt.entries().len())).w_full().min_w_0().whitespace_normal())
                     .child(Label::new(if *recovery {
                         "Recovery reconciles only recorded staging names and identities. Conflicting occupants are retained and reported."
                     } else {
                         "Restore checks recorded post-write identities and restores only matching files. Edited or replaced files are refused."
-                    }))
-                    .child(Label::new("Per-file outcomes and partial results remain in the receipt."));
+                    }).w_full().min_w_0().whitespace_normal())
+                    .child(Label::new("Per-file outcomes and partial results remain in the receipt.").w_full().min_w_0().whitespace_normal());
+                for (index, entry) in receipt.entries().iter().enumerate().skip(range.start).take(range.len()) {
+                    details = details.child(Label::new(format!("{} · {:?}", entry.path().display(), entry.outcome()))
+                        .id(("replace-restore-entry", index)).w_full().min_w_0().whitespace_normal());
+                }
                 if *recovery { "Confirm Recovery" } else { "Confirm Restore" }
             }
         };
         let confirm = self.jump.button(Button::new("replace-confirm").label(confirm_label)
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.confirm_operation(mount, revision, cx);
-                if view.confirmation.is_none() { view.focus.focus(window, cx); }
-            })), "confirmation/confirm", confirm_label, 0, true, cx);
+                if view.confirming { view.confirmation_cancel_focus.focus(window, cx); }
+                else if view.confirmation.is_none() { view.focus.focus(window, cx); }
+            })), "confirmation/confirm", confirm_label, 2, true, cx);
         let cancel = self.jump.fixed_button(Button::new("replace-cancel-confirm").label("Cancel")
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.current(mount) && view.confirmation_revision == revision {
@@ -655,11 +733,13 @@ impl SearchReplaceView {
                     view.focus.focus(window, cx);
                     cx.notify();
                 }
-            })), "confirmation/cancel", "Cancel", 1, &self.confirmation_cancel_focus, cx);
+            })), "confirmation/cancel", "Cancel", 3, &self.confirmation_cancel_focus, cx);
         div().flex().flex_col().gap_2().min_h(px(0.)).flex_1()
             .child(Label::new("Confirm Search and Replace"))
-            .child(div().id("replace-confirmation-details").flex_1().min_h(px(0.)).overflow_y_scroll().child(details))
-            .child(div().flex().gap_2().child(confirm).child(cancel)).into_any_element()
+            .when(total > CONFIRMATION_PAGE_SIZE, |panel| panel.child(pagination))
+            .child(div().id("replace-confirmation-details").flex_1().min_h(px(0.)).min_w_0().w_full()
+                .overflow_y_scroll().track_scroll(&self.confirmation_scroll).child(details))
+            .child(div().flex().flex_wrap().gap_2().child(confirm).child(cancel)).into_any_element()
     }
 
     fn new(
@@ -706,6 +786,8 @@ impl SearchReplaceView {
             runtime,
             confirmation: None,
             confirmation_revision: 0,
+            confirmation_page: 0,
+            confirmation_scroll: ScrollHandle::new(),
             confirmation_cancel_focus: cx.focus_handle(),
             confirming: false,
             resize_focus: cx.focus_handle(),
@@ -895,6 +977,10 @@ impl SearchReplaceView {
 
     fn invalidate(&mut self, message: &str) {
         self.confirmation = None;
+        if self.confirming {
+            self.confirming = false;
+            self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        }
         if let Some(ticket) = self.pending.take() {
             ticket.cancel();
             if let Some(worker) = &self.worker {
@@ -1135,6 +1221,10 @@ impl SearchReplaceView {
 
     fn request_preview(&mut self, cx: &mut Context<Self>) {
         self.confirmation = None;
+        if self.confirming {
+            self.confirming = false;
+            self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        }
         self.revision = self.revision.wrapping_add(1);
         if let Some(review) = &mut self.review {
             review.discard_preview();
@@ -1583,11 +1673,12 @@ fn preview_columns(
 impl Render for SearchReplaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let publisher = self.prepare_jump(cx);
-        if self.confirmation.is_some() {
+        if self.confirmation.is_some() || self.confirming {
             return div().id("replace-pane").role(Role::Group).aria_label("Search and Replace")
                 .key_context("SearchReplacePane").track_focus(&self.focus)
                 .size_full().flex().flex_col().min_h(px(0.)).min_w(px(0.)).gap_2().p_2()
-                .child(self.confirmation_panel(cx)).children(publisher).into_any_element();
+                .child(if self.confirming { self.pending_confirmation_panel(cx) } else { self.confirmation_panel(cx) })
+                .children(publisher).into_any_element();
         }
         let mount = self.mount;
         let root = self.root.clone();
@@ -1613,6 +1704,8 @@ impl Render for SearchReplaceView {
             .gap_1()
             .flex_1()
             .min_h(px(0.))
+            .min_w_0()
+            .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.body_scroll)
             .child(Label::new(intro))
@@ -1711,6 +1804,8 @@ impl Render for SearchReplaceView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .flex_shrink_0()
                     .justify_between()
                     .items_center()
@@ -1728,7 +1823,7 @@ impl Render for SearchReplaceView {
                             });
                         },
                     ), "close", "Close", 10001, true, cx))
-                    .child(Label::new("Apply requires confirmation. Recovery receipts retain backups.")),
+                    .child(Label::new("Apply requires confirmation. Recovery receipts retain backups.").min_w_0().whitespace_normal()),
             )
             .children(publisher)
             .into_any_element()
@@ -1861,7 +1956,8 @@ impl RootWindow {
     ) -> bool {
         let Some((mount, focused, mounted, confirming)) = self.search_replace_view.as_ref().map(|v| {
             let view = v.read(cx);
-            (view.mount, view.owns_focus(window, cx), view.is_mounted_in(window.window_handle().window_id(), view.popout), view.confirmation.is_some())
+            (view.mount, view.owns_focus(window, cx), view.is_mounted_in(window.window_handle().window_id(), view.popout),
+                view.confirmation.is_some() || view.confirming)
         }) else {
             return false;
         };
@@ -1877,7 +1973,11 @@ impl RootWindow {
             if confirming {
                 if let Some(entity) = &self.search_replace_view {
                     entity.update(cx, |view, cx| {
-                        view.confirmation = None;
+                        if view.confirming {
+                            view.cancel_pending_confirmation(mount, view.confirmation_revision, cx);
+                        } else {
+                            view.confirmation = None;
+                        }
                         view.focus.focus(window, cx);
                         cx.notify();
                     });
@@ -2062,6 +2162,17 @@ fn build_frame(
 mod tests {
     use super::{provider_is_current, search_providers};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn search_replace_confirmation_pages_cover_every_file() {
+        use super::confirmation_page_range;
+        assert_eq!(confirmation_page_range(0, 0), 0..0);
+        assert_eq!(confirmation_page_range(32, 0), 0..32);
+        assert_eq!(confirmation_page_range(33, 0), 0..32);
+        assert_eq!(confirmation_page_range(33, 1), 32..33);
+        assert_eq!(confirmation_page_range(128, 3), 96..128);
+        assert_eq!(confirmation_page_range(33, usize::MAX), 32..33);
+    }
 
     #[test]
     fn replacement_interrupted_statuses_require_recovery() {
@@ -2251,6 +2362,25 @@ mod tests {
             view.revision = view.revision.wrapping_add(1);
             view.confirm_operation(current, revision, cx);
             assert!(!view.confirming && view.confirmation.is_none());
+            view.begin_apply(current, cx);
+            let pending_revision = view.confirmation_revision;
+            view.confirm_operation(current, pending_revision, cx);
+            assert!(view.confirming);
+            view.cancel_pending_confirmation(mount, pending_revision, cx);
+            view.cancel_pending_confirmation(current, pending_revision.wrapping_add(1), cx);
+            assert!(view.confirming, "stale cancellation cannot revoke a pending review");
+            view.cancel_pending_confirmation(current, pending_revision, cx);
+            assert!(!view.confirming);
+            view.begin_apply(current, cx);
+            assert!(view.confirmation.is_some(), "a new review can be opened after cancellation");
+        }).unwrap();
+        app.run_until_parked();
+        update_kit_window_content(handle, &content, &mut app, |view, _, cx| {
+            assert!(view.confirmation.is_some(), "the cancelled worker cannot dismiss a newer review");
+            assert!(!view.confirming);
+            assert!(test_runtime.lock().unwrap().receipts.is_empty());
+            view.confirmation = None;
+            cx.notify();
         }).unwrap();
         #[cfg(windows)]
         {
@@ -2313,6 +2443,15 @@ mod tests {
                 let revision = view.confirmation_revision;
                 view.confirm_operation(old, revision, cx);
                 assert!(view.confirmation.is_some());
+                let original = test_runtime.lock().unwrap().receipts[0].clone();
+                let mut changed = serde_json::to_value(&original).unwrap();
+                changed["message"] = serde_json::Value::String("changed after review".into());
+                test_runtime.lock().unwrap().accept_receipt(serde_json::from_value(changed).unwrap());
+                view.confirm_operation(view.mount, revision, cx);
+                assert!(!test_runtime.lock().unwrap().busy, "a changed receipt cannot authorize Restore");
+                test_runtime.lock().unwrap().accept_receipt(original);
+                view.begin_restore(view.mount, &id, false, cx);
+                let revision = view.confirmation_revision;
                 view.confirm_operation(view.mount, revision, cx);
                 view.confirm_operation(view.mount, revision, cx);
             }).unwrap();

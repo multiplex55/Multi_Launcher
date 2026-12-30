@@ -201,11 +201,17 @@ impl RootWindow {
             }
         };
         if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
+        let home_page = (config.mode == PluginHomeMode::Search).then(||
+            super::pinned_query_results::HomePage::new(self, &slot.identity, config, &name, generation, epoch, revision)
+        ).flatten();
         for (index, action) in rows.iter().enumerate() {
+            let checked = home_page.as_ref().and_then(|page| page.origin(index, action))
+                .filter(|origin| origin.folder_command().is_some() || origin.bookmark_command().is_some()
+                    || origin.note_source().is_some());
             let supported = (config.mode != PluginHomeMode::Search
                 || (!self.plugin_membership_uncertain && !self.pending_search_save.pending_for(&name)))
-                && tile_action(config.mode, &name, config.query_seed.as_deref(), action,
-                    enabled.as_deref(), self.enabled_capabilities.as_ref()).is_some();
+                && (checked.is_some() || tile_action(config.mode, &name, config.query_seed.as_deref(), action,
+                    enabled.as_deref(), self.enabled_capabilities.as_ref()).is_some());
             let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
                 provider: name.clone(), index, action: action.clone(), mode: config.mode,
                 seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
@@ -215,6 +221,18 @@ impl RootWindow {
                     if window.has_active_dialog(cx) || window.has_active_prompt()
                         || root.root_menu_or_dialog_open(&window.context_stack())
                         || !origin.current(root, window, cx) { return; }
+                    if let Some(checked) = checked.as_ref() {
+                        if !checked.current(root, window, cx) || !origin.claim() { return; }
+                        if let Some(command) = checked.folder_command().cloned() {
+                            root.start_dashboard_pinned_folder(command, checked.clone(), window, cx);
+                        } else if let Some(command) = checked.bookmark_command().cloned() {
+                            root.start_dashboard_pinned_bookmark(command, checked.clone(), window, cx);
+                        } else if let Some((version, note)) = checked.note_source() {
+                            root.open_checked_note(note.as_ref().clone(), version,
+                                super::super::note_editor::OpenOrigin::PinnedDashboard { source: checked.clone() }, window, cx);
+                        }
+                        return;
+                    }
                     let enabled = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
                     let Some(route) = tile_action(origin.mode, &origin.provider, origin.seed.as_deref(),
                         &origin.action, enabled.as_deref(), root.enabled_capabilities.as_ref()) else { return; };

@@ -11,7 +11,7 @@ enum Action {
 }
 
 fn can_swap(view: &DomainView) -> bool {
-    matches!(view, DomainView::TextCompare(state) if state.relative_path.is_none())
+    matches!(view, DomainView::TextCompare(_))
 }
 
 impl Comparison {
@@ -32,6 +32,50 @@ impl Comparison {
 }
 
 impl DiffView {
+    pub(super) fn swap_path_pair(&mut self) -> Result<(), String> {
+        self.workspace.swap_sides()?;
+        self.paths.swap(0, 1);
+        self.path_draft_revision = self.path_draft_revision.wrapping_add(1);
+        self.retire_folder_confirmation();
+        // A child swap invalidates the retained parent scan too. Drop the
+        // projection immediately so Back cannot expose old operation targets.
+        let current = &self.workspace.current_view;
+        let parent = match &current.view {
+            DomainView::FolderCompare(_) => Some(current),
+            DomainView::TextCompare(state) if state.relative_path.is_some() =>
+                self.workspace.navigation_stack.last(),
+            DomainView::BinaryCompare(state) if state.relative_path.is_some() =>
+                self.workspace.navigation_stack.last(),
+            _ => None,
+        };
+        if let Some(parent) = parent
+            && let DomainView::FolderCompare(state) = &parent.view
+            && let Some(presentation) = self.folders.get_mut(&parent.id)
+        {
+            if let Some(roots) = &mut presentation.roots {
+                roots.swap_sides();
+            }
+            presentation.replace_rows(folder::LoadedFolder::new(state), &parent.view);
+        }
+        Ok(())
+    }
+
+    pub(super) fn swap_folder(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.workspace.current_view.id != id || self.action_blocked(cx)
+            || self.folder_rules.is_some() || !self.folders.contains_key(&id)
+            || !matches!(self.workspace.current_view.view, DomainView::FolderCompare(_))
+        {
+            return;
+        }
+        match self.swap_path_pair() {
+            Ok(()) => self.rescan_folder(id, cx),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn render_comparison_actions(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(target) = self.text_control_target() else {
             return Vec::new();
@@ -85,26 +129,27 @@ impl DiffView {
                             return;
                         }
                         Action::Swap => {
-                            // A folder child also needs its parent's roots, scan and
-                            // review authority swapped together.
-                            if !can_swap(&view.workspace.current_view.view) {
-                                return;
-                            }
-                            let Some(item) = view.comparisons.get_mut(&target.id) else {
+                            let Some(item) = view.comparisons.get(&target.id) else {
                                 return;
                             };
-                            if let Err(error) = view.workspace.swap_sides() {
+                            let memory = item.model.origin == TextCompareOrigin::Memory;
+                            let result = if memory {
+                                view.workspace.swap_sides()
+                            } else {
+                                view.swap_path_pair()
+                            };
+                            if let Err(error) = result {
                                 view.error = Some(error);
                                 cx.notify();
                                 return;
                             }
-                            next = item.swap_text(target.id);
-                            if item.model.origin == TextCompareOrigin::Memory {
+                            if memory {
                                 view.inputs.swap(0, 1);
-                            } else {
-                                view.paths.swap(0, 1);
-                                view.path_draft_revision = view.path_draft_revision.wrapping_add(1);
                             }
+                            let Some(item) = view.comparisons.get_mut(&target.id) else {
+                                return;
+                            };
+                            next = item.swap_text(target.id);
                             if view.find.target == Some(target) {
                                 view.find.target = Some(next);
                             }

@@ -269,7 +269,7 @@ enum PathTarget {
     Draft([String; 2]),
     FileRefresh {
         id: u64,
-        revision: u64,
+        revision: Option<u64>,
         view: DomainView,
     },
     FolderRow(FolderChildSource),
@@ -1173,6 +1173,42 @@ mod tests {
     }
 
     #[test]
+    fn binary_child_swap_invalidates_parent_rows_until_checked_reverse_scan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = ["left", "right"].map(|side| fixture.path().join(side));
+        for path in &paths {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(paths[0].join("only.bin"), [0xff, 0, 42]).unwrap();
+        let token = CancellationToken::default();
+        let loaded = load_paths(paths.map(|p| p.display().to_string()), Default::default(), &token).unwrap();
+        let mut roots = loaded.prepared.folder_roots().unwrap().clone();
+        let mut workspace = DiffWorkspace::default();
+        let parent = workspace.adopt_prepared_paths(loaded.prepared);
+        let row = std::path::Path::new("only.bin");
+        let source = workspace.folder_child_source(row).unwrap();
+        let prepared = super::PreparedPaths::resolve_folder_child(source, &token).unwrap();
+        workspace.adopt_folder_child(prepared).unwrap();
+        workspace.swap_sides().unwrap();
+        roots.swap_sides();
+        roots.recheck().unwrap();
+        assert!(workspace.back());
+        assert!(workspace.folder_child_source(row).is_none());
+        let super::DomainView::FolderCompare(state) = &workspace.current_view.view else {
+            panic!("expected swapped parent");
+        };
+        let candidate = state.prepare_rescan(state.draft_rules.clone()).unwrap();
+        let mut prepared = super::PreparedPaths::from_folder_rescan(candidate);
+        prepared.require_folder_roots(roots);
+        prepared.load_folder(&token, |_| {}).unwrap();
+        workspace.adopt_folder_rescan(parent, prepared).unwrap();
+        let source = workspace.folder_child_source(row).unwrap();
+        let child = super::PreparedPaths::resolve_folder_child(source, &token).unwrap();
+        assert!(matches!(child.view(), super::DomainView::BinaryCompare(state)
+            if state.left.is_none() && state.right.is_some()));
+    }
+
+    #[test]
     fn checked_folder_child_retains_parent_and_refuses_stale_rows() {
         use std::path::Path;
         let fixture = tempfile::tempdir().unwrap();
@@ -1384,7 +1420,7 @@ impl DiffView {
     pub(super) fn close_blocked(&self, cx: &App) -> bool {
         self.dirty() || self.action_blocked(cx)
     }
-    fn action_blocked(&self, cx: &App) -> bool {
+    pub(super) fn action_blocked(&self, cx: &App) -> bool {
         self.rehosting || self.running.get() || self.picker_pending() || self.composing(cx) || folder::mutation_active()
             || self.binary.values().any(BinaryPresentation::navigation_pending)
             || self.folder_transfer_blocked()
@@ -1648,7 +1684,50 @@ impl DiffView {
         self.workspace.current_view.id
     }
 
+    fn binary_busy(&self) -> bool {
+        self.binary.values().any(BinaryPresentation::navigation_pending)
+    }
+
+    pub(super) fn binary_command(
+        &mut self,
+        mount: MountIdentity,
+        id: u64,
+        receipt: diff_binary::CommandReceipt,
+        command: diff_binary::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.callback_current(mount, window, cx) || self.action_blocked(cx)
+            || self.workspace.current_view.id != id
+            || !matches!(self.workspace.current_view.view, DomainView::BinaryCompare(_))
+        {
+            return;
+        }
+        let Some(item) = self.binary.get_mut(&id).filter(|item| item.accepts(&receipt)) else {
+            return;
+        };
+        if command == diff_binary::Command::ReloadFiles {
+            self.start_paths(PathTarget::FileRefresh {
+                id,
+                revision: None,
+                view: self.workspace.current_view.view.clone(),
+            }, cx);
+        } else {
+            item.start_rebuild(command, id, cx);
+        }
+    }
+
+    pub(super) fn commit_binary_swap(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.workspace.current_view.id == id && self.binary.contains_key(&id) {
+            if let Err(error) = self.swap_path_pair() {
+                self.error = Some(error);
+            }
+            cx.notify();
+        }
+    }
+
     fn compare(&mut self, cx: &mut Context<Self>) {
+        if self.binary_busy() { return; }
         if self.dirty() { return; }
         if self.running.get() || self.picker_pending() || folder::mutation_active() {
             return;
@@ -1719,7 +1798,7 @@ impl DiffView {
         let Some(left) = payload.left else {
             return;
         };
-        if self.dirty() || self.text_rules.is_some() || self.save.pending() || (self.running.get() && self.path_request.is_none()) {
+        if self.binary_busy() || self.dirty() || self.text_rules.is_some() || self.save.pending() || (self.running.get() && self.path_request.is_none()) {
             return;
         }
         self.retire_folder_confirmation();
@@ -1745,7 +1824,7 @@ impl DiffView {
     }
 
     fn compare_files(&mut self, cx: &mut Context<Self>) {
-        if self.dirty() { return; }
+        if self.dirty() || self.binary_busy() { return; }
         if self.running.get() || self.picker_pending() {
             self.error = Some(
                 "Wait for the previous comparison to finish, then compare these paths.".into(),
@@ -1773,7 +1852,7 @@ impl DiffView {
     }
 
     fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
-        if self.picker_pending() { return; }
+        if self.picker_pending() || self.binary_busy() { return; }
         if folder::mutation_active() {
             self.error = Some("Wait for the folder operation to finish.".into());
             cx.notify();
@@ -1803,7 +1882,8 @@ impl DiffView {
                 PathTarget::Draft(_) | PathTarget::FolderRescan(_, _, _, true)
             );
             let start_file_watch =
-                matches!(&target, PathTarget::Draft(_) | PathTarget::FolderRow(_));
+                matches!(&target, PathTarget::Draft(_) | PathTarget::FolderRow(_)
+                    | PathTarget::FileRefresh { revision: None, .. });
             let prepared = match target {
                 PathTarget::Draft(paths) => {
                     PreparedPaths::resolve(paths, &settings, &worker_cancellation)?
@@ -1873,9 +1953,9 @@ impl DiffView {
                 } = &expected
                     && (view.workspace.current_view.id != *id
                         || &view.workspace.current_view.view != source
-                        || !view.file_watches.get(id).is_some_and(|watch| {
-                            !watch.watch.failed() && watch.watch.revision() == *revision
-                        }))
+                        || revision.is_some_and(|expected| !view.file_watches.get(id).is_some_and(|watch| {
+                            !watch.watch.failed() && watch.watch.revision() == expected
+                        })))
                 {
                     cx.notify();
                     return;
@@ -1903,7 +1983,7 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.current(window, cx) || self.running.get() || self.picker_pending() {
+        if !self.current(window, cx) || self.running.get() || self.picker_pending() || self.binary_busy() {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -2108,6 +2188,7 @@ impl DiffView {
     }
 
     fn poll_file_changes(&mut self, cx: &mut Context<Self>) {
+        if self.binary_busy() { return; }
         if !self.open || self.rehosting || self.text_rules.is_some() || self.picker_pending() || folder::mutation_active() { return; }
         let id = self.workspace.current_view.id;
         let Some(watched) = self.file_watches.get_mut(&id) else {
@@ -2130,7 +2211,7 @@ impl DiffView {
             self.start_paths(
                 PathTarget::FileRefresh {
                     id,
-                    revision,
+                    revision: Some(revision),
                     view: self.workspace.current_view.view.clone(),
                 },
                 cx,
@@ -2172,6 +2253,7 @@ impl DiffView {
                     LoadedComparison::Binary(loaded) => {
                         if let Some(current) = self.binary.get_mut(&id) {
                             current.replace(*loaded);
+                            self.install_file_watch(id, file_watch, cx);
                         }
                     }
                     LoadedComparison::Folder(_) => {}
@@ -2210,22 +2292,7 @@ impl DiffView {
                 }
             },
         };
-        match file_watch {
-            Some(Ok(watch)) => {
-                self.file_watches.insert(
-                    id,
-                    WatchedComparison {
-                        watch,
-                        refresh: Default::default(),
-                    },
-                );
-                self.observe_file_changes(cx);
-            }
-            Some(Err(error)) => {
-                self.error = Some(format!("Unable to watch comparison files: {error}"))
-            }
-            None => {}
-        }
+        self.install_file_watch(id, file_watch, cx);
         match comparison {
             LoadedComparison::Text { model, lines, settings, mut watch } => {
                 watch.retag(multi_launcher::diff::watch::WatchTag {
@@ -2250,7 +2317,27 @@ impl DiffView {
         }
     }
 
+    fn install_file_watch(&mut self, id: u64, file_watch: Option<Result<FilePairWatch, String>>, cx: &mut Context<Self>) {
+        match file_watch {
+            Some(Ok(watch)) => {
+                self.file_watches.insert(
+                    id,
+                    WatchedComparison {
+                        watch,
+                        refresh: Default::default(),
+                    },
+                );
+                self.observe_file_changes(cx);
+            }
+            Some(Err(error)) => {
+                self.error = Some(format!("Unable to watch comparison files: {error}"))
+            }
+            None => {}
+        }
+    }
+
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.binary_busy() { return; }
         if self.dirty() || self.workspace.navigation_stack.is_empty() || self.picker_pending()
             || folder::mutation_active() || (self.running.get() && self.path_request.is_none()) {
             return;
@@ -2285,6 +2372,11 @@ impl DiffView {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         self.error = None;
+        if matches!(&self.workspace.current_view.view, DomainView::FolderCompare(state)
+            if !state.left_scan_complete && !state.right_scan_complete && state.model == Default::default())
+        {
+            self.rescan_folder(self.workspace.current_view.id, cx);
+        }
         cx.notify();
     }
 
@@ -2592,7 +2684,7 @@ impl DiffView {
                             .label("Browse ▾")
                             .accessibility_label(format!("Browse {identity} path"))
                             .tab_stop(true)
-                            .disabled(self.running.get() || picker_pending)
+                            .disabled(self.running.get() || picker_pending || self.binary_busy())
                             .dropdown_menu(move |mut menu, _, _| {
                                 let file_owner = menu_owner.clone();
                                 let folder_owner = menu_owner.clone();

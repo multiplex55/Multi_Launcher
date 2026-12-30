@@ -86,6 +86,13 @@ fn enqueue_reviewed(client: &TransferQueueClient, plan: ApprovedTransferPlan) ->
     client.enqueue(plan).map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn enqueue_notice(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => "Queued. Select Start to run the job.".into(),
+        Err(error) => error,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecoveryVerb { Retry, Undo }
 
@@ -821,7 +828,7 @@ impl FileOperationsCenterView {
                     let result = task.await;
                     let _ = weak.update(cx, |view, cx| {
                         if view.current(issued, cx) {
-                            view.draft.notice = result.err();
+                            view.draft.notice = Some(enqueue_notice(result));
                             cx.notify();
                         }
                     });
@@ -1128,7 +1135,7 @@ impl FileOperationsCenterView {
                     let _ = weak.update(cx, |view, cx| {
                         if !view.history.finish_enqueue(ticket) { return; }
                         if view.mount == ticket.mount && view.open() {
-                            view.history.notice = result.err();
+                            view.history.notice = Some(enqueue_notice(result));
                         }
                         cx.notify();
                     });
@@ -2230,6 +2237,62 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn enqueue_notice_preserves_stock_success_and_error_feedback() {
+        assert_eq!(super::enqueue_notice(Ok(())), "Queued. Select Start to run the job.");
+        assert_eq!(super::enqueue_notice(Err("Queue unavailable".into())), "Queue unavailable");
+    }
+
+    #[::core::prelude::v1::test]
+    fn gpui_file_operations_terminal_transfer_reaches_shared_inbox() {
+        use multi_launcher::{
+            activity::ActivityCenter,
+            file_transfer::TransferJobs,
+            platform::app_data::AppDataRoot,
+            plugins::timer_session::{InboxRelatedRoute, TimerSession},
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let session = Arc::new(TimerSession::start(profile.clone(), Arc::new(|| {})).unwrap());
+        let activity = ActivityCenter::new();
+        super::super::inbox_publishers::attach(Some(&session), &activity, &Default::default());
+        let mut jobs = TransferJobs::with_data_root(activity, profile);
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination");
+        std::fs::write(&source, b"synthetic transfer").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let mut draft = super::Draft::default();
+        draft.select(source);
+        draft.destination = Some(destination.clone());
+        draft.verify = true;
+        let (_, request, cancel) = draft.begin_review(mount(1)).unwrap();
+        let review = super::review_draft(&request, &cancel).unwrap();
+        super::enqueue_reviewed(&jobs.queue_client(), review.approve(review.generation(), &cancel).unwrap()).unwrap();
+        let job = jobs.snapshot().queued[0].id;
+        jobs.start().unwrap();
+        wait_for_job(&jobs, job);
+        assert_eq!(std::fs::read(destination.join("source.txt")).unwrap(), b"synthetic transfer");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let found = session.try_inbox_snapshot().is_some_and(|snapshot| {
+                let found = snapshot.records().any(|row| {
+                    row.summary() == "Transfer completed" && row.open_related().is_some_and(|related|
+                        session.resolve_inbox_related(&related, Some(&row.id()))
+                            == Some(InboxRelatedRoute::Transfer { job: job.get() }))
+                });
+                found
+            });
+            if found { break; }
+            assert!(Instant::now() < deadline, "completed transfer did not reach the Inbox");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        jobs.shutdown();
+        session.shutdown().unwrap();
+    }
+
     #[::core::prelude::v1::test]
     fn transfer_controls_follow_current_status_and_job_identity() {
         use super::{can_cancel_active, can_pause, can_resume, queue_command_current, Draft, QueueCommand};

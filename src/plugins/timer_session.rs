@@ -172,6 +172,39 @@ pub enum InboxWriteOutcome {
     TodoFailed,
     Snoozed,
     SnoozeFailed,
+    SourceOpened,
+    SourceDismissRequested,
+    SourceUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxWindowsAction {
+    Open,
+    Dismiss,
+}
+
+/// An exact, session-bound Windows source action shown for a live record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InboxWindowsActionReceipt {
+    id: InboxFactId,
+    record: Record,
+    action: InboxWindowsAction,
+}
+
+impl InboxWindowsActionReceipt {
+    pub fn matches_selection(&self, selected: Option<&InboxFactId>) -> bool { selected == Some(&self.id) }
+
+    fn command(&self, snapshot: &InboxSnapshot) -> Option<InboxCommand> {
+        let current = snapshot.windows_action(&self.id, self.action)?;
+        if current.record != self.record { return None; }
+        Some(InboxCommand::WindowsAction {
+            expected: self.record.clone(),
+            action: match self.action {
+                InboxWindowsAction::Open => crate::notifications::WindowsSourceAction::Open,
+                InboxWindowsAction::Dismiss => crate::notifications::WindowsSourceAction::Dismiss,
+            },
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -401,6 +434,9 @@ impl InboxSnapshot {
                 InboxCommandOutcome::TodoFailed => return Some(W::TodoFailed),
                 InboxCommandOutcome::Snoozed => return Some(W::Snoozed),
                 InboxCommandOutcome::SnoozeFailed => return Some(W::SnoozeFailed),
+                InboxCommandOutcome::SourceOpened => return Some(W::SourceOpened),
+                InboxCommandOutcome::SourceDismissRequested => return Some(W::SourceDismissRequested),
+                InboxCommandOutcome::SourceUnavailable => return Some(W::SourceUnavailable),
                 _ => {}
             }
         }
@@ -410,6 +446,10 @@ impl InboxSnapshot {
 
 impl TimerSession {
     pub fn submit_inbox_action(&self, action: &InboxAction) -> Result<InboxWriteRequest, String> {
+        self.submit_checked_inbox(|snapshot| action.command(snapshot))
+    }
+
+    pub fn submit_inbox_windows_action(&self, action: &InboxWindowsActionReceipt) -> Result<InboxWriteRequest, String> {
         self.submit_checked_inbox(|snapshot| action.command(snapshot))
     }
 
@@ -535,6 +575,10 @@ impl<'a> InboxRecord<'a> {
         }
     }
 
+    pub fn windows_source_removed(&self) -> bool {
+        matches!(&self.record.id, FactId::Windows { .. }) && self.record.status == Status::SourceRemoved
+    }
+
     pub fn body(&self) -> Option<&'a str> {
         match &self.record.content {
             Content::External { body, .. } => body.as_deref(),
@@ -560,6 +604,19 @@ impl InboxSnapshot {
     pub fn windows_incomplete(&self) -> bool { self.published.windows_capture.incomplete }
     pub fn windows_access(&self) -> InboxWindowsAccess { InboxWindowsAccess::from_access(self.published.windows_capture.access) }
     pub fn windows_capture_enabled(&self) -> bool { self.published.inbox.settings().external_enabled }
+
+    pub fn windows_action(&self, id: &InboxFactId, action: InboxWindowsAction) -> Option<InboxWindowsActionReceipt> {
+        let row = self.record(id)?;
+        let FactId::Windows { app, .. } = &row.record.id else { return None; };
+        let settings = self.published.inbox.settings();
+        let capture = &self.published.windows_capture;
+        if self.persistence() == InboxPersistence::Loading || !settings.external_enabled
+            || settings.excluded.contains(&Source::Windows) || settings.excluded_apps.contains(app)
+            || capture.access != crate::notifications::WindowsAccess::Active || row.record.status != Status::Current
+            || (action == InboxWindowsAction::Open && !capture.can_open_source(row.record))
+        { return None; }
+        Some(InboxWindowsActionReceipt { id: id.clone(), record: row.record.clone(), action })
+    }
 
     pub fn clear_target_current(&self, target: &InboxClearTarget) -> bool {
         self.clear_command(target).is_some()
@@ -1051,6 +1108,42 @@ mod tests {
         assert!(draft.draft.valid());
         draft.toggle_windows_flag(InboxWindowsFlag::Capture);
         assert_eq!(draft.windows_flags(), (false, true, true));
+    }
+
+    #[test]
+    fn inbox_windows_actions_require_exact_live_authority() {
+        use super::{InboxFactId, InboxWindowsAction as Action};
+        use crate::notifications::{Category, FactId, Inbox, InboxCommand, InboxServiceSnapshot, PersistenceStatus, Settings, Status, WindowsAccess};
+
+        let fact = FactId::Windows { app: "Example.App".into(), notification: 1, created: 2 };
+        let mut inbox = Inbox::default();
+        let settings = Settings { external_enabled: true, ..Settings::default() };
+        inbox.set_settings(settings, 2).unwrap();
+        inbox.ingest_windows(fact.clone(), 1, 2, Category::Information, Status::Current, None, None, 2);
+        let mut published = InboxServiceSnapshot::default();
+        published.inbox = Arc::new(inbox);
+        published.persistence = PersistenceStatus::Durable;
+        published.windows_capture.access = WindowsAccess::Active;
+        let id = InboxFactId { session: [1; 16], fact: fact.clone() };
+        let snapshot = InboxSnapshot { session: id.session, published: Arc::new(published.clone()) };
+        let receipt = snapshot.windows_action(&id, Action::Dismiss).unwrap();
+        assert!(receipt.matches_selection(Some(&id)));
+        assert!(!receipt.matches_selection(None));
+        assert!(matches!(receipt.command(&snapshot), Some(InboxCommand::WindowsAction { .. })));
+        assert!(snapshot.windows_action(&id, Action::Open).is_none());
+        assert!(snapshot.windows_action(&InboxFactId { session: [2; 16], ..id.clone() }, Action::Dismiss).is_none());
+
+        published.windows_capture.access = WindowsAccess::Denied;
+        let denied = InboxSnapshot { session: id.session, published: Arc::new(published.clone()) };
+        assert!(receipt.command(&denied).is_none());
+        published.windows_capture.access = WindowsAccess::Active;
+        Arc::make_mut(&mut published.inbox).set_pinned(&fact, true);
+        let changed = InboxSnapshot { session: id.session, published: Arc::new(published.clone()) };
+        assert!(receipt.command(&changed).is_none());
+        Arc::make_mut(&mut published.inbox).mark_source_removed(&fact, 3);
+        let removed = InboxSnapshot { session: id.session, published: Arc::new(published) };
+        assert!(removed.record(&id).unwrap().windows_source_removed());
+        assert!(removed.windows_action(&id, Action::Dismiss).is_none());
     }
 
     fn wait_for_inbox(session: &TimerSession, ready: impl Fn(&InboxSnapshot) -> bool) -> InboxSnapshot {

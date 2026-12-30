@@ -1,6 +1,8 @@
 use super::*;
 use gpui_kit::base::Selectable as _;
-use multi_launcher::plugins::timer_session::{InboxRecord, InboxWindowsAccess, InboxWindowsFlag};
+use multi_launcher::plugins::timer_session::{
+    InboxRecord, InboxWindowsAccess, InboxWindowsAction, InboxWindowsActionReceipt, InboxWindowsFlag,
+};
 
 pub(super) fn windows_access(snapshot: &InboxSnapshot, consent: &InboxWindowsConsent) -> InboxWindowsAccess {
     match (snapshot.windows_access(), consent.access()) {
@@ -57,6 +59,9 @@ pub(super) fn write_notice(outcome: InboxWriteOutcome) -> Option<&'static str> {
         InboxWriteOutcome::TodoFailed => "Could not create the Todo.",
         InboxWriteOutcome::Snoozed => "Reminder snoozed.",
         InboxWriteOutcome::SnoozeFailed => "The reminder could not be snoozed.",
+        InboxWriteOutcome::SourceOpened => "Windows opened the source app.",
+        InboxWriteOutcome::SourceDismissRequested => "Windows accepted the request to dismiss this notification.",
+        InboxWriteOutcome::SourceUnavailable => "The source action is unavailable. Windows may have removed the notification or revoked access.",
     })
 }
 
@@ -157,6 +162,20 @@ impl InboxView {
         cx.notify();
     }
 
+    fn run_windows_action(
+        &mut self,
+        mount: MountIdentity,
+        action: &InboxWindowsActionReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.clear_action_current(mount, window, cx) || self.clear.is_some()
+            || !action.matches_selection(self.selected.as_ref())
+        { return; }
+        self.submit_change(|session| session.submit_inbox_windows_action(action), cx);
+        cx.notify();
+    }
+
     pub(super) fn record_commands(&self, row: InboxRecord<'_>, cx: &Context<Self>) -> AnyElement {
         let mount = self.mount;
         let busy = self.write_busy();
@@ -183,6 +202,22 @@ impl InboxView {
                     }
                 })), "open-related", "Open related", !busy && can_open_related, cx),
         );
+        if let Some(snapshot) = &self.snapshot {
+            let id = row.id();
+            for (action, key, label) in [
+                (InboxWindowsAction::Open, "windows/open", "Open source app"),
+                (InboxWindowsAction::Dismiss, "windows/dismiss", "Dismiss from Windows"),
+            ] {
+                if let Some(receipt) = snapshot.windows_action(&id, action) {
+                    controls = controls.child(self.jump.button(
+                        Button::new(SharedString::from(format!("inbox-{key}"))).small().label(label).disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.run_windows_action(mount, &receipt, window, cx)
+                            })), key, label, !busy, cx,
+                    ));
+                }
+            }
+        }
         for minutes in [5, 10, 15] {
             if let Some(action) = row.snooze(minutes) {
                 controls = controls.child(

@@ -469,7 +469,8 @@ pub(super) struct BatchRenameView {
     filter: Entity<InputState>,
     _subscriptions: [Subscription; 1],
     scroll: UniformListScrollHandle,
-    confirmation_scroll: UniformListScrollHandle,
+    confirmation_scroll: ScrollHandle,
+    confirmation_page: usize,
     body_scroll: ScrollHandle,
     horizontal_scroll: ScrollHandle,
     pub(super) picker: Option<Arc<AtomicBool>>,
@@ -490,7 +491,15 @@ pub(super) struct BatchRenameView {
 
 enum Confirmation {
     Apply { receipt: PreviewReceipt, projection: Arc<Projection>, plan: VerifiedRenamePlan, details: Arc<Vec<String>> },
-    Undo { mount: MountIdentity, transaction_id: String },
+    Undo { mount: MountIdentity, receipt: Arc<multi_launcher::batch_rename_transaction::RenameRecoveryReceipt>, details: Arc<Vec<String>> },
+}
+
+const CONFIRMATION_PAGE_SIZE: usize = 32;
+
+fn confirmation_page_range(total: usize, page: usize) -> std::ops::Range<usize> {
+    let last_page = total.saturating_sub(1) / CONFIRMATION_PAGE_SIZE;
+    let start = page.min(last_page) * CONFIRMATION_PAGE_SIZE;
+    start..start.saturating_add(CONFIRMATION_PAGE_SIZE).min(total)
 }
 
 impl BatchRenameView {
@@ -547,7 +556,8 @@ impl BatchRenameView {
             filter,
             _subscriptions: subscriptions,
             scroll: Default::default(),
-            confirmation_scroll: Default::default(),
+            confirmation_scroll: ScrollHandle::new(),
+            confirmation_page: 0,
             body_scroll: ScrollHandle::new(),
             horizontal_scroll: ScrollHandle::new(),
             picker: None,
@@ -688,7 +698,8 @@ impl BatchRenameView {
         let details = Arc::new(plan.plan().actions().iter().map(|action| {
             format!("{} → {}", action.source_path().display(), action.target_path().display())
         }).collect());
-        self.confirmation_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.confirmation_page = 0;
+        self.confirmation_scroll.set_offset(Default::default());
         self.confirmation = Some(Confirmation::Apply { receipt, projection: rendered.clone(), plan, details });
         cx.notify();
     }
@@ -701,16 +712,37 @@ impl BatchRenameView {
                 && !state.receipts.iter().any(|r| blocks_apply(r.status()))
                 && self.review.as_ref().and_then(|review| review.projection.as_ref())
                     .is_some_and(|live| Arc::ptr_eq(live, projection)),
-            Some(Confirmation::Undo { mount, transaction_id }) => *mount == self.mount
-                && state.receipts.iter().any(|r| r.id() == transaction_id
+            Some(Confirmation::Undo { mount, receipt, .. }) => *mount == self.mount
+                && state.receipts.iter().any(|r| r == receipt.as_ref()
                     && r.status().can_undo() && r.remaining_undo_count() > 0),
             None => false,
         }
     }
 
+    fn begin_undo(&mut self, mount: MountIdentity, id: &str, cx: &mut Context<Self>) {
+        if !self.current(mount) || self.confirmation.is_some() { return; }
+        let state = runtime(&self.worker);
+        if state.operation_active || !state.journal_ready { return; }
+        let Some(receipt) = state.receipts.into_iter().find(|r| r.id() == id
+            && r.status().can_undo() && r.remaining_undo_count() > 0) else { return; };
+        let details = receipt.entries().iter().filter_map(|entry| {
+            let current = entry.current_path()?;
+            (current != entry.original_path()).then(|| {
+                format!("{} → {}", current.display(), entry.original_path().display())
+            })
+        }).collect();
+        self.confirmation_revision = self.confirmation_revision.wrapping_add(1);
+        self.confirmation_page = 0;
+        self.confirmation_scroll.set_offset(Default::default());
+        self.confirmation = Some(Confirmation::Undo { mount, receipt: Arc::new(receipt), details: Arc::new(details) });
+        cx.notify();
+    }
+
     fn confirm_operation(&mut self, mount: MountIdentity, revision: u64, cx: &mut Context<Self>) {
+        // The view is already leased by this callback. Compare the root's handle
+        // without reading the view through the entity map.
         if self.confirmation_revision != revision || !self.current(mount) || !self.root.upgrade().is_some_and(|root|
-            root.read(cx).batch_rename_view.as_ref().is_some_and(|view| view.read(cx).mount == mount && view.read(cx).host_mount.is_current())
+            root.read(cx).batch_rename_view.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
         ) { return; }
         self.submit_confirmation(mount, revision, cx);
     }
@@ -723,8 +755,8 @@ impl BatchRenameView {
         let result = match (confirmation, slot.as_ref()) {
             (Confirmation::Apply { receipt, plan, .. }, Some(worker)) if self.receipt() == Some(receipt) =>
                 worker.submit_apply(plan),
-            (Confirmation::Undo { mount: owner, transaction_id }, Some(worker)) if owner == mount =>
-                worker.submit_undo(transaction_id),
+            (Confirmation::Undo { mount: owner, receipt, .. }, Some(worker)) if owner == mount =>
+                worker.submit_undo(receipt.id().to_owned()),
             _ => Err(std::io::Error::other("The confirmation is no longer current.")),
         };
         drop(slot);
@@ -748,7 +780,7 @@ impl BatchRenameView {
             && self.review.as_ref().and_then(|review| review.projection.as_ref())
                 .is_some_and(|projection| projection.preview.preview().readiness() == PreviewReadiness::Ready
                     && projection.preview.preview().plan().is_some_and(|plan| !plan.actions().is_empty()));
-        let mut panel = div().flex().flex_col().gap_2()
+        let mut panel = div().flex().flex_col().gap_2().w_full().min_w_0()
             .child(self.jump.button(Button::new("rename-apply").label("Apply renames…").disabled(!ready)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if let Some((receipt, projection)) = &apply {
@@ -757,7 +789,7 @@ impl BatchRenameView {
                     }
                 })), "apply", "Apply selected renames", 3_000_000, ready, cx));
         if let Some(error) = &state.journal_error {
-            panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")));
+            panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")).w_full().min_w_0().whitespace_normal());
         } else if !state.journal_ready {
             panel = panel.child(Label::new("Loading recovery journal…"));
         }
@@ -775,15 +807,15 @@ impl BatchRenameView {
                     cx.notify();
                 })), "cancel-operation", "Cancel operation", 3_000_001, true, cx));
         } else if let Some(message) = &state.last_message {
-            panel = panel.child(Label::new(message.clone()));
+            panel = panel.child(Label::new(message.clone()).w_full().min_w_0().whitespace_normal());
         }
         for (index, receipt) in state.receipts.iter().enumerate() {
             let id = receipt.id().to_owned();
             let details_id = id.clone();
-            let eligible = !state.operation_active && receipt.status().can_undo() && receipt.remaining_undo_count() > 0;
-            let title = format!("{} — {:?} — {}", receipt.root_path().display(), receipt.status(), receipt.message());
-            let mut row = div().id(("rename-receipt-row", index)).flex().flex_col().gap_1().child(div().flex().gap_2().items_center()
-                .child(Label::new(title))
+            let eligible = state.journal_ready && !state.operation_active && receipt.status().can_undo() && receipt.remaining_undo_count() > 0;
+            let mut row = div().id(("rename-receipt-row", index)).flex().flex_col().gap_1().w_full().min_w_0()
+                .child(Label::new(format!("Rename receipt · {:?}", receipt.status())).id("status").whitespace_normal())
+                .child(div().flex().flex_wrap().gap_2().items_center().flex_shrink_0()
                 .child(self.jump.button(Button::new(("rename-receipt", index)).label("Details")
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if view.current(mount) {
@@ -797,22 +829,18 @@ impl BatchRenameView {
                     })), format!("receipt/{index}/details"), "Rename receipt details", 3_000_010 + index as u64 * 2, true, cx))
                 .child(self.jump.button(Button::new(("rename-undo", index)).label("Undo…").disabled(!eligible)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current(mount) {
-                            let state = runtime(&view.worker);
-                            if state.operation_active || !state.journal_ready || !state.receipts.iter().any(|receipt|
-                                receipt.id() == id && receipt.status().can_undo() && receipt.remaining_undo_count() > 0
-                            ) { return; }
-                            view.confirmation_revision = view.confirmation_revision.wrapping_add(1);
-                            view.confirmation = Some(Confirmation::Undo { mount, transaction_id: id.clone() });
+                        view.begin_undo(mount, &id, cx);
+                        if view.confirmation.is_some() {
                             view.focus.focus(window, cx);
-                            cx.notify();
                         }
-                    })), format!("receipt/{index}/undo"), "Undo rename", 3_000_011 + index as u64 * 2, eligible, cx)));
+                    })), format!("receipt/{index}/undo"), "Undo rename", 3_000_011 + index as u64 * 2, eligible, cx)))
+                .child(Label::new(format!("Root: {}", receipt.root_path().display())).id("root").w_full().min_w_0().whitespace_normal())
+                .child(Label::new(receipt.message().to_owned()).id("message").w_full().min_w_0().whitespace_normal());
             if self.displayed_receipt.as_deref() == Some(receipt.id()) {
                 for (entry_index, entry) in receipt.entries().iter().enumerate() {
                     let current = entry.current_path().map_or_else(|| "Unknown".into(), |path| path.display().to_string());
                     row = row.child(Label::new(format!("{} → {} ({:?})", entry.original_path().display(), current, entry.outcome()))
-                        .id(("rename-receipt-entry", entry_index)));
+                        .id(("rename-receipt-entry", entry_index)).w_full().min_w_0().whitespace_normal());
                 }
             }
             panel = panel.child(row);
@@ -820,43 +848,83 @@ impl BatchRenameView {
         panel.into_any_element()
     }
 
+    fn set_confirmation_page(&mut self, mount: MountIdentity, revision: u64, from: usize, to: usize, total: usize, cx: &mut Context<Self>) {
+        if !self.current(mount) || self.confirmation.is_none() || self.confirmation_revision != revision
+            || self.confirmation_page != from || confirmation_page_range(total, to).is_empty()
+        { return; }
+        let page = confirmation_page_range(total, to).start / CONFIRMATION_PAGE_SIZE;
+        self.confirmation_page = page;
+        self.confirmation_scroll.set_offset(Default::default());
+        cx.notify();
+    }
+
+    fn confirmation_details(&self, details: Arc<Vec<String>>, cx: &mut Context<Self>) -> AnyElement {
+        let range = confirmation_page_range(details.len(), self.confirmation_page);
+        let mut list = div().id("rename-confirm-details").flex().flex_col().gap_1()
+            .w_full().min_w_0().h(px(260.)).overflow_y_scroll()
+            .track_scroll(&self.confirmation_scroll);
+        for index in range.clone() {
+            let text = &details[index];
+            list = list.child(Label::new(text.clone()).id(("rename-confirm-detail", index))
+                .w_full().min_w_0().whitespace_normal());
+        }
+        let mut panel = div().flex().flex_col().gap_1().w_full().min_w_0();
+        if details.len() > CONFIRMATION_PAGE_SIZE {
+            let mount = self.mount;
+            let revision = self.confirmation_revision;
+            let page = self.confirmation_page;
+            let total = details.len();
+            let previous = page > 0;
+            let next = range.end < total;
+            panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
+                .child(Label::new(format!("Files {}–{} of {total}", range.start + 1, range.end)))
+                .child(self.jump.button(Button::new("rename-confirm-prev").label("Previous").disabled(!previous)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_confirmation_page(mount, revision, page, page.saturating_sub(1), total, cx);
+                    })), "confirmation/previous", "Previous files", 0, previous, cx))
+                .child(self.jump.button(Button::new("rename-confirm-next").label("Next").disabled(!next)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_confirmation_page(mount, revision, page, page.saturating_add(1), total, cx);
+                    })), "confirmation/next", "Next files", 1, next, cx)));
+        }
+        panel.child(list).into_any_element()
+    }
+
     fn confirmation_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(confirmation) = &self.confirmation else { return Empty.into_any_element(); };
         let mount = self.mount;
-        let mut panel = div().flex().flex_col().gap_2().min_h(px(0.));
+        let mut panel = div().flex().flex_col().gap_2().min_h(px(0.)).min_w_0().w_full();
         let message = match confirmation {
             Confirmation::Apply { plan, details, .. } => {
                 panel = panel
-                    .child(Label::new(format!("Root: {}", plan.canonical_root().display())))
+                    .child(Label::new(format!("Root: {}", plan.canonical_root().display())).w_full().min_w_0().whitespace_normal())
                     .child(Label::new(format!("Scope: {} · files: {} · scan generation: {} · rules revision: {}",
                         if plan.recursive_scope() { "recursive" } else { "direct children" },
-                        plan.plan().actions().len(), plan.generation().0, plan.plan().rules_revision().0)))
-                    .child(Label::new("These exact source and target names are frozen for this transaction."))
-                    .child(Label::new("Each file is staged in its own folder. Existing names are never replaced. Blocked rollback paths remain in the receipt."))
-                    .child(Label::new("Undo checks file identity, bytes, size and modification time. Content verification allows 1 GiB per file and 4 GiB per batch."));
-                let details = details.clone();
-                panel = panel.child(gpui_kit::uniform_list("rename-confirm-details", details.len(), move |range, _, _| {
-                    range.filter_map(|i| details.get(i).map(|text| {
-                        let full = text.clone();
-                        div().id(("rename-confirm-detail", i)).h(px(28.)).w_full().overflow_hidden()
-                            .tooltip(move |_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(full.clone())).into())
-                            .child(Label::new(text.clone()).truncate()).into_any_element()
-                    })).collect::<Vec<_>>()
-                }).track_scroll(&self.confirmation_scroll).h(px(260.)).w_full());
+                        plan.plan().actions().len(), plan.generation().0, plan.plan().rules_revision().0)).w_full().min_w_0().whitespace_normal())
+                    .child(Label::new("These exact source and target names are frozen for this transaction.").w_full().min_w_0().whitespace_normal())
+                    .child(Label::new("Each file is staged in its own folder. Existing names are never replaced. Blocked rollback paths remain in the receipt.").w_full().min_w_0().whitespace_normal())
+                    .child(Label::new("Undo checks file identity, bytes, size and modification time. Content verification allows 1 GiB per file and 4 GiB per batch.").w_full().min_w_0().whitespace_normal());
+                panel = panel.child(self.confirmation_details(details.clone(), cx));
                 format!("Apply {} verified rename(s)? Sources and destinations will be checked again before writing.", plan.plan().actions().len())
             }
-            Confirmation::Undo { transaction_id, .. } => format!("Undo rename receipt {transaction_id}?"),
+            Confirmation::Undo { receipt, details, .. } => {
+                panel = panel
+                    .child(Label::new(format!("Root: {}", receipt.root_path().display())).w_full().min_w_0().whitespace_normal())
+                    .child(Label::new(format!("Restore {} recorded file(s) to their original names and bytes.", receipt.remaining_undo_count())).w_full().min_w_0().whitespace_normal())
+                    .child(self.confirmation_details(details.clone(), cx));
+                format!("Undo rename receipt {}?", receipt.id())
+            }
         };
         {
             let revision = self.confirmation_revision;
-            panel = panel.child(div().flex().flex_col().gap_2().child(Label::new(message))
-                .child(div().flex().gap_2()
+            panel = panel.child(div().flex().flex_col().gap_2().w_full().min_w_0().child(Label::new(message).w_full().min_w_0().whitespace_normal())
+                .child(div().flex().flex_wrap().gap_2()
                     .child(self.jump.button(Button::new("rename-confirm-operation").label("Confirm").disabled(!self.confirmation_current())
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.confirm_operation(mount, revision, cx);
                             if view.confirmation.is_none() { view.focus.focus(window, cx); }
                         })),
-                        "confirm", "Confirm batch rename", 1, self.confirmation_current(), cx))
+                        "confirm", "Confirm batch rename", 2, self.confirmation_current(), cx))
                     .child(self.jump.button(Button::new("rename-dismiss-operation").label("Cancel")
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.current(mount) && view.confirmation_revision == revision {
@@ -864,7 +932,7 @@ impl BatchRenameView {
                                 view.focus.focus(window, cx);
                                 cx.notify();
                             }
-                        })), "cancel", "Cancel batch rename", 2, true, cx))));
+                        })), "cancel", "Cancel batch rename", 3, true, cx))));
         }
         panel.into_any_element()
     }
@@ -1801,7 +1869,7 @@ impl Render for BatchRenameView {
         let content = if self.confirmation.is_some() {
             self.confirmation_panel(cx)
         } else {
-            div().flex().flex_col().gap_2()
+            div().flex().flex_col().gap_2().w_full().min_w_0()
                 .child(self.toolbar(cx))
                 .child(self.folder_tree(cx))
                 .child(self.rules(cx))
@@ -1832,6 +1900,8 @@ impl Render for BatchRenameView {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
+                    .min_w_0()
+                    .w_full()
                     .gap_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.body_scroll)
@@ -1840,6 +1910,7 @@ impl Render for BatchRenameView {
             .when(self.confirmation.is_none(), |pane| pane.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_shrink_0()
                     .justify_between()
                     .items_center()
@@ -2180,6 +2251,34 @@ mod tests {
     use super::RuleKind;
     use multi_launcher::batch_rename::{CaseConversion, RenameRule};
 
+    fn empty_undo_test_receipt() -> multi_launcher::batch_rename_transaction::RenameRecoveryReceipt {
+        serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "root_path": "fixture",
+            "root_identity": multi_launcher::file_operations::NativeFileIdentity::default(),
+            "generation": 1,
+            "rules_revision": 1,
+            "status": "applied",
+            "entries": [],
+            "pending_move": null,
+            "message": "test"
+        })).unwrap()
+    }
+
+    #[test]
+    fn batch_rename_confirmation_pages_cover_every_file_without_overflow() {
+        use super::confirmation_page_range;
+        assert_eq!(confirmation_page_range(0, 0), 0..0);
+        assert_eq!(confirmation_page_range(32, 0), 0..32);
+        assert_eq!(confirmation_page_range(33, 0), 0..32);
+        assert_eq!(confirmation_page_range(33, 1), 32..33);
+        assert_eq!(confirmation_page_range(33, usize::MAX), 32..33);
+        assert_eq!(confirmation_page_range(2_048, 63), 2_016..2_048);
+        let last = confirmation_page_range(usize::MAX, usize::MAX);
+        assert_eq!(last.end, usize::MAX);
+        assert!(!last.is_empty());
+    }
+
     #[test]
     fn batch_rename_number_fields_have_distinct_accessibility_nodes() {
         use super::*;
@@ -2217,7 +2316,9 @@ mod tests {
         handle.update(&mut app, |view, window, cx| {
             view.root_path = Some(ExplicitDirectoryRoot::new(std::env::temp_dir()).unwrap());
             view.recursive = true;
-            view.confirmation = Some(Confirmation::Undo { mount, transaction_id: "test".into() });
+            view.confirmation = Some(Confirmation::Undo {
+                mount, receipt: Arc::new(empty_undo_test_receipt()), details: Arc::new(Vec::new()),
+            });
             view.request_rehost(true, cx);
             assert!(!view.rehosting, "confirmation blocks a host transfer");
             view.dismiss_confirmation(cx);
@@ -2338,7 +2439,18 @@ mod tests {
             view.host_mount = view.owner.attach();
             view.mount = reopened;
             view.confirmation_revision += 1;
-            view.confirmation = Some(Confirmation::Undo { mount: reopened, transaction_id: id });
+            view.begin_undo(reopened, &id, cx);
+            assert!(view.confirmation_current());
+            let Some(Confirmation::Undo { receipt, details, .. }) = &view.confirmation else { panic!("Undo review was not opened"); };
+            assert_eq!(receipt.root_path(), root.as_path());
+            assert_eq!(details.as_slice(), &[format!("{} → {}", receipt.root_path().join("new-alpha.txt").display(), receipt.root_path().join("alpha.txt").display())]);
+            let original = receipt.clone();
+            let mut changed = serde_json::to_value(receipt.as_ref()).unwrap();
+            changed["message"] = serde_json::Value::String("changed after review".into());
+            let changed = Arc::new(serde_json::from_value(changed).unwrap());
+            if let Some(Confirmation::Undo { receipt, .. }) = &mut view.confirmation { *receipt = changed; }
+            assert!(!view.confirmation_current(), "a changed receipt cannot authorize Undo");
+            if let Some(Confirmation::Undo { receipt, .. }) = &mut view.confirmation { *receipt = original; }
             view.submit_confirmation(mount, view.confirmation_revision, cx);
             assert!(view.confirmation.is_some());
             view.submit_confirmation(reopened, view.confirmation_revision, cx);

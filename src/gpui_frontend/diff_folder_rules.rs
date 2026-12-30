@@ -43,7 +43,22 @@ impl DiffView {
         let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {
             return;
         };
-        let draft = state.draft_rules.clone();
+        self.edit_folder_rules_with_draft(id, state.draft_rules.clone(), window, cx);
+    }
+
+    pub(super) fn edit_folder_rules_with_draft(
+        &mut self,
+        id: u64,
+        draft: FolderRulesDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.action_blocked(cx) || self.folder_rules.is_some()
+            || self.workspace.current_view.id != id
+            || !matches!(self.workspace.current_view.view, DomainView::FolderCompare(_))
+        {
+            return;
+        }
         let tolerance = cx.new(|cx| InputState::new(window, cx));
         let includes = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 6));
         let excludes = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 6));

@@ -7,7 +7,7 @@ use multi_launcher::diff::file_ops::{
     OperationEvent, OperationHandle,
 };
 use multi_launcher::diff::{
-    folder_compare::{FolderStatus, project_folder_rows},
+    folder_compare::{EntryKind, FolderStatus, project_folder_rows},
     folder_runtime::FolderRoots,
     folder_selection::{DifferenceNavigation, SelectionGesture, apply_selection, difference_index},
     model::{FolderCompareState, FolderDisplayFilter},
@@ -17,6 +17,9 @@ use multi_launcher::diff::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[path = "diff_folder/organization.rs"]
+mod organization;
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 static MUTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -322,6 +325,11 @@ impl DiffView {
         let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {
             return;
         };
+        if organization::blocks_operation(state) {
+            self.error = Some("Remove intersecting alignment overrides before copying or deleting these paths.".into());
+            cx.notify();
+            return;
+        }
         let Some(roots) = self.folders.get(&id).and_then(|p| p.roots.clone()) else {
             return;
         };
@@ -458,7 +466,8 @@ impl DiffView {
             })
             && matches!(&self.workspace.current_view.view, DomainView::FolderCompare(state)
                 if state.left_root == preview.paths[0] && state.right_root == preview.paths[1]
-                    && state.selected_paths == preview.selection)
+                    && state.selected_paths == preview.selection
+                    && !organization::blocks_operation(state))
     }
 
     fn execute_folder_operation(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -667,6 +676,8 @@ pub(super) struct Row {
     branch: bool,
     status: FolderStatus,
     sizes: [Option<u64>; 2],
+    sides: [bool; 2],
+    directory: bool,
 }
 
 impl AsRef<std::path::Path> for Row {
@@ -704,6 +715,10 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
             status: entry.effective_status,
             sizes: [&entry.left, &entry.right]
                 .map(|side| side.as_ref()?.metadata.as_ref().map(|meta| meta.size)),
+            sides: [entry.left.is_some(), entry.right.is_some()],
+            directory: entry.left.as_ref().or(entry.right.as_ref())
+                .and_then(|side| side.metadata.as_ref())
+                .is_some_and(|meta| meta.kind == EntryKind::Directory),
         })
     })
     .collect()
@@ -719,7 +734,9 @@ pub(super) struct LoadedFolder {
 impl LoadedFolder {
     pub(super) fn new(state: &FolderCompareState) -> Self {
         let mut counts = [0; FOLDER_DISPLAY_FILTERS.len()];
-        for entry in state.model.entries.values() {
+        let aligned = (!state.alignment_overrides.is_empty())
+            .then(|| state.model.with_alignment_overrides(&state.alignment_overrides));
+        for entry in aligned.as_ref().unwrap_or(&state.model).entries.values() {
             for (count, (_, filter)) in counts.iter_mut().zip(FOLDER_DISPLAY_FILTERS.iter()) {
                 *count += usize::from(filter.matches(entry.effective_status));
             }
@@ -742,6 +759,7 @@ pub(super) struct FolderPresentation {
     pub(super) generation: u64,
     root_check_pending: bool,
     path_filter: Option<FolderPathFilter>,
+    alignment_review_open: bool,
 }
 
 struct FolderPathFilter {
@@ -1280,6 +1298,7 @@ impl FolderPresentation {
             generation: next_operation_id(),
             root_check_pending: false,
             path_filter: None,
+            alignment_review_open: false,
         };
         if let Some(watch) = watch {
             presentation.set_watch(watch);
@@ -1589,12 +1608,18 @@ pub(super) fn render(
             range
                 .filter_map(|index| {
                     let row = presentation.rows.get(index)?;
+                    let generation = presentation.generation;
                     let path = row.path.clone();
-                    let label = path
+                    let base_label = path
                         .file_name()
                         .unwrap_or(path.as_os_str())
                         .to_string_lossy()
                         .into_owned();
+                    let mapping = state.alignment_overrides.iter()
+                        .find(|mapping| mapping.left_relative == path);
+                    let label = mapping.map_or_else(|| base_label, |mapping| {
+                        format!("{} ⇄ {}", mapping.left_relative.display(), mapping.right_relative.display())
+                    });
                     let expanded = state.expanded_nodes.contains(&path);
                     let selected = state.selected_paths.contains(&path);
                     let select_owner = owner.downgrade();
@@ -1607,8 +1632,13 @@ pub(super) fn render(
                             .tab_stop(true)
                             .on_click(move |_, window, app| {
                                 let _ = expand_owner.update(app, |view, cx| {
-                                    if !view.callback_current(mount, window, cx) { return; }
+                                    if !view.callback_current(mount, window, cx)
+                                        || !view.folders.get(&id).is_some_and(|p| p.generation == generation)
+                                    { return; }
                                     view.update_folder(id, |state, presentation| {
+                                        if !presentation.rows.iter().any(|row| row.path == path && row.branch) {
+                                            return;
+                                        }
                                         if !state.expanded_nodes.remove(&path) {
                                             state.expanded_nodes.insert(path.clone());
                                         }
@@ -1650,7 +1680,9 @@ pub(super) fn render(
                                                     SelectionGesture::Click
                                                 };
                                                 let _ = select_owner.update(app, |view, cx| {
-                                                    if !view.callback_current(mount, window, cx) { return; }
+                                                    if !view.callback_current(mount, window, cx)
+                                                        || !view.folders.get(&id).is_some_and(|p| p.generation == generation)
+                                                    { return; }
                                                     view.update_folder(
                                                         id,
                                                         |state, presentation| {
@@ -1749,6 +1781,7 @@ fn render_controls(
         .child(filters)
         .child(path_filter)
         .child(actions)
+        .child(organization::render(view, presentation, state, id, cx))
         .child(sort)
         .into_any_element()
 }
@@ -1898,6 +1931,7 @@ fn render_actions(
     cx: &Context<DiffView>,
 ) -> AnyElement {
     let mount = view.mount;
+    let generation = presentation.generation;
     let open_path = state.primary_selection.clone();
     let can_open = open_path.as_ref().is_some_and(|path| {
         presentation.rows.iter().any(|row| &row.path == path)
@@ -1915,7 +1949,8 @@ fn render_actions(
                 && let DomainView::FolderCompare(state) = &view.workspace.current_view.view
                 && state.primary_selection.as_ref() == Some(path)
                 && view.folders.get(&id).is_some_and(|presentation| {
-                    presentation.rows.iter().any(|row| &row.path == path)
+                    presentation.generation == generation
+                        && presentation.rows.iter().any(|row| &row.path == path)
                 })
             {
                 view.open_folder_row(path, cx);
@@ -1941,6 +1976,22 @@ fn render_actions(
                 ),
         )
         .child(
+            Button::new("diff-folder-swap-sides")
+                .label("Swap Sides")
+                .small()
+                .tab_stop(true)
+                .disabled(view.action_blocked(cx) || view.folder_rescan_pending())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.callback_current(mount, window, cx)
+                        && !view.action_blocked(cx)
+                        && view.workspace.current_view.id == id
+                        && view.folders.get(&id).is_some_and(|p| p.generation == generation)
+                    {
+                        view.swap_folder(id, cx);
+                    }
+                })),
+        )
+        .child(
             Button::new("diff-folder-rescan")
                 .label("Rescan")
                 .small()
@@ -1964,6 +2015,7 @@ fn render_operation_actions(
         || MUTATION_ACTIVE.load(Ordering::Acquire)
         || view.folder_rescan_pending()
         || view.folder_operations.planning.is_some();
+    let aligned = organization::blocks_operation(state);
     let actions = [
         ("Copy to left", OperationKind::CopyLeft, false),
         ("Copy to right", OperationKind::CopyRight, true),
@@ -1986,7 +2038,7 @@ fn render_operation_actions(
                 .label(label)
                 .small()
                 .tab_stop(true)
-                .disabled(busy || !available)
+                .disabled(busy || aligned || !available)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.callback_current(mount, window, cx) { view.preview_folder_operation(id, kind, window, cx); }
                 }))
@@ -1996,6 +2048,7 @@ fn render_operation_actions(
         .flex_wrap()
         .gap_1()
         .children(buttons)
+        .children(aligned.then(|| Label::new("Remove intersecting alignment overrides before copying or deleting these paths.")))
         .into_any_element()
 }
 

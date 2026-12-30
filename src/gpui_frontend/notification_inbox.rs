@@ -935,6 +935,9 @@ impl Render for InboxView {
             if let Some(app) = row.app() {
                 pane = pane.child(Label::new(format!("App: {app}")).id("inbox-app"));
             }
+            if row.windows_source_removed() {
+                pane = pane.child(Label::new("Removed from Windows.").id("inbox-windows-removed"));
+            }
             if let Some(body) = row.body() {
                 pane = pane.child(Label::new(body.to_owned()).id("inbox-body"));
             }

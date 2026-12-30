@@ -7,6 +7,7 @@ struct Scope {
     mount: MountIdentity,
     host: WindowId,
     native: Option<NativeWindow>,
+    popout: bool,
     visibility: u64,
     revision: u64,
     draft_revision: u64,
@@ -61,6 +62,7 @@ impl Paint {
             return button.into_any_element();
         };
         let name = name.into();
+        let order = order + 1;
         let mut panel = panel.borrow_mut();
         let focus = panel
             .focus
@@ -77,6 +79,36 @@ impl Paint {
             label,
             TargetKind::Button,
             order,
+            self.draft.clone(),
+            cx,
+        )
+    }
+
+    pub(super) fn presentation(
+        &self,
+        button: Button,
+        focus: FocusHandle,
+        enabled: bool,
+        cx: &App,
+    ) -> AnyElement {
+        let button = button.track_focus(&focus);
+        let Some(panel) = self
+            .panel
+            .as_ref()
+            .filter(|panel| enabled && panel.borrow().scope.picker.is_none())
+        else {
+            return button.into_any_element();
+        };
+        let mut panel = panel.borrow_mut();
+        let name = "presentation".to_owned();
+        panel.focus.insert(name.clone(), focus);
+        let button = panel.core.reserve_button_hint(button, panel.maximum, 0, cx);
+        panel.core.wrap(
+            button,
+            name,
+            "Change window presentation",
+            TargetKind::Button,
+            0,
             self.draft.clone(),
             cx,
         )
@@ -102,7 +134,7 @@ impl Paint {
             name,
             label,
             TargetKind::TextEntry,
-            order,
+            order + 1,
             self.draft.clone(),
             cx,
         )
@@ -125,16 +157,18 @@ impl Paint {
             .entry(name.clone())
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        let button =
-            panel
-                .core
-                .reserve_button_hint(button.track_focus(&focus), panel.maximum, order, cx);
+        let button = panel.core.reserve_button_hint(
+            button.track_focus(&focus),
+            panel.maximum,
+            order + 1,
+            cx,
+        );
         panel.core.wrap(
             button,
             name,
             label,
             TargetKind::Selectable,
-            order,
+            order + 1,
             self.draft.clone(),
             cx,
         )
@@ -158,13 +192,13 @@ impl Paint {
         panel.focus.insert(name.clone(), focus);
         let button = panel
             .core
-            .reserve_button_hint(button, panel.maximum, order, cx);
+            .reserve_button_hint(button, panel.maximum, order + 1, cx);
         panel.core.wrap(
             button,
             name,
             label,
             TargetKind::Selectable,
-            order,
+            order + 1,
             self.draft.clone(),
             cx,
         )
@@ -174,6 +208,8 @@ impl Paint {
 impl ExplorerTabsView {
     fn jump_scope(&self, cx: &App) -> Option<Scope> {
         if !self.open
+            || self.rehosting
+            || !self.mount_receipt.is_current()
             || self.admission.is_fenced()
             || self.editor.name.read(cx).has_active_composition()
             || self
@@ -190,18 +226,27 @@ impl ExplorerTabsView {
         }
         let root = self.root.upgrade()?;
         let root = root.read(cx);
-        if !root.floating_workspace.is_mounted(KEY, self.mount)
-            || root.floating_workspace.focused_window() != Some(KEY)
-            || root.floating_workspace.active_capture().is_some()
-            || !root.root_visibility.active.load(Ordering::Acquire)
-            || !root.root_visibility.visible.load(Ordering::Acquire)
-        {
+        let host_current = if self.popout {
+            root.explorer_tabs_host.popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host && popup.native == self.native
+            })
+        } else {
+            root.root_window
+                .is_some_and(|host| host.window_id() == self.host)
+                && root.floating_workspace.is_mounted(KEY, self.mount)
+                && root.floating_workspace.focused_window() == Some(KEY)
+                && root.floating_workspace.active_capture().is_none()
+                && root.root_visibility.active.load(Ordering::Acquire)
+                && root.root_visibility.visible.load(Ordering::Acquire)
+        };
+        if !host_current {
             return None;
         }
         Some(Scope {
             mount: self.mount,
-            host: root.root_window?.window_id(),
-            native: root.native_window,
+            host: self.host,
+            native: self.native,
+            popout: self.popout,
             visibility: root
                 .root_visibility
                 .request_revision
@@ -258,7 +303,7 @@ impl ExplorerTabsView {
             return None;
         }
         let scope = self.jump_scope(cx)?;
-        let maximum = if self.picker.is_some() {
+        let maximum = 1 + if self.picker.is_some() {
             3 + self.picker_matches(cx).len()
         } else if self.editor.decision.0.is_some() {
             3
@@ -344,17 +389,23 @@ impl ExplorerTabsView {
         let host_current = self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
             scoped_jump::host_matches(
-                root.native_window,
-                root.root_window
-                    .is_some_and(|host| host.window_id() == window.window_handle().window_id()),
-                root.root_visibility.active.load(Ordering::Acquire)
-                    && root.root_visibility.visible.load(Ordering::Acquire),
+                self.native,
+                self.host == window.window_handle().window_id(),
+                self.popout
+                    || (root.root_visibility.active.load(Ordering::Acquire)
+                        && root.root_visibility.visible.load(Ordering::Acquire)),
                 window.is_window_active(),
                 receipt,
-            ) && root.floating_workspace.is_mounted(KEY, self.mount)
-                && root.floating_workspace.focused_window() == Some(KEY)
-                && root.floating_workspace.active_capture().is_none()
-                && !root.root_menu_or_dialog_open(&window.context_stack())
+            ) && if self.popout {
+                root.explorer_tabs_host.popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == self.host && popup.native == self.native
+                })
+            } else {
+                root.floating_workspace.is_mounted(KEY, self.mount)
+                    && root.floating_workspace.focused_window() == Some(KEY)
+                    && root.floating_workspace.active_capture().is_none()
+                    && !root.root_menu_or_dialog_open(&window.context_stack())
+            }
         });
         if !host_current
             || !self.current(self.receipt(), window, cx)
@@ -429,6 +480,7 @@ mod tests {
             },
             host: host.window_id(),
             native: None,
+            popout: false,
             visibility: 1,
             revision: 2,
             draft_revision: 3,

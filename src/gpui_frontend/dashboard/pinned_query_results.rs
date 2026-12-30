@@ -18,6 +18,7 @@ use super::super::search_providers;
 pub(super) enum Spec {
     Pinned(PinnedQueryResultsConfig),
     QueryList(QueryListConfig),
+    Home { plugin: Option<String>, provider: &'static str, query: String, limit: usize },
 }
 
 impl Spec {
@@ -33,6 +34,9 @@ impl Spec {
         match (self, widget) {
             (Self::Pinned(config), Widget::PinnedResults(live)) => live == config,
             (Self::QueryList(config), Widget::QueryList(live)) => live == config,
+            (Self::Home { plugin, query, limit, .. }, Widget::PluginHome { config, valid: true }) =>
+                config.mode == multi_launcher::dashboard::widgets::PluginHomeMode::Search
+                    && &config.plugin == plugin && config.query_seed.as_ref() == Some(query) && config.limit == *limit,
             _ => false,
         }
     }
@@ -43,6 +47,7 @@ impl Spec {
             Self::QueryList(config) => {
                 query_list::route(&config.query).map(query_list::Route::engine)
             }
+            Self::Home { provider, .. } => Some(*provider),
         }
     }
 
@@ -50,13 +55,14 @@ impl Spec {
         match self {
             Self::Pinned(config) => &config.query,
             Self::QueryList(config) => &config.query,
+            Self::Home { query, .. } => query,
         }
     }
 
     fn click(&self) -> ClickBehavior {
         match self {
             Self::Pinned(config) => config.click_behavior,
-            Self::QueryList(_) => ClickBehavior::RunAction,
+            Self::QueryList(_) | Self::Home { .. } => ClickBehavior::RunAction,
         }
     }
 
@@ -64,6 +70,7 @@ impl Spec {
         match self {
             Self::Pinned(_) => count,
             Self::QueryList(config) => count.min(config.count),
+            Self::Home { limit, .. } => count.min((*limit).max(1)),
         }
     }
 
@@ -71,6 +78,7 @@ impl Spec {
         match self {
             Self::Pinned(config) => config.interval(),
             Self::QueryList(config) => config.interval(),
+            Self::Home { .. } => Duration::ZERO,
         }
     }
 
@@ -78,6 +86,7 @@ impl Spec {
         match self {
             Self::Pinned(config) => config.refresh_wait(elapsed, requested),
             Self::QueryList(config) => config.refresh_wait(elapsed, requested),
+            Self::Home { .. } => None,
         }
     }
 
@@ -85,6 +94,7 @@ impl Spec {
         match self {
             Self::Pinned(config) => config.refresh_tooltip(),
             Self::QueryList(config) => config.refresh_tooltip(),
+            Self::Home { .. } => String::new(),
         }
     }
 
@@ -96,6 +106,12 @@ impl Spec {
         match self {
             Self::Pinned(config) => config.query_results(enabled, search),
             Self::QueryList(config) => query_list::read(config, enabled, search),
+            Self::Home { provider, query, .. } => {
+                if !enabled { return Err("Plugin search is disabled.".into()); }
+                let (query, filters) = multi_launcher::common::query::split_action_filters(query);
+                let (rows, receipt) = search(provider, query.trim()).map_err(str::to_owned)?;
+                Ok((multi_launcher::common::query::apply_action_filters(rows, &filters), receipt))
+            }
         }
     }
 }
@@ -893,7 +909,7 @@ impl Target {
                 stock_target_name(&origin.scope.slot, "body", &origin.row.key),
                 match origin.scope.config.as_ref() {
                     Spec::Pinned(_) => "Pinned result".to_owned(),
-                    Spec::QueryList(_) => origin.action().label.clone(),
+                    Spec::QueryList(_) | Spec::Home { .. } => origin.action().label.clone(),
                 },
                 origin.index,
             ),
@@ -926,6 +942,42 @@ pub(in crate::gpui_frontend) struct Origin {
     authority: Arc<AtomicBool>,
     index: usize,
     row: Arc<Row>,
+}
+
+/// A checked Plugin Home projection uses the same row receipts as result cards.
+pub(super) struct HomePage {
+    scope: Scope,
+    publication: Arc<Publication>,
+    authority: Arc<AtomicBool>,
+}
+
+impl HomePage {
+    pub(super) fn new(root: &RootWindow, slot: &SlotIdentity, config: &multi_launcher::dashboard::widgets::PluginHomeConfig,
+        provider: &str, generation: u64, epoch: u64, revision: u64) -> Option<Self>
+    {
+        let provider = match provider {
+            "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks", _ => return None,
+        };
+        let spec = Arc::new(Spec::Home { plugin: config.plugin.clone(), provider,
+            query: config.query_seed.clone()?, limit: config.limit });
+        let owner = Provider::installed(root, &spec);
+        let stamp = owner.stamp();
+        if matches!(stamp, Stamp::Disabled | Stamp::Unavailable) { return None; }
+        let rows = owner.query(&spec);
+        let publication = Arc::new(Publication { config: spec.clone(), provider: owner, stamp, rows });
+        Some(Self {
+            scope: Scope { source: root.dashboard_source.clone(), slot: slot.clone(), config: spec,
+                generation, epoch, revision },
+            publication, authority: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    pub(super) fn origin(&self, index: usize, action: &Action) -> Option<Origin> {
+        let row = self.publication.visible().get(index)?;
+        if row.action != *action || row.source.is_none() { return None; }
+        Some(Origin { scope: self.scope.clone(), publication: self.publication.clone(),
+            authority: self.authority.clone(), index, row: row.clone() })
+    }
 }
 
 impl Origin {
@@ -979,13 +1031,15 @@ impl Origin {
         cx: &App,
     ) -> bool {
         self.scope.current(root, window, cx)
-            && root
+            && (if let Spec::Home { provider, .. } = self.scope.config.as_ref() {
+                !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(provider)
+            } else { root
                 .dashboard_ui
                 .pinned_results
                 .cards
                 .get(&self.scope.slot)
                 .and_then(|card| card.publication.as_ref())
-                .is_some_and(|live| Arc::ptr_eq(live, &self.publication))
+                .is_some_and(|live| Arc::ptr_eq(live, &self.publication)) })
             && self.offered(
                 true,
                 Provider::installed(root, &self.scope.config).stamp(),
@@ -1209,14 +1263,19 @@ impl Origin {
     fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
         Arc::ptr_eq(&root.dashboard_source, &self.scope.source)
             && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
-            && root
+            && (if let Spec::Home { provider, .. } = self.scope.config.as_ref() {
+                !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(provider)
+                    && (root.dashboard_epoch == self.scope.epoch
+                        || (!window.is_window_active() && root.dashboard_epoch == self.scope.epoch.wrapping_add(1)))
+                    && self.layout_current()
+            } else { root
                 .dashboard_ui
                 .pinned_results
                 .cards
                 .get(&self.scope.slot)
                 .is_some_and(|card| {
                     self.handoff_page(card, root.dashboard_epoch, window.is_window_active())
-                })
+                }) })
     }
 
     fn handoff_page(&self, card: &Card, epoch: u64, active: bool) -> bool {
@@ -1534,7 +1593,7 @@ impl RootWindow {
             let click = origin.clone();
             let button = match config {
                 Spec::Pinned(_) => Button::new(("pinned-result", index)),
-                Spec::QueryList(_) => {
+                Spec::QueryList(_) | Spec::Home { .. } => {
                     Button::new(SharedString::from(format!("query-list-result-{}", row.key)))
                 }
             }
@@ -1686,6 +1745,25 @@ fn fill_query(action: &Action) -> CommandOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_home_scope_rejects_changed_configuration() {
+        use multi_launcher::dashboard::widgets::{PluginHomeConfig, PluginHomeMode};
+        let config = PluginHomeConfig { plugin: Some("notes".into()), mode: PluginHomeMode::Search,
+            query_seed: Some("note list".into()), limit: 3 };
+        let spec = super::Spec::Home { plugin: config.plugin.clone(), provider: "notes",
+            query: "note list".into(), limit: 3 };
+        let widget = |config| super::Widget::PluginHome { config, valid: true };
+        assert!(spec.matches(&widget(config.clone())));
+        let mut changed = config.clone();
+        changed.limit = 2;
+        assert!(!spec.matches(&widget(changed)));
+        let mut changed = config.clone();
+        changed.query_seed = Some("note search test".into());
+        assert!(!spec.matches(&widget(changed)));
+        let mut changed = config;
+        changed.plugin = Some("folders".into());
+        assert!(!spec.matches(&widget(changed)));
+    }
     #[test]
     fn static_copy_accepts_only_exact_plain_clipboard_actions() {
         let mut action = super::Action { label: "Hello".into(), desc: "Case".into(),

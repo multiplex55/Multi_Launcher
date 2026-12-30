@@ -32,6 +32,12 @@ pub struct FolderRoots {
 }
 
 impl FolderRoots {
+    /// Keep each checked identity paired with its path when changing direction.
+    pub fn swap_sides(&mut self) {
+        self.paths.swap(0, 1);
+        self.identities.swap(0, 1);
+    }
+
     pub(crate) fn capture(paths: [PathBuf; 2]) -> Result<Self, String> {
         let handles = Self::open(&paths)?;
         let identities = handles

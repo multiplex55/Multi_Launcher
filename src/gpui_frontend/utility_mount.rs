@@ -33,6 +33,7 @@ pub(super) enum UtilityKind {
     ImageCompare,
     ScreenRecorderSetup,
     Diff,
+    ExplorerTabs,
     Calendar,
     CalendarChild,
     TableUtility,

@@ -17,7 +17,7 @@ struct Scope {
     protect: bool,
     recursive: bool,
     rules: Vec<(u64, RuleKind, Vec<String>)>,
-    confirmation: Option<u64>,
+    confirmation: Option<(u64, usize)>,
     popout: bool,
     picking: bool,
     journal_ready: bool,
@@ -75,7 +75,7 @@ impl BatchRenameView {
     fn jump_offsets(&self) -> (Pixels, Pixels, Pixels, Pixels) {
         (self.body_scroll.offset().y, self.horizontal_scroll.offset().x,
             self.scroll.0.borrow().base_handle.offset().y,
-            self.confirmation_scroll.0.borrow().base_handle.offset().y)
+            self.confirmation_scroll.offset().y)
     }
 
     fn jump_scope(&self, window: &Window, cx: &App) -> Option<Scope> {
@@ -100,7 +100,7 @@ impl BatchRenameView {
             recursive: self.recursive,
             rules: self.rules.iter().map(|rule| (rule.id, rule.kind,
                 rule.fields.iter().map(|input| input.read(cx).value().to_string()).collect())).collect(),
-            confirmation: self.confirmation.as_ref().map(|_| self.confirmation_revision),
+            confirmation: self.confirmation.as_ref().map(|_| (self.confirmation_revision, self.confirmation_page)),
             popout: self.popout,
             picking: self.picker.is_some(),
             journal_ready: state.journal_ready,
@@ -216,7 +216,7 @@ mod tests {
             displayed_receipt: None,
         };
         let offsets = (px(0.), px(0.), px(10.), px(0.));
-        let panel = Panel {
+        let mut panel = Panel {
             scope: scope.clone(),
             core: scoped_jump::ScopedJump::new("batch-rename", JumpModeController::new(true, Default::default(), Default::default())),
             focus: HashMap::new(),
@@ -225,8 +225,11 @@ mod tests {
         assert!(panel.matches(Some(&scope), offsets));
         assert!(!panel.matches(Some(&Scope { visible: 9, ..scope.clone() }), offsets));
         assert!(!panel.matches(Some(&Scope { revision: 5, ..scope.clone() }), offsets));
-        assert!(!panel.matches(Some(&Scope { confirmation: Some(1), ..scope.clone() }), offsets));
+        assert!(!panel.matches(Some(&Scope { confirmation: Some((1, 0)), ..scope.clone() }), offsets));
         assert!(!panel.matches(Some(&scope), (px(0.), px(0.), px(11.), px(0.))));
+        let confirmation = Scope { confirmation: Some((1, 0)), ..scope.clone() };
+        panel.scope = confirmation.clone();
+        assert!(!panel.matches(Some(&Scope { confirmation: Some((1, 1)), ..confirmation }), offsets));
         assert!(!panel.matches(None, offsets));
     }
 }

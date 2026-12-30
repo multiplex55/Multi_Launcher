@@ -665,8 +665,13 @@ pub(super) fn dispatch(
                     mkmacro = hosted_jump_view(root, root.mkmacro.clone(), contexts, receipt, window, cx);
                 }
                 EditorScope::ExplorerTabs => {
-                    if exact_host(root, None, false, receipt, window) && !root.root_menu_or_dialog_open(contexts) {
-                        explorer_tabs = root.explorer_tabs_view.clone();
+                    if let Some(view) = root.explorer_tabs_view.clone() {
+                        let state = view.read(cx);
+                        if exact_host(root, root.explorer_tabs_host.popup.as_ref(), state.popout, receipt, window)
+                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
+                        {
+                            explorer_tabs = Some(view);
+                        }
                     }
                 }
                 #[cfg(windows)]

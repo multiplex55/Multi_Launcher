@@ -59,11 +59,136 @@ enum FolderCommand {
     Delete,
 }
 
+#[derive(Clone, Copy)]
+enum MacroCommand {
+    Duplicate,
+    Move(Option<u64>),
+    Delete,
+}
+
+#[derive(Clone)]
+struct MacroTarget {
+    id: u64,
+    folder: Option<u64>,
+    revision: Arc<()>,
+    selection: Arc<()>,
+    mount: utility_mount::MountReceipt,
+}
+
+impl MacroTarget {
+    fn current(&self, draft: &diagnostics::Draft, selection: &Arc<()>) -> bool {
+        self.mount.is_current()
+            && Arc::ptr_eq(&self.revision, draft.revision())
+            && Arc::ptr_eq(&self.selection, selection)
+            && self.id != 0
+            && draft.macros.iter().filter(|item| item.id == self.id).count() == 1
+    }
+
+    fn move_to(&self, draft: &mut diagnostics::Draft, selection: &Arc<()>, folder: Option<u64>) -> bool {
+        self.current(draft, selection)
+            && self.folder != folder
+            && folder.is_none_or(|id| id != 0 && draft.folders.iter().filter(|f| f.id == id).count() == 1)
+            && assign_macro_folder(draft, self.id, folder)
+    }
+}
+
 pub(super) fn is_collapsed(collapsed: &BTreeSet<u64>, id: u64, filtering: bool) -> bool {
     !filtering && collapsed.contains(&id)
 }
 
 impl Manager {
+    #[inline(never)]
+    pub(super) fn macro_row_menu(
+        &self,
+        row: AnyElement,
+        item: &MkMacro,
+        destinations: Rc<Vec<(Option<u64>, String)>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.weak_entity();
+        let target = MacroTarget {
+            id: item.id,
+            folder: item.folder_id,
+            revision: self.draft.revision().clone(),
+            selection: self.description_epoch.clone(),
+            mount: self.mount.clone(),
+        };
+        div().id(("mkmacro-row-menu", item.id)).child(row)
+            .context_menu(move |menu, window, cx| {
+                let owner = owner.clone();
+                let target = target.clone();
+                let current = target.folder;
+                let entry = move |label: String, command| {
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    PopupMenuItem::new(label).on_click(move |_, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            view.run_macro_command(&target, command, window, cx);
+                        });
+                    })
+                };
+                let destination = entry.clone();
+                let destinations = destinations.clone();
+                menu.item(entry("Duplicate".into(), MacroCommand::Duplicate))
+                    .submenu("Move to Folder", window, cx, move |mut menu, _, _| {
+                        for (folder, name) in destinations.iter() {
+                            menu = menu.item(destination(name.clone(), MacroCommand::Move(*folder))
+                                .disabled(*folder == current || *folder == Some(0)));
+                        }
+                        menu
+                    })
+                    .item(entry("Delete".into(), MacroCommand::Delete))
+            })
+            .into_any_element()
+    }
+
+    fn run_macro_command(
+        &mut self,
+        target: &MacroTarget,
+        command: MacroCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live(&target.mount, window)
+            || !self.authoring_unblocked(cx)
+            || self.baseline.is_none()
+            || self.preserves_numeric_text(cx)
+            || window.has_active_dialog(cx)
+            || window.has_active_prompt()
+            || self.field_host != window.window_handle().window_id()
+            || !target.current(&self.draft, &self.description_epoch)
+        {
+            return;
+        }
+        match command {
+            MacroCommand::Move(folder) => {
+                // Filing a different row leaves the active editor and selection intact.
+                if target.move_to(&mut self.draft, &self.description_epoch, folder) {
+                    self.status = None;
+                    cx.notify();
+                }
+            }
+            MacroCommand::Duplicate | MacroCommand::Delete => {
+                if !self.settle_playback_values(window, cx) {
+                    return;
+                }
+                self.sync_description_draft(cx);
+                if self.selected != Some(target.id) {
+                    self.select(Some(target.id), window, cx);
+                } else {
+                    self.step_selection.clear();
+                    self.step_selection_epoch = Arc::new(());
+                    self.step_reveal = None;
+                }
+                if matches!(command, MacroCommand::Duplicate) {
+                    self.duplicate_draft(window, cx);
+                } else {
+                    self.request_delete(window, cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn folder_delete_pending(&self) -> bool {
         matches!(self.folder_operation, Some(Operation::Delete(_)))
     }
@@ -444,6 +569,46 @@ mod tests {
         delete_folder, is_collapsed, rename_folder,
     };
     use multi_launcher::mkmacro::editor_mutation::FolderNameError;
+
+    #[test]
+    fn mkmacro_row_menu_moves_exact_member_and_rejects_stale_requests() {
+        use super::{Arc, MacroTarget, diagnostics::Draft, utility_mount::MountOwner};
+
+        let mut draft = Draft::default();
+        let folder = create_folder(&mut draft);
+        let witness = create_macro_in_folder(&mut draft, None).unwrap();
+        let id = create_macro_in_folder(&mut draft, None).unwrap();
+        let owner = MountOwner::default();
+        let selection = Arc::new(());
+        let target = MacroTarget {
+            id,
+            folder: None,
+            revision: draft.revision().clone(),
+            selection: selection.clone(),
+            mount: owner.attach(),
+        };
+        let mut expected = (*draft).clone();
+        assert!(!target.move_to(&mut draft, &selection, None));
+        assert!(!target.move_to(&mut draft, &selection, Some(0)));
+        assert!(!target.move_to(&mut draft, &selection, Some(u64::MAX)));
+        assert!(!target.move_to(&mut draft, &Arc::new(()), Some(folder)));
+        assert_eq!(*draft, expected);
+        assert!(target.move_to(&mut draft, &selection, Some(folder)));
+        expected.macros.iter_mut().find(|item| item.id == id).unwrap().folder_id = Some(folder);
+        assert_eq!(*draft, expected);
+        assert_eq!(draft.macros[0].id, witness);
+        assert!(!target.current(&draft, &selection));
+        let filed = MacroTarget {
+            revision: draft.revision().clone(),
+            folder: Some(folder),
+            ..target
+        };
+        assert!(filed.move_to(&mut draft, &selection, None));
+        let unfiled = MacroTarget { revision: draft.revision().clone(), folder: None, ..filed };
+        owner.retire();
+        assert!(!unfiled.move_to(&mut draft, &selection, Some(folder)));
+        assert!(draft.macros.iter().all(|item| item.folder_id.is_none()));
+    }
 
     #[test]
     fn mkmacro_folder_receipt_rejects_changed_name_or_members_and_collapse_stays_ephemeral() {

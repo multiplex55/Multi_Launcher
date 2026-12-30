@@ -3499,6 +3499,7 @@ struct RootWindow {
     #[cfg(windows)]
     file_operations_retiring: Vec<RetiringHashWindow>,
     explorer_tabs_view: Option<Entity<explorer_tabs::ExplorerTabsView>>,
+    explorer_tabs_host: explorer_tabs::Host,
     todo_list_view: Option<Entity<todo_list::TodoListView>>,
     hotfolder_view: Option<Entity<hotfolder::HotFolderView>>,
     hotfolder_runtime: Arc<Mutex<multi_launcher::gui::hotfolder_runtime::HotFolderRuntimeDriver>>,
@@ -5011,6 +5012,13 @@ fn intercept_root_pane_escape(
     }) {
         return root.update(cx, |root, cx| root.handle_diff_escape(window, cx, receipt.held));
     }
+    if explorer_tabs && state.explorer_tabs_host.popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        return root.update(cx, |root, cx| root.handle_explorer_tabs_escape(window, cx, receipt.held));
+    }
     if note_editor
         && let Some(view) = state.editor_for_native_note_window(
             window.window_handle().window_id(),
@@ -5391,6 +5399,7 @@ const TOAST_LOG_OPEN_PENDING_STATUS: &str =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootCloseBlocker {
     Diff,
+    ExplorerTabs,
     Calendar,
     RadialDesigner,
     HashClipboard(&'static str),
@@ -11137,6 +11146,7 @@ impl RootWindow {
         self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, false);
         self.drain_host_geometry::<image_compare::CompareView>(cx, false);
         self.drain_host_geometry::<diff_view::DiffView>(cx, false);
+        self.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, false);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
@@ -11442,6 +11452,7 @@ impl RootWindow {
         self.screen_recorder.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.image_compare.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.diff_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        self.explorer_tabs_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.calendar_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         self.calendar_child_host.retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if self.calendar_blocks_root_close(cx) { return Err("Calendar is busy or changing presentation.".into()); }
@@ -11460,6 +11471,12 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("Diff has no checked native handle.".into()); }
+        }
+        if self.explorer_tabs_blocks_root_close(cx) { return Err("Explorer Tabs is busy or changing presentation.".into()); }
+        if let Some(popup) = &self.explorer_tabs_host.popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Explorer Tabs has no checked native handle.".into()); }
         }
         if self.screen_recorder.blocks_close(cx) { return Err("Screen Recorder setup is busy or changing presentation.".into()); }
         if let Some(popup) = &self.screen_recorder.popup {
@@ -12187,6 +12204,7 @@ impl RootWindow {
         self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
+        self.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
@@ -12214,6 +12232,7 @@ impl RootWindow {
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
         <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
+        <explorer_tabs::ExplorerTabsView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::CalendarView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
@@ -19705,6 +19724,7 @@ impl RootWindow {
             Some(RootCloseBlocker::ScreenRecorderSetup) => { self.restart_status = Some("Finish the current Screen Recorder setup operation first.".into()); }
             Some(RootCloseBlocker::ImageCompare) => { self.restart_status = Some("Wait for Image Comparison to finish choosing a file or changing presentation.".into()); }
             Some(RootCloseBlocker::Diff) => { self.restart_status = Some(DIFF_CLOSE_WAIT.into()); }
+            Some(RootCloseBlocker::ExplorerTabs) => { self.restart_status = Some("Wait for Explorer Tabs to finish saving or changing presentation.".into()); }
             Some(RootCloseBlocker::Calendar) => { self.restart_status = Some("Close the Calendar editor or details and wait for pending work.".into()); }
             Some(RootCloseBlocker::ScreenDraw) => self.cancel_screen_draw_for_close(cx),
             Some(RootCloseBlocker::PinboardCapture) => self.cancel_pin_for_close(cx),
@@ -19865,6 +19885,7 @@ impl RootWindow {
             || self.screen_recorder.popup.is_some()
             || self.image_compare.blocks_close(cx)
             || self.diff_host.popup.is_some()
+            || self.explorer_tabs_host.popup.is_some()
             || self.calendar_host.popup.is_some()
             || self.calendar_child_host.popup.is_some()
             || self.notification_inbox_popup.is_some() || !self.notification_inbox_retiring.is_empty()
@@ -20049,6 +20070,7 @@ impl RootWindow {
         self.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, true);
         self.drain_host_geometry::<image_compare::CompareView>(cx, true);
         self.drain_host_geometry::<diff_view::DiffView>(cx, true);
+        self.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, true);
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
@@ -20079,6 +20101,7 @@ impl RootWindow {
         self.screen_recorder.retire();
         self.image_compare.retire(None, cx);
         <diff_view::DiffView as utility_host::HostedUtility>::retire(self, cx);
+        <explorer_tabs::ExplorerTabsView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::CalendarView as utility_host::HostedUtility>::retire(self, cx);
         <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(self, cx);
         self.brightness.retire();
@@ -20169,6 +20192,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.screen_recorder.retiring));
         retiring_search.extend(std::mem::take(&mut self.image_compare.retiring));
         retiring_search.extend(std::mem::take(&mut self.diff_host.retiring));
+        retiring_search.extend(std::mem::take(&mut self.explorer_tabs_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.calendar_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.calendar_child_host.retiring));
         retiring_search.extend(std::mem::take(&mut self.date_time_studio.retiring));
@@ -20306,6 +20330,7 @@ impl RootWindow {
         cx: &App,
     ) -> Option<RootCloseBlocker> {
         if self.diff_blocks_root_close(cx) { return Some(RootCloseBlocker::Diff); }
+        if self.explorer_tabs_blocks_root_close(cx) { return Some(RootCloseBlocker::ExplorerTabs); }
         if self.calendar_blocks_root_close(cx) { return Some(RootCloseBlocker::Calendar); }
         if self.note_templates_block_close(cx) { return Some(RootCloseBlocker::NoteTemplates); }
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
@@ -23755,6 +23780,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::ExplorerTabs => self.explorer_tabs_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&utility_host::HostedUtility::receipt(view)) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::Calendar => self.calendar_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
@@ -25083,12 +25112,15 @@ pub(crate) fn run_foundation_window(
                     table_windows.append(&mut root.password_generator.retiring);
                     root.image_compare.retire(None, cx);
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
+                    root.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
                     root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
                     <diff_view::DiffView as utility_host::HostedUtility>::retire(root, cx);
+                    <explorer_tabs::ExplorerTabsView as utility_host::HostedUtility>::retire(root, cx);
                     <calendar_view::CalendarView as utility_host::HostedUtility>::retire(root, cx);
                     <calendar_view::child::CalendarChild as utility_host::HostedUtility>::retire(root, cx);
                     table_windows.append(&mut root.diff_host.retiring);
+                    table_windows.append(&mut root.explorer_tabs_host.retiring);
                     table_windows.append(&mut root.calendar_host.retiring);
                     table_windows.append(&mut root.calendar_child_host.retiring);
                     root.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
@@ -25127,6 +25159,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_host_geometry::<batch_rename::BatchRenameView>(cx, true);
                     root.drain_host_geometry::<image_compare::CompareView>(cx, true);
                     root.drain_host_geometry::<diff_view::DiffView>(cx, true);
+                    root.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, true);
                     root.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
                     root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
                     root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
@@ -25621,6 +25654,7 @@ pub(crate) fn run_foundation_window(
                 #[cfg(windows)]
                 file_operations_retiring: Vec::new(),
                 explorer_tabs_view: None,
+                explorer_tabs_host: explorer_tabs::Host::default(),
                 todo_list_view: None,
                 hotfolder_view: None,
                 hotfolder_runtime: hotfolder_runtime_for_root.clone(),
@@ -25821,8 +25855,14 @@ pub(crate) fn run_foundation_window(
                         };
                         if receipt.virtual_key == 0x1b {
                             let suppress = root.update(cx, |root, _| {
-                                if root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
-                                    || root.native_window.is_none_or(|native| native.identity.hwnd != receipt.hwnd) { return false; }
+                                let root_owns = root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                    && root.native_window.is_some_and(|native| native.identity.hwnd == receipt.hwnd);
+                                let explorer_popup_owns = root.explorer_tabs_host.popup.as_ref().is_some_and(|popup| {
+                                    popup.window.window_id() == window.window_handle().window_id()
+                                        && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                                            && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+                                });
+                                if !root_owns && !explorer_popup_owns { return false; }
                                 if !receipt.held { root.pane_escape_latched = false; }
                                 root.pane_escape_latched && receipt.held
                             }).unwrap_or(false);
@@ -26224,6 +26264,13 @@ pub(crate) fn run_foundation_window(
                         });
                         false
                     }
+                    Some(RootCloseBlocker::ExplorerTabs) => {
+                        let _ = root_for_window_close.update(app, |root, cx| {
+                            root.restart_status = Some("Wait for Explorer Tabs to finish saving or changing presentation.".into());
+                            cx.notify();
+                        });
+                        false
+                    }
                     None => {
                         let deferred = root_for_window_close.update(app, |root, cx| {
                             root.defer_native_root_close(cx)
@@ -26610,6 +26657,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_host_geometry::<screen_recorder_setup::ScreenRecorderSetup>(cx, false);
                         root.drain_host_geometry::<image_compare::CompareView>(cx, false);
                         root.drain_host_geometry::<diff_view::DiffView>(cx, false);
+                        root.drain_host_geometry::<explorer_tabs::ExplorerTabsView>(cx, false);
                         root.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
                         root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
                     root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
@@ -27572,6 +27620,7 @@ pub(crate) fn run_foundation_window(
                                 let inbox_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotificationInbox).map(|(receipt, _)| receipt.clone());
                                 let qr_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QrGenerator).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
+                                let explorer_tabs_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ExplorerTabs).map(|(receipt, _)| receipt.clone());
                                 let screen_recorder_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ScreenRecorderSetup).map(|(receipt, _)| receipt.clone());
                                 let image_compare_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ImageCompare).map(|(receipt, _)| receipt.clone());
                                 let diff_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Diff).map(|(receipt, _)| receipt.clone());
@@ -27914,6 +27963,21 @@ pub(crate) fn run_foundation_window(
                                         && root.floating_workspace.raise(date_time_studio::KEY) {
                                         root.focus_date_studio(false, window, cx);
                                         utility_focus_delivered = root.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)) && receipt.is_current() && root.floating_workspace.is_mounted(date_time_studio::KEY, mount);
+                                        cx.notify();
+                                    }
+                                } else if let Some(receipt) = explorer_tabs_receipt {
+                                    search_focus_selected = false;
+                                    let host = window.window_handle().window_id();
+                                    if !window.has_active_prompt() && !window.has_active_dialog(cx)
+                                        && root.utility_destination_current(utility_mount::UtilityKind::ExplorerTabs, &receipt, host, cx)
+                                        && let Some(mount) = root.sync_explorer_tabs_mount(cx)
+                                        && root.floating_workspace.raise(explorer_tabs::KEY)
+                                        && let Some(view) = root.explorer_tabs_view.clone()
+                                    {
+                                        utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_anchor(&receipt, window, cx))
+                                            && root.floating_workspace.is_mounted(explorer_tabs::KEY, mount)
+                                            && root.floating_workspace.focused_window() == Some(explorer_tabs::KEY)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::ExplorerTabs, &receipt, host, cx);
                                         cx.notify();
                                     }
                                 } else if let Some(receipt) = table_receipt {
